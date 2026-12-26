@@ -1,0 +1,171 @@
+namespace agent.form
+
+fn asks(mut p: agent.play.Play, call: str, args: std.json.Value) needs { rt.Disk } { p.run_tool(call, "ask", args) }
+
+fn fill(all: Vec<(str, Vec<str>)>) -> std.BTreeMap<str, Vec<str>> {
+    let out: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    for (k, v) in all { out.insert(k.clone(), v.clone()) }
+    out
+}
+
+/// The latest question: its text, its choices and its fields.
+fn question(p: agent.play.Play) -> (str, Vec<protocol.Choice>, Vec<protocol.Field>) {
+    match p.last({ e => e is .Question { .. } }) {
+        .Question { text: t, choices, fields, .. } => (t, choices, fields)
+        _ => ("", [], [])
+    }
+}
+
+/// Answers the model's question, and gives what the model is told.
+fn reply(mut p: agent.play.Play, id: str, filled: Vec<(str, Vec<str>)>, how: protocol.Reaction) -> str needs { rt.Disk } {
+    p.tell(.Reply { id: id.clone(), text: "", filled: fill(filled), how })
+    if p.fx.results.is_empty() { "nothing" } else { p.fx.results[p.fx.results.len() - 1].1.clone() }
+}
+
+test "the model can ask the user but not on autopilot" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = agent.play.Play.new(t.path())
+        let which = agent.play.js("{'question': 'Which?', 'choices': ['a', {'label': 'b', 'about': 'better'}]}")
+        p.say("go")
+        p.turn("go")
+        asks(mut p, "1", which)
+        let (_, choices, _) = question(p)
+        assert choices.len() == 2 && choices[1].about == "better"
+        p.tell(protocol.Command.reply("1", "a"))
+        assert p.fx.results == [("1", "The user answered: a", true)]
+        p.tell(.Mode { mode: .Autopilot })
+        asks(mut p, "2", which)
+        assert p.fx.results[0].1.starts_with("Nobody is there")
+    }
+}
+
+test "the model can ask several things at once" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = agent.play.Play.new(t.path())
+        p.say("go")
+        p.turn("go")
+        let three = agent.play.js("""
+            {'question': 'Three things', 'questions': [
+                {'title': 'Database', 'question': 'Which one?', 'choices': ['SQLite', 'Postgres']},
+                {'question': 'Which ways to pay?', 'choices': ['Card', 'Cash'], 'pickMany': true},
+                {'title': 'Name', 'question': 'What is it called?'}
+            ]}
+            """)
+        asks(mut p, "1", three)
+        let (_, _, all) = question(p)
+        assert all.map({ f => f.title.clone() }) == ["Database", "Question 2", "Name"]
+        assert all[1].kind == .Several
+        assert !all.any({ f => !f.own || f.must })
+        assert reply(mut p, "1", [("1", ["Postgres"]), ("2", ["Card", "Cash", "Barter"])], .Answer) == "The user answered:\nDatabase: Postgres\nQuestion 2: Card, Cash, Barter\nName: no answer"
+        // The two ways to give none are not the same.
+        asks(mut p, "2", three)
+        assert reply(mut p, "2", [], .Decline).contains("doesn't want to answer")
+        asks(mut p, "3", three)
+        assert reply(mut p, "3", [], .Cancel).contains("cancelled")
+        // Words alone, from where the fields don't show.
+        asks(mut p, "4", three)
+        p.tell(protocol.Command.reply("4", "All as you like"))
+        assert p.fx.results[0].1 == "The user answered: All as you like"
+        // One in a list is a question like any other.
+        asks(mut p, "5", agent.play.js("{'questions': [{'title': 'Pay', 'question': 'Which ways?', 'choices': ['Card', 'Cash'], 'pickMany': true}]}"))
+        let (asked, _, fields) = question(p)
+        assert asked == "Which ways?" && fields.len() == 1
+        assert reply(mut p, "5", [("1", ["Card", "Cash"])], .Answer) == "The user answered: Card, Cash"
+        // Without a word on all of them, each stands for itself. With no question at all it is told so.
+        asks(mut p, "6", agent.play.js("{'questions': ['Which one?', {'title': 'Name', 'question': 'And its name?'}]}"))
+        assert question(p).2[0].about == "Which one?"
+        let _ = reply(mut p, "6", [], .Cancel)
+        // Some models write a list as a text.
+        asks(mut p, "8", serde.obj([("questions", serde.string("[{\"question\": \"Which?\", \"choices\": [\"a\", \"b\"]}]"))]))
+        assert question(p).1.len() == 2
+        let _ = reply(mut p, "8", [], .Cancel)
+        asks(mut p, "7", agent.play.js("{'questions': []}"))
+        assert p.fx.results.len() > 0 && !p.fx.results[p.fx.results.len() - 1].2
+    }
+}
+
+const SCHEMA: str = """
+    {'type': 'object', 'required': ['db', 'count'], 'properties': {
+        'db': {'type': 'string', 'title': 'Database', 'oneOf': [{'const': 'pg', 'title': 'Postgres'}, {'const': 'lite', 'title': 'SQLite'}]},
+        'pay': {'type': 'array', 'items': {'type': 'string', 'enum': ['card', 'cash']}, 'maxItems': 1, 'default': ['card']},
+        'live': {'type': 'boolean', 'description': 'Is it?', 'default': true},
+        'count': {'type': 'integer', 'minimum': 1, 'maximum': 5},
+        'vat': {'type': 'number'},
+        'size': {'type': 'string', 'enum': ['s', 'l'], 'enumNames': ['Small', 'Large']},
+        'mail': {'type': 'string', 'format': 'email'}
+    }}
+    """
+
+fn server_asks(mut p: agent.play.Play, id: str) needs { rt.Disk } {
+    p.event("elicitation.requested", serde.obj([
+        ("requestId", serde.string(id)), ("elicitationSource", serde.string("shop")), ("message", serde.string("About it")), ("requestedSchema", agent.play.js(SCHEMA))
+    ]))
+}
+
+test "a server gets what its form asks for" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = agent.play.Play.new(t.path())
+        p.say("go")
+        p.turn("go")
+        server_asks(mut p, "1")
+        let (_, _, all) = question(p)
+        assert all.map({ f => f.key.clone() }) == ["db", "pay", "live", "count", "vat", "size", "mail"]
+        assert all[0].choices[0].given() == "pg"
+        assert all[2].preset == ["true"] && all[2].kind == .YesNo
+        assert all[5].choices[1].label == "Large"
+        assert all[0].must && !all[1].must && !all[0].own
+        // What doesn't fit doesn't go out, and the question stays.
+        p.tell(.Reply { id: "1", text: "", filled: fill([("db", ["pg"]), ("count", ["9"])]), how: .Answer })
+        assert p.fx.filled.is_empty() && p.core.asks_user("1")
+        let right: Vec<(str, Vec<str>)> = [("db", ["pg"]), ("pay", ["cash"]), ("live", ["false"]), ("count", ["3"]), ("vat", ["7.5"]), ("size", ["l"])]
+        p.tell(.Reply { id: "1", text: "", filled: fill(right), how: .Answer })
+        assert p.fx.filled.len() == 1 && p.fx.filled[0].0 == "1" && p.fx.filled[0].1 == .Answer
+        assert (p.fx.filled[0].2 ?? serde.none()).encode() == "{\"db\":\"pg\",\"pay\":[\"cash\"],\"live\":false,\"count\":3,\"vat\":7.5,\"size\":\"l\"}"
+        for how in [protocol.Reaction.Decline, protocol.Reaction.Cancel] {
+            server_asks(mut p, "2")
+            p.tell(.Reply { id: "2", text: "", filled: fill([]), how })
+            assert p.fx.filled == [("2", how, .None)]
+        }
+        // One that the server gave up goes away, and nobody is asked on autopilot.
+        server_asks(mut p, "3")
+        p.event("elicitation.completed", agent.play.js("{'requestId': '3'}"))
+        assert !p.core.asks_user("3")
+        p.tell(.Mode { mode: .Autopilot })
+        server_asks(mut p, "4")
+        assert p.fx.filled == [("4", .Cancel, .None)]
+    }
+}
+
+test "a server can ask to open a page or for a yes" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = agent.play.Play.new(t.path())
+        p.say("go")
+        p.turn("go")
+        p.event("elicitation.requested", agent.play.js("{'requestId': '1', 'elicitationSource': 'shop', 'message': 'Sign in', 'mode': 'url', 'url': 'https://shop.test/in'}"))
+        let (_, _, all) = question(p)
+        assert all[0].about == "https://shop.test/in"
+        p.tell(protocol.Command.reply("1", all[0].choices[0].label))
+        assert p.fx.filled == [("1", .Answer, .None)]
+    }
+}
+
+// Not in the Rust app: what a field gives, number by number.
+test "what is typed becomes what the schema has" {
+    assert value_of(protocol.Field { kind: .Whole }, [" 3 "]).encode() == "3"
+    assert value_of(protocol.Field { kind: .Whole }, ["-3.0"]).encode() == "-3"
+    assert value_of(protocol.Field { kind: .Whole }, ["9e15"]).encode() == "null"
+    assert value_of(protocol.Field { kind: .Number }, ["1.50"]).encode() == "1.5"
+    assert value_of(protocol.Field { kind: .Number }, ["+3"]).encode() == "3.0"
+    assert value_of(protocol.Field { kind: .Number }, [".5"]).encode() == "0.5"
+    assert value_of(protocol.Field { kind: .Number }, ["x"]).encode() == "null"
+    assert value_of(protocol.Field { kind: .Text }, []).encode() == "null"
+    assert choices_of(agent.play.js("{'enum': [1, true, null, 'x'], 'enumNames': ['One']}")).map({ c => "${c.label}=${c.given()}" }) == ["One=1", "true=true", "x=x"]
+}

@@ -1,0 +1,696 @@
+/// What waits, against a stand-in for the runtime that takes messages as the real one does, answers
+/// in any order and may be anywhere in its turn.
+namespace agent.line
+
+/// A message as the runtime has it: its name and its text.
+struct Sent { name: str, prompt: str }
+
+/// What the runtime does with what the core asks of it.
+struct Rt {
+    running: bool = false
+    steer: Vec<Sent> = []
+    /// What came for a turn of its own while another one ran.
+    next: Vec<Sent> = []
+    /// What the model was told, and the commands that were done, in order.
+    had: Vec<str> = []
+    events: Vec<(str, std.json.Value)> = []
+    answers: Vec<(agent.Ask, Result<std.json.Value, str>)> = []
+    names: u64 = 0
+    /// The message that began the turn, and how much was had before it, until the model answers.
+    began: Option<(str, str, u64)> = .None
+    /// The user stopped something.
+    stops: bool = false
+    /// A turn was stopped to take back the message that began it.
+    pulled: bool = false
+    /// The summaries that were given up.
+    given_up: u64 = 0
+}
+
+fn Rt.begins(mut r: Rt, name: str, prompt: str) {
+    r.running = true
+    r.began = .Some((name.clone(), prompt.clone(), r.had.len()))
+    r.reads(name, prompt)
+    r.events.push(("assistant.turn_start", serde.none()))
+}
+
+fn Rt.reads(mut r: Rt, name: str, prompt: str) {
+    let said = agent.core.said(prompt)
+    for l in text.lines(said) { if l != "" { r.had.push(l.to_owned()) } }
+    r.events.push(("user.message", serde.obj([("content", serde.string(prompt)), ("messageId", serde.string(name))])))
+}
+
+/// The message that `c` names, if it is as `c` has it.
+fn Rt.meant(r: Rt, c: agent.Outgoing) -> Option<u64> {
+    let (name, prompt) = (c.params.text("messageId").to_owned(), c.params.text("expectedPrompt").to_owned())
+    r.steer.find_index { s => s.name == name && s.prompt == prompt }
+}
+
+fn Rt.stopped(mut r: Rt) {
+    r.running = false
+    r.steer.clear()
+    r.is_over(serde.obj([("aborted", serde.flag(true))]))
+}
+
+fn Rt.sends(mut r: Rt, c: agent.Outgoing) -> std.json.Value {
+    r.names += 1
+    let m = Sent { name: "m${r.names}", prompt: c.params.text("prompt").to_owned() }
+    let id = serde.obj([("messageId", serde.string(m.name))])
+    if !r.running { r.begins(m.name, m.prompt) }
+    else if c.params.text("mode") == "enqueue" { r.next.push(m) }
+    else { r.steer.push(m) }
+    id
+}
+
+fn Rt.withdraws(mut r: Rt, c: agent.Outgoing) -> std.json.Value {
+    let same = r.meant(c)
+    let began: Option<u64> = .None
+    if r.began is .Some((name, prompt, had)) && name == c.params.text("messageId") && prompt == c.params.text("expectedPrompt") {
+        if r.running { began = .Some(had) }
+    }
+    // What was named isn't at the beginning any more, whether the turn still runs or not.
+    if r.began is .Some((name, prompt, _)) && name == c.params.text("messageId") && prompt == c.params.text("expectedPrompt") { r.began = .None }
+    if same is .Some(at) { let _ = try r.steer.remove(at) }
+    else if began is .Some(had) {
+        r.had.truncate(had)
+        r.pulled = true
+        r.stopped()
+    }
+    serde.obj([("removed", serde.flag(same is .Some(_) || began is .Some(_))), ("interrupted", serde.flag(began is .Some(_)))])
+}
+
+fn Rt.take(mut r: Rt, c: agent.Outgoing) {
+    let answer: Result<std.json.Value, str> = .Ok(serde.none())
+    match c.method {
+        "session.send" => answer = .Ok(r.sends(c))
+        "session.queue.appendSteering" => {
+            let same = r.meant(c)
+            if same is .Some(at) { r.steer[at].prompt.push("\n\n${c.params.text("prompt")}") }
+            answer = .Ok(serde.obj([("updated", serde.flag(same is .Some(_)))]))
+        }
+        "session.queue.withdrawMessage" => answer = .Ok(r.withdraws(c))
+        "session.queue.pendingItems" => {
+            let all = r.steer.map { s => s.prompt.clone() }
+            answer = .Ok(serde.obj([("steeringMessages", serde.texts(all)), ("items", serde.list([]))]))
+        }
+        "session.abort" => {
+            r.stops = true
+            if r.running { r.stopped() }
+        }
+        "session.sendMessages" => {
+            r.running = true
+            r.events.push(("assistant.turn_start", serde.none()))
+        }
+        "session.history.abortManualCompaction" => r.given_up += 1
+        "session.model.switchTo" => {
+            // The model isn't changed in a turn.
+            assert !r.running
+            let id = c.params.text("modelId").to_owned()
+            r.had.push("/model $id")
+            answer = .Ok(serde.obj([("modelId", serde.string(id))]))
+        }
+        "session.getMessages" => {
+            // It isn't summarized in one either. But where stops cross with what goes in, a turn may
+            // be taken for over that isn't, and the runtime refuses.
+            assert !r.running || r.stops || r.pulled
+            if c.ask is .PillKeep(w) { r.had.push("/compact ${w.focus}") }
+            answer = .Err("no")
+        }
+        _ => {}
+    }
+    r.answers.push((c.ask.clone(), answer))
+}
+
+/// The turn comes to a step, or to its end.
+fn Rt.goes_on(mut r: Rt, ends: bool, fails_: bool) {
+    if !r.running { return }
+    r.began = .None
+    if ends && fails_ {
+        r.running = false
+        r.steer.clear()
+        r.events.push(("session.error", serde.obj([("message", serde.string("x"))])))
+        return r.is_over(serde.none())
+    }
+    r.events.push(("assistant.message", serde.obj([("content", serde.string("ok"))])))
+    let all = std.mem.take(mut r.steer)
+    if ends && !all.is_empty() {
+        // One that no step was left for begins a turn, and the others go into that.
+        for i in 1..all.len() { r.steer.push(Sent { name: all[i].name.clone(), prompt: all[i].prompt.clone() }) }
+        return r.begins(all[0].name, all[0].prompt)
+    }
+    for s in all { r.reads(s.name, s.prompt) }
+    if ends { r.is_over(serde.none()) }
+}
+
+/// A turn is over, and another one may begin.
+fn Rt.is_over(mut r: Rt, how: std.json.Value) {
+    r.running = false
+    if r.next.is_empty() { r.events.push(("session.idle", how.clone())); return }
+    if (try r.next.remove(0)) is .Ok(s) { r.begins(s.name, s.prompt) }
+}
+
+struct Both { p: agent.play.Play, rt: Rt = Rt {} }
+
+fn Both.new(dir: str) -> Both needs { rt.Disk } {
+    let b = Both { p: agent.play.Play.new(dir) }
+    b.pass()
+    b
+}
+
+/// The runtime gets what the core asks of it.
+fn Both.pass(mut b: Both) { for c in std.mem.take(mut b.p.calls) { b.rt.take(c) } }
+
+fn Both.tell(mut b: Both, move c: protocol.Command) needs { rt.Disk } {
+    b.p.tell(c)
+    b.pass()
+}
+
+fn Both.hear(mut b: Both) -> bool needs { rt.Disk } {
+    if b.rt.events.is_empty() { return false }
+    let (kind, data) = b.rt.events.remove(0) catch { _ => return false }
+    b.p.event(kind, data)
+    b.pass()
+    true
+}
+
+fn Both.answer(mut b: Both, at: u64) -> bool needs { rt.Disk } {
+    if b.rt.answers.is_empty() { return false }
+    let at = at % b.rt.answers.len()
+    // What still waits is told after what was read before.
+    if b.rt.answers[at].0 is .Pending(_) { while b.hear() {} }
+    let (ask, r) = b.rt.answers.remove(at) catch { _ => return false }
+    b.p.act { mut c, now, mut fx => c.reply(ask.clone(), r.clone(), now, mut fx) }
+    b.pass()
+    true
+}
+
+fn Both.settle(mut b: Both) needs { rt.Disk } { while b.answer(0) || b.hear() {} }
+
+/// Until nothing is left to do.
+fn Both.finish(mut b: Both) needs { rt.Disk } {
+    for _ in 0..200 {
+        b.settle()
+        // The Rust test goes round 200 times whatever happens.
+        if !b.rt.running { break }
+        b.rt.goes_on(true, false)
+    }
+    b.settle()
+}
+
+fn Both.say(mut b: Both, whole: str) needs { rt.Disk } { b.tell(.Prompt { text: whole.clone(), queue: false }) }
+
+fn Both.say_later(mut b: Both, whole: str) needs { rt.Disk } { b.tell(.Prompt { text: whole.clone(), queue: true }) }
+
+fn compact(focus: str) -> protocol.Command { .Compact { focus: focus.clone(), with: "", label: "", from: "", to: "", show: false } }
+
+fn Both.compact(mut b: Both, focus: str) needs { rt.Disk } { b.tell(compact(focus)) }
+
+fn Both.model(mut b: Both, id: str) needs { rt.Disk } { b.tell(.Model { id: id.clone(), effort: "" }) }
+
+fn Both.take_back(mut b: Both) needs { rt.Disk } { b.tell(.TakeBack { id: 0, to: 7 }) }
+
+/// What waits, and whether it is held.
+fn waits(p: agent.play.Play) -> (Vec<protocol.Queued>, bool) {
+    let i = p.events.len()
+    while i > 0 {
+        i -= 1
+        if p.events[i] is .Queue { list, held } { return (list.clone(), held) }
+    }
+    ([], false)
+}
+
+fn Both.texts(b: Both) -> Vec<str> { waits(b.p).0.map { q => q.text.clone() } }
+
+/// What was taken back.
+fn Both.back(b: Both) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in b.p.events { if e is .TakenBack { to, text: t, .. } && to == 7 { out.push(t.clone()) } }
+    out
+}
+
+/// What shows in the conversation as said.
+fn Both.shown(b: Both) -> Vec<str> {
+    let all: Vec<str> = []
+    for e in b.p.events {
+        match e {
+            .User { text: t } => all.push(t.clone())
+            .Unsaid { text: t } => {
+                let i = all.len()
+                while i > 0 && all[i - 1] != t { i -= 1 }
+                assert i > 0
+                let _ = try all.remove(i - 1)
+            }
+            _ => {}
+        }
+    }
+    all
+}
+
+/// Says it, and has all come to rest.
+fn Both.go(mut b: Both) needs { rt.Disk } {
+    b.say("go")
+    b.settle()
+}
+
+test "a second message joins the one that waits and both come back" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.say("one")
+        assert waits(b.p).0[0].what == .Step
+        // Before the runtime has said that it has the first.
+        b.say("two")
+        b.settle()
+        b.say("three")
+        b.settle()
+        assert b.texts() == ["one\ntwo\nthree"]
+        assert b.rt.steer[0].prompt == "one\n\ntwo\n\nthree"
+        // Not in the conversation, since the model doesn't know of it.
+        assert b.shown() == ["go"]
+        b.take_back()
+        b.settle()
+        assert b.back() == ["one\ntwo\nthree"]
+        assert b.texts().is_empty() && b.rt.steer.is_empty()
+        b.say("one, two")
+        b.settle()
+        b.rt.goes_on(false, false)
+        b.settle()
+        assert b.shown() == ["go", "one, two"]
+        assert b.texts().is_empty()
+    }
+}
+
+test "what is just going in is neither added to nor taken back" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.say("one")
+        b.settle()
+        // The model reads it, and nobody here has heard of that.
+        b.rt.goes_on(false, false)
+        b.say("two")
+        b.take_back()
+        while b.answer(0) {}
+        b.settle()
+        // The first is gone, and what wasn't in it comes back.
+        assert b.back() == ["two"]
+        assert b.shown() == ["go", "one"]
+        b.say("three")
+        b.settle()
+        b.rt.goes_on(false, false)
+        b.take_back()
+        b.settle()
+        assert b.back() == ["two", ""]
+        assert b.shown() == ["go", "one", "three"]
+    }
+}
+
+test "messages and commands are done in the order they were said in" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.say("a")
+        b.compact("x")
+        b.say("b")
+        b.say_later("c")
+        b.model("other")
+        b.say("d")
+        b.settle()
+        let kinds: Vec<protocol.Waits> = [.Step, .Command, .Step, .Model { model: "other", effort: "" }, .Step]
+        assert waits(b.p).0.map({ q => q.what.clone() }) == kinds
+        assert b.texts() == ["a", "/compact x", "b\nc", "/model other", "d"]
+        b.finish()
+        assert b.rt.had == ["go", "a", "/compact x", "b", "c", "/model other", "d"]
+    }
+}
+
+test "a command is taken back like a message" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.compact("the numbers")
+        b.say("b")
+        b.take_back()
+        b.take_back()
+        b.settle()
+        assert b.back() == ["b", "/compact the numbers"]
+        b.finish()
+        assert b.rt.had == ["go"]
+    }
+}
+
+/// Whether the last change of the model had to wait.
+fn Both.waited(b: Both) -> bool { b.p.last({ e => e is .ModelChanged { .. } }) is .ModelChanged { waited, .. } && waited }
+
+test "another model waits and only the last one that was picked" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.model("one")
+        b.say("then")
+        b.model("two")
+        assert b.texts() == ["/model two", "then"]
+        // The one in use takes it away.
+        b.model("m")
+        assert b.texts() == ["then"]
+        b.model("two")
+        b.finish()
+        assert b.rt.had == ["go", "then", "/model two"]
+        assert b.waited()
+        // With nothing at work it changes at once, and nobody has to be told that it did at last.
+        b.model("three")
+        b.finish()
+        assert !b.waited()
+    }
+}
+
+/// The next turn of its own begins with the other model, and it goes on after a summary.
+test "an agent that goes on by itself takes another model between two turns" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.tell(.Mode { mode: .Autopilot })
+        b.go()
+        b.model("two")
+        b.compact("x")
+        b.settle()
+        b.rt.goes_on(true, false)
+        b.settle()
+        assert b.rt.had == ["go", "/model two", "/compact x"]
+        assert b.p.core.busy && b.rt.running && b.p.idles() == 0
+    }
+}
+
+test "a stop leaves what waits and it goes with the next message" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.say("one")
+        b.compact("x")
+        b.model("two")
+        b.settle()
+        b.tell(.Abort)
+        b.settle()
+        // Another model has nothing to wait for any more.
+        assert b.texts() == ["one", "/compact x"]
+        assert b.rt.had == ["go", "/model two"]
+        assert waits(b.p).1
+        // What is asked for now doesn't send it.
+        b.compact("y")
+        b.settle()
+        assert b.rt.had[b.rt.had.len() - 1] == "/compact y"
+        assert b.texts().len() == 2
+        b.say("two")
+        b.finish()
+        assert b.rt.had == ["go", "/model two", "/compact y", "one", "/compact x", "two"]
+    }
+}
+
+test "forcing stops the step and goes on with what waits" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.say("one")
+        b.settle()
+        b.tell(.Force)
+        b.settle()
+        assert b.shown() == ["go", "one"]
+        assert b.rt.running && b.p.core.busy && b.texts().is_empty()
+        // The model had just read it.
+        b.say("two")
+        b.settle()
+        b.rt.goes_on(false, false)
+        b.tell(.Force)
+        b.settle()
+        assert b.shown() == ["go", "one", "two"]
+        assert b.rt.running && b.p.core.busy
+        // With nothing at work and nothing that waits it does nothing.
+        b.finish()
+        b.tell(.Force)
+        assert !b.p.core.busy
+    }
+}
+
+test "forcing keeps a goal and a stop pauses it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.tell(.Goal { text: "g" })
+        b.settle()
+        b.say("one")
+        b.settle()
+        b.tell(.Force)
+        b.settle()
+        assert b.p.core.goal is .Some(g) && g.state == .On
+        b.tell(.Abort)
+        b.settle()
+        assert b.p.core.goal is .Some(g) && g.state == .Paused
+    }
+}
+
+test "a message during a summary waits and forcing gives the summary up" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = agent.play.Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.answer("ok")
+        p.tell(compact(""))
+        p.say("one")
+        assert p.nothing_sent()
+        assert waits(p).0[0].text == "one" && !waits(p).1
+        p.tell(.Force)
+        assert p.calls.any({ c => c.method == "session.history.abortManualCompaction" }) && p.nothing_sent()
+        let _ = p.reply({ a => a is .PillKeep(_) }, agent.play.js("{'events': [{'type': 'user.message', 'id': 'e1', 'data': {'content': 'go'}}]}"))
+        assert p.has({ e => e is .Uncompacted })
+        assert p.sent() == "one"
+        p.turn("one")
+        p.answer("ok")
+        // One that the user stops leaves it where it is.
+        p.tell(compact(""))
+        p.say("two")
+        p.tell(.Abort)
+        let _ = p.reply({ a => a is .PillKeep(_) }, agent.play.js("{'events': []}"))
+        assert p.nothing_sent()
+        assert waits(p).0[0].text == "two" && waits(p).1
+    }
+}
+
+/// How often the runtime is asked to stop the summary that it writes.
+fn gives_up(p: agent.play.Play) -> u64 { p.calls.filter({ c => c.ask is .GiveUp }).len() }
+
+/// A summary up to `to` has begun, and the user wants to go on without it.
+fn begun(dir: str, to: str) -> agent.play.Play needs { rt.Disk } {
+    let p = agent.play.Play.new(dir)
+    p.say("go")
+    let _ = p.sent()
+    p.turn("go")
+    p.answer("ok")
+    p.tell(.Compact { focus: "", with: "", label: "", from: "", to: to.clone(), show: false })
+    p.say("one")
+    let all: Vec<std.json.Value> = []
+    for (id, kind) in [("e1", "user.message"), ("e2", "assistant.message"), ("e3", "user.message"), ("e4", "assistant.message")] {
+        all.push(agent.play.js("{'type': '$kind', 'id': '$id', 'data': {'content': '$id'}}"))
+    }
+    let _ = p.reply({ a => a is .PillKeep(_) }, serde.obj([("events", serde.list(all))]))
+    p.tell(.Force)
+    assert gives_up(p) == 1
+    p
+}
+
+/// The runtime may not have begun with it yet, and a part is asked for as a question.
+test "a summary is given up however early" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = begun(t.path(), "")
+        let _ = p.reply({ a => a is .GiveUp }, agent.play.js("{'aborted': false}"))
+        // It is asked again.
+        assert gives_up(p) == 1
+        let _ = p.reply({ a => a is .GiveUp }, agent.play.js("{'aborted': true}"))
+        assert gives_up(p) == 0 && p.nothing_sent()
+        p.refuse({ a => a is .Compact }, "Compaction was cancelled")
+        assert p.sent() == "one"
+
+        let p = begun(t.path(), "e3")
+        let _ = p.reply({ a => a is .GiveUp }, agent.play.js("{'aborted': false}"))
+        assert p.has({ e => e is .Uncompacted })
+        assert p.sent() == "one"
+        // What is answered later goes nowhere.
+        let _ = p.reply({ a => a is .PillWords(_) }, agent.play.js("{'answer': 'The gist'}"))
+        assert !p.has({ e => e is .Pill { .. } })
+    }
+}
+
+fn rewind() -> protocol.Command { .Later { line: "/rewind", then: [], to: 3 } }
+
+test "what the front end does holds the rest up until it is done" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.tell(rewind())
+        b.say("one")
+        b.rt.goes_on(true, false)
+        b.settle()
+        let .Due { to, id, line } = b.p.last({ e => e is .Due { .. } }) else { assert false; return }
+        assert to == 3 && line == "/rewind" && b.rt.had.len() == 1
+        b.tell(.Done { id })
+        b.settle()
+        assert b.rt.had == ["go", "one"]
+        // One whose window is gone is nobody's any more.
+        b.tell(rewind())
+        b.say("two")
+        b.tell(.Gone { to: 3 })
+        b.finish()
+        assert b.rt.had == ["go", "one", "two"]
+    }
+}
+
+test "what a command says comes before what was said after it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.tell(.Later { line: "/plan task", then: [.Mode { mode: .Plan }, .Prompt { text: "task", queue: false }], to: 0 })
+        b.say("one")
+        b.settle()
+        assert b.p.core.mode == .Chat
+        b.finish()
+        assert b.rt.had == ["go", "task", "one"]
+        assert b.p.core.mode == .Plan
+    }
+}
+
+/// Nobody has to answer first, and what was asked isn't done.
+test "forcing takes the question away that the turn stands at" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let b = Both.new(t.path())
+        b.go()
+        b.p.call_bash("c", "rm -rf x")
+        b.pass()
+        assert b.p.asked() is .Some(_)
+        b.say("one")
+        b.settle()
+        b.tell(.Force)
+        b.settle()
+        assert b.shown() == ["go", "one"]
+        assert b.p.last({ e => e is .Settled { .. } }) is .Settled { allowed, .. } && !allowed
+    }
+}
+
+/// Does something with the session, as the dice say. In a calm one nothing is stopped, so that the
+/// order holds for all.
+fn anything(mut b: Both, mut d: agent.play.Dice, calm: bool, mut all: Vec<str>, mut n: u64) needs { rt.Disk } {
+    match d.next(if calm { 12 } else { 15 }) {
+        0 | 1 => {
+            n += 1
+            b.say("s$n")
+            all.push("s$n")
+        }
+        2 => {
+            n += 1
+            b.say_later("l$n")
+            all.push("l$n")
+        }
+        3 => if d.next(2) == 0 {
+            n += 1
+            b.compact("c$n")
+            all.push("/compact c$n")
+        } else { let _ = b.answer(d.next(50)) }
+        4 => b.take_back()
+        5 => b.rt.goes_on(d.next(2) == 0, false)
+        6 | 7 | 8 => { let _ = b.hear() }
+        12 => b.tell(.Abort)
+        13 => b.tell(.Force)
+        14 => b.rt.goes_on(true, true)
+        _ => { let _ = b.answer(d.next(50)) }
+    }
+}
+
+fn times(all: Vec<str>, one: str) -> u64 {
+    let n: u64 = 0
+    for a in all { if a == one { n += 1 } }
+    n
+}
+
+/// All lines of these texts.
+fn lines_of(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { for l in a.split("\n") { if l != "" { out.push(l.clone()) } } }
+    out
+}
+
+/// What was said first is done first, but one for the next step may overtake one for the end of
+/// the turn.
+fn in_order(all: Vec<str>, had: Vec<str>) -> bool {
+    for i in 0..all.len() {
+        let .Some(a) = had.find_index({ h => h == all[i] }) else { continue }
+        for j in i + 1..all.len() {
+            if all[i].starts_with("l") && all[j].starts_with("s") { continue }
+            if had.find_index({ h => h == all[j] }) is .Some(b) && a >= b { return false }
+        }
+    }
+    true
+}
+
+/// Whatever happens when, each message comes to the model once or back to the user once, and what
+/// was said first is done first.
+@timeout(ms: 600000)
+test "nothing is lost or said twice whatever happens when" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        for seed in 1u64..1500 {
+            let b = Both.new(t.path())
+            let d = agent.play.Dice.of(seed)
+            let calm = seed % 2 == 0
+            let all: Vec<str> = []
+            let n: u64 = 0
+            for _ in 0..60 { anything(mut b, mut d, calm, mut all, mut n) }
+            b.finish()
+            b.say("end")
+            b.finish()
+            b.say("end")
+            b.finish()
+            assert b.texts().is_empty()
+            let back = lines_of(b.back())
+            for m in all {
+                // A command that there was nothing to do for isn't done.
+                let early = m.starts_with("/") && b.p.notes("There is nothing to compact yet.") > 0
+                let times = times(b.rt.had, m) + times(back, m)
+                assert times == 1 || times == 0 && early
+            }
+            let shown = lines_of(b.shown())
+            let told = b.rt.had.filter { h => !h.starts_with("/") }
+            if b.rt.pulled {
+                shown.sort()
+                told.sort()
+            }
+            assert shown == told
+            // What the runtime drops with a turn like that comes after what was only on its way then.
+            if calm && !b.rt.pulled { assert in_order(all, b.rt.had) }
+        }
+    }
+}

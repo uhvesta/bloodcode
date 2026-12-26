@@ -1,0 +1,237 @@
+/// Summaries, and another context in place of the one there was. From core/tests.rs of the Rust app.
+namespace agent.play
+
+test "late word of a summary that failed begins none" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.event("session.compaction_start", serde.none())
+        assert !p.has({ e => e is .Compacting })
+        p.say("go")
+        p.turn("go")
+        p.event("session.compaction_start", serde.none())
+        assert p.events.filter({ e => e is .Compacting }).len() == 1
+    }
+}
+
+/// Tells the conversation that is to be put aside.
+fn kept(mut p: Play) needs { rt.Disk } {
+    let _ = p.reply({ a => a is .PillKeep(_) }, js("{'events': [{'type': 'user.message', 'id': 'u', 'data': {'content': 'one'}}]}"))
+}
+
+/// Plays the runtime while another context goes in, up to where the model goes on.
+fn place(mut p: Play) needs { rt.Disk } {
+    let _ = p.reply({ a => a is .SwapAbort }, serde.none())
+    p.event("session.idle", js("{'aborted': true}"))
+    put_in(mut p)
+}
+
+fn put_in(mut p: Play) needs { rt.Disk } {
+    let _ = p.reply({ a => a is .SwapEmpty }, serde.none())
+    let import = p.reply({ a => a is .SwapImport }, serde.none())
+    let events = agent.items_of(import.params.under("events"))
+    for i in 0..events.len() { serde.put_key(mut events[i], "id", serde.string("new-$i")) }
+    let _ = p.reply({ a => a is .SwapPoints }, serde.obj([("events", serde.list(events))]))
+}
+
+/// The runtime can't do the oldest call that fits.
+fn fails_at(mut p: Play, ask: agent.Ask) -> agent.Outgoing needs { rt.Disk } {
+    let call = p.take({ a => a == ask })
+    p.act { mut c, now, mut fx => c.reply(ask.clone(), .Err("no"), now, mut fx) }
+    call
+}
+
+/// What goes in place of the conversation, until it is there.
+fn start_file(p: Play) -> str needs { rt.Disk } { std.path.join(std.path.parent(p.core.context_path()) ?? "", "pills/start.json") }
+
+/// Begins to put the whole conversation aside, up to where the session's history is emptied.
+fn begin_pill(mut p: Play) -> str needs { rt.Disk } {
+    p.say("one")
+    let _ = p.sent()
+    p.turn("one")
+    p.answer("ok")
+    p.tell(.Compact { focus: "", with: "S", label: "", from: "", to: "", show: false })
+    kept(mut p)
+    start_file(p)
+}
+
+/// The runtime has written its summary.
+fn summed(mut p: Play, before: u64, after: u64) needs { rt.Disk } {
+    p.event("session.compaction_complete", js("{'success': true, 'summaryContent': 'S', 'preCompactionTokens': $before, 'postCompactionTokens': $after}"))
+}
+
+test "a summary is written before the message that would pass the limit" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let opts = options(t.path())
+        opts.compact_rules = agent.CompactRules.read("50%", [])?
+        opts.compact_keep = "The numbers."
+        let p = Play.with(t.path(), opts)
+        p.say("one")
+        let _ = p.sent()
+        p.turn("one")
+        p.usage(99_999, 200_000)
+        p.answer("ok")
+        p.say("two")
+        assert p.sent() == "two"
+        p.turn("two")
+        p.usage(100_000, 200_000)
+        p.answer("ok")
+        p.say("three")
+        assert p.nothing_sent() && p.core.compacting
+        kept(mut p)
+        let c = p.take({ a => a is .Compact })
+        assert c.params.text("customInstructions") == "The numbers."
+        summed(mut p, 100_000, 3000)
+        put_in(mut p)
+        assert p.sent() == "three"
+        assert p.core.context >= 3000 && p.core.context < 3100
+        p.turn("three")
+        // A summary that is itself past the limit isn't summarized again and again.
+        p.usage(120_000, 200_000)
+        p.answer("ok")
+        p.say("four")
+        kept(mut p)
+        summed(mut p, 0, 110_000)
+        put_in(mut p)
+        assert p.sent() == "four"
+        p.turn("four")
+        p.usage(112_000, 200_000)
+        p.answer("ok")
+        p.say("five")
+        assert p.sent() == "five"
+    }
+}
+
+test "a context that doesnt go in leaves the one there was" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        let file = begin_pill(mut p)
+        assert std.sys.Fs.read_text(file)?.contains("compacted")
+        p.say("two")
+        let _ = p.reply({ a => a is .SwapEmpty }, serde.none())
+        assert fails_at(mut p, .SwapImport).params.encode().contains("{{compacted:")
+        let _ = p.reply({ a => a is .SwapCheck }, js("{'events': []}"))
+        // What there was goes back, and only then does the next message go out.
+        assert p.nothing_sent() && rt.exists(file)
+        let old = p.reply({ a => a is .SwapImport }, serde.none())
+        assert agent.items_of(old.params.under("events"))[0].under("data").text("content") == "one"
+        let _ = p.reply({ a => a is .SwapPoints }, js("{'events': [{'type': 'user.message', 'id': 'n', 'data': {'content': 'one'}}]}"))
+        assert p.sent() == "two"
+        assert !rt.exists(file)
+        assert !p.has({ e => e is .Pill { .. } })
+        assert p.has({ e => e is .Error { text: why, .. } && why.contains("stays as it was") })
+
+        // If nothing was taken away yet, nothing has to go back.
+        let p = Play.new(t.path())
+        let file = begin_pill(mut p)
+        p.say("two")
+        let _ = fails_at(mut p, .SwapEmpty)
+        // A runtime that ended may have done it all the same, so it is asked.
+        assert p.nothing_sent() && rt.exists(file)
+        let _ = p.reply({ a => a is .SwapCheck }, js("{'events': [{'type': 'user.message', 'id': 'u', 'data': {'content': 'one'}}]}"))
+        assert p.sent() == "two"
+        assert !rt.exists(file) && !p.calls.any({ c => c.ask is .SwapImport })
+
+        // If neither goes in, it is in the file, and the session ends so that nothing is said past it.
+        let p = Play.new(t.path())
+        let file = begin_pill(mut p)
+        let _ = p.reply({ a => a is .SwapEmpty }, serde.none())
+        let _ = fails_at(mut p, .SwapImport)
+        let _ = fails_at(mut p, .SwapCheck)
+        assert p.events[p.events.len() - 1] == .Stopped
+        let whole = std.sys.Fs.read_text(file)?
+        assert whole.contains("\"one\"") && !whole.contains("compacted")
+
+        // Opened again it goes in, unless this runtime ends too, or takes it no more than the last.
+        for ends in [true, false] {
+            let p = Play.new(t.path())
+            let file = start_file(p)
+            std.sys.Fs.make_dir_all(std.path.parent(file)?)?
+            rt.write_into(file, whole)?
+            let .Some(now) = p.core.begins_with() else { assert false; return }
+            p.act { mut c, _, mut fx => c.begin_with(now.clone(), serde.none(), mut fx) }
+            let _ = fails_at(mut p, .SwapImport)
+            if ends {
+                let _ = fails_at(mut p, .SwapCheck)
+                assert p.events[p.events.len() - 1] == .Stopped
+            } else {
+                let _ = p.reply({ a => a is .SwapCheck }, js("{'events': []}"))
+                assert rt.exists(file.replace("start.json", "conversation.json"))
+            }
+            assert rt.exists(file) == ends
+        }
+    }
+}
+
+test "a long turn is summarized at the next result" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let opts = options(t.path())
+        opts.compact_rules = agent.CompactRules.read("100k", [])?
+        let p = Play.with(t.path(), opts)
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.usage(150_000, 1_000_000)
+        p.call_bash("1", "ls")
+        p.run_bash("1", "ls")
+        p.done("1", "files")
+        // The result has to wait for the summary.
+        assert p.fx.results.is_empty()
+        place(mut p)
+        assert p.has({ e => e is .Compacting })
+        let _ = p.reply({ a => a is .SwapCompact }, serde.none())
+        assert !p.calls.any({ c => c.ask is .SwapGo })
+        summed(mut p, 150_000, 2000)
+        put_in(mut p)
+        assert p.calls.any({ c => c.ask is .SwapGo })
+        assert p.core.busy && p.idles() == 0
+        p.event("assistant.turn_start", serde.none())
+        p.answer("done")
+        assert p.idles() == 1
+    }
+}
+
+test "the models edit of its context goes in once every result is there" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        p.turn("go")
+        p.call_bash("1", "ls")
+        p.call_bash("2", "ls")
+        p.run_bash("1", "edit")
+        p.run_bash("2", "ls")
+        let _ = p.sent()
+        p.say("and that")
+        let _ = p.sent()
+        rt.write_into(p.core.context_path(), "{\"role\":\"user\",\"content\":\"just this\"}\n")?
+        p.done("1", "edited")
+        assert p.fx.results.is_empty() && !p.calls.any({ c => c.ask is .SwapAbort })
+        p.done("2", "files")
+        // From here on it is in a file, with what it takes the place of.
+        let file = start_file(p)
+        let v = serde.parse(std.sys.Fs.read_text(file)?)?
+        assert agent.items_of(v.under("events"))[0].under("data").text("content") == "just this"
+        assert v.under("was").encode().contains("files")
+        place(mut p)
+        assert !rt.exists(file)
+        assert p.calls.any({ c => c.ask is .SwapGo })
+        assert p.core.points.map({ o => o.id.clone() }) == ["new-0"]
+        // The runtime dropped it with the step.
+        assert p.sent() == "and that"
+        // A message sent meanwhile isn't lost.
+        p.event("assistant.turn_start", serde.none())
+        p.run_bash("3", "ls")
+        rt.write_into(p.core.context_path(), "nonsense")?
+        p.done("3", "x")
+        assert p.fx.results[0].1.contains("Your edit of the context was not used: line 1 isn't valid JSON")
+    }
+}

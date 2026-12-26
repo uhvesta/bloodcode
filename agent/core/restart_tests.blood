@@ -1,0 +1,355 @@
+/// What of a session is still there after a stop, a failure or a restart. From core/tests.rs of the
+/// Rust app.
+namespace agent.play
+
+/// The session of `p` once more, as an earlier one that is opened again.
+fn Play.reborn(mut p: Play, move o: agent.Owed) needs { rt.Disk } {
+    let core = agent.Core.new(options(p.core.opts.home), "s", true)
+    core.ground = p.core.ground.clone()
+    core.owes(o)
+    p.core = core
+    p.calls.clear()
+    p.events.clear()
+}
+
+/// It is open, and its record is told.
+fn Play.reads(mut p: Play, events: std.json.Value) needs { rt.Disk } {
+    p.act { mut c, _, mut fx => c.start(mut fx) }
+    p.is_open()
+    p.has_record(events)
+    let _ = p.reply({ a => a is .Tools { .. } }, serde.none())
+    let _ = p.reply({ a => a is .Room { .. } }, serde.none())
+}
+
+fn Play.is_open(mut p: Play) needs { rt.Disk } {
+    p.act { mut c, _, mut fx => c.opened(.None, mut fx) }
+    let _ = p.reply({ a => a is .ModelNow }, js("{'modelId': 'byok/m'}"))
+}
+
+fn Play.has_record(mut p: Play, events: std.json.Value) needs { rt.Disk } { let _ = p.reply({ a => a is .History }, serde.obj([("events", events.clone())])) }
+
+/// Opens the session of `p` again, with these events in its record.
+pub fn Play.again(mut p: Play, events: std.json.Value) needs { rt.Disk } {
+    p.reborn(p.core.owed())
+    p.reads(events)
+}
+
+/// Whether an error says that /retry helps.
+fn can_retry(p: Play) -> bool { p.has { e => e is .Error { way, .. } && way == .Retry } }
+
+const STOPPED: str = "{'aborted': true}"
+
+test "a turn that cant be written down ends and retry goes on" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.call_bash("c1", "ls")
+        p.event("session.error", js("{'errorType': 'persistence', 'message': 'Failed to append to JSONL file: No space left on device (os error 28)'}"))
+        assert p.calls.any({ c => c.method == "session.abort" })
+        p.tell(.Retry)
+        p.event("session.idle", js(STOPPED))
+        assert p.has({ e => e is .Idle { aborted } && !aborted })
+        assert p.sent().contains("look before you do anything again")
+
+        // It is told once only, and what is said meanwhile waits for the room.
+        p.event("session.idle", serde.none())
+        let dir = t.join("gone")?
+        p.event("session.error", js("{'errorType': 'persistence', 'message': 'Failed to persist session events: Failed to append to JSONL file $dir/events.jsonl: No space left on device (os error 28)'}"))
+        p.say("more")
+        assert p.nothing_sent()
+        assert p.last({ e => e is .Error { .. } }) is .Error { text: why, .. } && why.contains("Nothing was sent")
+        std.sys.Fs.make_dir_all(dir)?
+        p.tell(.Retry)
+        assert p.sent() == "more"
+    }
+}
+
+test "a message that a stop overtook stays and goes along with the next one" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.say("in blue")
+        let _ = p.reply({ a => a is .Give { .. } }, js("{'messageId': 'm1'}"))
+        p.tell(.Abort)
+        p.event("session.idle", js(STOPPED))
+        let _ = p.reply({ a => a is .Pending(_) }, js("{'steeringMessages': []}"))
+        assert p.last({ e => e is .Queue { .. } }) is .Queue { list, held } && held && list[0].text == "in blue"
+        p.say("and now")
+        assert p.sent() == "in blue\nand now"
+        p.turn("in blue\nand now")
+        // One that the model has isn't told again.
+        p.say("faster")
+        let _ = p.sent()
+        p.turn("faster")
+        p.tell(.Abort)
+        p.event("session.idle", js(STOPPED))
+        p.say("next")
+        assert p.sent() == "next"
+    }
+}
+
+const GO: str = "{'type': 'user.message', 'id': 'u', 'data': {'content': 'go'}}"
+const CALLS: str = "{'type': 'assistant.message', 'id': 'a', 'data': {'content': '', 'toolRequests': [{'toolCallId': 'c', 'name': 'bash', 'arguments': {}}]}}"
+
+/// An earlier session with this in its record.
+fn resumed(dir: str, events: str) -> Play needs { rt.Disk } {
+    let p = Play.new(dir)
+    p.reborn(agent.Owed {})
+    p.reads(js(events))
+    p
+}
+
+test "a session whose last turn was cut off says so and goes on" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = resumed(t.path(), "[$GO, $CALLS]")
+        assert can_retry(p)
+        p.tell(.Retry)
+        assert p.sent().contains("look before you do anything again")
+        assert can_retry(resumed(t.path(), "[$GO]"))
+        let p = Play.new(t.path())
+        p.reborn(agent.Owed {})
+        p.forget()
+        let kept = agent.conversation_path(t.path(), "s")
+        std.sys.Fs.make_dir_all(std.path.parent(kept)?)?
+        rt.write_into(kept, "## You")?
+        p.act { mut c, _, mut fx => c.opened(.Some(.Runtime("it is corrupted")), mut fx) }
+        assert p.last({ e => e is .Error { .. } }) is .Error { text: why, .. } && why.contains("conversation.md")
+        for end in ["{'type': 'assistant.message', 'id': 'b', 'data': {'content': 'done'}}", "{'type': 'abort', 'id': 'x', 'data': {}}"] {
+            assert !can_retry(resumed(t.path(), "[$GO, $CALLS, $end]"))
+        }
+    }
+}
+
+fn says(p: Play, whole: str) -> bool { p.has { e => e is .User { text: s } && s == whole } }
+
+test "a message that was sent without a sign in is kept" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let was = js("[{'type': 'user.message', 'id': 'u', 'data': {'content': 'hello'}}, {'type': 'assistant.message', 'id': 'b', 'data': {'content': 'Hi.'}}]")
+        let nobody = js("{'errorType': 'authentication', 'errorCode': 'no_account', 'message': 'This session is not signed in.'}")
+        let p = Play.new(t.path())
+        p.say("fix it")
+        assert p.sent() == "fix it"
+        p.event("session.error", nobody)
+        p.event("session.idle", serde.none())
+        p.tell(.Retry)
+        assert p.sent() == "fix it"
+        p.event("session.error", nobody)
+        p.event("session.idle", serde.none())
+
+        p.again(was)
+        assert says(p, "fix it")
+        p.say("and test it")
+        assert p.sent() == "fix it\n\nand test it"
+        p.turn("fix it\n\nand test it")
+        // One that the model has isn't told again, whatever goes wrong after it.
+        p.event("session.error", js("{'message': 'no quota', 'errorType': 'quota'}"))
+        p.event("session.idle", serde.none())
+        p.tell(.Retry)
+        assert p.sent().contains("look before you do anything again")
+        p.again(was)
+        assert !says(p, "fix it")
+    }
+}
+
+test "what the agent didnt hear waits for it in the record" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        assert p.core.owed() == agent.Owed {}
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.say("in blue")
+        p.tell(.Prompt { text: "later", queue: true })
+        p.act { mut c, now, mut fx => c.task_started(agent.Started { call: "c", id: "bg-1", command: "make", log: "/log" }, "", now, mut fx) }
+        // The one that the model has isn't in it.
+        let owed = p.core.owed()
+        assert owed.waits == ["in blue", "later"]
+        assert p.core.is_unfinished()
+
+        p.reborn(owed.clone())
+        assert p.core.owed() == owed
+        p.act { mut c, _, mut fx => c.start(mut fx) }
+        p.is_open()
+        p.has_record(js("[]"))
+        assert p.has({ e => e is .Queue { list, held } && held && list.len() == 2 }) && p.nothing_sent()
+        p.say("now")
+        let sent = p.sent()
+        assert sent.starts_with("in blue\n")
+        assert sent.contains("`make`, ended when the session was closed")
+        assert sent.contains("in /log")
+        p.turn(sent)
+        assert p.core.owed().waits == ["later\nnow"]
+        for whole in ["later\n\nnow", "later\nnow"] { p.event("user.message", serde.obj([("content", serde.string(whole))])) }
+        assert p.core.owed() == agent.Owed {}
+    }
+}
+
+/// The session of a stopped tool, closed with these words waiting, and what the model read after.
+pub fn read_after(dir: str, words: Vec<str>, read: Vec<str>) -> Play needs { rt.Disk } {
+    let p = Play.new(dir)
+    p.say("go")
+    let _ = p.sent()
+    p.event("user.message", js("{'content': 'go'}"))
+    for w in words { p.tell(.Prompt { text: w.clone(), queue: true }) }
+    let first = p.core.owed().after
+    assert first != ""
+    let all: Vec<std.json.Value> = [js("{'type': 'user.message', 'id': '$first', 'data': {'content': 'go'}}")]
+    for i in 0..read.len() {
+        all.push(serde.obj([("type", serde.string("user.message")), ("id", serde.string("later$i")), ("data", serde.obj([("content", serde.string(read[i]))]))]))
+    }
+    p.again(serde.list(all))
+    p
+}
+
+test "what the model read while the session closed doesnt wait any more" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        assert read_after(t.path(), ["in blue"], ["in blue"]).core.owed().is_none()
+        assert read_after(t.path(), ["in blue"], ["in blue\n\n<harness>\nNow.\n</harness>"]).core.owed().is_none()
+        let p = read_after(t.path(), ["in blue", "and big"], ["in blue"])
+        assert p.core.owed().waits == ["and big"]
+        p.say("please")
+        assert p.sent() == "and big\nplease"
+        // What is said before the conversation is read back is new, though it is the same words.
+        let p = Play.new(t.path())
+        p.reborn(agent.Owed {})
+        p.act { mut c, _, mut fx => c.start(mut fx) }
+        p.say("go on")
+        p.is_open()
+        p.has_record(js("[{'type': 'user.message', 'id': 'u', 'data': {'content': 'go on'}}]"))
+        assert p.core.owed().waits == ["go on"]
+        // The same words from before are another message.
+        assert read_after(t.path(), ["go"], []).core.owed().waits == ["go"]
+    }
+}
+
+test "a stop before the message was written down keeps it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.tell(.Abort)
+        p.event("session.idle", js(STOPPED))
+        assert p.core.owed().said == ["go"]
+        // Only the user sends it on.
+        p.act { mut c, now, mut fx => c.told_by("x", "Other", "hi", now, mut fx) }
+        assert !p.sent().contains("go")
+        p.event("session.idle", serde.none())
+        p.say("now")
+        assert p.sent() == "go\n\nnow"
+    }
+}
+
+test "nothing that is on its way is lost with the session" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.act { mut c, _, mut _ => c.learn("The branch is gone.") }
+        // It goes to the runtime with what the harness has to say, and the model never reads it.
+        p.say("in blue")
+        p.act { mut c, now, mut fx => c.told_by("o", "Other", "use tabs", now, mut fx) }
+        // The user takes one back, and hasn't got it yet.
+        p.tell(.TakeBack { id: 0, to: 1 })
+        let owed = p.core.owed()
+        assert owed.waits[0] == "in blue"
+        assert owed.waits[1].ends_with("use tabs")
+        assert owed.notices == ["The branch is gone."]
+        p.again(js("[{'type': 'user.message', 'id': '${owed.after}', 'data': {'content': 'go'}}, {'type': 'assistant.message', 'id': 'b', 'data': {'content': 'Hm.'}}]"))
+        assert p.last({ e => e is .Queue { .. } }) is .Queue { list, held } && held && list[0].text == "in blue" && list[1].text == "From the session \"Other\": use tabs"
+        assert p.core.owed() == owed
+    }
+}
+
+test "a stopped turn is over also where the conversation doesnt say" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        p.tell(.Abort)
+        p.event("session.idle", js(STOPPED))
+        assert !p.core.is_unfinished()
+        p.reborn(agent.Owed {})
+        p.core.was_over = true
+        p.reads(js("[$GO]"))
+        assert !p.has({ e => e is .Error { .. } })
+        assert !p.core.is_unfinished()
+    }
+}
+
+test "a stop is over though the turn never began" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        // Not before the runtime has what it is to stop.
+        p.tell(.Abort)
+        assert !p.calls.any({ c => c.method == "session.abort" })
+        let _ = p.sent()
+        // It waits, since nobody knows whether this one would be dropped as well.
+        p.say("and now")
+        assert p.nothing_sent()
+        for _ in 0..agent.core.MOST_ASKED {
+            let _ = p.reply({ a => a is .Stopped(_) }, js("{'processing': false}"))
+            assert p.core.busy
+        }
+        let _ = p.reply({ a => a is .Stopped(_) }, js("{'processing': false}"))
+        assert p.has({ e => e is .Idle { aborted } && aborted })
+        assert p.sent() == "go\n\nand now"
+    }
+}
+
+test "a message that never got there goes along with the next one" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("first")
+        p.refuse({ a => a is .Send }, "no way")
+        assert p.core.owed().said == ["first"]
+        p.say("second")
+        assert p.sent() == "first\n\nsecond"
+        p.event("session.idle", serde.none())
+        p.tell(.Retry)
+        assert !p.sent().contains("first")
+    }
+}
+
+/// What was cut off goes on after a restart, and is no more the user's word than before.
+test "who wanted what goes on is known after a restart" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        for (last, runs) in [("look", true), (agent.from_other("Other", "spread it"), false)] {
+            let p = read_after(t.path(), ["later"], [last.clone()])
+            p.forget()
+            p.call_tool("1", "bash", js("{'command': 'cheaphand sessions find x'}"))
+            let want: Option<bool> = if runs { .Some(true) } else { .None }
+            assert p.first() == want
+        }
+    }
+}

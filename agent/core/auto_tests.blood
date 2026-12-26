@@ -1,0 +1,391 @@
+/// What a session does by itself: autopilot, goals, credits, timers, and what runs in the background.
+/// From core/tests.rs of the Rust app.
+namespace agent.play
+
+test "a command runs and its result has a meter" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        p.turn("go")
+        p.usage(1200, 200_000)
+        p.run_bash("1", "ls")
+        assert p.fx.jobs[0].command == "ls"
+        p.done("1", "a\nb\n")
+        let (call, told, ok) = p.fx.results[0].clone()
+        assert call == "1" && ok && told.starts_with("a\nb\n[exit 0, 0.0s; context 1.2k of 200k tokens; model call 1, ")
+        p.run_bash("2", " ")
+        assert p.fx.results[0].1 == "bash: command is empty; nothing was run"
+    }
+}
+
+/// How autopilot ended last, and why.
+fn landed(p: Play) -> (str, str) { if p.last({ e => e is .Landed { .. } }) is .Landed { how, why } { (how, why) } else { ("", "") } }
+
+fn delta(mut p: Play, whole: str) needs { rt.Disk } { p.event("assistant.message_delta", serde.obj([("deltaContent", serde.string(whole))])) }
+
+test "autopilot goes on until the model says it is done" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.tell(.Mode { mode: .Autopilot })
+        p.say("fix it")
+        assert p.sent().starts_with("fix it\n\n<harness>Autopilot: nobody is there")
+        p.turn("fix it")
+        p.answer("Half of it works.")
+        assert p.idles() == 0
+        assert p.sent().starts_with("<harness>Is the task done")
+        p.event("assistant.turn_start", serde.none())
+        delta(mut p, "D")
+        delta(mut p, "oing the rest")
+        assert p.last({ e => e is .Delta { .. } }) == .Delta { text: "Doing the rest" }
+        p.answer("Doing the rest")
+        let _ = p.sent()
+        p.event("assistant.turn_start", serde.none())
+        let before = p.events.len()
+        delta(mut p, "DONE")
+        p.answer("DONE")
+        assert p.events.len() == before + 2
+        assert p.events[before] == .Landed { how: "done", why: "" } && p.events[before + 1] == .Idle { aborted: false }
+        assert p.nothing_sent()
+    }
+}
+
+/// One on autopilot that may go on by itself so many times, with its first turn at work.
+fn on_autopilot(dir: str, turns: u64) -> Play needs { rt.Disk } {
+    let opts = options(dir)
+    opts.autopilot_turns = turns
+    let p = Play.with(dir, opts)
+    p.tell(.Mode { mode: .Autopilot })
+    p.say("go")
+    p.turn("go")
+    p
+}
+
+test "autopilot stops at a blocker its limit a failure and the user" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = on_autopilot(t.path(), 5)
+        p.answer("x")
+        p.answer("BLOCKED: I need a key")
+        assert landed(p) == ("blocked", "I need a key")
+        let p = on_autopilot(t.path(), 2)
+        for _ in 0..3 {
+            assert p.idles() == 0
+            p.answer("still at it")
+        }
+        assert landed(p).0 == "limit" && p.idles() == 1
+        let p = on_autopilot(t.path(), 5)
+        p.event("session.error", js("{'message': 'no quota', 'errorType': 'quota'}"))
+        p.event("session.idle", serde.none())
+        assert landed(p).0 == "failed" && p.idles() == 1
+        let p = on_autopilot(t.path(), 5)
+        p.tell(.Abort)
+        p.event("session.idle", js("{'aborted': true}"))
+        assert p.idles() == 1 && !p.has({ e => e is .Landed { .. } })
+    }
+}
+
+test "a goal is checked after each turn until it is met" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.tell(.Goal { text: "all tests pass" })
+        assert p.sent().starts_with("all tests pass\n\n<harness>This is a goal")
+        p.turn("all tests pass")
+        p.run_bash("1", "make test")
+        p.answer("I think they do.")
+        assert p.idles() == 0
+        let q = p.reply({ a => a is .GoalCheck }, js("{'answer': 'NOT MET: two fail'}"))
+        assert q.params.text("question").contains("all tests pass")
+        assert p.sent().contains("The goal isn't met yet. two fail")
+        p.answer("Fixed.")
+        let _ = p.reply({ a => a is .GoalCheck }, js("{'answer': 'MET: 12 passed'}"))
+        assert p.last({ e => e is .Goal { .. } }) == .Goal { text: "all tests pass", state: .Met, turns: 2, why: "12 passed" }
+        assert p.idles() == 1
+    }
+}
+
+fn goal_of(p: Play) -> protocol.GoalState { if p.core.goal is .Some(g) { g.state } else { .Off } }
+
+test "a goal pauses when nothing is done any more or the user stops it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.tell(.Goal { text: "g" })
+        p.turn("g")
+        for _ in 0..3 {
+            p.answer("just talk")
+            let _ = p.reply({ a => a is .GoalCheck }, js("{'answer': 'NOT MET: nothing happened'}"))
+        }
+        assert goal_of(p) == .Paused && p.idles() == 1
+        p.tell(.Resume)
+        assert p.core.busy && goal_of(p) == .On
+        p.answer("more talk")
+        // Stopped while it is being checked.
+        p.tell(.Abort)
+        assert goal_of(p) == .Paused && p.idles() == 2 && !p.core.busy
+        let _ = p.reply({ a => a is .GoalCheck }, js("{'answer': 'MET'}"))
+        assert goal_of(p) == .Paused
+    }
+}
+
+test "messages for the end of the turn go out together" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("one")
+        let _ = p.sent()
+        p.turn("one")
+        for w in ["two", "three"] { p.tell(.Prompt { text: w.clone(), queue: true }) }
+        assert p.nothing_sent()
+        p.say("by the way")
+        assert p.calls[p.calls.len() - 1].params.text("mode") == "immediate"
+        let _ = p.sent()
+        p.turn("by the way")
+        p.answer("ok")
+        assert p.calls[p.calls.len() - 1].params.text("mode") == "enqueue"
+        assert p.sent() == "two\nthree"
+    }
+}
+
+fn starts(mut p: Play, call: str, id: str) needs { rt.Disk } {
+    p.act { mut c, now, mut fx => c.task_started(agent.Started { call: call.clone(), id: id.clone(), command: "make serve", log: "/log" }, "", now, mut fx) }
+}
+
+fn ends(mut p: Play, id: str, whole: str, status: str, ms: u64) needs { rt.Disk } {
+    p.act { mut c, now, mut fx => c.task_ended(id, agent.JobDone { text: whole.clone(), status: status.clone(), ok: false, ms }, now, mut fx) }
+}
+
+test "a command in the background ends the wait and wakes the model" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        starts(mut p, "1", "bg1")
+        assert p.fx.results[0].1.starts_with("[running in the background as bg1; its output goes to /log")
+        p.answer("It runs.")
+        assert p.idles() == 1
+        ends(mut p, "bg1", "boom", "exit 1", 65_000)
+        assert p.sent().contains("bg1, `make serve`, ended: exit 1, after 1m 05s.\n```\nboom")
+        assert p.core.busy && !p.core.has_tasks()
+    }
+}
+
+/// Nothing is asked of the model, and nothing spent, for what ends after its user stopped it.
+test "what ends after a stop waits for the next message" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        starts(mut p, "bg1", "bg1")
+        starts(mut p, "bg2", "bg2")
+        p.tell(.Abort)
+        p.event("session.idle", js("{'aborted': true}"))
+        ends(mut p, "bg1", "", "exit 1", 0)
+        assert !p.core.busy
+        p.say("on")
+        assert p.sent().contains("bg1, `make serve`, ended: exit 1")
+        p.turn("on")
+        p.answer("Yes.")
+        // One that they stop themselves says nothing at once either.
+        ends(mut p, "bg2", "", agent.core.BY_USER, 0)
+        assert !p.core.busy
+        p.say("and?")
+        assert p.sent().contains("Don't start it again")
+    }
+}
+
+/// A minute goes by.
+fn minute(mut p: Play) needs { rt.Disk } {
+    p.now += 60_000
+    p.act { mut c, now, mut fx => c.timer(now, mut fx) }
+}
+
+test "scheduled messages wait for the turn and do not pile up" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.tell(.Schedule { text: "check", seconds: 60, once: false })
+        assert p.core.next_due() == .Some(p.now + 60_000)
+        minute(mut p)
+        assert p.sent() == "check"
+        for _ in 0..3 { minute(mut p) }
+        assert p.last({ e => e is .Queue { .. } }) is .Queue { list, .. } && list.len() == 1 && list[0].comes
+        p.answer("ok")
+        assert p.sent() == "check"
+        let .Schedules { list } = p.last({ e => e is .Schedules { .. } }) else { assert false; return }
+        p.tell(.Unschedule { id: list[0].id })
+        assert p.core.next_due() is .None
+    }
+}
+
+fn spend(mut p: Play, credits: f64) needs { rt.Disk } {
+    p.event("assistant.usage", serde.obj([("copilotUsage", serde.obj([("totalNanoAiu", std.json.Value.from_f64(credits * 1e9))]))]))
+}
+
+/// Whether the runtime was asked to stop the turn.
+fn stops(p: Play) -> bool { p.calls.any { c => c.method == "session.abort" } }
+
+/// One that may use two credits by itself.
+fn thrifty(dir: str) -> Play needs { rt.Disk } {
+    let opts = options(dir)
+    opts.most_credits = 2
+    Play.with(dir, opts)
+}
+
+/// Whatever way it works in, and also what it hears when nobody says anything.
+test "an ordinary message has its credits too" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = thrifty(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        spend(mut p, 1.0)
+        assert p.nothing_sent()
+        spend(mut p, 1.0)
+        assert p.sent().contains("credits for this are used up")
+        p.answer("Half of it is done.")
+        assert p.has({ e => e is .Landed { how, .. } && how == "credits" })
+        // What ends in the background begins nothing, and comes with the next message.
+        p.act { mut c, now, mut fx => c.hear("The build is done.", now, mut fx) }
+        assert p.nothing_sent()
+        p.say("go on")
+        assert p.sent().contains("The build is done.")
+        p.turn("go on")
+        spend(mut p, 1.0)
+        assert p.nothing_sent()
+        p.answer("All is done.")
+
+        // One that goes on all the same is stopped.
+        p.say("again")
+        let _ = p.sent()
+        p.turn("again")
+        spend(mut p, 1.0)
+        spend(mut p, 1.0)
+        let _ = p.sent()
+        for _ in 0..5 {
+            spend(mut p, 1.0)
+            assert !stops(p)
+        }
+        spend(mut p, 1.0)
+        assert stops(p)
+
+        // And without a limit nothing is said.
+        let p = Play.new(t.path())
+        p.say("go")
+        let _ = p.sent()
+        p.turn("go")
+        for _ in 0..50 { spend(mut p, 1.0) }
+        assert p.nothing_sent()
+    }
+}
+
+/// The same on autopilot, with this begun.
+fn begins(dir: str, move c: protocol.Command) -> Play needs { rt.Disk } {
+    let p = thrifty(dir)
+    p.tell(.Mode { mode: .Autopilot })
+    p.tell(c)
+    assert p.sent().starts_with("go")
+    p.turn("go")
+    p
+}
+
+test "what goes on by itself wraps up once its credits are used" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = begins(t.path(), .Prompt { text: "go", queue: false })
+        spend(mut p, 1.5)
+        assert p.nothing_sent()
+        spend(mut p, 0.5)
+        assert p.sent().contains("credits for this are used up")
+        spend(mut p, 0.5)
+        assert p.nothing_sent()
+        p.answer("Half of it is done.")
+        assert landed(p).0 == "credits" && landed(p).1.contains("2 AI credits") && p.nothing_sent()
+        assert p.last({ e => e is .Usage { .. } }) is .Usage { millicredits, .. } && millicredits == 2500
+        assert p.core.is_spent()
+        // The next message has as much to spend again.
+        p.say("go on")
+        assert !p.core.is_spent()
+        let _ = p.sent()
+        p.turn("go on")
+        spend(mut p, 1.0)
+        p.answer("More is done.")
+        assert p.sent().contains("Is the task done")
+
+        // What sub-agents use counts too, while they are at work.
+        let p = begins(t.path(), .Goal { text: "go" })
+        spend(mut p, 1.0)
+        p.act { mut c, _, mut fx => c.charge(.Talk, "m", protocol.Tally { requests: 1, nano: 1_000_000_000 }, mut fx) }
+        let _ = p.sent()
+        p.answer("Stopped.")
+        assert p.last({ e => e is .Goal { .. } }) is .Goal { state, .. } && state == .Paused
+        p.tell(.Resume)
+        assert p.last({ e => e is .Goal { .. } }) is .Goal { state, .. } && state == .On
+        assert p.sent().contains("Go on with the goal")
+    }
+}
+
+/// The model is another by now, and what the runtime was asked for that.
+fn becomes(mut p: Play, now: str) -> std.json.Value needs { rt.Disk } { p.reply({ a => a is .Model { .. } }, serde.obj([("modelId", serde.string(now))])).params }
+
+test "planning has a model of its own and the other comes back" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let opts = options(t.path())
+        opts.plan_model = "big:long"
+        let p = Play.with(t.path(), opts)
+        p.tell(.Mode { mode: .Plan })
+        let c = becomes(mut p, "big")
+        assert c.text("modelId") == "big" && c.text("contextTier") == "long_context"
+        assert p.core.model == "big:long"
+        p.tell(.Mode { mode: .Autopilot })
+        assert becomes(mut p, "m").text("contextTier") == "default"
+        assert p.core.model == "m"
+        // A model picked while planning stays.
+        p.tell(.Mode { mode: .Plan })
+        let _ = becomes(mut p, "big")
+        p.tell(.Model { id: "mine", effort: "" })
+        let _ = becomes(mut p, "mine")
+        p.calls.clear()
+        p.tell(.Mode { mode: .Chat })
+        assert p.calls.is_empty() && p.core.model == "mine"
+    }
+}
+
+/// The path of a picture is long and says little, and the runtime cuts the name off within it.
+test "a picture doesnt fill the name of a session" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let p = Play.new(t.path())
+        p.say("@/var/folders/zz/q1/T/cheaphand-1766725018191.png What is wrong here?")
+        let _ = p.sent()
+        p.event("session.title_changed", js("{'title': '@/var/folders/zz/q1/T/cheaphand-17667…'}"))
+        assert p.last({ e => e is .Title { .. } }) == .Title { text: "[Picture] What is wrong here?" }
+    }
+}
+
+test "what the harness says is not shown as the users" {
+    assert agent.core.said("hi\n\n<harness>x</harness>") == "hi"
+    assert agent.core.said("<harness>x</harness>") == ""
+    assert agent.core.said("a <harness>x") == "a"
+}
