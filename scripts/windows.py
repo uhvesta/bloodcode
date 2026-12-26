@@ -588,7 +588,7 @@ def by_chance(seed, n=200):
         if k < 10:
             out.append(r.choice(keys))
             # It may have been a message.
-            if out[-1] == ENTER:
+            if out[-1] in (ENTER, alt("m")):
                 out.append(QUIET)
         elif k < 13:
             out.append(r.choice(texts))
