@@ -35,6 +35,12 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - Folders are read in the order of their names, there in the one that the system gives them. Where links lead in a circle, that can change which files are named as left out, though not whether a command is asked about.
 - Braces within braces in one word are followed for 1000 levels, and `!` and `(` in `find` for 500. What goes deeper is asked about. The Rust app runs out of stack on far more of them, and ends.
 
+## The window in the terminal
+
+- When the program ends by a trap, what the trap says is printed before the window is left, so that some terminals don't keep it. The Rust app leaves the window first.
+- A program that is started for a notice, or for the user's own command there, and still runs when the app ends, is let go. In the Rust app a thread of its own waits for each.
+- (From the Rust app) `Menu.set_size` turns forever where two lines of a list stand for the same thing. No list has two such lines.
+
 ## The runtime
 
 - What happens in a session that nobody has open is dropped. The SDK keeps a little of it for whoever opens the session next, which this app never relied on.
