@@ -1,34 +1,918 @@
-/// What happened in the session.
+/// What the session reports.
 namespace view
+
+/// How much output of a running command is kept.
+priv const MOST_RUNNING: u64 = 262_144
+
+/// What the call of a sub-agent that nobody waits for answers with.
+priv const APART: str = "at work as "
+
+/// How long after a session was opened again its past may still come, in milliseconds.
+priv const PAST: u64 = 1000
+
+/// Keeps the end of what a running command wrote: all of it comes when it ends.
+priv fn grow(mut output: str, t: str) {
+    output.push(t)
+    if output.len() > MOST_RUNNING {
+        let from = output.len() - MOST_RUNNING / 2
+        while !output.is_char_boundary(from) { from += 1 }
+        output = output[from..output.len()].clone()
+    }
+}
 
 /// Whether what happened did so in a chat of another kind, which answers a comment, and in no
 /// sub-agent.
-fn is_chat(id: str) -> bool { not_yet("is_chat") }
+fn is_chat(id: str) -> bool { id.starts_with("@") }
 
-pub fn Chat.happened(mut c: Chat, session: str, move h: protocol.Happened) { not_yet("Chat.happened") }
+pub fn Chat.happened(mut c: Chat, session: str, move h: protocol.Happened) {
+    if session != c.session {
+        // The answer that says which session is ours may still be on its way.
+        if c.opens || c.getting > 0 { c.early.push((session[0..].clone(), h)) }
+        return
+    }
+    c.moved = c.now
+    let whole = false
+    if h.agent is .Some(call) {
+        let id = call.clone()
+        c.agent_did(id, move h.event)
+    } else {
+        whole = h.event is .Ready { .. }
+        c.did(move h.event)
+    }
+    c.one_more(whole)
+    c.mind_work()
+}
+
+/// Puts these entries in the place of those between `from` and `to`, which come back.
+priv fn swap(mut all: Vec<Entry>, from: u64, to: u64, move new: Vec<Entry>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let rest: Vec<Entry> = []
+    let kept: Vec<Entry> = []
+    let i: u64 = 0
+    for e in move std.mem.replace(mut all, []) {
+        if i < from { kept.push(e) } else if i < to { out.push(e) } else { rest.push(e) }
+        i += 1
+    }
+    for e in move new { kept.push(e) }
+    for e in move rest { kept.push(e) }
+    all = kept
+    out
+}
+
+/// Folds what is on the screen into a pill: all but the first `past` messages with what
+/// belongs to them, and the last `rest`.
+priv fn Chat.put_aside(mut c: Chat, move pill: Pill, move sum: Option<Summed>, past: u64, rest: u64) {
+    let at: Vec<u64> = []
+    for i in 0..c.entries.len() { if c.entries[i].body is .User(_) | .Pill(_) { at.push(i) } }
+    let top: u64 = 0
+    while top < c.entries.len() && c.entries[top].body is .Hello { top += 1 }
+    let end = c.entries.len()
+    let from = if past == 0 { top } else if past < at.len() { at[past] } else { end }
+    let first = at.len().saturating_sub(rest)
+    let to = if rest == 0 || first >= at.len() { end } else { at[first] }
+    let inner = swap(mut c.entries, from, std.num.max(to, from), [])
+    for e in mut inner {
+        e.live = false
+        e.open = .None
+    }
+    pill.inner = if inner.is_empty() { .None } else { .Some(inner) }
+    let after = c.entries.len()
+    c.add_pill(pill, sum)
+    let made = swap(mut c.entries, after, c.entries.len(), [])
+    let _ = swap(mut c.entries, from, from, made)
+}
+
+/// The line that stands for what was said, and what tells of its summary.
+priv fn Chat.add_pill(mut c: Chat, move pill: Pill, move sum: Option<Summed>) {
+    let _ = c.add(.Pill(pill))
+    if sum is .Some(s) { let _ = c.add(.Compacted(s)) }
+}
+
+/// Fills a pill with what it holds.
+priv fn Chat.pill_read(mut c: Chat, id: str, move events: Vec<protocol.Event>) {
+    let then = Chat.new(c.cwd, c.home, c.opening.clone())
+    then.keys = c.keys
+    for e in move events { then.did(e) }
+    then.entries.retain({ e => !(e.body is .Hello) })
+    for e in mut then.entries { e.live = false }
+    c.keys = then.keys
+    let read = std.mem.replace(mut then.entries, [])
+    for i in 0..c.entries.len() { if fill_pill(mut c.entries[i], id, read) { return } }
+}
+
+priv fn fill_pill(mut e: Entry, id: str, read: Vec<Entry>) -> bool {
+    if !(e.body is .Pill(_)) { return false }
+    let there = false
+    let _ = e.pill({ p => there = p.change_pill(id, { of => of.inner = .Some(read.clone()) }) })
+    if there { e.rev += 1 }
+    there
+}
+
+/// Puts what a pill held in its place.
+priv fn Chat.pill_gone(mut c: Chat, id: str) {
+    let at: Option<u64> = .None
+    for i in 0..c.entries.len() { if c.entries[i].body is .Pill(p) { if p.id == id { at = .Some(i); break } } }
+    if at is .None { return }
+    c.entries.retain({ e => !sums_up(e, id) })
+    let i = at ?? 0
+    if i >= c.entries.len() { return }
+    for e in move swap(mut c.entries, i, i + 1, []) {
+        if move e.body is .Pill(p) { let _ = swap(mut c.entries, i, i, p.inner ?? []) }
+    }
+}
+
+priv fn sums_up(e: Entry, id: str) -> bool { if e.body is .Compacted(s) { s.id == id } else { false } }
 
 /// The tool call `id`, looked for from the end.
-fn Chat.call_at(c: Chat, id: str) -> Option<u64> { not_yet("Chat.call_at") }
+fn Chat.call_at(c: Chat, id: str) -> Option<u64> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].call() is .Some(k) { if k.id == id { return .Some(i) } }
+    }
+    .None
+}
 
-fn Chat.change_call(mut c: Chat, id: str, how: (mut Call) -> ()) { not_yet("Chat.change_call") }
+fn Chat.change_call(mut c: Chat, id: str, how: (mut Call) -> ()) {
+    let .Some(at) = c.call_at(id) else { return }
+    change_entry_call(mut c.entries[at], how)
+}
+
+priv fn change_entry_call(mut e: Entry, how: (mut Call) -> ()) {
+    e.rev += 1
+    let reads = false
+    let _ = e.change_call { k =>
+        how(mut k)
+        reads = k.only_read()
+    }
+    e.reads = reads
+}
 
 /// Changes how a call stands, or a call of the sub-agent that `agent` started, if it stands
 /// as `from`.
-fn Chat.mark(mut c: Chat, agent: Option<str>, call: str, from: CallState, to: CallState) { not_yet("Chat.mark") }
+fn Chat.mark(mut c: Chat, agent: Option<str>, call: str, from: CallState, to: CallState) {
+    match agent {
+        .None => c.change_call(call, { k => if k.state == from { k.state = to } })
+        .Some(id) => c.change_steps(id, { steps =>
+            for s in mut steps {
+                if s.id == call {
+                    if s.state == from { s.state = to }
+                    break
+                }
+            }
+        })
+    }
+}
+
+/// The entry whose sub-agent `id` started, or started one that did.
+priv fn Chat.agent_at(c: Chat, id: str) -> Option<u64> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].call() is .Some(k) { if k.id == id || Step.find(k.steps, id) is .Some(_) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Changes what the sub-agent that the call `id` started did.
+priv fn Chat.change_steps(mut c: Chat, id: str, how: (mut Vec<Step>) -> ()) {
+    let .Some(at) = c.agent_at(id) else { return }
+    c.entries[at].rev += 1
+    let _ = c.entries[at].change_call({ k => if k.id == id { how(mut k.steps) } else { let _ = Step.change(mut k.steps, id, { s => how(mut s.steps) }) } })
+}
 
 /// What the sub-agent is for that the call `id` started, or the kind of chat that `@id` is.
-pub fn Chat.task_of(c: Chat, id: str) -> Option<str> { not_yet("Chat.task_of") }
+pub fn Chat.task_of(c: Chat, id: str) -> Option<str> {
+    if is_chat(id) { return .Some(id[0..].clone()) }
+    let k = c.entries[c.agent_at(id)?].call()?
+    if k.id == id { return .Some(if k.sub.title != "" { k.sub.title.clone() } else { k.args.clone() }) }
+    let s = Step.find(k.steps, id)?
+    .Some(if s.sub.title != "" { s.sub.title.clone() } else { s.args.clone() })
+}
 
 /// Changes what is known of the sub-agent that the call `id` started.
-fn Chat.change_sub(mut c: Chat, id: str, how: (mut SubAgent) -> ()) { not_yet("Chat.change_sub") }
+fn Chat.change_sub(mut c: Chat, id: str, how: (mut SubAgent) -> ()) {
+    let .Some(at) = c.agent_at(id) else { return }
+    c.entries[at].rev += 1
+    let _ = c.entries[at].change_call({ k => if k.id == id { how(mut k.sub) } else { let _ = Step.change(mut k.steps, id, { s => how(mut s.sub) }) } })
+}
+
+/// When something began that is told of now. 0 while the past of the session comes.
+priv fn Chat.began(c: Chat) -> u64 { if c.came > 0 && c.now < c.came + PAST { 0 } else { c.now } }
 
 /// Whether the sub-agent that `call` started, or one under it, asks something.
-pub fn Chat.agent_asks(c: Chat, call: str) -> bool { not_yet("Chat.agent_asks") }
+pub fn Chat.agent_asks(c: Chat, call: str) -> bool {
+    for q in c.questions {
+        let .Some(a) = q.agent else { continue }
+        if a == call { return true }
+        for e in c.entries { if e.call() is .Some(k) { if k.id == call && Step.find(k.steps, a) is .Some(_) { return true } } }
+    }
+    false
+}
+
+/// Something a sub-agent did, kept under the call that started it.
+priv fn Chat.agent_did(mut c: Chat, id: str, move e: protocol.Event) {
+    match move e {
+        .ToolStart { id: call, tool, args } => {
+            let s = Step {
+                short: view.brief.short(tool, args, c.cwd, c.home)
+                since: c.began()
+                sub: SubAgent.at_work(tool == "agent")
+                id: call
+                tool
+                args
+            }
+            c.change_steps(id, { steps => steps.push(s.clone()) })
+        }
+        .Agent { call, title, name, model, used } => c.agent_is(.Agent { call, title, name, model, used })
+        .Busy => c.change_sub(id, { s => s.works = true })
+        .Idle { aborted } => c.agent_rests(id, aborted)
+        .ToolEnd { id: call, ok, output, .. } => c.change_steps(id, { steps =>
+            for s in mut steps {
+                if s.id != call { continue }
+                s.sub.works = false
+                if s.state == .Denied { continue }
+                s.state = if ok { .Done } else { .Failed }
+                s.output = output.clone()
+            }
+        })
+        .Permission { id: question, call, tool, detail, why, suggest, edits } => {
+            let who = text.first_line(c.task_of(id) ?? "", 40)
+            let said = if is_chat(id) { "$who asks: run $tool? $detail" } else { "The sub-agent $who asks: run $tool? $detail" }
+            c.asked(Asked { id: question, agent: .Some(id[0..].clone()), since: 0, subject: .Permission { call, tool, detail, why, suggest, edits } }, said)
+        }
+        .Settled { id: question, allowed } => c.settled(question, allowed)
+        .Question { id: question, text: said, choices, fields, server } =>
+            c.is_asked(question, .Some(id[0..].clone()), said, server, Form.of(choices, fields))
+        .Answered { id: question, .. } => { let _ = c.take_question(question) }
+        // What it says later is no longer the answer that was given.
+        .Answer { text: said } => c.change_call(id, { k => if k.state == .Running { k.output = said.clone() } })
+        .Note { text: said } => c.note("Sub-agent: $said")
+        .Error { text: said, .. } => c.error("Sub-agent: $said")
+        _ => {}
+    }
+}
+
+/// The model or an MCP server wants to know something.
+priv fn Chat.is_asked(mut c: Chat, move id: str, move agent: Option<str>, move said: str, move server: str, move form: Form) {
+    let subject = Subject.Question { text: said, server, form }
+    let line = subject.in_a_line()
+    c.asked(Asked { id, agent, subject, since: 0 }, line)
+}
+
+/// Adds a piece to what is being written, or begins it.
+priv fn Chat.piece(mut c: Chat, move body: Body) {
+    let at = c.at_work()
+    if at is .Some(i) { if go_on(mut c.entries[i], body) { return } }
+    c.written()
+    let answer = body is .Answer(_)
+    let new = c.add(body)
+    c.entries[new].live = true
+    if answer { c.pieces.push(c.keys) }
+    c.stands_after(at)
+}
+
+/// Adds a piece to an answer or thought of the same kind. `false` where it isn't one.
+priv fn go_on(mut e: Entry, more: Body) -> bool {
+    match move std.mem.replace(mut e.body, .Hello) {
+        .Answer(had) => {
+            let fits = false
+            if more is .Answer(t) { had.push(t); fits = true }
+            e.body = .Answer(had)
+            if fits { e.rev += 1 }
+            fits
+        }
+        .Thinking(had) => {
+            let fits = false
+            if more is .Thinking(t) { had.push(t); fits = true }
+            e.body = .Thinking(had)
+            if fits { e.rev += 1 }
+            fits
+        }
+        other => { e.body = other; false }
+    }
+}
+
+/// The whole of an answer stands where its pieces do. A model may think in between, so there
+/// may be several, and a thought after the last.
+priv fn Chat.whole_answer(mut c: Chat, move whole: str) {
+    let pieces = std.mem.replace(mut c.pieces, [])
+    let at = c.at_work()
+    c.written()
+    let places: Vec<u64> = []
+    for i in 0..c.entries.len() { if c.entries[i].body is .Answer(_) && pieces.contains(c.entries[i].key) { places.push(i) } }
+    if places.is_empty() {
+        let _ = c.add(.Answer(whole))
+        return c.stands_after(at)
+    }
+    let last = places[places.len() - 1]
+    // How far the earlier ones have it.
+    let from: Option<u64> = .Some(0)
+    for i in places {
+        if i == last { break }
+        let .Answer(had) = c.entries[i].body else { continue }
+        let .Some(was) = from else { break }
+        let begins = whole.len() - text.trim_start(whole[was..whole.len()]).len()
+        let own = text.trim(had)
+        from = if whole[begins..whole.len()].starts_with(own) { .Some(begins + own.len()) } else { .None }
+    }
+    let rest = ""
+    if from is .Some(was) { rest = text.trim_start(whole[was..whole.len()]).to_owned() }
+    let split = rest != ""
+    let key = c.entries[last].key
+    c.entries[last].body = .Answer(if split { rest } else { whole })
+    c.entries[last].rev += 1
+    if !split { c.entries.retain({ e => e.key == key || !(e.body is .Answer(_) && pieces.contains(e.key)) }) }
+}
+
+/// A piece of an answer whose draft of an intent shows elsewhere.
+priv fn Chat.piece_apart(mut c: Chat, t: str) {
+    let at = c.at_work()
+    let goes_on = if at is .Some(i) { c.entries[i].body is .Answer(_) } else { false }
+    if !goes_on { c.whole = "" }
+    c.whole.push(t)
+    let shown = but_draft(c.whole, true)
+    if !goes_on { return c.piece(.Answer(shown)) }
+    let .Some(i) = at else { return }
+    if c.entries[i].body is .Answer(had) { if had == shown { return } }
+    c.entries[i].body = .Answer(shown)
+    c.entries[i].rev += 1
+}
+
+/// The answer or thought that is being written. What was said meanwhile, by the user or in a
+/// note, stands behind it already: the model hears of it once this is done.
+priv fn Chat.at_work(c: Chat) -> Option<u64> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].live { return if c.entries[i].body is .Answer(_) | .Thinking(_) { .Some(i) } else { .None } }
+        if !(c.entries[i].body is .User(_) | .Note(_) | .Error(_) | .Summary { .. } | .Compacted(_)) { return .None }
+    }
+    .None
+}
+
+/// Moves the last entry to where it follows the entry `at`, before what was said meanwhile.
+priv fn Chat.stands_after(mut c: Chat, at: Option<u64>) {
+    let .Some(i) = at else { return }
+    let .Some(e) = (try c.entries.pop()).ok() else { return }
+    let _ = try c.entries.insert(i + 1, e)
+}
+
+/// What helps against the last error shows from now on, or no more.
+priv fn Chat.way_changes(mut c: Chat) {
+    let .Some(w) = c.way else { return }
+    if c.at_key(w.0) is .Some(i) { c.entries[i].rev += 1 }
+}
+
+/// Nothing is being written any more.
+priv fn Chat.written(mut c: Chat) {
+    // An answer on the side comes after what is written meanwhile, so it isn't always the last.
+    for i in c.entries.len().saturating_sub(8)..c.entries.len() {
+        if c.entries[i].live && !(c.entries[i].body is .Aside { .. }) {
+            c.entries[i].live = false
+            c.entries[i].rev += 1
+        }
+    }
+}
+
+/// Where the last message of the user is.
+priv fn Chat.last_said(c: Chat) -> Option<u64> {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].body is .User(_) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether this list was to show once it is told of, which it is now.
+priv fn Chat.was_wanted(mut c: Chat, what: Shows) -> bool {
+    if c.shows != Option.Some(what) { return false }
+    c.shows = .None
+    true
+}
+
+priv fn Chat.did(mut c: Chat, move e: protocol.Event) {
+    match move e {
+        // For those who look on beside the conversation.
+        .Writing { .. } | .Wrote { .. } | .ShellOutput { .. } | .ShellEnded { .. } => {}
+        .Ready { model, effort, cwd, mode, permissions, .. } => {
+            c.model = model
+            c.effort = effort
+            c.mode = mode
+            c.permissions = permissions
+            if cwd != "" && cwd != c.cwd {
+                // It was begun in another folder.
+                c.cwd = cwd
+                c.files_since = .None
+                c.look_around()
+            }
+            c.is_ready()
+        }
+        .Sessions | .Settings | .Intents => {}
+        .Child { call, child, title, handed } => {
+            // It shows as a sub-agent.
+            if handed { return c.change_call(call, { k => k.sub.child = child.clone() }) }
+            c.made_session(call, child, title)
+        }
+        .Told { title, text: said, .. } => c.note("From the session ${text.quoted(title)}: $said")
+        .User { text: said } => c.user_said(said)
+        .Sent { at } => {
+            let .Some(i) = c.last_said() else { return }
+            let .Some(clock) = c.clock else { return }
+            c.entries[i].sent = clock(at)
+            c.entries[i].rev += 1
+        }
+        .Waits => {
+            let .Some(i) = c.last_said() else { return }
+            c.entries[i].waits = true
+            c.entries[i].rev += 1
+        }
+        .Heard => c.heard(false)
+        .Delta { text: said } => {
+            // Most of it goes into the threads, so it shows once it is known what doesn't.
+            if !c.noted.is_empty() { return }
+            if c.drafts_apart || c.in_tree { c.piece_apart(said) } else { c.piece(.Answer(said)) }
+        }
+        .Thinking { text: said } => c.piece(.Thinking(said))
+        .Answer { text: said } => {
+            let .Some(left) = c.but_answers(said) else {
+                c.pieces.clear()
+                return c.written()
+            }
+            c.whole_answer(if c.drafts_apart || c.in_tree { but_draft(left, false) } else { left })
+        }
+        .ToolStart { id, tool, args } => {
+            c.written()
+            c.pieces.clear()
+            if c.call_at(id) is .Some(_) { return }
+            let _ = c.add(.Call(Call {
+                short: view.brief.short(tool, args, c.cwd, c.home)
+                since: c.began()
+                sub: SubAgent.at_work(tool == "agent")
+                id
+                tool
+                args
+            }))
+        }
+        .ToolOutput { id, text: more } => c.change_call(id, { k => grow(mut k.output, more) })
+        .Agent { call, title, name, model, used } => c.agent_is(.Agent { call, title, name, model, used })
+        .ToolEnd { id, ok, output, ms } => c.tool_ended(id, ok, output, ms)
+        .Permission { id, call, tool, detail, why, suggest, edits } => {
+            let said = "Run $tool? $detail"
+            c.asked(Asked { id, agent: .None, since: 0, subject: .Permission { call, tool, detail, why, suggest, edits } }, said)
+        }
+        .Settled { id, allowed } => c.settled(id, allowed)
+        .Question { id, text: said, choices, fields, server } => c.is_asked(id, .None, said, server, Form.of(choices, fields))
+        .Answered { id, .. } => { let _ = c.take_question(id) }
+        .Usage { context, limit, compact_at, input, output, cached, millicredits, requests, untold } => {
+            c.usage = Usage {
+                context
+                limit
+                compact_at
+                input
+                output
+                cached
+                millicredits: if requests > untold { .Some(millicredits) } else { .None }
+                more: untold > 0
+            }
+        }
+        .Spent { turn, used } => c.spent(turn, used)
+        .Spending { spending } => { let _ = c.add(.Usage(Table.of(spending))) }
+        .Quota { list } => c.tell_quota(list)
+        .Busy => c.is_busy()
+        .Idle { aborted } => c.idle(aborted)
+        .Queue { list, held } => c.line_is(list, held)
+        .TakenBack { text: back, .. } => c.taken_back(back)
+        .Unsaid { text: said } => {
+            let i = c.entries.len()
+            while i > 0 {
+                i -= 1
+                if c.entries[i].body is .User(t) { if t == said { let _ = try c.entries.remove(i); return } }
+            }
+        }
+        .Due { id, line, .. } => c.is_due(id, line)
+        .Title { text: title } => c.title = title
+        .Models { list, failed } => c.models_are(list, failed)
+        .ModelChanged { id, effort, waited } => c.model_is(id, effort, waited)
+        .Mode { mode, permissions } => c.mode_is(mode, permissions)
+        .Rules { list } => {
+            c.rules = list
+            if c.was_wanted(.Permissions) { c.offer_permissions() } else if c.was_wanted(.Rules) { c.offer_rules() }
+        }
+        .Goal { text: goal, state, turns, why } => c.goal_is(Goal { text: goal, state, turns, why })
+        // What it is in the tree of intents is told by that.
+        .Intent { text: intent, state, draft } => if !c.in_tree { c.intent = Intent { text: intent, state, draft } }
+        .Landed { how, why } => c.landed(how, why)
+        .Aside { question, answer } => c.got_aside(question, answer)
+        .Schedules { list } => c.schedules = list
+        .Tasks { list } => {
+            c.tasks_are(list)
+            c.agents_go_on()
+        }
+        .Mcp { list, off } => {
+            c.servers = list
+            c.servers_off = off
+            if c.was_wanted(.Servers) { c.offer_servers() }
+        }
+        .ContextEdited { before, after } => c.note("The model edited its context: about ${text.count(before)} to ${text.count(after)} tokens.")
+        .Compacting => {
+            c.compacting = true
+            if !c.busy { c.since = c.now }
+        }
+        .Uncompacted => c.compacting = false
+        .Compacted { before, after, summary, n } => {
+            c.compacting = false
+            if summary == "" { c.note("The conversation was summarized: ${text.count(before)} to ${text.count(after)} tokens.") }
+            else { let _ = c.add(.Compacted(Summed.new("", n, "", summary))) }
+        }
+        .Pill { id, label, before, after, text: summary, n, place } => {
+            c.compacting = false
+            let sum: Option<Summed> = if summary == "" { .None } else { .Some(Summed.new(id, n, label, summary)) }
+            let pill = Pill { id, label, before, after }
+            if place is .Some((past, rest)) { c.put_aside(pill, sum, past, rest) } else { c.add_pill(pill, sum) }
+        }
+        .Draft { text: draft } => {
+            c.write("/compact with $draft")
+            c.flash("Change it as you like. Enter puts it in place of the conversation.")
+        }
+        .PillRead { id, events } => c.pill_read(id, events)
+        .PillGone { id } => c.pill_gone(id)
+        .Context { parts, loaded, limit, compact_at, profile } => { let _ = c.add(.Context { parts, loaded, limit, compact_at, profile }) }
+        .Changed { turn, files } => { let _ = c.add(.Changed { turn, files, diff: "" }) }
+        .Notes { threads } => c.notes_are(threads)
+        .Pull { pull } => c.pull_is(pull)
+        .Diff { turn, since, text: diff } => {
+            if since {
+                let last = if c.since_turn is .Some(s) { s.2 } else { 0 }
+                c.since_turn = .Some((turn, diff, last + 1))
+                return
+            }
+            for i in 0..c.entries.len() { put_diff(mut c.entries[i], turn, diff) }
+        }
+        .Checkpoints { list } => c.offer_checkpoints(list)
+        .Points { list, back, why } => c.offer_points(list, back, why)
+        .Plan { at, files, left, why } => c.offer_plan(at, files, left, why)
+        .Moved { to, how, text: said } => c.moved(to, how, said)
+        .Device { url, code } => c.note(if code == "" { "Open $url to sign in." } else { "Open $url and enter the code $code to sign in." })
+        .SignedIn { login } => c.note("Signed in as $login.")
+        .Note { text: said } => {
+            // The call that did it lists them already.
+            if said.starts_with("Laid out ") && c.lists_laid() { return }
+            c.plans = false
+            c.note(said)
+        }
+        .Again => {
+            let half = std.mem.replace(mut c.pieces, [])
+            c.entries.retain({ e => !half.contains(e.key) })
+        }
+        .Error { text: said, way } => {
+            // What was said to be done wasn't.
+            c.unflash()
+            c.choosing = Choosing {}
+            c.shows = .None
+            c.said = false
+            c.plans = false
+            if c.does is .Some(_) { c.trip = .None }
+            c.checks = .None
+            if c.busy { c.notify(.Error, said) }
+            c.error(said)
+            c.way = if way.is_none() || c.entries.is_empty() { .None } else { .Some((c.entries[c.entries.len() - 1].key, way)) }
+        }
+        .Unheard { commands } => {
+            let session = c.session.clone()
+            for command in commands { let _ = c.came_late(session, command) }
+        }
+        .Stopped => c.has_stopped()
+    }
+}
+
+/// The call made a session, or wrote to one.
+priv fn Chat.made_session(mut c: Chat, call: str, id: str, title: str) {
+    let new = true
+    for e in c.entries { if e.call() is .Some(k) { if k.session is .Some(m) { if m.id == id { new = false } } } }
+    c.change_call(call, { k =>
+        k.steps.clear()
+        k.sub.works = false
+        k.session = .Some(Made { id: id.clone(), title: title.clone(), new })
+    })
+}
+
+priv fn Chat.user_said(mut c: Chat, move said: str) {
+    if c.at_work() is .None { c.written() }
+    c.all_seen()
+    if protocol.read_notes(said) is .Some((n, comments)) {
+        for id in protocol.note_ids(comments.to_owned()) { c.noted.push(id) }
+        let head = "$n comment${if n == 1 { "" } else { "s" }} on the changes"
+        let i = c.add(.Summary { head, text: notes_text(c.cwd, text.trim(comments).to_owned()) })
+        c.noted_in = c.entries[i].key
+    } else {
+        let _ = c.add(.User(said))
+    }
+}
+
+priv fn Chat.tool_ended(mut c: Chat, id: str, ok: bool, output: str, ms: u64) {
+    let is_agent = if c.call_at(id) is .Some(at) { if c.entries[at].call() is .Some(k) { k.is_agent() } else { false } } else { false }
+    // It goes on in the background, or did until the session ended. What is kept of it has what the
+    // model was told of the turn in the same line.
+    if is_agent && output[output.skip_bytes(0, { b => b == '[' })..output.len()].starts_with(APART) {
+        c.change_call(id, { k =>
+            k.sub.apart = true
+            k.sub.works = false
+            k.state = .Done
+            k.output = "no longer at work"
+        })
+        return c.agents_go_on()
+    }
+    c.change_call(id, { k =>
+        k.sub.works = false
+        if k.is_agent() { k.session = Made.read(output) }
+        if k.state != .Denied {
+            k.state = if ok { .Done } else { .Failed }
+            k.output = output.clone()
+        }
+        // How long the user took is known already.
+        if k.tool != "ask" || ms > 0 { k.ms = ms }
+    })
+}
+
+priv fn Chat.is_busy(mut c: Chat) {
+    if !c.busy {
+        c.since = c.now
+        // Something may have been noted between the message and this.
+        let from = if c.entries.is_empty() { 0 } else { c.entries[c.entries.len() - 1].key }
+        let i = c.entries.len()
+        while i > 0 {
+            i -= 1
+            if !(c.entries[i].body is .User(_) | .Note(_) | .Error(_)) { break }
+            if c.entries[i].body is .User(_) { from = c.entries[i].key }
+        }
+        c.turn_from = from
+    }
+    c.way_changes()
+    c.way = .None
+    c.busy = true
+    c.said = false
+}
+
+/// The diff of a turn goes with the files that it changed.
+priv fn put_diff(mut e: Entry, of: str, text: str) {
+    if !(e.body is .Changed { .. }) { return }
+    match move std.mem.replace(mut e.body, .Hello) {
+        .Changed { turn, files, diff } => {
+            if turn == of {
+                e.rev += 1
+                e.body = .Changed { turn, files, diff: text.clone() }
+            } else {
+                e.body = .Changed { turn, files, diff }
+            }
+        }
+        other => e.body = other
+    }
+}
+
+priv fn Chat.has_stopped(mut c: Chat) {
+    c.written()
+    c.ended = true
+    c.busy = false
+    c.nothing_works()
+    let began = c.ready
+    c.ready = false
+    c.compacting = false
+    c.nothing_asked()
+    c.catches_up = false
+    // Nothing would send what waits for it.
+    if !began { c.give_back() }
+    c.stands_in = .None
+    c.way_changes()
+    // An error may have said what to do.
+    if c.way is .None && c.moves_to() is .None {
+        c.note(if c.has_talk() { "The session ended. Your next message goes on from here." } else { "The session ended. Your next message starts a new one." })
+    }
+}
+
+priv fn Chat.is_ready(mut c: Chat) {
+    c.ready = true
+    c.catches_up = false
+    c.past_comes()
+    c.mend_cut_off()
+    // A call that was cut off in an earlier run never got its end.
+    c.cut_calls(true)
+    if std.mem.replace(mut c.later, .None) is .Some(t) { c.note(t) }
+    for command in move std.mem.replace(mut c.after, []) { c.tell(command) }
+    c.go_on_behind()
+}
+
+/// Ends the calls of which nobody tells any more. Without `all` a command and a sub-agent tell of
+/// their end themselves.
+priv fn Chat.cut_calls(mut c: Chat, all: bool) {
+    for i in 0..c.entries.len() {
+        let cut = false
+        if c.entries[i].call() is .Some(k) { cut = k.state == .Running && (all || !k.is_shell() && !k.is_agent()) }
+        if !cut { continue }
+        let _ = c.entries[i].change_call { k =>
+            k.state = .Failed
+            k.output = "stopped"
+            k.sub.works = false
+        }
+        c.entries[i].rev += 1
+    }
+}
 
 /// Takes over the comments on the changes as they are now.
-pub fn Chat.notes_are(mut c: Chat, move threads: Vec<protocol.Thread>) { not_yet("Chat.notes_are") }
+pub fn Chat.notes_are(mut c: Chat, move threads: Vec<protocol.Thread>) {
+    c.notes = threads
+    c.notes_rev += 1
+}
+
+/// Whether the last call laid out sessions with intents.
+priv fn Chat.lists_laid(c: Chat) -> bool {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if c.entries[i].call() is .Some(k) { return k.laid() is .Some(_) }
+    }
+    false
+}
+
+/// What the agent wrote without its answers to comments, which are kept with the line that
+/// tells of those.
+priv fn Chat.but_answers(mut c: Chat, move said: str) -> Option<str> {
+    if c.noted.is_empty() { return .Some(said) }
+    let (rest, answers) = protocol.read_answers(said, c.noted)
+    if answers.is_empty() { return .Some(said) }
+    if c.at_key(c.noted_in) is .Some(i) {
+        let more = ""
+        for (id, a) in answers { more.push("\n\nAnswer to #$id: $a") }
+        add_answers(mut c.entries[i], more)
+    }
+    if rest == "" { .None } else { .Some(rest) }
+}
+
+priv fn add_answers(mut e: Entry, more: str) {
+    match move std.mem.replace(mut e.body, .Hello) {
+        .Summary { head, text } => {
+            text.push(more)
+            e.body = .Summary { head, text }
+            e.rev += 1
+        }
+        other => e.body = other
+    }
+}
+
+/// The model has the first of the messages that wait for it, or there is no turn for `all` of
+/// them any more.
+priv fn Chat.heard(mut c: Chat, all: bool) {
+    for i in 0..c.entries.len() {
+        if !c.entries[i].waits { continue }
+        c.entries[i].waits = false
+        c.entries[i].rev += 1
+        if !all { return }
+    }
+}
+
+priv fn Chat.idle(mut c: Chat, aborted: bool) {
+    c.way_changes()
+    c.written()
+    c.pieces.clear()
+    c.noted.clear()
+    if c.busy && !aborted && c.queue.is_empty() {
+        let said: Option<str> = .Some("Finished.")
+        if !c.entries.is_empty() {
+            match c.entries[c.entries.len() - 1].body {
+                // It has said so.
+                .Error(_) => said = .None
+                .Answer(t) => said = .Some(plain_text(t))
+                _ => {}
+            }
+        }
+        if said is .Some(t) { c.notify(.Done, t) }
+    }
+    c.busy = false
+    c.said = false
+    c.compacting = false
+    c.heard(true)
+    c.nothing_asked()
+    if aborted {
+        c.cut_calls(false)
+        c.note("Stopped.")
+        return
+    }
+    c.over()
+    if c.mode is .Plan { c.offer_to_go() }
+}
+
+/// Asks what to do with a plan that was just written.
+priv fn Chat.offer_to_go(mut c: Chat) {
+    let planned = !c.entries.is_empty() && c.entries[c.entries.len() - 1].body is .Answer(_)
+    if !planned || c.draft != "" || c.menu is .Some(_) || !c.queue.is_empty() { return }
+    let now = c.permissions
+    let items: Vec<Item> = []
+    if now is .Ask {
+        items.push(Item.new("Carry it out", "asking before each change", .Go(.Chat, now)))
+        items.push(Item.new("Carry it out, and edit files without asking", c.covers(), .Go(.Chat, .Edits)))
+    } else {
+        items.push(Item.new("Carry it out", "\"${now.label()}\" stays as it is", .Go(.Chat, now)))
+    }
+    items.push(Item.new("Carry it out on autopilot", "it goes on until all of it is done", .Go(.Autopilot, now)))
+    items.push(Item.new("Not yet", "say what to change in the plan", .Nothing))
+    c.menu = .Some(Menu.new("The plan is ready", items))
+}
+
+priv fn Chat.mode_is(mut c: Chat, mode: protocol.AgentMode, permissions: protocol.Permissions) {
+    if mode != c.mode {
+        c.mode = mode
+        c.flash(match mode {
+            .Chat => "Chat mode: it does what you ask, and stops."
+            .Plan => "Plan mode: it looks around and writes a plan first."
+            .Autopilot => "Autopilot: it goes on by itself until the task is done."
+        })
+    }
+    if permissions == c.permissions { return }
+    c.permissions = permissions
+    if permissions is .All { c.note("Everything runs without asking now, as you. /allow off goes back to asking.") }
+    else { c.flash("${permissions.label()}: ${permissions.about()}.") }
+}
+
+priv fn Chat.goal_is(mut c: Chat, move g: Goal) {
+    let same = false
+    let same_text = false
+    if c.goal is .Some(old) {
+        if !(g.state is .Off) {
+            same_text = old.text == g.text
+            same = same_text && old.state == g.state
+        }
+    }
+    let why = if g.why == "" { "" } else { " ${g.why}" }
+    if !same {
+        c.note(match g.state {
+            // One that was paused goes on.
+            .On => if same_text { "Going on with the goal." } else { "Working toward this goal, checked after each turn: ${g.text}" }
+            .Paused => "The goal is paused.$why /goal resume goes on."
+            .Met => "The goal is met, after ${text.plural(g.turns, "turn")}.$why"
+            .Impossible => "The goal can't be met.$why"
+            .Off => "There is no goal any more."
+        })
+    }
+    c.goal = if g.state is .On | .Paused { .Some(g) } else { .None }
+}
+
+priv fn Chat.landed(mut c: Chat, how: str, because: str) {
+    let why = if because == "" { "" } else { " $because" }
+    c.note(match how {
+        "done" => "Autopilot: the task is done.$why"
+        "blocked" => "Autopilot stopped, because it needs you.$why"
+        "limit" => "Autopilot stopped.$why"
+        "credits" => "Stopped.$why"
+        _ => "Autopilot stopped, because something went wrong.$why"
+    })
+}
+
+priv fn Chat.got_aside(mut c: Chat, move question: str, move answer: str) {
+    let i = c.entries.len()
+    while i > 0 {
+        i -= 1
+        if !c.entries[i].live { continue }
+        let waits = if c.entries[i].body is .Aside { question: q, .. } { q == question } else { false }
+        if !waits { continue }
+        c.entries[i].live = false
+        c.entries[i].rev += 1
+        c.entries[i].body = .Aside { question, answer }
+        return
+    }
+    let _ = c.add(.Aside { question, answer })
+}
 
 /// Shows a list once the session has told of what is in it.
-fn Chat.show_when_told(mut c: Chat, what: Shows, move ask: protocol.Command) { not_yet("Chat.show_when_told") }
+fn Chat.show_when_told(mut c: Chat, what: Shows, move ask: protocol.Command) {
+    if c.session == "" || !c.ready { return c.flash("The session isn't open yet.") }
+    c.shows = .Some(what)
+    c.tell(ask)
+}
 
-fn Chat.leave_session(mut c: Chat) { not_yet("Chat.leave_session") }
+fn Chat.leave_session(mut c: Chat) {
+    let session = std.mem.replace(mut c.session, "")
+    if session != "" { c.ask(.Leave(session)) }
+}
+
+/// Comments as they went to the agent, with each line of code apart from the words on it.
+fn notes_text(cwd: str, comments: str) -> str {
+    let out = ""
+    let nth: u64 = 0
+    for line in text.lines(comments) {
+        // The place and the line of code come first in each.
+        let code = text.strip_prefix(line, "> ")
+        if nth == 1 && code is .Some(own) {
+            let ticks = if own.contains("`") { "``" } else { "`" }
+            out.push("\n> $ticks $own $ticks\n\n")
+        } else if nth == 0 && text.split_once(line, " $cwd/") is .Some((before, after)) {
+            // The folder of the session goes without saying.
+            out.push("$before $after\n")
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+        nth = if line.is_empty() { 0 } else { nth + 1 }
+    }
+    text.trim_end(out).to_owned()
+}

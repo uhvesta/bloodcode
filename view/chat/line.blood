@@ -40,57 +40,271 @@ struct Own {
     due: bool
 }
 
+/// Slash commands that open or change the conversation in this window.
+priv const IN_WINDOW: [str; 3] = ["new", "rewind", "undo"]
+
+/// Those that are about the conversation, and so are done in the order in which things are said.
+priv const IN_ORDER: [str; 10] = ["compact", "uncompact", "goal", "retry", "review", "init", "plan", "autopilot", "model", "effort"]
+
+/// A message or command as it is read.
+priv fn as_read(s: str) -> str { plain_command(text.without_paths(s)) }
+
+priv fn is_command(q: protocol.Queued) -> bool { q.what is .Command | .Model { .. } }
+
 /// All that waits, in the order in which it happens.
-pub fn Chat.line(c: Chat) -> Vec<Waiting> { not_yet("Chat.line") }
+pub fn Chat.line(c: Chat) -> Vec<Waiting> {
+    let out: Vec<Waiting> = []
+    for (i, t) in move c.early_ones() { out.push(Waiting { which: .Early(i), text: t, when: .Open, own: true }) }
+    // What comes after a command waits for that, and so for the end of the turn.
+    let after = false
+    for q in c.queue {
+        if is_command(q) { after = true }
+        let t = if q.what is .Model { model, effort } { c.switch_named(model, effort) } else { as_read(q.text) }
+        out.push(Waiting { which: .There(q.id), text: t, when: if q.what is .Step && !after { .Step } else { .After }, own: !q.comes })
+    }
+    for i in 0..c.behind.len() { out.push(Waiting { which: .Behind(i), text: as_read(c.behind[i].0), when: .After, own: true }) }
+    out
+}
+
+priv fn some_of(n: u64, one: str) -> str { if n == 1 { "the $one" } else { "the $n ${one}s" } }
 
 /// What the first of those waits for, and what sending it now does to that.
-pub fn Chat.waits_for(c: Chat) -> (str, str) { not_yet("Chat.waits_for") }
+pub fn Chat.waits_for(c: Chat) -> (str, str) {
+    if c.stays { return ("Held since the stop, goes with your next message", "sends now") }
+    if !c.ready { return ("Waits for the session to open", "sends now") }
+    if c.compacting { return ("Waits for the summary", "sends now, without the summary") }
+    if !c.questions.is_empty() { return ("Waits for your answer", "sends now instead of an answer") }
+    let line = c.line()
+    let next = !line.is_empty() && line[0].when == .Step
+    let agents: u64 = 0
+    let commands: u64 = 0
+    // The turn goes on without those in the background.
+    let waited: u64 = 0
+    for e in c.entries {
+        let .Some(k) = e.call() else { continue }
+        if k.state != .Running || k.tool == "!" { continue }
+        if !k.is_agent() { commands += 1; continue }
+        agents += 1
+        if !k.sub.apart { waited += 1 }
+    }
+    let goes = if agents == 1 { "goes" } else { "go" }
+    let now = if agents == 0 && commands == 0 { "sends now" }
+        else if agents == 0 { "sends now and stops ${some_of(commands, "command")}" }
+        else if commands == 0 { "sends now, ${some_of(agents, "agent")} $goes on" }
+        else { "sends now and stops ${some_of(commands, "command")}, but ${some_of(agents, "agent")} $goes on" }
+    let why = if !next { "Waits for the turn to end" }
+        else if waited == 0 && commands == 0 { "Waits for the model's next step" }
+        else if waited == 0 { "Waits for ${some_of(commands, "command")} to finish" }
+        else if commands == 0 { "Waits for ${some_of(waited, "agent")} to finish" }
+        else { "Waits for ${some_of(waited, "agent")} and ${some_of(commands, "command")} to finish" }
+    (why, now)
+}
 
 /// What of the user's own waits, as they typed it, for when the session is gone.
-fn Chat.unheard(c: Chat) -> Vec<str> { not_yet("Chat.unheard") }
+fn Chat.unheard(c: Chat) -> Vec<str> {
+    let out: Vec<str> = []
+    for q in c.queue { if !q.comes && !(q.what is .Model { .. }) { out.push(q.text.clone()) } }
+    for b in c.behind { out.push(b.0.clone()) }
+    out
+}
+
+priv fn Chat.switch_named(c: Chat, model: str, effort: str) -> str {
+    let name = c.short_name(model)
+    if model == c.model {
+        let now = c.short_name(c.model)
+        return if effort == "" { "$now with its own effort" } else { "$now with $effort effort" }
+    }
+    if effort == "" { "the model $name" } else { "the model $name with $effort effort" }
+}
+
+/// The messages that go once the session is open.
+priv fn Chat.early_ones(c: Chat) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for i in 0..c.after.len() { if as_typed(c.after[i]) is .Some(t) { out.push((i, t)) } }
+    out
+}
 
 /// The session says what waits there.
-fn Chat.line_is(mut c: Chat, move list: Vec<protocol.Queued>, held: bool) { not_yet("Chat.line_is") }
+fn Chat.line_is(mut c: Chat, move list: Vec<protocol.Queued>, held: bool) {
+    c.said = false
+    c.queue = list
+    c.stays = held
+    c.next = Next {}
+    for q in c.queue {
+        let .Model { model, effort } = q.what else { continue }
+        let other = model != c.model
+        let next = Next {}
+        if other { next.model = .Some(model.clone()) }
+        if other && effort != "" || !other && effort != c.effort { next.effort = .Some(effort.clone()) }
+        c.next = next
+        break
+    }
+    let .Some(own) = c.does else { return }
+    if own.due { return }
+    let id = own.id
+    let line = own.line.clone()
+    if id is .Some(id) {
+        if c.queue.any({ q => q.id == id }) { return }
+        // Somebody took it away, so there is nothing to wait for behind it.
+        c.does = .None
+        return c.go_on_behind()
+    }
+    let found: Option<u64> = .None
+    for q in c.queue { if q.what is .Command && q.text == line { found = .Some(q.id); break } }
+    if found is .Some(_) { c.does = .Some(Own { line, id: found, due: false }) }
+}
+
+/// Nothing is at work in the session, and nothing waits, so that a command can be done at once.
+priv fn Chat.at_rest(c: Chat) -> bool { !c.busy && !c.compacting && !c.said && (c.queue.is_empty() || c.stays) }
+
+/// Whether a command waits, so that what is said now comes after it.
+priv fn Chat.behind_command(c: Chat) -> bool { !c.stays && c.queue.any({ q => is_command(q) }) }
 
 /// Keeps what was typed if it comes after a command that is still to be done here. What only
 /// shows something is done at once.
-fn Chat.stands_behind(mut c: Chat, typed: str, queue: bool) -> bool { not_yet("Chat.stands_behind") }
+fn Chat.stands_behind(mut c: Chat, typed: str, queue: bool) -> bool {
+    if c.does is .None && c.behind.is_empty() { return false }
+    if typed.starts_with("@") && c.wants_side(typed) is .Some(_) { return false }
+    if typed.starts_with("/") {
+        let line = typed[1..typed.len()].clone()
+        let (name, rest) = first_word(line)
+        if c.command_named(name) is .Some(n) {
+            let bare = text.is_blank(rest)
+            let asks = n == "model" || n == "effort" || n == "goal" || n == "plan" || n == "autopilot"
+            if asks && bare || !is_one(n, IN_WINDOW) && !is_one(n, IN_ORDER) { return false }
+        }
+    }
+    c.behind.push((typed[0..].clone(), queue))
+    true
+}
+
+priv fn is_one(s: str, all: [str]) -> bool {
+    for a in all { if a == s { return true } }
+    false
+}
 
 /// Leaves a command that is done here for when all that was said before it is. `false` where it
 /// can be done now.
-fn Chat.comes_later(mut c: Chat, command: str, line: str) -> bool { not_yet("Chat.comes_later") }
+fn Chat.comes_later(mut c: Chat, command: str, line: str) -> bool {
+    let due = if c.does is .Some(o) { o.due } else { false }
+    if !is_one(command, IN_WINDOW) || due || !c.ready || c.at_rest() { return false }
+    let own = "/$line"
+    c.does = .Some(Own { line: own.clone(), id: .None, due: false })
+    c.tell(.Later { line: own, then: [], to: 0 })
+    true
+}
 
 /// Gives the session what a slash command stands for: at once, or once the turn is over.
-fn Chat.in_turn(mut c: Chat, line: str, move then: Vec<protocol.Command>) { not_yet("Chat.in_turn") }
+fn Chat.in_turn(mut c: Chat, line: str, move then: Vec<protocol.Command>) {
+    if c.ready && !c.at_rest() { return c.put_in_line(line, then) }
+    let now = c.mode
+    for command in move then {
+        if command is .Mode { mode } { if mode == now { continue } }
+        c.send(command)
+    }
+}
 
 /// The same for one that needn't wait for the turn, but for the commands before it.
-fn Chat.after_commands(mut c: Chat, line: str, move command: protocol.Command) { not_yet("Chat.after_commands") }
+fn Chat.after_commands(mut c: Chat, line: str, move command: protocol.Command) {
+    if c.ready && c.behind_command() { c.put_in_line(line, [command]) } else { c.send(command) }
+}
+
+priv fn Chat.put_in_line(mut c: Chat, line: str, move then: Vec<protocol.Command>) { c.tell(.Later { line: "/$line", then, to: 0 }) }
 
 /// All that was said before this is done.
-fn Chat.is_due(mut c: Chat, id: u64, line: str) { not_yet("Chat.is_due") }
+fn Chat.is_due(mut c: Chat, id: u64, line: str) {
+    c.does = .Some(Own { line: line[0..].clone(), id: .Some(id), due: true })
+    // Then it is where one looks, whatever was open.
+    c.menu = .None
+    let own = line[line.skip_bytes(0, { b => b == '/' })..line.len()].clone()
+    let _ = c.slash(own)
+    c.is_it_done()
+}
 
 /// Whether the command that was due is done: nothing of it is asked or on its way any more.
-fn Chat.is_it_done(mut c: Chat) { not_yet("Chat.is_it_done") }
+fn Chat.is_it_done(mut c: Chat) {
+    let .Some(own) = c.does else { return }
+    if !own.due { return }
+    let id = own.id
+    if c.trip is .Some(_) || c.plans || c.moving || c.picks() { return }
+    // Another session knows nothing of it.
+    if id is .Some(id) { if c.ready { c.tell(.Done { id }) } }
+    c.does = .None
+    c.go_on_behind()
+}
 
 /// Does what was typed after a command that is over now.
-fn Chat.go_on_behind(mut c: Chat) { not_yet("Chat.go_on_behind") }
+fn Chat.go_on_behind(mut c: Chat) {
+    if !c.ready || c.does is .Some(_) { return }
+    for (typed, queue) in move std.mem.replace(mut c.behind, []) {
+        if !c.stands_behind(typed, queue) { c.do_typed(typed, queue) }
+    }
+}
 
 /// Takes back what the user said last and what still waits, to change it. `false` where nothing
 /// does.
-pub fn Chat.take_back(mut c: Chat) -> bool { not_yet("Chat.take_back") }
+pub fn Chat.take_back(mut c: Chat) -> bool {
+    let early = c.early_ones()
+    let which: Which = if !c.behind.is_empty() { .Behind(c.behind.len() - 1) }
+        // The session knows which was last.
+        else if c.queue.any({ q => !q.comes }) { .There(0) }
+        else if !early.is_empty() { .Early(early[early.len() - 1].0) }
+        else { return false }
+    c.take_away(which)
+    true
+}
 
 /// Takes one thing back that waits. It goes into the message box, but for what came by itself.
-pub fn Chat.take_away(mut c: Chat, move which: Which) { not_yet("Chat.take_away") }
+pub fn Chat.take_away(mut c: Chat, which: Which) {
+    match which {
+        .There(id) => if c.queue.any({ q => q.id == id && q.comes }) { c.tell(.Unqueue { id }) } else { c.tell(.TakeBack { id, to: 0 }) }
+        .Behind(i) => {
+            if i >= c.behind.len() { return }
+            let t = c.behind[i].0.clone()
+            let _ = try c.behind.remove(i)
+            c.write_before(t)
+        }
+        .Early(i) => {
+            if i >= c.after.len() { return }
+            let .Some(t) = as_typed(c.after[i]) else { return }
+            let _ = try c.after.remove(i)
+            c.write_before(t)
+        }
+    }
+}
 
 /// The session gave this back, or it was too late for that.
-fn Chat.taken_back(mut c: Chat, text: str) { not_yet("Chat.taken_back") }
+fn Chat.taken_back(mut c: Chat, t: str) {
+    if t == "" { return c.flash("Too late to take it back: the model has it.") }
+    // It was picked rather than typed.
+    if t.starts_with("/model ") { return c.flash("The model stays ${c.short_name(c.model)}.") }
+    c.write_before(t)
+}
 
 /// Before another conversation takes the place of this one: what a stop left waiting goes back
 /// into the message box.
-fn Chat.take_along(mut c: Chat) { not_yet("Chat.take_along") }
+fn Chat.take_along(mut c: Chat) {
+    if !c.stays { return }
+    let ids: Vec<u64> = []
+    let texts: Vec<str> = []
+    for q in c.queue {
+        if q.comes { continue }
+        ids.push(q.id)
+        texts.push(q.text.clone())
+    }
+    for id in ids { c.tell(.Unqueue { id }) }
+    if !texts.is_empty() { c.write_before(std.text.join(texts, "\n\n")) }
+}
 
 /// Sends what is typed and all that waits right now: what the model does is stopped for it.
-pub fn Chat.force(mut c: Chat) { not_yet("Chat.force") }
+pub fn Chat.force(mut c: Chat) {
+    if text.is_blank(c.draft) { return c.send_waiting() }
+    c.send_box(false, true)
+    if c.ready { c.tell(.Force) }
+}
 
 /// Sends all that waits right now, and nothing of what is being written.
-pub fn Chat.send_waiting(mut c: Chat) { not_yet("Chat.send_waiting") }
+pub fn Chat.send_waiting(mut c: Chat) {
+    if c.ready && (!c.queue.is_empty() || !c.behind.is_empty() || c.does is .Some(_)) { c.tell(.Force) }
+    else { c.flash("Nothing waits to be sent.") }
+}
