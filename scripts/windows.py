@@ -12,7 +12,7 @@ windows talk to. In place of build/window it can be the whole program (`blood bu
 build/cheaphand`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
 With KEEP=1 a scene goes on after a difference, and with SHOW=1 it prints what each step shows.
 """
-import json, os, random, re, shutil, subprocess, sys, tempfile, time
+import base64, json, os, random, re, shutil, subprocess, sys, tempfile, time
 
 SOCKET = f"windows-{os.getpid()}"
 ESC = "\x1b"
@@ -197,7 +197,7 @@ def change(style, codes):
 
 
 # What is of one run alone: ids, commits, ports, the time, and how many tokens the name of its folder has.
-OWN = [re.compile(r"^  +[0-9a-f-]{8,}$"), re.compile(r"\b\d+(?= of( 128k | *$| *│))"), re.compile(r"(?<=• )[0-9a-f]{7}(?= )"), re.compile(r"(?<=output-)\d+"), re.compile(r"(?<=system prompt  ) *\d+"), re.compile(r"(?<=conversation  ) *\d+(?=  )"), re.compile(r"\b[\d.k]+(?=/\d+k\b)"), re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}\b"), re.compile(r"(?<=127\.0\.0\.1:)\d+")]
+OWN = [re.compile(r"^  +[0-9a-f-]{8,}$"), re.compile(r"\b\d+(?= of( *$| *│))"), re.compile(r"\b[\d.]+k?(?= of 128k )"), re.compile(r"(?<=• )[0-9a-f]{7}(?= )"), re.compile(r"(?<=output-)\d+"), re.compile(r"(?<=system prompt  ) *\d+"), re.compile(r"(?<=conversation  ) *\d+(?=  )"), re.compile(r"\b[\d.k]+(?=/\d+k\b)"), re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}\b"), re.compile(r"(?<=127\.0\.0\.1:)\d+")]
 SESSION = re.compile(r"(?<=cheaphand -r )[0-9a-f]{8}")
 CLOCK = re.compile(r"\b\d\d:\d\d(:\d\d)?\b")
 SECONDS = re.compile(r"\b\d+(\.\d)?(?= ?(s|ms|min)\b)")
@@ -284,6 +284,9 @@ class Terminal:
                 out += f.read().split("\n")
         except FileNotFoundError:
             pass
+        # Copied text is told in Base64, and may be the id of the session.
+        plain = lambda m: "52;c;" + base64.b64decode(m[1]).decode(errors="replace")
+        out = [re.sub(r"52;c;([\w+/=]+)$", plain, t) for t in out]
         out = [t.replace(self.world_name, ".tmp......") for t in out]
         for p in OWN:
             out = [p.sub("0", t) for t in out]
@@ -329,6 +332,9 @@ class Terminal:
 
     def end(self):
         self.tmux("kill-session", "-t", self.name)
+        far = os.path.join(self.env["HOME"], "far")
+        if os.path.exists(far):
+            subprocess.run([os.path.join(far, ".local/bin/cheaphand"), "stop"], env={"HOME": far, "PATH": self.all["PATH"]}, capture_output=True)
         self.world.stdin.close()
         self.world.wait()
 
@@ -410,7 +416,7 @@ SCENES = {
     "lists": [READY, *command("/resume", TAB, RIGHT, RIGHT, DOWN, "x"), *command("/archived"), *command("/skills", DOWN), *command("/agents", DOWN), *command("/profile", DOWN, DOWN), *command("/kinds", DOWN, ENTER, DOWN), *command("/plugins"), *command("/mcp"), *command("/queue"),
               *command("/schedules"), *command("/reviews"), *command("/machine"), *command("/tasks"), *command("/links"), *command("/go"), *command("/session")],
     "commands": [READY, *[k for l in ("/goal", "/goal the tests pass", "/goal off", "/intent", "/intent pin What: it works", "/intent unpin", "/intent clear", "/new", "/cd ~/none", "/cd", "/move", "/rewind", "/retry", "/undo", "/fork", "/diff", "/pr", "/btw", "/compact", "/uncompact",
-                          "/context", "/usage", "/status", "/copy", "/find", "/find nothing", "/unread", "/rename", "/export", "/every", "/every 10m look", "/schedules", "/after 1h look", "/add-dir /tmp", "/trust", "/nonsense", "/skills add", "/mcp on x", "/queue", "/inbox", "/session") for k in command(l)]],
+                          "/context", "/usage", "/status", "/copy", "/find", "/find nothing", "/unread", "/rename", "/export", "/every", "/every 10m look", "/schedules", "/after 1h look", "/add-dir /tmp", "/trust", "/nonsense", "/skills add", "/mcp on x", "/queue", "/inbox", "/session") for k in command(l, *([ASKS, WAIT] if "tests" in l else []))]],
     "tree": [READY, "/intents", ENTER, "?", "?", "a", "Gift cards", ENTER, ESC, ESC, "a", "Under it", TAB, ENTER, ASKS, WAIT, ESC, QUIET, ESC, UP, DOWN, "e", "What: cards\nDone when: they work".replace("\n", f"{ESC}[13;2u"), ENTER, "r", "d", "+", "-", "t", "!", ENTER, "/", "gift", ESC, LEFT, RIGHT, "x", ESC, ESC,
              "/intents", ENTER, "/intents", ESC, "/inbox", ENTER, ESC],
     "laying out": [READY, "/intents Codes", ENTER, "lay out", ENTER, until("everybody, or only"), gone("Ctrl-C stops"), "only customers", ENTER, until("Is that it?"), gone("Ctrl-C stops"), ESC, ESC, "/intents", ENTER, DOWN, ENTER, size(140, 40), size(60, 30), ESC, ESC],
@@ -449,7 +455,7 @@ SCENES |= {
                        *[mouse("wheel up", 5, 5)] * 3, QUIET, *[mouse("wheel up", 5, 5)] * 9, QUIET, PGUP, PGUP, QUIET, "/uncompact", ENTER, QUIET, "/session checkpoints", ENTER, QUIET, ESC],
     "skills": [READY, file("home/skills/tidy/SKILL.md", SKILL % ("tidy", "Puts things in their place")), file("home/skills/ship/SKILL.md", SKILL % ("ship", "Sends a release")), "/new", ENTER, QUIET, "please /ti", TAB, "the shop", QUIET, ctrl("u"), "use /", DOWN, DOWN, UP, ENTER, "and", QUIET, ctrl("u"), "see /usr/bin", ENTER, QUIET, ESC, ESC, "look at @ca and more", *[LEFT] * 9, " ", BACK, TAB,
                ctrl("u"), "with /shi in it", *[LEFT] * 6, " ", BACK, ENTER, QUIET, ctrl("u"), "/tidy the shop", ENTER, QUIET, ESC, QUIET],
-    "going on": [READY, *TASK, "/sub", ENTER, QUIET, ctrl("u"), ESC, "/go -", ENTER, QUIET, ctrl("u"), ESC, QUIET, "/sub", ENTER, READY, QUIET, "/go -", ENTER, QUIET, "/go -", ENTER, QUIET, "/fork", ENTER, QUIET, ENTER, QUIET, "/go -", ENTER, QUIET, "/cd /tmp", ENTER, QUIET, "/new", ENTER, QUIET, "/tree", ENTER, QUIET, ESC, "/tasks", ENTER, QUIET],
+    "going on": [READY, *TASK, "/sub", ENTER, QUIET, ctrl("u"), ESC, "/go -", ENTER, QUIET, ctrl("u"), ESC, QUIET, "/sub", ENTER, READY, QUIET, "/go -", ENTER, QUIET, "/go -", ENTER, QUIET, "/fork", ENTER, QUIET, ENTER, QUIET, "/go -", ENTER, QUIET, "/cd src", ENTER, QUIET, "/new", ENTER, QUIET, "/tree", ENTER, QUIET, ESC, "/tasks", ENTER, QUIET],
     "fork at work": [READY, "try the shop out", ENTER, until("asks", 20), WAIT, ENTER, QUIET, "/fork", ENTER, QUIET, DOWN, UP, ENTER, QUIET, "/tasks", ENTER, QUIET, ESC, "/go -", ENTER, QUIET, ESC, ESC],
     "names": [READY, "/rename", ENTER, "/rename The parser", ENTER, QUIET, "/rename", ENTER, " of it", ENTER, QUIET, "/status", ENTER, "/doctor", ENTER, QUIET, WAIT, QUIET, size(130, 32), size(60, 32), size(46, 24), size(30, 20), "/resume", ENTER, QUIET, size(46, 24), size(100, 32), ctrl("y"), QUIET, ESC],
     "servers": [READY, "/mcp", ENTER, told("mcp", "add", "db", os.path.join(os.path.dirname(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")), "sums")), "/mcp", ENTER, QUIET, "/clear", ENTER, QUIET, "/mcp", ENTER, QUIET, ENTER, QUIET, ESC, QUIET, ESC, "/deny db", ENTER, QUIET, "/allow db/add", ENTER, QUIET, "/permissions", ENTER, END, ENTER, QUIET, DOWN, ENTER, ESC, ESC, ESC, "/context", ENTER, QUIET, "/mcp off db", ENTER, QUIET, "/mcp", ENTER, QUIET, ESC],
@@ -467,7 +473,7 @@ SCENES |= {
                    "/uncompact", ENTER, QUIET, "/uncompact", ENTER, QUIET, "/context", ENTER, QUIET, "/usage", ENTER, QUIET],
     "copying": [READY, *DONE, "/copy", ENTER, QUIET, "/copy code", ENTER, QUIET, "/copy output", ENTER, QUIET, "/copy command", ENTER, QUIET, "/copy id", ENTER, QUIET, "/copy 2", ENTER, QUIET, "/copy 9", ENTER, QUIET, "/copy what", ENTER, QUIET, "/export", ENTER, QUIET, "/export out.md", ENTER, QUIET, "/export /none/x.md", ENTER, QUIET, "/diff", ENTER, QUIET, "/undo", ENTER, QUIET, ENTER, QUIET, "/undo", ENTER, QUIET, ESC,
                 "/rewind", ENTER, QUIET, ENTER, QUIET, DOWN, ENTER, QUIET, ctrl("u"), "/rewind", ENTER, QUIET, ESC, ESC],
-    "pull request": [READY, "/pr", ENTER, QUIET, ESC, "/pr look", ENTER, QUIET, "/pr nothing", ENTER, QUIET, "/pr acme/shop#142", ENTER, QUIET, WAIT, QUIET, "/pr", ENTER, QUIET, ESC, QUIET, "/pr look", ENTER, QUIET, "/pr update", ENTER, QUIET, "/pr diff", ENTER, QUIET, ESC, QUIET, "is this change safe", ENTER, until("a coupon worth more than the cart makes it 0."), QUIET, "/pr comment It is safe", ENTER, QUIET, "/pr post", ENTER, QUIET, ESC, ESC, "/pull", ENTER, QUIET, ESC, ESC, "/new", ENTER, QUIET],
+    "pull request": [READY, "/pr", ENTER, QUIET, ESC, "/pr look", ENTER, QUIET, "/pr nothing", ENTER, QUIET, "/pr acme/shop#142", ENTER, QUIET, WAIT, QUIET, "/pr", ENTER, QUIET, ESC, QUIET, "/pr look", ENTER, QUIET, "/pr update", ENTER, QUIET, "/pr diff", ENTER, QUIET, ESC, QUIET, "is this change safe", ENTER, QUIET, WAIT, gone("Esc stops"), QUIET, "/pr comment It is safe", ENTER, QUIET, "/pr post", ENTER, QUIET, ESC, ESC, "/pull", ENTER, QUIET, ESC, ESC],
     "plugins": [READY, "/plugins", ENTER, QUIET, "/plugins add ~/src/kit", ENTER, QUIET, WAIT, QUIET, "/plugins", ENTER, QUIET, ENTER, QUIET, DOWN, ESC, QUIET, ESC, "/plugins off kit", ENTER, QUIET, "/plugins on kit", ENTER, QUIET, "/plugins reload", ENTER, QUIET, "/kit", QUIET, ESC, ctrl("u"), "/kit:count now", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/kit:deploy shop box", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/reload-plugins", ENTER, QUIET, "/reload-skills", ENTER, QUIET,
                 "/skills", ENTER, QUIET, "count", ENTER, QUIET, ESC, QUIET, ESC, ESC, "/skills off kit:count", ENTER, QUIET, "/skills on kit:count", ENTER, QUIET, "/skills add ~/src/kit/skills/count", ENTER, QUIET, "/skills update", ENTER, QUIET, "/plugins update", ENTER, QUIET, "/plugins update kit", ENTER, QUIET, "/plugins remove kit", ENTER, QUIET, "/plugins", ENTER, QUIET, ESC, ESC, "/agents", ENTER, QUIET, "/agents tester", ENTER, QUIET, "/agents nobody", ENTER, QUIET],
     "kinds": [READY, "/kinds", ENTER, QUIET, *[DOWN] * 4, ENTER, QUIET, ESC, ESC, "/kinds add clerk of ask", ENTER, QUIET, DOWN, ENTER, QUIET, "read", ESC, QUIET, ESC, ESC, "/kinds clerk model scripted", ENTER, QUIET, ESC, ESC, "/kinds clerk effort high", ENTER, QUIET, ESC, ESC, "/kinds clerk tools read, bash", ENTER, QUIET, ESC, ESC, "/kinds clerk offered both", ENTER, QUIET, ESC, ESC, "/kinds clerk for gpt-5*", ENTER, QUIET, ESC, ESC, "/kinds", ENTER, QUIET, ESC, ESC,
@@ -475,7 +481,7 @@ SCENES |= {
     "rules": [READY, "/allow project npm test", ENTER, QUIET, "/allow everywhere make", ENTER, QUIET, "/allow tool db", ENTER, QUIET, "/allow project edits", ENTER, QUIET, "/deny rm -rf", ENTER, QUIET, "/ask git push", ENTER, QUIET, "/allow a && b", ENTER, QUIET, "/permissions", ENTER, QUIET, END, ENTER, QUIET, ENTER, QUIET, DOWN, ENTER, QUIET, ESC, QUIET, ESC, ESC, "/allow edits", ENTER, QUIET, "/allow auto", ENTER, QUIET, "/allow all", ENTER, QUIET, "/allow off", ENTER, QUIET, "/permissions nev", QUIET, ENTER, QUIET, "/permissions ask", ENTER, QUIET,
               "/mode ", QUIET, "pl", ENTER, QUIET, "/mode chat", ENTER, "/effort ", QUIET, ESC, ctrl("u"), "/effort high", ENTER, QUIET, "/model quick", ENTER, QUIET, "/model scripted", ENTER, QUIET, "/model nope", ENTER, QUIET, ESC, ESC],
     "tree by words": [READY, "/intents Codes", ENTER, QUIET, ESC, WAIT, ESC, QUIET, "/intents edit What: Codes for all", ENTER, QUIET, "/intents instructions Be brief", ENTER, QUIET, "/intents ready", ENTER, QUIET, "/intents draft", ENTER, QUIET, "/intents pause", ENTER, QUIET, "/intents run", ENTER, QUIET, "/intents 2", ENTER, QUIET, "/intents undo", ENTER, QUIET, "/intents stop", ENTER, QUIET, "/intents done", ENTER, QUIET, "/intents archive", ENTER, QUIET, "/intents run 1", ENTER, QUIET, "/intents", ENTER, QUIET, ESC, ESC],
-    "later": [READY, "/every 10m look", ENTER, QUIET, "/after 1h look", ENTER, QUIET, "/after 2s which database", ENTER, until("Postgres", 40), WAIT, ENTER, until("Good, I'll use that."), QUIET, "/schedules", ENTER, QUIET, ENTER, QUIET, ENTER, QUIET, "/schedules", ENTER, QUIET, ESC, ESC, "/every 0m x", ENTER, QUIET, "/every", ENTER, QUIET, ctrl("u"), *TASK, "/compact", ENTER, "and then this", ctrl("q"), "/model quick", ENTER, QUIET, "/queue", ENTER, QUIET, DOWN, ENTER, QUIET, "/tasks", ENTER, QUIET, ESC, ESC, UP, QUIET, ctrl("u"), ctrl("c"), QUIET],
+    "later": [READY, "/every 10m look", ENTER, QUIET, "/after 1h look", ENTER, QUIET, "/after 2s which database", ENTER, until("Postgres", 40), WAIT, ENTER, until("Good, I'll use that."), QUIET, "/schedules", ENTER, QUIET, ENTER, QUIET, ENTER, QUIET, "/schedules", ENTER, QUIET, ESC, ESC, "/every 0m x", ENTER, QUIET, "/every", ENTER, QUIET, ctrl("u"), "/new", ENTER, QUIET, *TASK, "/compact", ENTER, "and then this", ctrl("q"), "/model quick", ENTER, QUIET, "/queue", ENTER, QUIET, DOWN, ENTER, QUIET, "/tasks", ENTER, QUIET, ESC, ESC, UP, QUIET, ctrl("u"), ctrl("c"), QUIET],
     "put away": [READY, "which database", ENTER, until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, "/unread", ENTER, QUIET, "/links", ENTER, QUIET, "/add-dir /tmp", ENTER, QUIET, "/add-dir /none", ENTER, QUIET, "/trust", ENTER, QUIET, "/archive", ENTER, QUIET, WAIT, "/archived", ENTER, QUIET, ENTER, QUIET, "/resume database", ENTER, QUIET, ESC, ESC, "/delete", ENTER, QUIET, DOWN, ENTER, QUIET, "/resume", ENTER, QUIET, ESC, ESC, "/move", ENTER, QUIET, ESC, "/settings move_sessions true", ENTER, QUIET, "/move", ENTER, QUIET, ESC, "/move nowhere", ENTER, QUIET, ESC, "/move here", ENTER, QUIET, ESC, "/move stop", ENTER, QUIET,
                  "/machine", ENTER, QUIET, ESC, ESC, "/machine rm nobody", ENTER, QUIET, ESC, ESC, "/profile", ENTER, QUIET, "/profile small", ENTER, QUIET, "/profile nobody", ENTER, QUIET],
     "leaving it": [READY, *TASK, "/detach", ENTER, until("To go on with"), Do("again", again), ASKS, WAIT, ENTER, until("sed -i"), WAIT, ESC, QUIET, "/bg", ENTER, until("To go on with"), Do("again", again), READY, QUIET, "/quit", ENTER, until("To go on with"), Do("again", again), READY, QUIET, "/q", ENTER, until("To go on with")],
@@ -512,6 +518,28 @@ def picture(path):
     return Do(f"picture {path}", f)
 
 
+# In place of ssh to another machine: what is to run there runs here, in another home.
+FAR_SSH = """#!/bin/sh
+for last; do :; done
+exec env -i HOME="$HOME/far" SHELL=/bin/sh USER=me LANG="$LANG" SCRIPTED_KEY="$SCRIPTED_KEY" sh -c "$last"
+"""
+
+
+def far_machine(t):
+    """Another home with a program, settings and a folder of its own."""
+    far = os.path.join(t.env["HOME"], "far")
+    os.makedirs(os.path.join(far, ".local/bin"))
+    shutil.copy(t.program, os.path.join(far, ".local/bin/cheaphand"))
+    os.makedirs(os.path.join(far, ".cheaphand"))
+    with open(os.path.join(t.env["CHEAPHAND_HOME"], "config.json")) as f:
+        now = json.load(f)
+    now["trusted"] = [os.path.join(far, "work"), far]
+    now["move_sessions"] = True
+    with open(os.path.join(far, ".cheaphand/config.json"), "w") as f:
+        json.dump(now, f)
+    config(move_sessions=True).f(t)
+
+
 AWAY, BACK_AGAIN = f"{ESC}[O", f"{ESC}[I"
 TOLD = [READY, "/settings notify_on done, question, error", ENTER, QUIET, AWAY, "which database", ENTER, until("Postgres"), QUIET, WAIT, BACK_AGAIN, ENTER, until("Good, I'll use that."), gone("Esc stops"), QUIET, "/settings notify always", ENTER, QUIET, "which database", ENTER, QUIET, WAIT, AWAY, ESC, QUIET, "/settings notify off", ENTER, "which database", ENTER, QUIET, BACK_AGAIN]
 SCENES |= {
@@ -519,12 +547,14 @@ SCENES |= {
     "told by a command": [READY, "/settings notify_command echo \"$CHEAPHAND_EVENT|$CHEAPHAND_TITLE|$CHEAPHAND_BODY\" >> ~/heard", ENTER, QUIET, *TOLD[1:]],
     "pictures": [READY, ctrl("v"), QUIET, " what is it", QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, ctrl("c"), "look at @pi", TAB, "please", QUIET, ENTER, QUIET, WAIT, ESC, QUIET, ctrl("c"), '@"a b', QUIET, ctrl("c"), "see @a", QUIET, TAB, "too", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("c")],
     "no pictures": [READY, ctrl("v"), QUIET, ESC],
-    "an open paste": [READY, paste("".join(f"line {i} of a log\n" for i in range(90))), QUIET, TAB, DOWN, DOWN, UP, PGDN, PGDN, PGUP, END, HOME, QUIET, DEL, QUIET, paste("".join(f"line {i} of a log\n" for i in range(30))), TAB, QUIET, ENTER, QUIET, UP, ctrl("c"), paste("".join(f"line {i} of a log\n" for i in range(30))), press_on("Pasted 30 lines"), QUIET, press_on("Pasted 30 lines"), QUIET, " and", TAB, ESC, QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, press_on("Pasted 30 lines"), QUIET, ctrl("c")],
+    "an open paste": [READY, paste("".join(f"line {i} of a log\n" for i in range(90))), QUIET, TAB, DOWN, DOWN, UP, PGDN, PGDN, PGUP, END, HOME, QUIET, DEL, QUIET, paste("".join(f"line {i} of a log\n" for i in range(30))), TAB, QUIET, ENTER, QUIET, UP, ctrl("c"), paste("".join(f"line {i} of a log\n" for i in range(30))), press_on("Pasted"), QUIET, press_on("Pasted"), QUIET, " and", TAB, ESC, QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, press_on("Pasted"), QUIET, ctrl("c")],
     "a Mac": [READY, "?", "?", "word", "\u03c0", QUIET, ESC, "\u00b5", QUIET, ctrl("c"), *TASK, "more", "\u00b5", QUIET, ESC, QUIET, ctrl("c"), "/help", ENTER, QUIET, ESC, ESC, "/queue", ENTER, QUIET],
     "going by keys": [READY, "send me a review", ENTER, until("Enter answers"), WAIT, ENTER, QUIET, WAIT, ENTER, until("a test for it", 60), gone("Esc stops"), QUIET, "/new", ENTER, QUIET, ctrl("x") + "g", QUIET, ENTER, QUIET, ESC, QUIET, ctrl("x") + "l", QUIET, ctrl("x") + "l", QUIET, "/go review", ENTER, QUIET, ESC, ESC],
     "pairing": [READY, size(140, 36), "/pair", ENTER, QUIET, *DONE, ctrl("x") + "p", QUIET, ctrl("x") + "p", QUIET, ctrl("x") + "f", *[mouse("wheel up", 120, 5)] * 2, QUIET, ctrl("x") + "f", QUIET, size(100, 32), QUIET],
     "tree and back": [READY, "/intents Codes", ENTER, QUIET, "lay out", ENTER, until("everybody, or only"), gone("Ctrl-C stops"), "only customers", ENTER, until("Is that it?"), gone("Ctrl-C stops"), "yes", ENTER, until("Should I make these drafts?", 60), gone("Ctrl-C stops"), "yes", ENTER, until("is next. Can a code", 60), gone("Ctrl-C stops"), QUIET, ESC, WAIT, QUIET, "u", QUIET, "u", QUIET, ctrl("l"), QUIET, ctrl("z"), until("Stopped"), "fg" + ENTER, QUIET, HOME, END, ESC, ESC],
     "what waits": [READY, "/intents Say when a code ran out", ENTER, QUIET, ESC, WAIT, "e", "What: Codes that end", "\n", "Done when: an old one takes nothing off", ENTER, "r", WAIT, "p", until("How long should", 40), QUIET, "i", WAIT, "c", QUIET, WAIT, ESC, WAIT, QUIET, ctrl("l"), QUIET, "n", QUIET, ESC, ESC],
+    "another machine": [READY, "which database", ENTER, until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, "/machine", ENTER, QUIET, ESC, "/machine me@box", ENTER, until("box is connected"), QUIET, "/machine", ENTER, QUIET, ENTER, QUIET, ESC, QUIET, ESC, ESC, "/move", ENTER, QUIET, ENTER, QUIET, WAIT, QUIET, DOWN, DOWN, UP, UP, ENTER, QUIET, WAIT, QUIET, WAIT, QUIET, "look around", ENTER, QUIET, WAIT, QUIET, "/status", ENTER, QUIET, "/resume", ENTER, QUIET, "/new", ENTER, QUIET, "/tasks", ENTER, QUIET, "/go -", ENTER, QUIET, WAIT, QUIET,
+                        "/move here", ENTER, QUIET, WAIT, QUIET, ENTER, QUIET, WAIT, QUIET, WAIT, QUIET, "/resume", ENTER, QUIET, ESC, ESC, "and now here", ENTER, QUIET, WAIT, QUIET, "/machine rm me@box", ENTER, QUIET, "/machine", ENTER, QUIET, ESC, ESC],
     "ssh asks": [READY, "/machine me@box", ENTER, until("password"), QUIET, "secret", BACK, "t", QUIET, ctrl("u"), "again", ENTER, QUIET, WAIT, QUIET, ESC, QUIET, "/machine", ENTER, QUIET, ENTER, QUIET, ENTER, QUIET, WAIT, ESC, QUIET, ESC, ESC, "/machine rm me@box", ENTER, QUIET, "/machine", ENTER, QUIET, ESC],
 }
 ENV_MORE = {"told by kitty": {"TERM": "xterm-kitty"}, "told by ghostty": {"TERM_PROGRAM": "ghostty"}, "told by cmux": {"CMUX_SURFACE_ID": "1"}, "told by tmux": {"TMUX": "/none,1,0"}, "pictures": {"WAYLAND_DISPLAY": "w"}, "a Mac": {"TERM_PROGRAM": "iTerm.app"}}
@@ -535,6 +565,7 @@ BEFORE = {
     "told by cmux": [script("cmux", '#!/bin/sh\nfor a in "$@"; do echo "$a" >> "$HOME/heard"; done\n')],
     "pictures": [picture("work/pic.png"), file("work/a b.txt", "a\n"), picture("clip.png"), script("wl-paste", '#!/bin/sh\ncase "$*" in *image/png*) cat "$HOME/clip.png";; *) exit 1;; esac\n')],
     "ssh asks": [script("ssh", ASKS_WORDS)],
+    "another machine": [script("ssh", FAR_SSH), Do("another machine", far_machine)],
 }
 
 LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN, *OFF, "/model", ENTER, ESC, "/intents", ENTER, ESC, "!ls", ctrl("u"), BTAB, BTAB, drag("The coupon", "twice"), mouse("up", 30, 12), "/side", ENTER, size(140, 40), ESC]
@@ -557,7 +588,7 @@ def by_chance(seed, n=200):
         if k < 10:
             out.append(r.choice(keys))
             # It may have been a message.
-            if out[-1] == ENTER:
+            if out[-1] in (ENTER, alt("m")):
                 out.append(QUIET)
         elif k < 13:
             out.append(r.choice(texts))

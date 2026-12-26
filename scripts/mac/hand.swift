@@ -133,14 +133,15 @@ case "key":
             rest(30)
         }
     }
-case "type":
+case "type", "send":
     for c in args.joined(separator: " ") {
         let s = Array(String(c).utf16)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)!
             e.flags = []
             e.keyboardSetUnicodeString(stringLength: s.count, unicodeString: s)
-            e.post(tap: .cghidEventTap)
+            // `send` goes to the program itself, whoever the system gives the keys to.
+            if what == "send" { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }
             rest(8)
         }
     }
@@ -171,6 +172,9 @@ case "files":
     app.run()
 case "said":
     let r = window().1
+    // The app names its things only once somebody asks.
+    for w in windows() { _ = all(w, 0) { e, _ in _ = label(e); return false } }
+    rest(400)
     for w in windows() {
         _ = all(w, 0) { e, depth in
             let a = area(e).offsetBy(dx: -r.minX, dy: -r.minY)
@@ -189,11 +193,20 @@ case "press":
     }
     stop("Nothing has the name \(want).")
 case "window": let r = window().1; print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
+case "keys":
+    // Who has the keys, as a screen reader hears it.
+    let app = AXUIElementCreateApplication(pid)
+    for k in [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute] {
+        var v: CFTypeRef?
+        let r = AXUIElementCopyAttributeValue(app, k as CFString, &v)
+        print(k, r.rawValue, v.map { CFGetTypeID($0) == AXUIElementGetTypeID() ? name($0 as! AXUIElement, kAXRoleAttribute) : "\($0)" } ?? "none")
+    }
 case "pointer":
     guard let now = NSCursor.currentSystem else { stop("There is no pointer.") }
-    for c in [now, NSCursor.arrow, NSCursor.pointingHand, NSCursor.iBeam] { FileHandle.standardError.write("\(c.hotSpot) \(c.image.size)\n".data(using: .utf8)!) }
-    let is_ = [("arrow", NSCursor.arrow), ("hand", NSCursor.pointingHand), ("text", NSCursor.iBeam)].first { $0.1.hotSpot == now.hotSpot && $0.1.image.size == now.image.size }
-    print(is_?.0 ?? "other")
+    // A program without a window of its own gets no pictures to compare with, so they are told by where
+    // they point.
+    let known = ["arrow": NSPoint(x: 4, y: 4), "hand": NSPoint(x: 13, y: 8), "text": NSPoint(x: 4, y: 9)]
+    print(known.first { $0.value == now.hotSpot }?.key ?? "other, at \(now.hotSpot) of \(now.image.size)")
 case "shot":
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
