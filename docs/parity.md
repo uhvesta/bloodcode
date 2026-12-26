@@ -51,11 +51,11 @@ Of 192,357 such commands and 30,006 more that copy and move folders with links i
 
 `testkit/views.blood` and `scripts/views.rs` go through a file of steps, one after another: what the session tells, what the server answers, what the user types, picks and presses, and what is done to the tree of intents, to the editor beside the conversation and to a session on its way to another machine. After each step they say all that `view` has to show for it: the message box, the list in view with its lines and keys, the question and its answers, what waits, each entry of the conversation that changed, the settings, and what is to be done, down to the methods of the server and their parameters. `scripts/views.py` makes up the steps, some at random and some as they follow each other in use, has both go through them and shows the first line in which they differ. Its head says how both are built, the Rust one with the library of a release build.
 
-The seeds 41 to 45, with 800 scripts each, gave 3,618,016 lines, and all were the same at `afe19a6`. Runs before that had found one fault, now put right: the level of a model that is twice in the list.
+The seeds 41 to 45, with 800 scripts each, gave 4,420,422 lines at `95e387d`, which were the same but for one script, in which the Rust app ends with the panic that differences.md names (`stands_after`). Runs before that had found two faults, now put right: the level of a model that is twice in the list, and the key Esc called "back" where no list had led to the one in view.
 
 `scripts/chats.py` makes up other steps for the same two programs: whole conversations. A turn has text, thoughts, tools and agents with tools of their own, permissions and questions with what someone does about them, and messages that wait. Between turns lists are opened, gone through and picked from, slash commands typed, texts pasted, opened and changed, words looked for, and the line breaks and comes back. Every slash command and every other name of one is typed, but there is no server behind them: its answers are made up.
 
-Of 18,000 of these scripts with 4.4 million lines, all were the same but one, in which the Rust app ends with the panic that differences.md names. The time that stands beside a message wasn't compared.
+At `95e387d` 12,000 of these scripts (seeds 1 to 6) gave 3,495,703 lines, and all were the same. A run before had found one fault, now put right: a plan that was ready while a list was open led back into that list. The time that stands beside a message wasn't compared.
 
 ## What a session does with what comes in
 

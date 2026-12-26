@@ -11,20 +11,21 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 ## Files on the disk
 
 - A program has no global variable in Blood. What the Rust app remembers for the whole program of the records it listed (`SEEN` in `store.rs` and `elsewhere.rs`) is a value here, `agent.Records` and `agent.Foreigners`, which whoever lists again and again holds. Without one, everything is read anew.
-- Where the settings, the profiles, a snapshot or a program that is to be started meet something that the system forbids for good, such as a file marked `chattr +i`, the reason is "Permission denied (os error 13)" and not "Operation not permitted (os error 1)". The services of Blood have one name for both; everywhere else the number is asked for (`rt.io_told`).
+- When the system refuses something, the reason is always "Permission denied (os error 13)": the services of Blood don't tell `EPERM` from `EACCES`.
 - A file that is written whole goes through a name with a random number beside it, where the Rust app counts.
-- A folder whose name isn't UTF-8 stays behind when a session of Copilot CLI is copied: `std.sys` can't list one. Files with such names come along.
+- Files whose names aren't UTF-8 stay behind when a session of Copilot CLI is copied. The Rust app copies them.
 - The sandbox asks for the user that the program acts as, not for the one that started it. They are the same unless somebody makes the program setuid.
 
 ## Profiles, skills, plugins and trust
 
 - Where front matter has a value of the wrong kind and further down a fault in the YAML itself, the Rust app names the first and this one the second. The commoner faults of YAML are named in the same words and places; for rare ones the words are those of Blood's own reader.
-- A file with a name that isn't UTF-8 is no skill, hook or command. Trust tells of it as the Rust app does, but of a folder with such a name only that it is there.
+- A file with a name that isn't UTF-8 is no skill, hook or command, and trust doesn't look at it. The Rust app counts it among what changed.
 - (From the Rust app) The keys of a profile that one takes out on the page of kinds change places in its file: the last one goes where the one that left was.
 - (From the Rust app) Of more than 5000 files with power in a project, those that only a hook, a tool or a server names aren't looked at any more.
 
 ## Other sessions
 
+- A search looks with four threads. The Rust app takes one for each core, up to eight.
 - Sessions that were used in the same millisecond are listed by their ids, and not as the disk happens to list them.
 
 ## What a command may do
@@ -52,13 +53,15 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - `$/cancelRequest` goes out for a call that isn't waited for any more under the same methods as with the SDK. One that opens a session is given up at once, also where it was only at the settings that come after.
 - The environment of a session is copied wherever it is kept. The Rust app shares one among the sessions of a terminal, which takes less memory and is the same otherwise.
 - When a runtime is over, memory that is free goes back to the system at once. The Rust app does that a second later, once for all that end together.
+- Running a command: the Rust app hears at once when it ends. This one looks, every millisecond at first and every 20 later, so a command may seem to take that much longer.
 
 ## Copies of files, checkouts and moves
 
 - All sessions that copy a project at the same time share one copy by a value, `agent.turns.Takers`, which whoever runs them holds. In the Rust app that is a variable of the whole program.
 - While something is laid out, taken up or taken away of a move, its folder `moves` is locked, so another program waits too. The Rust app only keeps its own threads apart. Of the folders in a project one is locked after the other, and not all until the end.
+- Names that aren't UTF-8 are left out where a folder is listed: such a file isn't among those of a project, and stays when it lies in a folder that was picked for a move. Git's own lists have them, with a mark in place of what can't be read, as in the Rust app.
 - Folders are gone through by the names in them, and not as the disk happens to list them. That shows where several losses are told in one line.
-- A program whose output is longer than 128 MB counts as one that failed, so there is no review of a change that large. The Rust app takes all of it.
+- A program whose output is longer than 128 MB counts as one that failed. The Rust app takes all of it.
 - (From the Rust app) A large file that came with a move and was laid out in a checkout that was there stays when that move is dropped. It is in none of the copies, so nothing knows of it.
 
 ## The page with a review
@@ -73,13 +76,14 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The editor has no bars to scroll by. The wheel, two fingers and the keys scroll it.
 - An editor moves to the side by as much as its longest line needs from the start. GPUI measures some lines and grows as others come into view.
 - In Unified a mark over removed and added lines copies all of them. GPUI's copies those of the side where it began.
-- Times of day go by the zone that whoever embeds the page says (`review.Now`), with the last 16 times that its clock was put forward or back.
+- Times of day go by one distance from Greenwich that whoever embeds the page says, and not by the rules of a time zone.
 
 ## The desktop app
 
 - A list of sessions or intents that was asked for again before the first answer came counts only once: each asking has a number, and an answer to an older one is dropped. The Rust app stops waiting for it.
 - The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
+- The time beside a message goes by how far the time here is ahead of UTC (`view.Wall`), and not by the rules of a time zone.
 - The window has its size again the next time, but not its place, which `ui` neither tells nor takes.
 - There is no menu bar of its own on a Mac, and files can't be let go of over the window: `ui` has neither. Every item of the menus has its key, and files can be pasted.
 - HTML in an answer shows as the text in it, without its tags, and a picture in one by its words.
@@ -137,4 +141,5 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - `cheaphand --host` ends with code 130 when Ctrl-C comes before its window is there; the Rust app is ended by the signal, which a shell shows as the same.
 - `cheaphand serve` that somebody starts by hand on Linux holds more memory than one that a window started, which gets `MALLOC_ARENA_MAX=2` in both apps: each session has a thread here. The tests of many sessions set it.
 - A server that has read a very long conversation keeps more of the room for it: 44 to 60 MB after 3,000 turns, where the Rust app has 24. The test of that has a limit of 75 MB in place of 35.
+- In the test of a large checkout, the parts don't define the name that they bring in from the first one. In Rust they do, which no compiler takes, and langserve goes to the nearer of the two.
 - `stopping_is_heard_before_and_after` of the client is about two branches of one `select`. There is none here, and "stopping is heard while something is waited for" is in its place.
