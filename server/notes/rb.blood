@@ -1,0 +1,277 @@
+/// Comments on the changes that are in review-base: what the user says there goes to the session's
+/// agent, and what is said here goes there, so that both have the whole thread. Its file says how
+/// things are there. Whatever stands here and not there is written, and then the file is read again.
+namespace server
+
+/// How long the user must have written nothing before the agent gets their comments: they often
+/// write several, or go on with a thought. In milliseconds.
+priv const PAUSE: u64 = 30_000
+
+/// What is known of a session's reviews in review-base.
+struct InRb {
+    session: str
+    /// Their checkouts, with their numbers there.
+    reviews: Vec<(str, u64)> = []
+    /// How its file was when it was read last.
+    stamp: Option<(i64, u64)> = .None
+    /// It is being read or written to.
+    busy: bool = false
+    /// When it didn't take something, until it is tried again; and whether the user knows.
+    failed: Option<u64> = .None
+    told: bool = false
+}
+
+/// How the comments of a review stand there.
+@derive(Eq, Show)
+struct There {
+    root: str
+    number: u64
+    comments: Vec<agent.RbComment>
+    /// When it was closed there.
+    closed: Option<u64>
+    /// Who the user is there.
+    user: str
+}
+
+@derive(Eq, Show)
+enum FromRb {
+    Read { session: str, there: Option<Vec<There>> }
+    /// What it took, and why it didn't take the next one.
+    Wrote { session: str, done: Vec<ToWrite>, failed: Option<str> }
+}
+
+/// Something to write there.
+@derive(Eq, Show)
+struct ToWrite {
+    /// The thread that it is about.
+    thread: u64
+    root: str
+    number: u64
+    what: What
+}
+
+@derive(Eq, Show)
+enum What {
+    Comment { at: protocol.Spot, text: str }
+    /// `by` is the kind of chat that says it, if that isn't the session's own agent.
+    Reply { id: u64, text: str, agent: bool, by: str }
+    Resolve { id: u64, on: bool }
+}
+
+fn ToWrite.run(w: ToWrite, rb: agent.ReviewBase, session: str) needs { rt.World } fails { agent.Why } {
+    match w.what {
+        .Comment { at, text } => rb.comment(w.root, w.number, at, text)?
+        .Reply { id, text, agent: is_agent, by } => rb.reply(w.root, w.number, id, if is_agent { .Agent { session: session.clone(), kind: by.clone() } } else { .User }, text)?
+        .Resolve { id, on } => rb.resolve(w.root, w.number, id, on)?
+    }
+}
+
+/// Takes in how the comments of a review stand there. Whether something is different here now.
+fn Notes.take_in(mut n: Notes, there: There, session: str) -> bool needs { rt.World } {
+    let before = n.threads.clone()
+    for c in there.comments { n.take_comment(c, there, session) }
+    // One that was deleted there is over here as well.
+    n.threads.retain { t => !is_deleted(t, there) || t.said.any({ s => s.agent || !s.rb }) }
+    for t in mut n.threads {
+        if is_deleted(t, there) {
+            t.rb = .None
+            t.stands = .Resolved
+        }
+    }
+    before != n.threads
+}
+
+priv fn is_deleted(t: protocol.Thread, there: There) -> bool {
+    let .Some(r) = t.rb else { return false }
+    r.review == there.number && !there.comments.any({ c => c.id == r.id && c.at == r.at })
+}
+
+priv fn Notes.linked(n: Notes, c: agent.RbComment, there: There) -> Option<u64> {
+    for i in 0..n.threads.len() { if n.threads[i].rb is .Some(r) && r.review == there.number && r.id == c.id && r.at == c.at { return .Some(i) } }
+    .None
+}
+
+/// The comment here that was written there from here.
+priv fn Notes.source(n: Notes, spot: protocol.Spot, said: str) -> Option<u64> {
+    for i in 0..n.threads.len() {
+        let t = n.threads[i]
+        if t.rb is .None && t.at.file == spot.file && t.at.side == spot.side && !t.said.is_empty() && text.trim(t.said[0].text) == said { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Notes.take_comment(mut n: Notes, c: agent.RbComment, there: There, session: str) needs { rt.World } {
+    let all = c.said(there.user, session)
+    if all.is_empty() { return }
+    let link = protocol.RbThread { review: there.number, id: c.id, at: c.at, seen: 0, resolved: false }
+    let at = n.linked(c, there)
+    if at is .None && all[0].by is .Here {
+        at = n.source(c.spot(), all[0].text)
+        let .Some(i) = at else { return }
+        n.threads[i].rb = .Some(link.clone())
+    }
+    if at is .None {
+        // It is the agent's turn if the user had the last word, or agreed with a finding.
+        if c.resolved || !(all[all.len() - 1].by is .User) && !(c.accepted() && all.len() == 1) { return }
+        n.threads.push(n.at_its_line(protocol.Thread { id: n.next_id(), root: there.root.clone(), at: c.spot(), code: c.text.clone() ?? "", rb: .Some(link) }))
+        at = .Some(n.threads.len() - 1)
+    }
+    let .Some(i) = at else { return }
+    let .Some(rb) = n.threads[i].rb.clone() else { return }
+    let (new, was, from) = (all.len() > rb.seen, rb.resolved, rb.seen)
+    n.threads[i].rb = .Some(protocol.RbThread { seen: all.len(), resolved: c.resolved, ..rb })
+    for j in from..all.len() { n.take_said(i, all[j], j == 0, c) }
+    if new && from == 0 && c.accepted() && n.threads[i].stands is .Unsent { n.threads[i].said.push(protocol.Said { text: "Accepted: do that.", at: c.at * 1000, rb: true }) }
+    if c.resolved && !was { n.threads[i].stands = .Resolved }
+    else if was && !c.resolved && n.threads[i].stands is .Resolved { n.threads[i].stands = if is_agents_last(n.threads[i]) { .Answered } else { .Open } }
+}
+
+/// Takes in one thing that was said there to the comment `i`.
+priv fn Notes.take_said(mut n: Notes, i: u64, s: agent.RbSaid, first: bool, c: agent.RbComment) {
+    let is_agent = s.by is .Agent
+    if is_agent || s.by is .Here {
+        let known = false
+        let own: Option<u64> = .None
+        for j in 0..n.threads[i].said.len() {
+            let o = n.threads[i].said[j]
+            if o.agent != is_agent || text.trim(o.text) != s.text { continue }
+            known = true
+            if !o.rb && own is .None { own = .Some(j) }
+        }
+        if own is .Some(j) { n.threads[i].said[j].rb = true }
+        if known || !is_agent { return }
+    }
+    let lines = if first && c.from is .Some(from) && from < c.line { "Lines $from to ${c.line}: " } else { "" }
+    let whole = "$lines${s.text}"
+    if s.by is .Other(who) { whole = "$who: $lines${s.text}" }
+    if s.by is .User && lines != "" && protocol.addressed(s.text) is .Some(a) && !a.sure {
+        let to = s.text.len()
+        for at in 0..s.text.len() { if s.text.is_char_boundary(at) && text.is_space(std.text.scalar_at(s.text, at)) { to = at; break } }
+        let rest = if to < s.text.len() { s.text[to + std.text.scalar_len(s.text.byte(to))..].clone() } else { "" }
+        whole = "${s.text[0..to]} $lines$rest"
+    }
+    n.threads[i].said.push(protocol.Said { agent: is_agent, text: whole, at: s.at * 1000, rb: true })
+    if s.by is .User {
+        turn_to(mut n.threads[i], "")
+        n.threads[i].stands = .Unsent
+    }
+    if is_agent && n.threads[i].stands != .Unsent { n.threads[i].stands = .Answered }
+}
+
+priv fn Notes.at_its_line(n: Notes, move t: protocol.Thread) -> protocol.Thread needs { rt.World } {
+    if !(t.at.side is .New) { return t }
+    let .Some(whole) = n.text_of(t) else { return t }
+    if t.code == "" {
+        let lines = text.lines(whole)
+        let i = if t.at.line > 0 { t.at.line.to_u64() - 1 } else { 0 }
+        if i < lines.len() { t.code = lines[i].to_owned() }
+    }
+    put_at_line(whole, mut t)
+    t
+}
+
+/// review-base took these. That is noted at once: if its file showed them otherwise, they would
+/// be written again and again.
+fn Notes.wrote(mut n: Notes, done: Vec<ToWrite>) {
+    for w in done {
+        let .Some(i) = n.at(w.thread) else { continue }
+        let (whole, is_agent) = match w.what {
+            .Comment { text, .. } => (text.clone(), false)
+            .Reply { text, agent: a, .. } => (text.clone(), a)
+            .Resolve { on, .. } => {
+                if n.threads[i].rb is .Some(r) { n.threads[i].rb = .Some(protocol.RbThread { resolved: on, ..r.clone() }) }
+                continue
+            }
+        }
+        for s in mut n.threads[i].said {
+            if !s.rb && s.agent == is_agent && s.text == whole { s.rb = true; break }
+        }
+    }
+}
+
+/// What stands here and not there.
+fn Notes.to_write(n: Notes, reviews: Vec<(str, u64)>) -> Vec<ToWrite> {
+    let out: Vec<ToWrite> = []
+    for t in n.threads {
+        let found: Option<(str, u64)> = .None
+        for (root, number) in reviews { if (if t.root == "" { same_path(root, n.root) } else { t.root == root }) { found = .Some((root.clone(), number)); break } }
+        let .Some((root, number)) = found else { continue }
+        let resolved = t.stands is .Resolved
+        let waits = waiting(t)
+        let .Some(rb) = t.rb else {
+            // It has no place there without a line. What follows comes once it is there.
+            if t.said.is_empty() || resolved || t.gone || t.at.file == "" { continue }
+            let first = t.said[0]
+            if !first.agent && !first.rb && !waits.contains(0) { out.push(ToWrite { thread: t.id, root, number, what: .Comment { at: t.at.clone(), text: first.text.clone() } }) }
+            continue
+        }
+        if rb.review != number { continue }
+        if resolved != rb.resolved { out.push(ToWrite { thread: t.id, root: root.clone(), number, what: .Resolve { id: rb.id, on: resolved } }) }
+        // A word more would open it again.
+        if resolved { continue }
+        for j in 0..t.said.len() {
+            let s = t.said[j]
+            if s.rb || waits.contains(j) { continue }
+            out.push(ToWrite { thread: t.id, root: root.clone(), number, what: .Reply { id: rb.id, text: s.text.clone(), agent: s.agent, by: s.by.clone() } })
+        }
+    }
+    out
+}
+
+/// What the user said there since the agent's last answer that may name who it is for: each with
+/// its comment and its place in that.
+fn Notes.named(n: Notes) -> Vec<(u64, u64, str)> {
+    let out: Vec<(u64, u64, str)> = []
+    for t in n.threads { for i in waiting(t) { if t.said[i].rb && t.said[i].text.starts_with("@") { out.push((t.id, i, t.said[i].text.clone())) } } }
+    out
+}
+
+/// Notes that this was said to another kind of chat.
+fn Notes.address(mut n: Notes, id: u64, i: u64, to: str) {
+    let .Some(at) = n.at(id) else { return }
+    if i < n.threads[at].said.len() { n.threads[at].said[i].by = to.clone() }
+    n.threads[at].with = to.clone()
+    n.threads[at].stands = .Unsent
+    n.threads[at].waits = true
+    let waits = !waiting(n.threads[at]).is_empty()
+    n.threads[at].waits = waits
+}
+
+/// The comments that the user made there and that the agent is to get by now: each once, and
+/// again only after the user says more. With each, how much was said.
+fn Notes.ripe(n: Notes, now: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for t in n.threads {
+        if t.with != "" { continue }
+        let at: Option<u64> = .None
+        for i in waiting(t) { if t.said[i].rb { at = .Some(std.num.max(at ?? 0, t.said[i].at)) } }
+        let .Some(at) = at else { continue }
+        if n.handed.lookup(t.id) == .Some(t.said.len()) { continue }
+        // They are still at it.
+        if now.saturating_sub(at) < PAUSE { return [] }
+        out.push((t.id, t.said.len()))
+    }
+    out
+}
+
+/// The agent gets these now.
+fn Notes.give(mut n: Notes, ripe: Vec<(u64, u64)>) -> Vec<u64> {
+    for (id, len) in ripe { n.handed.insert(id, len) }
+    ripe.map { r => r.0 }
+}
+
+/// Reads how the reviews stand, unless comments to them go to another session now.
+fn read_rb(shelf: Shelf, home: str, env: Map<str, str>, session: str, reviews: Vec<(str, u64)>) -> Option<Vec<There>> needs { rt.World } {
+    let all = agent.rb_stands(env, reviews.map({ r => r.1 }))?
+    let out: Vec<There> = []
+    let taken: Set<u64> = Set.new()
+    for (root, number) in reviews {
+        if !taken.insert(number) { continue }
+        for r in all {
+            if r.number != number { continue }
+            if tree.sent_last(shelf, home, session, number) { out.push(There { root: root.clone(), number, comments: r.comments.clone(), closed: r.closed, user: agent.rb_user(env, root) }) }
+            break
+        }
+    }
+    .Some(out)
+}

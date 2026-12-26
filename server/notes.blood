@@ -1,0 +1,330 @@
+/// Comments on lines of the changes: they are kept with the session, go to its agent, and take in
+/// what it answers.
+namespace server
+
+/// The comments of a session.
+struct Notes {
+    session: str = ""
+    /// Where the files are that no checkout is named for.
+    root: str = ""
+    threads: Vec<protocol.Thread> = []
+    /// The files of those that were sent, as they were then, and how much had been said.
+    were: Map<u64, (str, u64)> = Map.new()
+    /// Those that the agent's conversation has.
+    came: Set<u64> = Set.new()
+    /// What the agent said last in its turn.
+    last: str = ""
+    /// The comments from review-base that the agent was given, and how much was said then.
+    handed: Map<u64, u64> = Map.new()
+    /// The checkouts in which it answered some, until somebody asks.
+    answered: Set<str> = Set.new()
+}
+
+fn Notes.load(home: str, session: str, root: str) -> Notes needs { rt.World } {
+    let threads: Vec<protocol.Thread> = []
+    if agent.text_of_file(agent.notes_path(home, session)) is .Some(t) { threads = serde.decode<Vec<protocol.Thread>>(t) ?? [] }
+    // The turn that had them ended with the server.
+    for t in mut threads {
+        if t.stands is .Sent { t.stands = .Open }
+        back(mut t)
+    }
+    Notes { session: session.clone(), root: root.clone(), threads }
+}
+
+fn Notes.text_of(n: Notes, t: protocol.Thread) -> Option<str> needs { rt.World } {
+    let f = files.read(if t.root == "" { n.root } else { t.root }, t.at.file) catch { _ => return .None }
+    if f.gone { .None } else { .Some(f.text.clone()) }
+}
+
+/// Puts each comment where its line is now. Whether one moved.
+fn Notes.follow(mut n: Notes) -> bool needs { rt.World } {
+    let texts: Map<str, str> = Map.new()
+    let moved = false
+    for i in 0..n.threads.len() {
+        let t = n.threads[i].clone()
+        if t.at.side is .Old || t.stands is .Resolved || t.at.file == "" { continue }
+        let key = "${t.root}\0${t.at.file}"
+        if !texts.contains(key) { texts.insert(key.clone(), n.text_of(t) ?? "") }
+        let whole = texts.lookup(key) ?? ""
+        let lines = text.lines(whole)
+        let (line, gone) = (t.at.line, t.gone)
+        match place(lines, t) {
+            .Some(at) => {
+                let by = at.to_i64() + 1 - t.at.line.to_i64()
+                t.at.line = (at + 1).to_u32()
+                t.gone = false
+                if lines[at] == t.code { around(lines, at, mut t) }
+                // What was changed for it moves along, as near as can be told.
+                for s in mut t.said {
+                    if s.changed is .Some(c) { let now = std.num.clamp(c.line.to_i64() + by, 1, lines.len().to_i64()); s.changed = .Some(protocol.Spot { line: now.to_u32(), ..c.clone() }) }
+                }
+            }
+            .None => {
+                t.gone = true
+                t.at.line = std.num.clamp(t.at.line, 1, std.num.max(lines.len(), 1).to_u32())
+            }
+        }
+        if line != t.at.line || gone != t.gone { moved = true }
+        n.threads[i] = t
+    }
+    moved
+}
+
+fn Notes.at(n: Notes, id: u64) -> Option<u64> {
+    for i in 0..n.threads.len() { if n.threads[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn Notes.find(n: Notes, id: u64) -> u64 fails { protocol.RpcError } { n.at(id) ?? fail protocol.RpcError.failed("That comment is gone.") }
+
+priv fn said_now(whole: str) -> protocol.Said needs { std.sys.Clock } fails { protocol.RpcError } {
+    if text.is_blank(whole) { fail protocol.RpcError.bad("There is nothing in the comment.") }
+    protocol.Said { text: text.trim(whole).to_owned(), at: agent.now_ms() }
+}
+
+fn Notes.next_id(n: Notes) -> u64 {
+    let last: u64 = 0
+    for t in n.threads { last = std.num.max(last, t.id) }
+    last + 1
+}
+
+/// Does what somebody wants, and gives the comment that they said something in. `to` is the kind
+/// of chat that it is for, or nothing for the session's agent.
+fn Notes.change(mut n: Notes, c: protocol.NoteChange, to: str) -> Option<u64> needs { rt.World } fails { protocol.RpcError } {
+    match c {
+        .Add { root, at, code, text } => {
+            let t = protocol.Thread { id: n.next_id(), root: root.clone(), at: at.clone(), code: code.clone(), said: [said_now(text)?] }
+            turn_to(mut t, to)
+            let id = t.id
+            if t.at.side is .New { if n.text_of(t) is .Some(whole) { put_at_line(whole, mut t) } }
+            n.threads.push(t)
+            return .Some(id)
+        }
+        .Reply { id, text } => {
+            let said = said_now(text)?
+            let i = n.find(id)?
+            n.threads[i].said.push(said)
+            turn_to(mut n.threads[i], to)
+            n.threads[i].stands = .Unsent
+            return .Some(id)
+        }
+        .Resolve { id, on } => {
+            let i = n.find(id)?
+            n.threads[i].stands = if on { .Resolved } else if is_agents_last(n.threads[i]) { .Answered } else { .Open }
+        }
+        .Remove { id } => {
+            let i = n.find(id)?
+            if n.threads[i].stands != .Unsent { fail protocol.RpcError.failed("It was sent already.") }
+            // What was said before it stays, and what was asked of others.
+            let from = answered_to(n.threads[i])
+            let own = waiting(n.threads[i])
+            let kept: Vec<protocol.Said> = []
+            for j in 0..n.threads[i].said.len() {
+                let s = n.threads[i].said[j].clone()
+                if j < from || !own.contains(j) || s.rb { kept.push(s) }
+            }
+            if kept.len() == n.threads[i].said.len() { fail protocol.RpcError.failed("It was made in review-base. Delete or resolve it there.") }
+            n.threads[i].said = kept
+            if n.threads[i].said.is_empty() || is_agents_last(n.threads[i]) { n.threads[i].stands = .Answered }
+            n.threads.retain { t => !t.said.is_empty() }
+        }
+    }
+    .None
+}
+
+priv fn is_agents_last(t: protocol.Thread) -> bool { !t.said.is_empty() && t.said[t.said.len() - 1].agent }
+
+/// Puts a comment where its line is in the file as it is now.
+fn put_at_line(whole: str, mut t: protocol.Thread) {
+    let lines = text.lines(whole)
+    if place(lines, t) is .Some(at) {
+        t.at.line = (at + 1).to_u32()
+        around(lines, at, mut t)
+    }
+}
+
+/// The comment is on its way to the chat of a kind that it is with.
+fn Notes.asked(mut n: Notes, id: u64, chat: str) {
+    let .Some(i) = n.at(id) else { return }
+    n.threads[i].stands = .Sent
+    n.threads[i].chat = chat.clone()
+}
+
+/// Takes in what that chat answered.
+fn Notes.told(mut n: Notes, id: u64, by: str, text: str) needs { std.sys.Clock } {
+    let .Some(i) = n.at(id) else { return }
+    n.threads[i].said.push(protocol.Said { agent: true, by: by.clone(), text: text.clone(), at: agent.now_ms() })
+    if n.threads[i].with != by { return }
+    n.threads[i].stands = .Answered
+    back(mut n.threads[i])
+    // The session's agent has it as well, and may still answer.
+    let .Some((_, at)) = n.were.lookup(id) else { return }
+    if at > 0 && at <= n.threads[i].said.len() && !n.threads[i].said[at - 1].agent {
+        n.threads[i].with = ""
+        n.threads[i].stands = .Sent
+    }
+}
+
+fn Notes.thread(n: Notes, id: u64) -> Option<protocol.Thread> { if n.at(id) is .Some(i) { .Some(n.threads[i].clone()) } else { .None } }
+
+/// The message with all that waits, or only these. They count as sent from then on.
+fn Notes.send(mut n: Notes, only: Option<Vec<u64>>) -> (str, Vec<u64>) needs { rt.World } fails { protocol.RpcError } {
+    let _ = n.follow()
+    let all = n.threads.filter { t => if only is .Some(ids) { ids.contains(t.id) && t.stands != .Sent } else { t.stands is .Unsent } }
+    if all.is_empty() { fail protocol.RpcError.failed("There is no comment to send.") }
+    let ids = all.map { t => t.id }
+    (protocol.note_message(all), ids)
+}
+
+fn Notes.sent(mut n: Notes, ids: Vec<u64>) needs { rt.World } {
+    for i in 0..n.threads.len() {
+        if !ids.contains(n.threads[i].id) { continue }
+        let whole = n.text_of(n.threads[i]) ?? ""
+        n.threads[i].stands = .Sent
+        n.were.insert(n.threads[i].id, (whole, n.threads[i].said.len()))
+    }
+}
+
+/// Takes in what the agent wrote. Whether some of it was an answer.
+fn Notes.heard(mut n: Notes, whole: str) -> bool needs { rt.World } {
+    n.last = whole.clone()
+    // One that was answered in this turn may be answered again.
+    let (_, answers) = protocol.read_answers(whole, n.were.keys())
+    if answers.is_empty() { return false }
+    let _ = n.follow()
+    for (id, text) in answers { n.answer(id, text) }
+    true
+}
+
+priv fn Notes.answer(mut n: Notes, id: u64, text: str) needs { rt.World } {
+    let changed = n.changed(id)
+    let .Some((was, at)) = n.were.lookup(id) else { return }
+    let .Some(i) = n.at(id) else { return }
+    // What its writer said since then comes after it, and still waits.
+    at = std.num.min(at, n.threads[i].said.len())
+    n.were.insert(id, (was.clone(), at))
+    if at > 0 && n.threads[i].said[at - 1].agent && n.threads[i].said[at - 1].text == text { return }
+    let said = std.mem.replace(mut n.threads[i].said, [])
+    let now: Vec<protocol.Said> = []
+    for j in 0..at { now.push(said[j].clone()) }
+    now.push(protocol.Said { agent: true, text: text.clone(), changed, at: agent.now_ms() })
+    for j in at..said.len() { now.push(said[j].clone()) }
+    n.threads[i].said = now
+    at += 1
+    n.were.insert(id, (was, at))
+    // Whoever resolved it meanwhile is done with it all the same. What was said to others since
+    // then is no business of the agent's.
+    let last = true
+    for j in at..n.threads[i].said.len() { if n.threads[i].said[j].by == "" { last = false } }
+    if last && n.threads[i].with == "" && n.threads[i].stands != .Resolved { n.threads[i].stands = .Answered }
+}
+
+/// The turn is over. What it left without a word is open again, or goes back to waiting if it
+/// went wrong.
+fn Notes.over(mut n: Notes, wrong: bool, ended: bool) -> bool needs { rt.World } {
+    let moved = n.follow()
+    let came = std.mem.replace(mut n.came, Set.new())
+    for t in n.threads { if came.contains(t.id) { let _ = n.answered.insert(if t.root == "" { n.root.clone() } else { t.root.clone() }) } }
+    // The others are with chats of their own.
+    let left = [t.id for t in n.threads if t.with == "" && t.stands is .Sent && came.contains(t.id)]
+    let last = std.mem.replace(mut n.last, "")
+    // The number is easily forgotten when there is only one.
+    if left.len() == 1 && n.were.len() == 1 && !text.is_blank(last) { n.answer(left[0], text.trim(last).to_owned()) }
+    for t in mut n.threads {
+        if t.with != "" || t.stands != .Sent { continue }
+        let its = came.contains(t.id)
+        // It is on its way, and the next turn has it.
+        if !its && !ended { continue }
+        t.stands = if its && !wrong { .Open } else { .Unsent }
+    }
+    // Some answer first and change the file then.
+    for id in n.were.keys() {
+        let changed = n.changed(id)
+        let at = if n.were.lookup(id) is .Some((_, at)) { at } else { 0 }
+        let .Some(i) = n.at(id) else { continue }
+        if at > 0 && at <= n.threads[i].said.len() && n.threads[i].said[at - 1].agent { n.threads[i].said[at - 1].changed = changed }
+    }
+    n.were.retain { id, _ => !came.contains(id) && !ended }
+    moved || came.len() > 0
+}
+
+/// Where the file of a comment differs from what it was when it was sent, next to its line.
+priv fn Notes.changed(n: Notes, id: u64) -> Option<protocol.Spot> needs { rt.World } {
+    let i = n.at(id)?
+    let (was, _) = n.were.lookup(id)?
+    let now = n.text_of(n.threads[i])?
+    if was == now { return .None }
+    let at = n.threads[i].at.clone()
+    if at.side is .Old {
+        // Where it was isn't known, so the first change is taken, if that can't be for another.
+        if n.threads.filter({ t => n.were.contains(t.id) && t.at.file == at.file }).len() > 1 { return .None }
+    }
+    let line = agent.change_near(was, now, if at.side is .New { at.line.to_u64() } else { 0 })?
+    .Some(protocol.Spot { file: at.file.clone(), side: .New, line: line.to_u32() })
+}
+
+/// From where on the session's agent has answered nothing.
+priv fn answered_to(t: protocol.Thread) -> u64 {
+    let from: u64 = 0
+    for i in 0..t.said.len() { if t.said[i].agent && t.said[i].by == "" { from = i + 1 } }
+    from
+}
+
+/// What was said to the session's agent and not sent yet: the places of that.
+fn waiting(t: protocol.Thread) -> Vec<u64> {
+    let any = t.waits || t.stands is .Unsent && t.with == ""
+    let out: Vec<u64> = []
+    if any { for i in answered_to(t)..t.said.len() { if !t.said[i].agent && t.said[i].by == "" { out.push(i) } } }
+    out
+}
+
+/// Who the last thing in a comment was said to: a kind of chat, or the session's agent.
+fn turn_to(mut t: protocol.Thread, to: str) {
+    // A chat of another kind knows nothing of it.
+    if to != "" && t.said.any({ s => s.by != "" && s.by != to }) { t.chat = "" }
+    let waiting = t.stands is .Unsent && t.said.len() > 1 && t.with == ""
+    t.waits = to != "" && (t.waits || waiting)
+    t.with = to.clone()
+    if !t.said.is_empty() { t.said[t.said.len() - 1].by = to.clone() }
+}
+
+/// After a chat has answered it, what was said to the session's agent before waits again.
+priv fn back(mut t: protocol.Thread) {
+    if !t.waits { return }
+    t.waits = false
+    t.with = ""
+    t.stands = .Unsent
+}
+
+/// Notes the lines around that of a comment, by which it is found again.
+fn around(lines: Vec<view str>, at: u64, mut t: protocol.Thread) {
+    t.before = if at > 0 { lines[at - 1].to_owned() } else { "" }
+    t.after = if at + 1 < lines.len() { lines[at + 1].to_owned() } else { "" }
+}
+
+/// The line of a comment in a file as it is now: the nearest that reads the same, those first that
+/// have the same around them, or else the one between its neighbors.
+fn place(lines: Vec<view str>, t: protocol.Thread) -> Option<u64> {
+    let want = std.num.max(t.at.line, 1).to_u64() - 1
+    let blank = text.is_blank(t.code)
+    let before: Option<str> = if text.is_blank(t.before) { .None } else { .Some(t.before.clone()) }
+    let after: Option<str> = if text.is_blank(t.after) { .None } else { .Some(t.after.clone()) }
+    // Of those that are as good the last one counts.
+    let best: Option<(u64, u64, u64)> = .None
+    let near: Option<(u64, u64, u64)> = .None
+    for i in 0..lines.len() {
+        let score: u64 = 0
+        if before is .Some(b) && i > 0 && lines[i - 1] == b { score += 1 }
+        if after is .Some(a) && i + 1 < lines.len() && lines[i + 1] == a { score += 1 }
+        let away = if i > want { i - want } else { want - i }
+        if lines[i] == t.code && (!blank || i == want || score > 0) && is_better(best, score, away) { best = .Some((score, away, i)) }
+        if score > 0 && is_better(near, score, away) { near = .Some((score, away, i)) }
+    }
+    if best is .Some((_, _, i)) { return .Some(i) }
+    if near is .Some((_, _, i)) { .Some(i) } else { .None }
+}
+
+priv fn is_better(had: Option<(u64, u64, u64)>, score: u64, away: u64) -> bool {
+    let .Some((s, a, _)) = had else { return true }
+    score > s || score == s && away <= a
+}
