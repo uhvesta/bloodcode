@@ -1,0 +1,766 @@
+/// What each entry of the conversation looks like.
+namespace term.blocks
+
+/// How much of a tool call shows until the user asks for all of it.
+priv const FEW_ARGS: u64 = 6
+priv const FEW_OUTPUT: u64 = 5
+priv const FEW_STEPS: u64 = 4
+/// Sessions that show of those that were laid out.
+priv const FEW_PIECES: u64 = 12
+/// Lines of a change that show at first.
+priv const FEW_CHANGES: u64 = 12
+/// How much of the output those few lines are looked for in.
+priv const FEW_BYTES: u64 = 16 << 10
+/// Lines of output, and of a diff, worth laying out at all. The rest is in the session.
+priv const MOST_OUTPUT: u64 = 2000
+priv const MOST_DIFF: u64 = 3000
+
+priv const ACCENT: term.Look = term.Look { ink: .Accent }
+priv const DANGER: term.Look = term.Look { ink: .Danger }
+priv const OK: term.Look = term.Look { ink: .Ok }
+
+/// The lines of an entry, kept until it changes.
+pub struct term.Drawn {
+    lines: Vec<term.Line> = []
+    key: u64 = 0
+    priv rev: u64 = 0
+    priv width: u64 = 0
+    priv shown: view.Shown = .Line
+    /// How many entries share its line.
+    priv share: u64 = 0
+    priv live: bool = false
+    /// What its turn took, under it.
+    priv cost: Option<str> = .None
+    /// Empty lines between it and what comes next.
+    gap: u64 = 0
+    /// Of an answer that is being written: the text before `done_at` made the first `done` lines,
+    /// which what follows won't change.
+    priv done_at: u64 = 0
+    priv done: u64 = 0
+    /// It is in a piece of code there, of which each line is finished once it has its end.
+    priv code: Option<view.Painter> = .None
+}
+
+pub fn term.Drawn.new() -> term.Drawn { term.Drawn {} }
+
+/// Lays `e` out for `width` columns, if anything changed since the last time.
+pub fn term.Drawn.update(mut d: term.Drawn, e: view.Entry, width: u64, shown: view.Shown, place: str, move cost: Option<str>) {
+    let same = d.key == e.key && d.width == width && d.shown == shown && d.share == 1 && d.cost == cost
+    if same && d.rev == e.rev && d.live == e.live && !d.lines.is_empty() { return }
+    if e.live && e.body is .Answer(t) {
+        if !same || !d.live {
+            d.done_at = 0
+            d.done = 0
+            d.code = .None
+            d.lines.clear()
+        }
+        d.grow(t, width)
+    } else {
+        d.lines = draw(e, width, shown, place)
+        if cost is .Some(c) { d.lines.append_move(term.marked("  ", term.TEXT, term.wrap(c, inner(width), term.FAINT))) }
+    }
+    d.cost = cost
+    d.key = e.key
+    d.rev = e.rev
+    d.width = width
+    d.shown = shown
+    d.live = e.live
+    d.share = 1
+}
+
+/// The line that this entry shares with those after it, `share` with itself. `what` gives what
+/// is on it.
+pub fn term.Drawn.share(mut d: term.Drawn, e: view.Entry, width: u64, share: u64, what: () -> view.Brief) {
+    // Entries that have ended don't change any more, so how many there are is enough.
+    if d.key != e.key || d.width != width || d.share != share {
+        d.lines = term.marked("* ", OK.bold(), [brief(what(), .Done, inner(width))])
+    }
+    d.key = e.key
+    d.width = width
+    d.share = share
+}
+
+/// Shows nothing: the entry is on another's line.
+pub fn term.Drawn.hide(mut d: term.Drawn) { d = term.Drawn {} }
+
+/// How many line ends `s` begins with, from `at` on.
+priv fn line_ends(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == '\n' { i += 1 }
+    i - at
+}
+
+/// Where the line that begins at `at` ends, and whether something ends it.
+priv fn line_at(s: str, at: u64) -> (u64, bool) {
+    let i = at
+    while i < s.len() && s.byte(i) != '\n' { i += 1 }
+    (i, i < s.len())
+}
+
+/// Lays out what is new of an answer that is being written. The blocks that are finished stay
+/// as they are, so a piece of a long answer costs no more than one of a short one.
+pub fn term.Drawn.grow(mut d: term.Drawn, s: str, width: u64) {
+    d.lines.truncate(d.done)
+    if d.code.is_some() {
+        d.grow_code(s, width)
+        if d.code.is_some() { return }
+    }
+    let cut = term.markdown.finished(s[d.done_at..s.len()])
+    if cut > 0 {
+        d.put_block(s[d.done_at..d.done_at + cut], width)
+        d.done_at += cut
+        d.done = d.lines.len()
+    }
+    let begin = d.done_at + line_ends(s, d.done_at)
+    if s[begin..s.len()].starts_with("```") {
+        let (end, ended) = line_at(s, begin + 3)
+        let painter = view.Painter.new(text.trim(s[begin + 3..end]))
+        // One that says no language may be told by its text, and a diff is another thing.
+        if ended && painter.knows() {
+            if !d.lines.is_empty() { d.lines.push(blank()) }
+            d.done_at = end + 1
+            d.done = d.lines.len()
+            d.code = .Some(painter)
+            d.grow_code(s, width)
+            if d.code.is_none() { d.put_block(s[d.done_at..s.len()], width) }
+            return
+        }
+    }
+    d.put_block(s[d.done_at..s.len()], width)
+}
+
+/// An empty line in an answer.
+priv fn blank() -> term.Line { term.Line {}.after("  ", term.TEXT) }
+
+priv fn put_code(mut out: Vec<term.Line>, l: str, mut p: view.Painter, room: u64) {
+    let clean = view.clean(l)
+    let all = term.flow(term.code_spans(clean, p.paint(clean), { t => .Code(t) }), room)
+    for x in mut all { x.put_before("  ", term.TEXT) }
+    out.append_move(term.marked("  ", term.TEXT, all))
+}
+
+/// The same within a piece of code, up to its end.
+priv fn term.Drawn.grow_code(mut d: term.Drawn, s: str, width: u64) {
+    let .Some(painter) = d.code else { return }
+    let room = inner(width) - 2
+    // Empty lines at the end of the code don't show, so they wait for what comes after them.
+    let waits: u64 = 0
+    let at = d.done_at
+    while true {
+        let (end, ended) = line_at(s, at)
+        let l = s[at..end].clone()
+        if !ended {
+            if text.trim_end(l) != "```" && !text.is_blank(l) {
+                let p = painter
+                let from = d.done_at
+                while true {
+                    let (to, more) = line_at(s, from)
+                    put_code(mut d.lines, s[from..to], mut p, room)
+                    if !more { break }
+                    from = to + 1
+                }
+            }
+            return
+        }
+        at = end + 1
+        if text.trim(l) == "```" {
+            d.done_at = at
+            d.done = d.lines.len()
+            d.code = .None
+            return
+        }
+        if text.is_blank(l) {
+            waits += 1
+            continue
+        }
+        for _ in 0..waits { put_code(mut d.lines, "", mut painter, room) }
+        waits = 0
+        put_code(mut d.lines, l, mut painter, room)
+        d.code = .Some(painter)
+        d.done_at = at
+        d.done = d.lines.len()
+    }
+}
+
+priv fn term.Drawn.put_block(mut d: term.Drawn, s: str, width: u64) {
+    let ls = term.marked("  ", term.TEXT, term.markdown(s, inner(width)))
+    if ls.is_empty() { return }
+    if !d.lines.is_empty() { d.lines.push(blank()) }
+    d.lines.append_move(ls)
+}
+
+fn inner(width: u64) -> u64 { std.num.max(width.saturating_sub(2), 2) }
+
+priv fn blanks(n: u64) -> str { std.text.repeat(" ", n) }
+/// `{:>n}`.
+priv fn right(s: str, n: u64) -> str { "${blanks(n.saturating_sub(s.char_count()))}$s" }
+
+priv fn one(s: str, look: term.Look) -> term.Line { term.Line.of(s, look) }
+
+fn draw(e: view.Entry, width: u64, shown: view.Shown, place: str) -> Vec<term.Line> {
+    let w = inner(width)
+    let whole = shown == .All
+    match e.body {
+        .Hello => greeting(place, width)
+        .User(t) => {
+            let ls = term.marked("› ", ACCENT.bold(), said(t, w, term.TEXT, whole))
+            let room = width.saturating_sub(term.width_of(e.sent) + 1)
+            if !ls.is_empty() && e.sent != "" {
+                let used = ls[0].width()
+                if used + 2 <= room {
+                    ls[0].add(blanks(room - used), term.TEXT)
+                    ls[0].add(e.sent, term.QUIET)
+                }
+            }
+            if e.waits { ls.push(one("  read at the next step", term.FAINT)) }
+            for l in mut ls { l.ground = .Said }
+            ls
+        }
+        .Answer(t) => term.marked("  ", term.TEXT, term.markdown(t, w))
+        .Thinking(t) => thinking(t, w, e.live, whole)
+        .Call(c) => call(c, w, shown)
+        .Note(t) => term.marked("· ", term.QUIET, term.wrap(t, w, term.QUIET))
+        .Error(t) => term.marked("! ", term.Look.of(.Warn).bold(), term.wrap(t, w, term.TEXT))
+        .Changed { files, diff, .. } => term.marked("± ", ACCENT.bold(), changed(files, diff, w, shown))
+        .Summary { head, text } => {
+            let ls = if whole { term.wrap(head, w, term.QUIET) } else { term.wrap("$head Open this to read it.", w, term.QUIET) }
+            if whole { ls.append_move(term.markdown(text, w)) }
+            term.marked("· ", term.QUIET, ls)
+        }
+        .Pill(p) => {
+            let ls = term.wrap("${p.head()} · ${text.count(p.before)} tokens put aside", w, ACCENT)
+            if whole && p.inner is .Some(inner) {
+                for e in inner { ls.append_move(draw(e, w, if e.open == .Some(true) { .All } else { .Line }, "")) }
+            }
+            ls.append_move(term.markdown(p.text, w))
+            term.marked("▸ ", ACCENT.bold(), ls)
+        }
+        .Aside { question, answer } => {
+            let ls = said(question, w, ACCENT, false)
+            if answer == "" { ls.push(one("…", term.FAINT)) } else { ls.append_move(term.markdown(answer, w)) }
+            term.marked("? ", ACCENT.bold(), ls)
+        }
+        .Context { parts, loaded, limit, compact_at, profile } => {
+            let ls = context(parts, limit, compact_at, w)
+            if profile != "" { ls.append_move(term.wrap("Its prompt and tools are those of the profile \"$profile\".", w, term.FAINT)) }
+            ls.append_move(pieces(loaded, w))
+            term.marked("· ", term.QUIET, ls)
+        }
+        .Usage(t) => term.marked("· ", term.QUIET, usage(t, w))
+    }
+}
+
+/// A message, with a pill for each long text that was pasted into it, or with `whole` that text.
+priv fn said(message: str, w: u64, look: term.Look, whole: bool) -> Vec<term.Line> {
+    if !text.has_pastes(message) { return term.wrap(text.without_paths(message), w, look) }
+    let out: Vec<term.Line> = []
+    // The line that is being put together.
+    let line: Vec<term.Span> = []
+    for p in text.passages(message) {
+        match p {
+            .Typed(t) => {
+                let first = true
+                let typed = view.clean(text.without_paths(t.to_owned()))
+                for part in typed.split("\n") {
+                    if !first { flow_out(mut line, w, mut out) }
+                    first = false
+                    line.push(term.Span { text: part.clone(), look })
+                }
+            }
+            .Pasted(p) => {
+                // It isn't broken where there is a line for it.
+                line.push(term.Span { text: "[${p.label()}]".replace(" ", "\u{a0}"), look: term.PILL })
+                if whole {
+                    flow_out(mut line, w, mut out)
+                    let end = p.text.len()
+                    while end > 0 && p.text.byte(end - 1) == '\n' { end -= 1 }
+                    let some = first_lines(p.text[0..end], MOST_OUTPUT)
+                    some = p.text[0..some].floor_char_boundary(std.num.min(some, MOST_OUTPUT * 100))
+                    let code = p.text[0..some].clone()
+                    out.append_move(term.wrap_code(code, view.guess(code), w, term.TEXT))
+                    if some < end { out.push(one("… ${text.plural(text.lines_of(p.text[some..end]), "line")} more", term.FAINT)) }
+                }
+            }
+        }
+    }
+    let rest = false
+    for s in line { if s.text != "" { rest = true } }
+    if rest { out.append_move(term.flow(line, w)) }
+    out
+}
+
+priv fn flow_out(mut line: Vec<term.Span>, w: u64, mut out: Vec<term.Line>) {
+    out.append_move(term.flow(line, w))
+    line.clear()
+}
+
+/// How many bytes the first `n` lines take.
+priv fn first_lines(s: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for k in 0..n {
+        let (end, more) = line_at(s, at)
+        if !more { return s.len() }
+        if k + 1 == n { return end }
+        at = end + 1
+    }
+    s.len()
+}
+
+priv const KEYS: [(str, str); 5] = [
+    ("/", "commands, and /help for all of it")
+    ("@", "name a file")
+    ("!", "run a command yourself")
+    ("Shift-Tab", "chat, plan or autopilot")
+    ("Ctrl-P", "what runs without asking")
+]
+
+priv fn key_line(i: u64, room: u64) -> term.Line {
+    let (name, about) = KEYS[i]
+    let l = one("$name${blanks(11 - name.len())}", term.TEXT)
+    l.add(term.fit(about, room.saturating_sub(11)), term.QUIET)
+    l
+}
+
+/// What a new session begins with, in the folder `place`: in a box, with two columns where there is
+/// room for them.
+priv fn greeting(place: str, width: u64) -> Vec<term.Line> {
+    let boxed = width >= 44
+    // What the box takes at both sides.
+    let inner = if boxed { width - 6 } else { width }
+    let head: Vec<term.Line> = [one("cheaphand ${protocol.VERSION}", term.TEXT.bold()), one(term.fit(place, inner), term.QUIET)]
+    let left = std.num.max(head[0].width(), head[1].width())
+    let out: Vec<term.Line> = []
+    if boxed && inner >= left + 5 + 11 + 33 {
+        for i in 0..KEYS.len {
+            let l = if i == 1 || i == 2 { head[i - 1].clone() } else { term.Line {} }
+            l.add(blanks(left + 2 - l.width()), term.TEXT)
+            l.add("│  ", term.RULE)
+            for s in key_line(i, inner - l.width()).spans { l.spans.push(s.clone()) }
+            out.push(l)
+        }
+    } else {
+        for l in head { out.push(l.clone()) }
+        out.push(term.Line {})
+        for i in 0..KEYS.len { out.push(key_line(i, inner)) }
+    }
+    if !boxed { return out }
+    let rule = std.text.repeat("─", width - 2)
+    let all: Vec<term.Line> = [one("╭$rule╮", term.RULE)]
+    for l in mut out {
+        let pad = blanks(inner.saturating_sub(l.width()))
+        l.put_before("│  ", term.RULE)
+        l.add(pad, term.TEXT)
+        l.add("  │", term.RULE)
+    }
+    all.append_move(out)
+    all.push(one("╰$rule╯", term.RULE))
+    all
+}
+
+priv fn thinking(s: str, w: u64, live: bool, whole: bool) -> Vec<term.Line> {
+    let look = term.FAINT.italic()
+    let t = view.clean(text.trim(s))
+    if whole { return term.marked("~ ", look, term.wrap(t, w, look)) }
+    // The latest line while it thinks, and how it began afterwards.
+    let shown = ""
+    if live {
+        let from = t.len()
+        while from > 0 && t.byte(from - 1) != '\n' { from -= 1 }
+        shown = t[from..t.len()].clone()
+    } else {
+        shown = text.first_line(t, 400)
+    }
+    let ls = term.wrap(shown.replace("**", ""), w, look)
+    if ls.len() > 1 {
+        let head = term.fit(ls[0].text(), w.saturating_sub(2))
+        while head.ends_with(" ") || head.ends_with("…") { head = head[0..std.text.char_start_before(head, head.len())].clone() }
+        ls = [one("$head …", look)]
+    }
+    term.marked("~ ", look, ls)
+}
+
+priv fn ink_of(s: view.CallState) -> term.Ink {
+    match s {
+        .Asking => .Warn
+        .Running => .Accent
+        .Done => .Ok
+        .Failed | .Denied => .Danger
+    }
+}
+
+priv fn mark_of(c: view.Call) -> str {
+    match c.tool {
+        "!" => "! "
+        "bash" => "$$ "
+        "edit" | "write" => "± "
+        _ => "* "
+    }
+}
+
+/// A call on one line.
+fn brief(b: view.Brief, state: view.CallState, w: u64) -> term.Line {
+    let add = ""
+    let del = ""
+    if b.change is .Some((plus, minus)) {
+        if plus > 0 { add = "  +$plus" }
+        if minus > 0 { del = "${if plus > 0 { " " } else { "  " }}−$minus" }
+    }
+    let room = w.saturating_sub(term.width_of(add) + term.width_of(del))
+    let verb = if b.verb == "" { "" } else { "${b.verb} " }
+    let what = "$verb${b.what}"
+    // Both get what they need where there is room, and the note never more than the half.
+    let note = ""
+    if b.note != "" {
+        let left = std.num.max(room.saturating_sub(term.width_of(what) + 2), room / 2)
+        note = "  ${term.fit(b.note, left.saturating_sub(2))}"
+    }
+    let shown = term.fit(what, room.saturating_sub(term.width_of(note)))
+    let l = term.Line {}
+    if verb == "" || !shown.starts_with(verb) {
+        l.add(shown, term.TEXT)
+    } else {
+        l.add(verb, term.QUIET)
+        l.add(shown[verb.len()..shown.len()], term.TEXT)
+    }
+    l.add(add, OK)
+    l.add(del, DANGER)
+    l.add(note, match state {
+        .Failed | .Denied => DANGER
+        .Asking => term.Look.of(.Warn)
+        _ => term.FAINT
+    })
+    l
+}
+
+/// Leaves the first [[FEW_ARGS]] of many lines.
+priv fn cut_short(mut ls: Vec<term.Line>, few: u64) {
+    if ls.len() <= few + 1 { return }
+    let more = ls.len() - few
+    ls.truncate(few)
+    ls.push(one("… ${text.plural(more, "more line")}", term.FAINT))
+}
+
+/// A question to the user, and under it what came of it.
+priv fn asked(c: view.Call, w: u64, whole: bool) -> Vec<term.Line> {
+    let took = if c.state == .Running || c.ms < 1000 { "" } else { text.duration(c.ms).replace(".0s", "s") }
+    let verb = c.brief().verb
+    let head: Vec<term.Span> = [
+        term.Span { text: "$verb ", look: term.TEXT.bold() }
+        term.Span { text: view.plain_command(c.args), look: term.QUIET }
+    ]
+    let room = std.num.max(w.saturating_sub(term.width_of(took) + 3), 8)
+    let ls = term.flow(head, room)
+    if !whole && ls.len() > 1 {
+        let l = term.fit(text.first_line(c.args, w), room.saturating_sub(term.width_of(verb) + 1))
+        ls = [one("$verb ", term.TEXT.bold())]
+        ls[0].add(l, term.QUIET)
+    }
+    if took != "" {
+        let pad = w.saturating_sub(ls[0].width() + term.width_of(took) + 1)
+        ls[0].add(blanks(pad), term.TEXT)
+        ls[0].add(took, term.FAINT)
+    }
+    let said = view.clean(text.trim(c.result().0))
+    let under: Vec<term.Line> = []
+    for l in text.lines(said) { under.append_move(term.wrap(l, std.num.max(w.saturating_sub(2), 1), term.QUIET)) }
+    if !whole { cut_short(mut under, FEW_ARGS) }
+    let n = under.len()
+    let i: u64 = 0
+    for l in mut under {
+        i += 1
+        l.put_before(if i < n { "│ " } else { "└ " }, term.FAINT)
+    }
+    ls.append_move(under)
+    if c.state == .Running { term.marked("○ ", term.QUIET, ls) } else { term.marked("● ", term.Look.of(ink_of(c.state)), ls) }
+}
+
+priv fn call(c: view.Call, w: u64, shown: view.Shown) -> Vec<term.Line> {
+    if c.tool == "ask" { return asked(c, w, shown == .All) }
+    let look = term.Look.of(ink_of(c.state)).bold()
+    let whole = shown == .All
+    if shown == .Line {
+        let b = c.brief()
+        let mark = if c.is_agent() || b.verb == "" { mark_of(c) } else if b.verb == "Read" || b.verb == "Reading" { "* " } else { "± " }
+        let ls: Vec<term.Line> = [brief(b, c.state, w)]
+        ls.append_move(laid(c, w))
+        return term.marked(mark, look, ls)
+    }
+    let ls = term.wrap_code(view.plain_command(c.head()), if c.is_shell() { "sh" } else { "" }, w, term.TEXT)
+    if !whole { cut_short(mut ls, FEW_ARGS) }
+    if c.is_agent() {
+        let top: Vec<term.Line> = []
+        let b = c.brief()
+        let l = one("${b.verb} ", term.QUIET)
+        l.add(term.fit(b.what, w.saturating_sub(l.width())), term.TEXT)
+        top.push(l)
+        let facts = c.sub.facts(c.sub.model, true)
+        if facts != "" { top.push(one(term.fit(facts, w), term.FAINT)) }
+        // Unless it was all said in the line on it.
+        if b.what != text.trim(c.args) { top.append_move(ls) }
+        ls = top
+        steps(c, w, whole, mut ls)
+    }
+    let (body, status) = c.result()
+    let lang = c.lang()
+    if c.is_diff() || c.shows_diff() {
+        let all: Vec<term.Line> = []
+        draw_diff(body, lang, w, mut all)
+        if !whole { cut_short(mut all, FEW_CHANGES) }
+        ls.append_move(all)
+    } else if c.tool == "read" && c.state == .Done && !whole {
+        // A file is there to look at; how much was read is enough here.
+        let n: u64 = if body.len() == 0 || body.ends_with("\n") { 0 } else { 1 }
+        for i in 0..body.len() { if body.byte(i) == '\n' { n += 1 } }
+        ls.push(one(text.plural(n, "line"), term.FAINT))
+    } else if !text.is_blank(body) {
+        output(body, lang, w, whole, mut ls)
+    }
+    if status != "" { ls.push(one(term.fit(status, w), if c.state == .Done { term.FAINT } else { DANGER })) }
+    term.marked(mark_of(c), look, ls)
+}
+
+/// The sessions that an agent laid out, with what each is for.
+priv fn laid(c: view.Call, w: u64) -> Vec<term.Line> {
+    let out: Vec<term.Line> = []
+    let .Some(all) = c.laid() else { return out }
+    let few = if all.len() > FEW_PIECES + 1 { FEW_PIECES } else { all.len() }
+    let wide: u64 = 0
+    for i in 0..few { wide = std.num.max(wide, std.num.min(all[i].deep * 2, w / 3) + term.width_of(all[i].title)) }
+    wide = std.num.min(wide, w * 2 / 5)
+    for i in 0..few {
+        let l = one(blanks(std.num.min(all[i].deep * 2, w / 3)), term.TEXT)
+        l.add("· ", term.QUIET)
+        l.add(term.fit(all[i].title, (wide + 2).saturating_sub(l.width())), term.TEXT)
+        l.add(blanks((wide + 4).saturating_sub(l.width())), term.TEXT)
+        l.add(term.fit(all[i].says, w.saturating_sub(l.width())), term.QUIET)
+        out.push(l)
+    }
+    if all.len() > few { out.push(one("… ${all.len() - few} more", term.FAINT)) }
+    out
+}
+
+/// The output, or its end, which is what matters while a command runs and mostly afterwards.
+priv fn output(body: str, lang: str, w: u64, whole: bool, mut ls: Vec<term.Line>) {
+    let from = if whole { 0 } else { body.len().saturating_sub(FEW_BYTES) }
+    while from < body.len() && !body.is_char_boundary(from) { from += 1 }
+    let rows = view.clean(text.trim_end(body[from..body.len()]))
+    let (tail, hidden) = view.tail_lines(rows, MOST_OUTPUT)
+    for i in 0..from { if body.byte(i) == '\n' { hidden += 1 } }
+    // What the tool says of the part that it read isn't the file's.
+    let end = tail.len()
+    let part = ""
+    if lang != "" {
+        let at = tail.len()
+        while at > 0 && tail.byte(at - 1) != '\n' { at -= 1 }
+        if at > 0 && tail[at..tail.len()].starts_with("[lines ") {
+            part = tail[at..tail.len()].clone()
+            end = at - 1
+        }
+    }
+    let out = term.wrap_code(tail[0..end], lang, w, term.QUIET)
+    if part != "" { out.append_move(term.wrap(part, w, term.FAINT)) }
+    let few = out.len()
+    if !whole && out.len() > FEW_OUTPUT + if hidden == 0 { 1 } else { 0 } {
+        hidden += out.len() - FEW_OUTPUT
+        few = FEW_OUTPUT
+    }
+    if hidden > 0 { ls.push(one("… ${view.lines_of(hidden, body)} above", term.FAINT)) }
+    if few == out.len() {
+        ls.append_move(out)
+    } else {
+        for i in out.len() - few..out.len() { ls.push(out[i].clone()) }
+    }
+}
+
+/// The sub-agent's commands, the last ones unless all are asked for, each on one line.
+priv fn steps(c: view.Call, w: u64, whole: bool, mut ls: Vec<term.Line>) {
+    let all = view.Step.flat(c.steps)
+    let from = if whole { 0 } else { all.len().saturating_sub(FEW_STEPS) }
+    if from > 0 { ls.push(one("… ${text.plural(from, "command")} before", term.FAINT)) }
+    for i in from..all.len() {
+        let depth = all[i].0
+        let state = all[i].1.state
+        // What a sub-agent's own did stands further in.
+        let pad = blanks(2 + 2 * depth)
+        let room = std.num.max(w.saturating_sub(pad.len() + 4), 1)
+        let l = one("$pad${if all[i].1.tool == "bash" { "$$" } else { "*" }} ", term.Look.of(ink_of(state)).bold())
+        let line = view.plain_command(all[i].1.line())
+        l.add(term.fit(text.first_line(line, room), room), term.QUIET)
+        ls.push(l)
+        if whole && !text.is_blank(all[i].1.output) {
+            let rows = view.clean(text.trim_end(all[i].1.output))
+            let tail = view.tail_lines(rows, MOST_OUTPUT).0.to_owned()
+            for o in tail.split("\n") { ls.push(one("$pad  ${term.fit(o, room)}", term.FAINT)) }
+        }
+    }
+}
+
+/// A turn's files, and with them their diff once it is there.
+priv fn changed(files: Vec<protocol.FileChange>, diff: str, w: u64, shown: view.Shown) -> Vec<term.Line> {
+    let whole = shown == .All
+    let head = one("${text.plural(files.len(), "file")} changed ", term.QUIET)
+    let add: u64 = 0
+    let del: u64 = 0
+    for f in files {
+        add += f.add
+        del += f.del
+    }
+    head.add("+$add", OK)
+    head.add(" −$del", DANGER)
+    if shown == .Line {
+        let names: Vec<str> = []
+        for i in 0..std.num.min(files.len(), 50) {
+            let path = view.plain_command(files[i].path).replace("\n", "↵")
+            names.push(match files[i].kind {
+                "added" => "$path (new)"
+                "deleted" => "$path (deleted)"
+                _ => path
+            })
+        }
+        let room = w.saturating_sub(head.width() + 2)
+        head.add("  ${term.fit(std.text.join(names, ", "), room)}", term.FAINT)
+        return [head]
+    }
+    let out: Vec<term.Line> = [head]
+    if whole && diff != "" {
+        draw_diff(diff, "", w, mut out)
+        return out
+    }
+    let most: u64 = if whole { 200 } else { 5 }
+    if files.len() == most + 1 { most += 1 }
+    for i in 0..std.num.min(files.len(), most) {
+        let path = view.plain_command(files[i].path).replace("\n", "↵")
+        let l = one(term.fit(path, std.num.max(w.saturating_sub(20), 8)), term.TEXT)
+        if files[i].kind == "added" { l.add("  new", OK) }
+        if files[i].kind == "deleted" { l.add("  deleted", DANGER) }
+        l.add("  +${files[i].add} −${files[i].del}", term.FAINT)
+        out.push(l)
+    }
+    if files.len() > most { out.push(one("… ${files.len() - most} more", term.FAINT)) }
+    out
+}
+
+/// What a file's part of a diff begins with that is worth showing.
+priv const HEADERS: [str; 7] = ["new file", "deleted file", "rename from", "rename to", "Binary files", "old mode", "new mode"]
+
+/// A diff, whose files are in the language `lang` unless they are named in it.
+pub fn draw_diff(diff: str, lang: str, w: u64, mut out: Vec<term.Line>) {
+    // Until its first change a file's part is headers, of which its names are enough.
+    let head = true
+    let painter = view.DiffPainter.new(lang)
+    // A change is approved by what shows, so nothing in it may hide.
+    let shown = view.plain_command(diff[0..].clone().replace("\r\n", "\n"))
+    let all = text.lines(shown)
+    for n in 0..all.len() {
+        let l: view str = all[n]
+        if n >= MOST_DIFF {
+            out.push(one("… ${text.plural(all.len() - n, "more line")}", term.FAINT))
+            return
+        }
+        if text.strip_prefix(l, "diff --git ") is .Some(names) {
+            head = true
+            let name: view str = if text.rsplit_once(names, " b/") is .Some(x) { x.1 } else { names }
+            painter = view.DiffPainter.new(view.lang_of(name))
+            out.push(term.Line {})
+            out.push(one(term.fit(name, w), term.TEXT.bold()))
+        } else if l.starts_with("@@") {
+            head = false
+            painter.hunk()
+            out.push(one(term.fit(l, w), ACCENT))
+        } else if head {
+            for h in HEADERS { if l.starts_with(h) { out.push(one(term.fit(l, w), term.FAINT)); break } }
+        } else {
+            let kind: u64 = if l.starts_with("+") { 1 } else if l.starts_with("-") { 2 } else { 0 }
+            let spans = term.code_spans(l, painter.line(l), { t => if kind == 1 { .Came(t) } else if kind == 2 { .Went(t) } else { .Code(t) } })
+            if !spans.is_empty() { spans[0].look = if kind == 1 { OK } else if kind == 2 { DANGER } else { term.QUIET } }
+            let ls = term.flow(spans, w)
+            for x in mut ls { x.ground = if kind == 1 { .Added } else if kind == 2 { .Removed } else { .None } }
+            out.append_move(ls)
+        }
+    }
+}
+
+/// What goes with every request, piece by piece.
+priv fn pieces(loaded: Vec<protocol.ContextPart>, w: u64) -> Vec<term.Line> {
+    if loaded.is_empty() { return [] }
+    let out: Vec<term.Line> = [term.Line {}, one("In every request, about:", term.QUIET)]
+    let names = [term.fit(p.name, w.saturating_sub(10)) for p in loaded]
+    let wide: u64 = 0
+    for n in names { wide = std.num.max(wide, term.width_of(n)) }
+    for i in 0..loaded.len() {
+        let l = one("${names[i]}${blanks(wide - term.width_of(names[i]))} ", term.TEXT)
+        l.add(right(text.count(loaded[i].tokens), 7), term.QUIET)
+        out.push(l)
+    }
+    out
+}
+
+/// How wide the figures are.
+priv const FIGURE: u64 = 9
+
+/// What the session used, with a column for each figure as far as there is room.
+priv fn usage(t: view.Table, w: u64) -> Vec<term.Line> {
+    let figures = if t.free { 2 * FIGURE } else { 3 * FIGURE }
+    let name: u64 = 0
+    for p in t.parts { for r in p.1 { name = std.num.max(name, 2 * r.depth + term.width_of(r.name)) } }
+    if !t.parts.is_empty() { name = std.num.max(name, term.width_of(t.parts[0].0)) }
+    name = std.num.max(std.num.min(name, w.saturating_sub(figures)), 8)
+    let out: Vec<term.Line> = []
+    for i in 0..t.parts.len() {
+        if i > 0 { out.push(term.Line {}) }
+        let title: view str = t.parts[i].0
+        let head = one(term.fit(title, w), term.QUIET)
+        // The figures say what they are once.
+        if i == 0 {
+            let pad = name
+            if term.width_of(title) <= name {
+                pad = name - term.width_of(title)
+            } else {
+                out.push(head)
+                head = term.Line {}
+            }
+            head.add(blanks(pad), term.QUIET)
+            if !t.free { head.add(right("credits", FIGURE), term.FAINT) }
+            head.add("${right("in", FIGURE)}${right("out", FIGURE)}", term.FAINT)
+        }
+        out.push(head)
+        for r in t.parts[i].1 {
+            let look = if r.sum { term.TEXT.bold() } else { term.TEXT }
+            let label = term.fit("${blanks(2 * r.depth)}${r.name}", name)
+            let l = one("$label${blanks(name - term.width_of(label))}", look)
+            if !t.free { l.add(right(r.cost, FIGURE), look) }
+            l.add("${right(r.input, FIGURE)}${right(r.output, FIGURE)}", term.QUIET)
+            out.push(l)
+        }
+    }
+    for r in t.remarks {
+        out.push(term.Line {})
+        out.append_move(term.wrap(r, w, term.FAINT))
+    }
+    out
+}
+
+/// What fills the context, each kind with a bar as long as its share.
+priv fn context(parts: Vec<protocol.ContextPart>, limit: u64, compact_at: u64, w: u64) -> Vec<term.Line> {
+    let used: u64 = 0
+    let name: u64 = 0
+    for p in parts {
+        used += p.tokens
+        name = std.num.max(name, term.width_of(p.name))
+    }
+    let share = if limit == 0 { 0 } else { used * 100 / limit }
+    let head = "${text.count(used)} of ${text.count(limit)} tokens in use, $share%."
+    if compact_at > 0 && compact_at < limit { head.push(" It is summarized at ${text.count(compact_at)}.") }
+    let out = term.wrap(head, w, term.QUIET)
+    let bar = std.num.min(w.saturating_sub(name + 12), 40)
+    let all = std.num.max(std.num.max(limit, used), 1)
+    for p in parts {
+        let l = one("${p.name}${blanks(name - term.width_of(p.name))} ", term.TEXT)
+        l.add("${right(text.count(p.tokens), 7)}  ", term.QUIET)
+        let long = (p.tokens * bar + all - 1) / all
+        l.add(std.text.repeat("█", long), ACCENT)
+        l.add(std.text.repeat("░", bar.saturating_sub(long)), term.FAINT)
+        out.push(l)
+    }
+    out
+}
