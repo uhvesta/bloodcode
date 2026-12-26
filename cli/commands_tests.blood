@@ -1,0 +1,876 @@
+/// Every slash command, typed in every situation a session can be in, with the real server and
+/// runtime. What it comes to is compared with `commands.txt`, which is that of the Rust app. After a
+/// change that is meant, `UPDATE_COMMANDS=1 blood test cli/commands_tests.blood` writes that file
+/// anew; read its diff before you commit it.
+namespace cli.commands.tests
+
+priv const PATIENCE: u64 = 60 * rt.SECOND
+
+/// A command that outlasts all that is typed meanwhile. The Rust test has one of a minute.
+priv const LONG: str = "sleep 6000"
+
+/// A front end without a window.
+linear struct Front {
+    w: testkit.World
+    server: server.Server
+    chat: view.Chat
+    fleet: client.Fleet<client.Heard>
+    mail: rt.Mail<client.Heard>
+    /// Whether the server is there.
+    up: bool = false
+    /// What was asked and has no answer yet.
+    asked: Vec<(u64, view.Ask)> = []
+    /// What the chat did besides asking the server.
+    did: Vec<str> = []
+}
+
+priv fn world(script: testkit.Script) -> Option<testkit.World> needs { rt.World, std.sys.Env } {
+    testkit.World.new(script) catch { e => testkit.stop(rt.io_text(e)) }
+}
+
+priv fn Front.new(move own: testkit.World) -> Front needs { rt.World } {
+    let w = move own
+    w.set("trusted", serde.texts([w.path("work")]))
+    w.write("home/plugins/kit/plugin.json", "{\"name\": \"kit\"}")
+    w.write("home/plugins/kit/skills/tidy/SKILL.md", "---\ndescription: Tidies up\n---\nTidy.\n")
+    // A kind of chat of one's own.
+    w.write("home/profiles/helper.md", "---\nof: side\ndescription: Helps out\n---\nYou help out.\n\n{tools}\n")
+    let s = server.start(server.Serving { home: w.path("home"), build: "test" }, w.env()) catch { e => testkit.stop(e.text()) }
+    let env: std.BTreeMap<str, str> = std.BTreeMap.new()
+    w.env().for_each { k, v => env.insert(k.clone(), v.clone()) }
+    let chat = view.Chat.new(w.path("work"), w.path("."), protocol.OpenSession { env })
+    chat.now = 100_000
+    chat.keys_help = []
+    chat.open("")
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    let fleet = client.Fleet.new<client.Heard>(w.path("home"), "/nowhere/cheaphand", .None, "", mail.sink())
+    let first = client.connect(w.path("home")) catch { e => testkit.stop<client.Client>(rt.io_text(e)) }
+    fleet.join("", .Here { home: w.path("home"), program: "/nowhere/cheaphand" }, .Some(move first), false)
+    let f = Front { w: move w, server: move s, chat, fleet: move fleet, mail: move mail }
+    f.until("it is ready") { c => c.ready }
+    f.settle()
+    move f
+}
+
+priv fn Front.end(move f: Front) needs { rt.World } {
+    let Front { w, server: s, fleet, mail, .. } = move f
+    s.stop()
+    client.Fleet.end(move fleet)
+    server.Server.wait(move s)
+    let _ = rt.Mail.close(move mail)
+    testkit.World.end(move w)
+}
+
+/// Goes on in a chat of this kind beside the session.
+priv fn Front.beside(mut f: Front, kind: str) needs { rt.World } {
+    f.chat = f.chat.beside(view.Side.named(kind), false)
+    f.until("a chat beside it") { c => c.ready }
+    f.settle()
+}
+
+priv fn how(w: view.MachineWish) -> str {
+    match w {
+        .Show(n) => "Show(${text.quoted(n)})", .Add(n) => "Add(${text.quoted(n)})", .Remove(n) => "Remove(${text.quoted(n)})", .Rename(n) => "Rename(${text.quoted(n)})"
+        .Begin(n) => "Begin(${text.quoted(n)})", .Reach(n) => "Reach(${text.quoted(n)})", .Mend(n) => "Mend(${text.quoted(n)})"
+    }
+}
+
+/// Takes in what there is, for at most a few milliseconds.
+priv fn Front.pump(mut f: Front) -> bool needs { rt.World } {
+    // What is asked before there is a connection would be answered with that.
+    if !f.up { f.up = f.fleet.is_up("") }
+    if f.up {
+        for e in move f.chat.effects() {
+            match e {
+                .Ask(a) => {
+                    let (method, params) = a.request()
+                    let id = f.fleet.ask("", method, params)
+                    f.asked.push((id, a.clone()))
+                }
+                .Copy(t) => f.did.push("copied ${text.quoted(t)}")
+                .Carry(w) => f.did.push("moves: ${"$w".replace(f.chat.session, "this one")}")
+                .Machine(w) => f.did.push("machines: ${how(w)}")
+                .Leave(way) => f.did.push(if way == .Close { "left: Close" } else { "left: Detach" })
+                .Draft(t) => if t != "" { f.did.push("in the box: ${text.quoted(t)}") }
+                _ => {}
+            }
+        }
+    }
+    let any = false
+    let until = std.sys.Clock.now() + 5 * rt.MILLI
+    while true {
+        let heard = if any { f.mail.ready() } else { f.mail.next(.Some(until)) }
+        let .Some(h) = heard else { return any }
+        any = true
+        match h {
+            .Told { news, .. } => match news {
+                .Happened(s, it) => f.chat.happened(s, it)
+                .Stuck(_, why) => testkit.stop<()>("the server can't be reached: $why")
+                _ => {}
+            }
+            .Answer { id, result, .. } => {
+                let .Some(i) = f.asked.find_index({ a => a.0 == id }) else { continue }
+                let (_, a) = f.asked.remove(i) catch { _ => return any }
+                f.chat.answered(a, match result { .Ok(v) => .Ok(v), .Err(e) => .Err(e.message) })
+            }
+            _ => {}
+        }
+    }
+    any
+}
+
+/// What stands in the conversation, for whoever looks why a test fails.
+priv fn told(c: view.Chat) -> str {
+    let out = "ready: ${c.ready}, busy: ${c.busy}, session: ${c.session}\n"
+    for e in c.entries { out.push("  ${text.cut("${e.body}", 400)}\n") }
+    if c.flashed() is .Some(t) { out.push("  ($t)\n") }
+    if c.menu is .Some(m) { out.push("  [${m.title}]\n") }
+    out
+}
+
+priv fn Front.until(mut f: Front, what: str, fits: view.Chat -> bool) needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while !fits(f.chat) {
+        let _ = f.pump()
+        if std.sys.Clock.now() > until { testkit.stop<()>("$what: it never was so\n${told(f.chat)}") }
+    }
+}
+
+/// Waits until nothing more comes.
+priv fn Front.settle(mut f: Front) needs { rt.World } {
+    let quiet = std.sys.Clock.now()
+    while std.sys.Clock.now() < quiet + 120 * rt.MILLI || !f.asked.is_empty() { if f.pump() { quiet = std.sys.Clock.now() } }
+}
+
+priv fn Front.submit(mut f: Front, text: str) {
+    let _ = f.chat.typed(text, text.len())
+    f.chat.submit(false)
+}
+
+priv fn Front.turn(mut f: Front, text: str) needs { rt.World } {
+    f.submit(text)
+    f.until("a turn begins: $text") { c => c.busy }
+    f.until("the turn ends: $text") { c => !c.busy }
+    f.settle()
+}
+
+priv fn last_key(c: view.Chat) -> u64 { if c.entries.is_empty() { 0 } else { c.entries[c.entries.len() - 1].key } }
+
+/// Types a command and says what came of it.
+priv fn Front.types(mut f: Front, typed: str) -> str needs { rt.World } {
+    // This one isn't there on any machine.
+    let nowhere = f.w.path("nowhere")
+    let line = typed.replace("/nowhere", nowhere)
+    f.did = []
+    // What the command before said is over.
+    f.chat.now += 10_000
+    let session = f.chat.session.clone()
+    let asked = !f.chat.questions.is_empty()
+    let rested = !f.chat.busy
+    let last = last_key(f.chat)
+    f.submit(line)
+    f.did = []
+    // Something comes of every command, though for some it takes a program or two.
+    let until = std.sys.Clock.now() + 5 * rt.SECOND
+    let (mode, permissions) = (f.chat.mode, f.chat.permissions)
+    while !came(f, last, session) && f.chat.mode == mode && f.chat.permissions == permissions && std.sys.Clock.now() < until { let _ = f.pump() }
+    f.settle()
+    if rested || (asked && f.chat.questions.is_empty()) {
+        // A turn that it began comes to its end. The one that waited goes on, and what waited for its
+        // end happens now.
+        f.until("the turn of $line ends") { c => !c.busy }
+        f.settle()
+    }
+    let out = std.mem.replace(mut f.did, [])
+    // What waits is told and taken back, so that the next one finds nothing before it.
+    while true {
+        let line = f.chat.line()
+        if line.is_empty() { break }
+        let w = line[line.len() - 1]
+        out.push("waits ${w.when.name()}: ${w.text}")
+        let left = line.len()
+        f.chat.take_away(w.which.clone())
+        f.until("${w.text} is taken away") { c => c.line().len() < left }
+        f.settle()
+        f.did = []
+        let _ = f.chat.typed("", 0)
+        f.chat.now += 10_000
+    }
+    if f.chat.session != session { out.push("another session") }
+    for e in f.chat.entries {
+        if e.key <= last { continue }
+        match e.body {
+            .Note(t) => { let l = text.lines(t); out.push("· ${if l.is_empty() { "" } else { l[0].to_owned() }}") }
+            .Error(t) => out.push("! $t")
+            .User(t) => out.push("› ${text.first_chars(t, 40)}")
+            .Context { parts, .. } => out.push("context in ${parts.len()} parts")
+            .Usage(t) => {
+                let rows: Vec<str> = []
+                for p in t.parts { for r in p.1 { rows.push("${r.name} ${r.input}") } }
+                out.push("used: ${std.text.join(rows, ", ")}")
+            }
+            .Aside { answer, .. } => out.push("aside: $answer")
+            .Summary { head, .. } => out.push("summary: $head")
+            .Compacted(s) => out.push("compacted: ${s.n}")
+            .Hello => out.push("greeting")
+            _ => {}
+        }
+    }
+    if std.mem.replace(mut f.chat.reveal, .None) is .Some(_) { out.push("shows it") }
+    if f.chat.flashed() is .Some(t) { out.push("($t)") }
+    if std.mem.replace(mut f.chat.menu, .None) is .Some(m) {
+        let first = if m.chosen() is .Some(i) { i.label.clone() } else { "" }
+        out.push("[${m.title}: ${m.shown().len()} lines, $first]")
+    }
+    // Folders and sizes differ from run to run.
+    let whole = std.text.join(out, " | ").replace(nowhere, "/nowhere").replace(f.w.path("."), "HOME")
+    if text.split_once(whole, " of 128k tokens") is .Some((_, rest)) { "· Context: SOME of 128k tokens$rest" } else { whole.replace(LONG, "sleep 60") }
+}
+
+/// Whether something came of what was typed.
+priv fn came(f: Front, last: u64, session: str) -> bool {
+    let c = f.chat
+    let n = c.entries.len()
+    n > 0 && c.entries[n - 1].key > last && !c.entries[n - 1].live || c.menu is .Some(_) || c.flashed() is .Some(_) || c.reveal is .Some(_)
+        || c.session != session || !c.line().is_empty() || !f.did.is_empty()
+}
+
+/// What is typed: commands that stay in the session and change nothing for the ones after them.
+priv const TYPED: [str; 112] = [
+    "/help"
+    "/model"
+    "/model other high"
+    "/model scripted default"
+    "/model a b c"
+    "/effort"
+    "/effort high"
+    "/effort none"
+    "/session checkpoints"
+    "/mode"
+    "/mode plan"
+    "/mode chat"
+    "/mode x"
+    "/goal"
+    "/goal off"
+    "/goal resume"
+    "/permissions"
+    "/permissions edits"
+    "/permissions x"
+    "/allow all"
+    "/yolo"
+    "/yolo off"
+    "/allow"
+    "/allow npm test"
+    "/deny"
+    "/ask bash("
+    "/settings"
+    "/settings compact_at 60%"
+    "/settings compact_at much"
+    "/settings nothing 1"
+    "/settings theme"
+    "/settings sandbox"
+    "/rewind"
+    "/undo"
+    "/retry"
+    "/fork"
+    "/diff"
+    "/pr nonsense"
+    "/pr update"
+    "/pair"
+    "/app"
+    "/app Fix it & go"
+    "/intents"
+    "/intents Take coupon codes"
+    "/inbox"
+    "/intent"
+    "/intent pin"
+    "/intent pin What: a shop"
+    "/goal intent"
+    "/btw what is this?"
+    "/context"
+    "/usage"
+    "/status"
+    "/cd"
+    "/copy"
+    "/copy code"
+    "/copy output"
+    "/copy command"
+    "/copy 2"
+    "/copy that"
+    "/find zebra"
+    "/find numbers"
+    "/rename"
+    "/rename A name"
+    "/export"
+    "/tasks"
+    "/every 10m look"
+    "/every look"
+    "/schedules"
+    "/queue"
+    "/add-dir"
+    "/add-dir /nowhere"
+    "/skills"
+    "/agents"
+    "/profile"
+    "/profile none"
+    "/kinds"
+    "/kinds ask"
+    "/kinds side tools"
+    "/kinds side effort low"
+    "/kinds side effort"
+    "/kinds side effort default"
+    "/kinds nobody"
+    "/kinds add ask of side"
+    "/skills tidy"
+    "/skills off nothing"
+    "/plugins"
+    "/plugins kit"
+    "/plugins on kit"
+    "/plugins on"
+    "/plugins add"
+    "/plugins add /nowhere"
+    "/plugins frobnicate it"
+    "/mcp"
+    "/mcp off"
+    "/mcp frobnicate it"
+    "/trust"
+    "/resume"
+    "/resume zebra"
+    "/links"
+    "/reviews"
+    "/go"
+    "/go zebra"
+    "/go -"
+    "/archived"
+    "/machine"
+    "/machine me@box"
+    "/move box"
+    "/move stop"
+    "/unread"
+    "/vim plain"
+    "/nope"
+]
+
+priv const STATES: [str; 10] = ["new", "after two turns", "while it works", "while it asks", "while it is summarized", "forked", "rewound", "side", "intent", "helper"]
+
+priv fn script_of(state: str) -> testkit.Script {
+    let two = [testkit.bash("seq 3 > n.txt; cat n.txt"), testkit.says("Three numbers:\n```\n1 2 3\n```"), testkit.says("They are still there.")]
+    let s = match state {
+        "new" => testkit.Script.new([])
+        "while it works" => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone(), testkit.bash(LONG)])
+        "while it asks" => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone(), testkit.bash("touch asked")])
+        "while it is summarized" => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone()]).when("summary", [testkit.says("The gist.").after(600 * rt.SECOND)])
+        _ => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone()])
+    }
+    s.when("what is this?", [testkit.says("A test.")])
+}
+
+priv fn ends_with(c: view.Chat, is: view.Body -> bool) -> bool { !c.entries.is_empty() && is(c.entries[c.entries.len() - 1].body) }
+
+priv fn is_note(c: view.Chat) -> bool { ends_with(c, { b => b is .Note(_) }) }
+
+priv fn in_state(move w: testkit.World, state: str) -> Front needs { rt.World } {
+    let f = Front.new(move w)
+    if state == "new" { return move f }
+    if state == "side" || state == "intent" || state == "helper" { f.beside(state) }
+    f.turn("write numbers")
+    f.turn("and now?")
+    match state {
+        "while it works" => {
+            f.submit("wait")
+            f.until("a command runs") { c => ends_with(c, { b => b is .Call(k) && k.args == LONG }) }
+        }
+        "while it is summarized" => {
+            f.submit("/compact")
+            f.until("a summary is written") { c => c.compacting }
+        }
+        "while it asks" => {
+            f.submit("/permissions ask")
+            f.settle()
+            f.submit("touch it")
+            f.until("a question") { c => !c.questions.is_empty() }
+        }
+        "forked" => {
+            f.submit("/fork")
+            f.until("where to fork") { c => c.menu is .Some(_) }
+            f.chat.choose()
+            f.until("the copy") { c => c.ready && c.has_talk() && is_note(c) }
+        }
+        "rewound" => {
+            f.goes_back()
+            f.until("what it goes back to") { c => c.ready && is_note(c) }
+            let _ = f.chat.typed("", 0)
+        }
+        _ => {}
+    }
+    f.settle()
+    move f
+}
+
+/// Picks the first of what there is to go back to, and the first way.
+priv fn Front.goes_back(mut f: Front) needs { rt.World } {
+    f.submit("/rewind")
+    f.until("where to go back to") { c => c.menu is .Some(_) }
+    f.chat.choose()
+    f.settle()
+    f.until("how to go back") { c => c.menu is .Some(_) }
+    f.chat.choose()
+}
+
+/// What a thread does in a world of its own.
+@derive(Copy, Eq)
+priv enum What { Typed, Waits, Kinds }
+
+priv linear struct Run { w: testkit.World, what: What, state: str, kind: str, to: std.sync.Sink<(str, Vec<str>)> }
+
+priv fn run(move r: Run) needs { rt.World } { match r.what { .Typed => typed_there(move r), .Waits => waits_there(move r), .Kinds => kind_there(move r) } }
+
+priv linear struct Runs { crew: rt.Crew, back: std.sync.Channel<(str, Vec<str>)> }
+
+/// Does it at the same time as the others.
+priv fn Runs.begin(mut all: Runs, move w: testkit.World, what: What, state: str, kind: str) needs { rt.World } {
+    let r = Run { w: move w, what, state: state.clone(), kind: kind.clone(), to: all.back.sink() }
+    match std.sys.Thread.spawn(move r, rt.named("front"), { move r => run(move r) }) {
+        .Ok(t) => all.crew.keep(move t)
+        .Err(e) => run(rt.arg_of(move e))
+    }
+}
+
+/// What came of them, by their states.
+priv fn Runs.end(move all: Runs) -> Map<str, Vec<str>> {
+    let Runs { crew, back } = move all
+    rt.Crew.end(move crew)
+    let out: Map<str, Vec<str>> = Map.new()
+    for (state, said) in std.sync.Channel.into_vec(move back) { out.insert(state.clone(), said.clone()) }
+    out
+}
+
+priv fn typed_there(move r: Run) needs { rt.World } {
+    let Run { w, state, to, .. } = move r
+    let f = in_state(move w, state)
+    let (busy, summed) = (f.chat.busy, f.chat.compacting)
+    let out: Vec<str> = []
+    for t in TYPED {
+        out.push(f.types(t))
+        // One that lets the command through which waits ends that turn.
+        testkit.check(f.chat.busy == busy || state == "while it asks", "$state: $t")
+        testkit.check(f.chat.compacting == summed, "$state: $t: the summary")
+        testkit.check(!f.chat.ended && f.chat.session != "", "$state: $t: it is over")
+    }
+    let _ = to.send((state, out))
+    std.sync.Sink.release(move to)
+    Front.end(move f)
+}
+
+@timeout(ms: 1800000)
+test "every command in every state" {
+    provide { rt.Real } {
+        let all = Runs { crew: rt.Crew.new(), back: std.sync.Channel.new(0) }
+        for state in STATES {
+            match world(script_of(state)) {
+                .Some(w) => all.begin(move w, .Typed, state, "")
+                .None => { let _ = Runs.end(move all); return }
+            }
+        }
+        let columns = Runs.end(move all)
+        let now = ""
+        for i in 0..TYPED.len() {
+            now.push("${TYPED[i]}\n")
+            // What most states have in common is said once.
+            let said: Vec<(str, Vec<str>)> = []
+            for state in STATES {
+                let c = (columns.lookup(state) ?? [])[i].clone()
+                if said.find_index({ s => s.0 == c }) is .Some(at) { said[at].1.push(state.clone()) } else { said.push((c, [state.clone()])) }
+            }
+            for (text, states) in said { now.push("    ${if said.len() == 1 { "always" } else { std.text.join(states, ", ") }}: $text\n") }
+        }
+        if rt.Own.env().lookup("UPDATE_COMMANDS") is .Some(_) {
+            rt.write_into("cli/commands.txt", now)?
+            return
+        }
+        let (was, is) = (std.sys.Fs.read_text("cli/commands.txt")?.split("\n"), now.split("\n"))
+        for at in 0..std.num.max(was.len(), is.len()) {
+            if at < was.len() && at < is.len() && was[at] == is[at] { continue }
+            testkit.stop<()>("--- it was\n${near(was, at)}\n--- it is\n${near(is, at)}")
+        }
+    }
+}
+
+priv fn near(t: Vec<str>, at: u64) -> str {
+    let from = std.num.min(at.saturating_sub(3), t.len())
+    std.text.join([t[i].clone() for i in from..std.num.min(from + 8, t.len())], "\n")
+}
+
+/// What is about the conversation is done in the order in which it was said, so it waits for the
+/// turn, and for a summary that is being written.
+priv const LINES: [str; 13] = [
+    "/clear", "/clear and then", "/compact", "/compact the numbers", "/uncompact", "/plan do it", "/autopilot do it", "/review", "/review the cart", "/init",
+    "/tidy the shelf", "/rewind", "/undo",
+]
+
+priv fn waits_there(move r: Run) needs { rt.World } {
+    let Run { w, state, kind, to, .. } = move r
+    std.sync.Sink.release(move to)
+    let f = Front.new(move w)
+    if kind != "" { f.beside(kind) }
+    f.turn("say one")
+    if state == "while it works" {
+        f.submit("wait")
+        f.until("it works") { c => c.busy }
+        f.settle()
+    } else {
+        f.submit("/compact")
+        f.until("a summary is written") { c => c.compacting }
+    }
+    let s = f.chat.session.clone()
+    for line in LINES {
+        let came = f.types(line)
+        let refused = came.contains("is for a session, and this is a chat")
+        testkit.check(came == "waits after this turn: $line" || refused && kind != "", "$state, $kind: $line: $came")
+        testkit.check(f.chat.busy || f.chat.compacting, "$state, $kind: $line")
+        testkit.same(f.chat.session, s)
+    }
+    Front.end(move f)
+}
+
+@timeout(ms: 1800000)
+test "what changes the conversation waits for what is at work" {
+    provide { rt.Real } {
+        let all = Runs { crew: rt.Crew.new(), back: std.sync.Channel.new(0) }
+        for state in ["while it works", "while it is summarized"] {
+            for kind in ["", "side", "intent"] {
+                let script = testkit.Script.new([testkit.says("One."), testkit.bash(LONG)]).when("summary", [testkit.says("The gist.").after(600 * rt.SECOND)])
+                match world(script) {
+                    .Some(w) => all.begin(move w, .Waits, state, kind)
+                    .None => { let _ = Runs.end(move all); return }
+                }
+            }
+        }
+        let _ = Runs.end(move all)
+    }
+}
+
+/// What the model was told as its system prompt.
+priv fn Front.system(f: Front) -> str { f.w.model.last("system") }
+
+/// Picks what stands in the list under this label.
+priv fn Front.pick(mut f: Front, label: str) needs { rt.World } {
+    let found: Option<view.Pick> = .None
+    if f.chat.menu is .Some(m) { for i in m.shown() { if i.label == label && found is .None { found = .Some(i.pick.clone()) } } }
+    if found is .Some(p) { f.chat.pick(p) } else { testkit.stop<()>("no $label in:\n${told(f.chat)}") }
+}
+
+/// The note or the failure that stands last.
+priv fn Front.says_last(f: Front) -> str needs { rt.World } {
+    if !f.chat.entries.is_empty() {
+        let b = f.chat.entries[f.chat.entries.len() - 1].body
+        if b is .Note(t) | .Error(t) { return t.clone() }
+    }
+    testkit.stop("no note is last:\n${told(f.chat)}")
+}
+
+/// Plugins and skills from `/plugins` and `/skills`, picked from the lists and typed, before and
+/// after something was said.
+@timeout(ms: 600000)
+test "plugins and skills are looked after" {
+    provide { rt.Real } {
+        let .Some(w) = world(testkit.Script.new([testkit.says("Hello."), testkit.says("Hello again.")])) else { return }
+        let f = Front.new(move w)
+        f.w.write("market/marketplace.json", r#"{"plugins": [{"name": "extra", "source": "./extra"}, {"name": "more", "source": "./more"}]}"#)
+        f.w.write("market/extra/skills/polish/SKILL.md", "---\ndescription: Polishes\n---\nPolish.\n")
+
+        // Nothing was said yet, so the session begins anew with what is added.
+        let before = f.chat.session.clone()
+        f.submit("/plugins marketplace add ../market")
+        f.settle()
+        f.pick("extra")
+        f.until("it is added") { c => c.ready && is_note(c) }
+        testkit.same(f.says_last(), "Added extra: 1 skill.")
+        assert f.chat.session != before
+        f.turn("hi")
+        testkit.check(f.system().contains("- polish: ") && f.system().contains("- tidy: "), f.system())
+
+        // Now it goes on as it is until it is told to load what there is.
+        let before = f.chat.session.clone()
+        f.submit("/skills")
+        f.settle()
+        f.pick("/tidy")
+        f.pick("Turn it off")
+        f.settle()
+        assert f.chat.menu is .Some(m) && m.chosen() is .Some(i) && i.label == "/tidy" && i.hint.starts_with("off, of kit")
+        f.submit("/plugins remove extra")
+        f.settle()
+        testkit.same(f.says_last(), "Removed extra. That holds for new sessions, and for this one after /plugins reload.")
+        assert f.chat.session == before
+        f.submit("/plugins")
+        f.settle()
+        f.pick("Use the changes here too")
+        f.until("it is there again") { c => c.ready }
+        f.settle()
+        assert f.chat.session == before
+        f.turn("hi again")
+        testkit.check(!f.system().contains("- polish: ") && !f.system().contains("- tidy: "), f.system())
+
+        for (line, says) in [
+            ("/skills on tidy", "tidy is on. That holds")
+            ("/plugins disable kit", "kit is off. That holds")
+            ("/plugins update", "There are no plugins to update.")
+            ("/plugins remove extra", "There is no plugin extra in ")
+        ] {
+            f.submit(line)
+            f.settle()
+            testkit.check(f.says_last().starts_with(says), "$line: ${f.says_last()}")
+        }
+        Front.end(move f)
+    }
+}
+
+/// None is left out here without a reason.
+test "every builtin is typed" {
+    let elsewhere = [
+        // They begin a turn, or leave the session.
+        "plan", "autopilot", "review", "init", "compact", "uncompact", "new", "sub", "archive", "delete", "detach", "quit"
+        // It opens a chat beside the session.
+        "side"
+        // It runs the program in a shell.
+        "doctor"
+        // It asks GitHub for a code.
+        "login"
+        // The same as /every, but it would come due.
+        "after"
+    ]
+    for b in view.BUILTINS {
+        let typed = false
+        for t in TYPED { if t.split(" ")[0] == "/${b.name}" { typed = true } }
+        let known = false
+        for e in elsewhere { if e == b.name { known = true } }
+        let missing = if typed || known { "" } else { b.name.clone() }
+        assert missing == ""
+    }
+}
+
+/// Said of docs/commands.md: every command with what it takes, and every other name of one.
+test "the docs have them all" {
+    provide { rt.Real } {
+        let docs = std.sys.Fs.read_text("docs/commands.md")?
+        for b in view.BUILTINS {
+            let line = "| `${text.trim("/${b.name} ${b.takes.replace("|", "\\|")}")}` | "
+            testkit.check(docs.contains(line), "docs/commands.md has no line $line")
+        }
+        for (name, to) in view.ALIASES { testkit.check(docs.contains("`/$name`"), "/$name for /$to") }
+    }
+}
+
+@timeout(ms: 600000)
+test "commands that begin a turn or leave" {
+    provide { rt.Real } {
+        let script = testkit.Script.new([
+            testkit.says("1. Look"), testkit.says("Looked."), testkit.says("Nothing is wrong."), testkit.says("It is written."), testkit.says("The gist."), testkit.says("ok")
+        ])
+        let .Some(w) = world(script) else { return }
+        let f = Front.new(move w)
+        f.turn("/plan look at it")
+        assert f.chat.menu is .Some(m) && m.title == "The plan is ready"
+        f.chat.choose()
+        f.until("the plan is done") { c => c.busy }
+        f.until("the plan was done") { c => !c.busy }
+        f.settle()
+        assert f.chat.mode == .Chat
+        f.turn("/review the last commit")
+        testkit.check(f.w.model.last("user").contains("Review the last commit."), f.w.model.last("user"))
+        f.turn("/init")
+        assert f.w.model.last("user").contains("AGENTS.md")
+        let compacts = f.types("/compact the numbers")
+        f.until("the summary is there") { c => !c.compacting }
+        f.settle()
+        testkit.check(f.chat.entries.any({ e => e.body is .Compacted(s) && s.n == 1 && s.text.contains("The gist.") }), "$compacts\n${told(f.chat)}")
+        let _ = f.types("/uncompact")
+        f.until("the summary is gone") { c => !c.entries.any({ e => e.body is .Compacted(_) }) }
+        f.settle()
+        testkit.same(f.types("/detach"), "left: Detach")
+        testkit.same(f.types("/exit"), "left: Close")
+        let s = f.chat.session.clone()
+        // A fresh start works as the session did, whatever the settings say.
+        let _ = f.types("/mode plan")
+        let _ = f.types("/permissions edits")
+        let _ = f.types("/model other high")
+        let was = how_it_works(f.chat)
+        testkit.same(was, "other high plan edits ${f.w.path("work")}")
+        let came = f.types("/clear")
+        testkit.check(came.contains("another session"), came)
+        assert f.chat.session != s
+        testkit.same(how_it_works(f.chat), was)
+        assert !f.chat.has_talk()
+        // The one before is there to go back to.
+        f.submit("/resume")
+        f.until("the sessions") { c => c.menu is .Some(_) }
+        f.chat.choose()
+        f.until("the one before") { c => c.ready && c.session == s }
+        f.settle()
+        assert f.chat.has_talk()
+        f.chat.tell(.Abort)
+        f.settle()
+        f.chat.happened(s, protocol.Happened.of(.Stopped))
+        assert f.chat.ended
+        Front.end(move f)
+    }
+}
+
+priv fn how_it_works(c: view.Chat) -> str { "${c.model} ${c.effort} ${c.mode.name()} ${c.permissions.name()} ${c.cwd}" }
+
+/// Whether it said this and is done. Something else may stand behind it.
+priv fn has_said(c: view.Chat, what: str) -> bool { !c.busy && c.entries.any({ e => e.body is .Answer(t) && t == what }) }
+
+priv fn Front.titles(f: Front) -> Vec<str> { if f.chat.menu is .Some(m) { m.shown().map({ i => i.label.clone() }) } else { [] } }
+
+/// What the turn before changed may be looked up only now, and stand behind it.
+priv fn Front.last_note(f: Front) -> str {
+    let last = ""
+    for e in f.chat.entries { if e.body is .Note(t) { last = t.clone() } }
+    last
+}
+
+/// Under another, away and back, and gone.
+@timeout(ms: 600000)
+test "sessions are put away and deleted" {
+    provide { rt.Real } {
+        let .Some(w) = world(testkit.Script.new([testkit.says("one"), testkit.says("two")])) else { return }
+        let f = Front.new(move w)
+        f.submit("first")
+        f.until("the first answer") { c => has_said(c, "one") }
+        f.settle()
+        let top = f.chat.session.clone()
+        f.submit("/sub second")
+        f.until("the second answer") { c => c.session != top && has_said(c, "two") }
+        f.settle()
+        let under = f.chat.session.clone()
+        f.submit("/links")
+        f.settle()
+        f.until("a note") { c => c.entries.any({ e => e.body is .Note(_) }) }
+        testkit.same(f.last_note(), "Status: Open\nUnder: first")
+        f.submit("/archive")
+        f.until("another session") { c => c.session != under && c.ready }
+        f.settle()
+        // It isn't offered any more, and is in the archive.
+        f.submit("/resume")
+        f.until("the sessions") { c => c.menu is .Some(_) }
+        assert f.titles() == ["first"]
+        f.chat.escape()
+        f.submit("/archived")
+        f.until("the archive") { c => c.menu is .Some(_) }
+        assert f.titles() == ["second"]
+        f.chat.choose()
+        f.settle()
+        f.submit("/archived")
+        f.settle()
+        testkit.same(f.last_note(), "There is nothing in the archive.")
+        f.submit("/resume second")
+        f.until("the second") { c => c.menu is .Some(_) }
+        f.chat.choose()
+        f.until("it is open again") { c => c.ready && c.session == under }
+        f.settle()
+        f.submit("/delete")
+        f.until("a question") { c => c.menu is .Some(_) }
+        assert f.titles() == ["Keep it", "Delete it for good"]
+        if std.mem.replace(mut f.chat.menu, .None) is .Some(m) {
+            m.step(false)
+            f.chat.menu = .Some(m)
+        }
+        f.chat.choose()
+        f.until("it is gone") { c => c.session != under && c.ready }
+        f.settle()
+        f.submit("/resume")
+        f.until("the sessions") { c => c.menu is .Some(_) }
+        assert f.titles() == ["first"]
+        Front.end(move f)
+    }
+}
+
+/// Whether a part was put aside for a summary.
+priv fn is_short(c: view.Chat) -> bool { c.entries.any({ e => e.body is .Compacted(_) }) }
+
+priv fn Front.earlier(f: Front) -> Vec<str> { f.chat.earlier().map({ s => s.id.clone() }) }
+
+priv fn kind_there(move r: Run) needs { rt.World } {
+    let Run { w, kind, to, .. } = move r
+    std.sync.Sink.release(move to)
+    let f = Front.new(move w)
+    let main = f.chat.session.clone()
+    let prompt = "You are of the kind $kind."
+    f.w.write("home/profiles/$kind.md", "---\nof: ${if kind == "helper" { "side" } else { kind }}\n---\n$prompt\n\n{tools}\n")
+    f.beside(kind)
+    f.turn("say one")
+    f.turn("say two")
+    f.is_kind(kind, prompt)
+    let first = f.chat.session.clone()
+
+    // Back to before the second message, which is in the box again.
+    f.goes_back()
+    f.until("it went back") { c => c.ready && c.session != first }
+    f.settle()
+    testkit.same(f.chat.draft().to_owned(), "say two")
+    let _ = f.chat.typed("", 0)
+    f.turn("say another two")
+    f.is_kind(kind, prompt)
+    let rewound = f.chat.session.clone()
+    let last = f.w.model.last("user")
+    testkit.check(last.contains("another two"), "$kind: $last")
+    f.submit("/resume")
+    f.settle()
+    testkit.check(f.earlier().is_empty(), "$kind: the one that was left shows")
+
+    // A copy, with the other among the earlier ones.
+    f.submit("/fork")
+    f.until("where to fork") { c => c.menu is .Some(_) }
+    f.chat.choose()
+    f.until("the copy") { c => c.ready && c.session != rewound }
+    f.settle()
+    testkit.check(f.earlier() == [rewound], "$kind: ${f.earlier()}")
+    f.turn("/tidy the shelf")
+    f.is_kind(kind, prompt)
+    let last = f.w.model.last("user")
+    testkit.check(last.contains("/tidy the shelf\n") && last.contains("the skill tidy"), last)
+    f.submit("/compact with They counted to two.")
+    f.until("the summary") { c => is_short(c) }
+    f.turn("go on")
+    f.is_kind(kind, prompt)
+    let asked = f.w.model.asked()
+    let all = serde.encode(asked[asked.len() - 1])
+    testkit.check(all.contains("counted to two") && !all.contains("another two"), all)
+    f.submit("/uncompact")
+    f.until("no summary") { c => !is_short(c) }
+    f.settle()
+    let copy_of = f.chat.session.clone()
+
+    f.submit("/clear say it anew")
+    f.until("a new one") { c => c.ready && c.session != copy_of }
+    f.until("it answered") { c => !c.busy && c.has_talk() }
+    f.settle()
+    f.is_kind(kind, prompt)
+    testkit.check(f.earlier().len() == 2, "$kind: ${f.earlier()}")
+    assert f.chat.session != main
+    Front.end(move f)
+}
+
+priv fn Front.is_kind(f: Front, kind: str, prompt: str) needs { rt.World } {
+    testkit.check(f.chat.is_beside(), kind)
+    testkit.check(f.system().contains(prompt), "$kind: ${f.system()}")
+}
+
+/// What goes back, copies, begins anew, makes shorter or runs a skill does so in every kind of chat
+/// beside a session, which stays the kind that it is. The session hears nothing of it.
+@timeout(ms: 1200000)
+test "every kind of chat can do it" {
+    provide { rt.Real } {
+        let all = Runs { crew: rt.Crew.new(), back: std.sync.Channel.new(0) }
+        for kind in ["side", "intent", "helper"] {
+            let script = testkit.Script.new([testkit.says("One."), testkit.says("Two."), testkit.says("Another two."), testkit.says("Tidied."), testkit.says("On."), testkit.says("Anew.")])
+                .when("summary", [testkit.says("<summary>Said one.</summary>")])
+            match world(script) {
+                .Some(w) => all.begin(move w, .Kinds, "", kind)
+                .None => { let _ = Runs.end(move all); return }
+            }
+        }
+        let _ = Runs.end(move all)
+    }
+}
