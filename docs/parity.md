@@ -23,3 +23,9 @@ Lines are compared as the crate `similar` does it: 20,000 pairs of random texts 
 `testkit/verdicts.blood` and `scripts/verdicts.rs` say what each program makes of the commands in a file: how it reads them, whether they only look or only change files of the project, which keys they would show, what is dangerous in them, and what a rule could be. The head of each says how it is built. Both were given a project with files with keys, links that lead inside it, out of it, to nothing and to hooks, ignored files and a repository, and commands that were put together from those of the Rust tests by a program: words taken out, put in, exchanged and joined.
 
 Of 192,357 such commands and 30,006 more that copy and move folders with links in them, every line was the same at `afe19a6`. Where links lead in a circle, the order in which the disk names files shows, so there were none.
+
+## What a chat shows and wants
+
+`testkit/views.blood` and `scripts/views.rs` go through a file of steps, one after another: what the session tells, what the server answers, what the user types, picks and presses, and what is done to the tree of intents, to the editor beside the conversation and to a session on its way to another machine. After each step they say all that `view` has to show for it: the message box, the list in view with its lines and keys, the question and its answers, what waits, each entry of the conversation that changed, the settings, and what is to be done, down to the methods of the server and their parameters. `scripts/views.py` makes up the steps, some at random and some as they follow each other in use, has both go through them and shows the first line in which they differ. Its head says how both are built, the Rust one with the library of a release build.
+
+Of 9,000 such scripts with 13 million lines, all were the same at `afe19a6`, after one fault had been found and put right: the level of a model that is twice in the list.
