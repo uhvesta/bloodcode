@@ -7,7 +7,7 @@ Each case has the same folders at the same paths, made anew for each of the two.
 standard output, standard error, the exit code and every file that is left. What can't be the same
 is evened out first: ids, times, process numbers and ports.
 
-RUST is the program `cheaphand` of the Rust app at afe19a6, OURS is `blood build cli.main`. With
+RUST is the program `cheaphand` of the Rust app at 95e387d, OURS is `blood build cli.main`. With
 `--runtime` whole tasks are run with `-p` as well, against the real runtime and a scripted model that
 says what the one of `testkit` does. What the model was asked is compared too.
 """
@@ -18,7 +18,7 @@ SUBS = {
     "sessions": ["find", "read", "remove", "archive"],
     "skills": ["list", "add", "update", "remove", "on", "off"],
     "plugin": ["list", "add", "update", "remove", "on", "off"],
-    "mcp": ["import", "add", "remove", "on", "off"],
+    "mcp": ["list", "import", "add", "remove", "on", "off"],
     "intents": ["lay"],
 }
 ALIASES = ["skill", "plugins", "todo", "profile"]
@@ -135,6 +135,9 @@ def tree(root, home):
                 out[rel] = "folder %o" % (st.st_mode & 0o7777)
             elif stat.S_ISREG(st.st_mode):
                 body = open(path, "rb").read()
+                # A turn without changes is written down only if it was still on when the first copy was made.
+                if rel.endswith("/turns.json") and all(not t["files"] for t in json.loads(body or b"{}").get("turns", [])):
+                    continue
                 # What the runtime keeps is its own.
                 if rel.startswith(("home/.cheaphand/logs/", "home/.copilot/session-state/<uuid>/")) or "/.git/" in "/" + rel or "/snapshots/" in rel and rel.endswith("/index"):
                     body = b"(not compared)"
@@ -339,6 +342,20 @@ def at_random(n, seed):
         yield Case("at random", args, limit=30)
 
 
+# An MCP server with a few tools, which writes down that it was started.
+SERVER = r"""echo x >> "$1"
+while read -r l; do
+    case $l in
+        *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+        *'"tools/list"'*) r='{"tools":[{"name":"add","description":"Adds what it has.","inputSchema":{"type":"object","properties":{"a":{"type":"number"}}}},{"name":"take","description":"Takes it away. And more.","inputSchema":{"type":"object","properties":{}}},{"name":"look","description":"Looks.","inputSchema":{"type":"object","properties":{}}}]}' ;;
+        *'"tools/call"'*) r='{"content":[{"type":"text","text":"five"}]}' ;;
+        *'"id"'*) r='{}' ;;
+        *) continue ;;
+    esac
+    id=${l#*\"id\":}
+    echo "{\"jsonrpc\":\"2.0\",\"id\":${id%%[,\}]*},\"result\":$r}"
+done"""
+
 SKILL = "---\nname: %s\ndescription: %s\n---\nDo it.\n"
 
 
@@ -348,14 +365,14 @@ def commands():
     yield Case("config", ["config"])
     for key in ["model", "nothing", "permissions", "mcp_servers", ""]:
         yield Case("config", ["config", key])
-    for line in ["model gpt", "model a b", "permissions edits", "permissions nope", "autopilot_turns 7", "autopilot_turns x", "sandbox true", "sandbox maybe", "compact_at 60%", "compact_at x", "machines a, b", "nope 1", "model default", "notify_on done", "notify_on x", "mcp false", "provider {\"base_url\":\"http://x\"}", "allow bash(npm test:*)", "allow (", "skills_off a, b", "theme dark", "theme pink"]:
+    for line in ["model gpt", "model a b", "permissions edits", "permissions nope", "autopilot_turns 7", "autopilot_turns x", "sandbox true", "sandbox maybe", "compact_at 60%", "compact_at x", "machines a, b", "nope 1", "model default", "notify_on done", "notify_on x", "mcp false", "provider {\"base_url\":\"http://x\"}", "allow bash(npm test:*)", "allow (", "skills_off a, b", "theme dark", "theme pink", "mcp_runs shared", "mcp_runs often", "mcp_listed true", "mcp_listed x", "text_size 120%", "text_size 7", "text_size x"]:
         yield Case("config", ["config"] + line.split(" "), steps=[(["config"] + line.split(" "), ""), (["config", line.split(" ")[0]], ""), (["config"], "")])
         yield Case("config with some", ["config"] + line.split(" "), files={config: {"model": "old", "mcp_servers": servers, "unknown": 1}})
     yield Case("config of an agent", ["config", "mcp", "true"], env={"CHEAPHAND_SENDS": "ROOT/tmp/sends"})
     for body in ["{", "[]", "", "{\"model\": 5}", "{\"model\": \"x\", \"mode\": \"nope\"}", "{\"permissions\": \"yes\"}", "{\"allow\": [\"(\"]}", "{\"nope\": 1, \"autopilot_turns\": -1}"]:
         for args in [["config"], ["sessions"], ["doctor"], ["mcp"], ["prompt"]]:
             yield Case("settings that are wrong", args, files={config: body})
-    for args in [["sessions"], ["sessions", "--all"], ["sessions", "find"], ["sessions", "find", "x"], ["sessions", "find", "after:x"], ["sessions", "find", "after:2020-01-01", "-n", "2"], ["sessions", "read", "x"], ["sessions", "remove", "x"], ["sessions", "remove", "--older", "3"], ["sessions", "archive", "x"], ["stop"], ["skills"], ["plugin"], ["plugins", "list"], ["mcp"], ["prompt"], ["prompt", "--profile", "lean"], ["prompt", "--profile", "nope"], ["profiles"], ["profiles", "full"], ["profiles", "lean"], ["profiles", "nope"], ["profile", "side"], ["review"], ["doctor"], ["plugin", "update"], ["plugin", "update", "x"], ["plugin", "remove", "x"], ["plugin", "on", "x"], ["skills", "on", "x"], ["skills", "remove", "x"], ["skills", "update", "x"], ["mcp", "import"], ["mcp", "remove", "x"], ["mcp", "on", "all"], ["mcp", "off", "all"], ["mcp", "on", "x"], ["mcp", "off", "x"], ["intents", "lay", "-"], ["sessions", "find", "--trust"], ["--trust", "prompt"], ["mcp", "--trust"], ["config", "--trust"]]:
+    for args in [["sessions"], ["sessions", "--all"], ["sessions", "find"], ["sessions", "find", "x"], ["sessions", "find", "after:x"], ["sessions", "find", "after:2020-01-01", "-n", "2"], ["sessions", "read", "x"], ["sessions", "remove", "x"], ["sessions", "remove", "--older", "3"], ["sessions", "archive", "x"], ["stop"], ["skills"], ["plugin"], ["plugins", "list"], ["mcp"], ["mcp", "list"], ["mcp", "list", "x"], ["prompt"], ["prompt", "--profile", "lean"], ["prompt", "--profile", "nope"], ["profiles"], ["profiles", "full"], ["profiles", "lean"], ["profiles", "nope"], ["profile", "side"], ["review"], ["doctor"], ["plugin", "update"], ["plugin", "update", "x"], ["plugin", "remove", "x"], ["plugin", "on", "x"], ["skills", "on", "x"], ["skills", "remove", "x"], ["skills", "update", "x"], ["mcp", "import"], ["mcp", "remove", "x"], ["mcp", "on", "all"], ["mcp", "off", "all"], ["mcp", "on", "x"], ["mcp", "off", "x"], ["intents", "lay", "-"], ["sessions", "find", "--trust"], ["--trust", "prompt"], ["mcp", "--trust"], ["config", "--trust"]]:
         yield Case("in an empty home", args)
         yield Case("in a terminal", args, tty=True)
     adds = [["a", "npx", "-y", "s", "--root", "/"], ["a", "https://x.example"], ["a", "-e", "A=b", "-e", "C = d", "run"], ["a", "-e", "bad", "run"], ["a", "-H", "K: v", "http://x"], ["a", "-H", "K: v", "run"], ["a", "-e", "A=b", "http://x"], ["a", "-H", "nope", "http://x"], ["files", "run"], ["a b", "é"], ["a", "http://x", "y"]]
@@ -364,6 +381,13 @@ def commands():
     yield Case("mcp add", [], steps=[(s.split(" "), "") for s in ["mcp off all", "mcp add a run", "mcp", "mcp off a", "mcp add b run", "mcp on all", "mcp", "mcp on a", "mcp off zzz", "mcp", "mcp remove a", "mcp remove b", "mcp", "config"]])
     yield Case("mcp import", [], files={config: {"mcp_servers": servers}, "home/.claude.json": {"mcpServers": {"files": {"command": "x"}, "new": {"command": "y"}}}, "home/.copilot/mcp-config.json": {"mcpServers": {"two": {"url": "http://z"}, "new": {"command": "z"}}}}, steps=[(["mcp", "import"], ""), (["mcp"], ""), (["mcp", "import"], "")])
     yield Case("mcp import", ["mcp", "import"], files={"home/.claude.json": "{"})
+    # How each runs and what it is for, and what no server can have.
+    for one in [{"command": "x", "runs": "shared", "description": "For all"}, {"command": "x", "runs": "often"}, {"command": "x", "runs": 5}, {"command": "x", "description": ["a"]}, {"url": "http://x", "runs": "shared"}]:
+        for args in [["mcp", "list"], ["prompt"], ["doctor"]]:
+            yield Case("how a server runs", args, files={config: {"mcp_servers": dict(servers, own=one), "mcp_runs": "session"}})
+    # Folders whose names begin as that of the home does.
+    for name in ["home-too", "home.too", "home", "home..", "home_x", "a/home"]:
+        yield Case("doctor beside the home", ["doctor", "-C", "ROOT/" + name], files={name + "/x": ""})
     plug = {"tmp/shop/.claude-plugin/plugin.json": {"name": "shop", "version": "1.2", "description": "Sells"}, "tmp/shop/skills/sell/SKILL.md": SKILL % ("sell", "Sell things"), "tmp/shop/commands/buy.md": "Buy it", "tmp/shop/hooks/hooks.json": {"hooks": {}}, "tmp/one/skills/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "tmp/bare/SKILL.md": SKILL % ("bare", "One alone"), "tmp/nothing/x": "x"}
     yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["plugin add ROOT/tmp/shop", "plugin", "skills", "plugin add ROOT/tmp/shop", "plugin off shop", "plugin", "skills", "plugin remove shop", "plugin", "plugin on shop", "config plugins_off"]])
     yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["skills add ROOT/tmp/one", "skills", "skills off knit", "skills", "skills on knit", "skills remove knit", "skills", "skills add ROOT/tmp/shop", "skills remove sell", "skills update sell", "plugin update", "plugin update shop", "plugin add ROOT/tmp/nothing", "plugin add ROOT/tmp/nowhere", "plugin add ROOT/tmp/bare", "skills"]])
@@ -436,6 +460,13 @@ def tasks():
     yield Case("a task with a file", ["-p", "look", "--yolo"], files={"work/a.txt": "one\ntwo\n"}, script=[say("", ("read", {"path": "a.txt"})), say("", ("edit", {"path": "a.txt", "old": "one", "new": "1"})), say("", ("write", {"path": "b.txt", "content": "b"})), say("Done.")])
     yield Case("a task with a command that fails", ["-p", "do it", "--yolo"], script=[bash("echo bad; exit 3"), say("It failed.")])
     yield Case("a task with an agent", ["-p", "do it", "--yolo"], script=[say("", ("agent", {"description": "Look", "prompt": "Look around"})), bash("ls"), say("I looked."), say("Done.")])
+    asks = lambda after=0, **args: say("", ("mcp", args), after=after)
+    for runs in ["on_use", "shared", "session"]:
+        has = {"own": {"command": "sh", "args": ["ROOT/tmp/server", "ROOT/tmp/own"], "runs": runs, "description": "Adds"}, "no": {"command": "false"}}
+        for more in [[], ["--yolo"], ["--allow", "own/add"], ["--yolo", "--deny", "own"], ["--yolo", "--profile", "lean"]]:
+            yield Case("a task with a server", ["-p", "do it"] + more, files={"work/.mcp.json": {"mcpServers": has}, "tmp/server": SERVER}, script=[asks(after=2), asks(server="own"), asks(server="own", tool="add", args={"a": 1}), asks(server="no", tool="x"), asks(server="nobody"), say("Done.")], steps=[(["-p", "do it", "--trust"] + more, "")])
+    own = {"home/.cheaphand/skills/%s/SKILL.md" % n: SKILL % (n, n) for n in ["tidy", "ship"]}
+    yield Case("a task with skills", ["-p", "/tidy the shop and /ship it, not /nothing"], files=own, script=[say("Done.")])
     yield Case("going on", [], script=[say("One."), say("Two."), say("Three.")], steps=[(["-p", "first"], ""), (["-p", "second", "-c"], ""), (["sessions"], ""), (["-p", "third", "-c", "--output", "json"], ""), (["sessions", "find", "second"], ""), (["sessions", "remove", "--older", "0"], ""), (["sessions"], "")])
     yield Case("models", ["models"], script=[])
     for sig in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:

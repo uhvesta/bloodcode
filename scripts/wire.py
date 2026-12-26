@@ -5,9 +5,9 @@ It starts both in fresh homes, with the real Copilot runtime and a scripted mode
 clients say the same things to each over its socket, and compares every line that comes back. Ids,
 times and the folder that all is in are masked first; nothing else is.
 
-    blood build server.alone.main -o build/server
+    blood build cli.main --release -o build/cheaphand
     export CHEAPHAND_TEST_RUNTIME=.../copilot-runtime
-    scripts/wire.py RUST_CHEAPHAND build/server [NAME...]
+    scripts/wire.py RUST_CHEAPHAND build/cheaphand [NAME...]
 
 Each scene below is run on both. With names only those scenes run. `-v` shows all lines.
 """
@@ -509,7 +509,7 @@ def wrong_requests(s):
     c.ask("server.info")
 
 
-METHODS = """server.info server.stop file.put folder.github folder.info folder.files settings.get settings.set kinds.get kinds.set kinds.add kinds.remove
+METHODS = """server.info server.stop file.put folder.github folder.info folder.files settings.get settings.set kinds.get kinds.set kinds.add kinds.remove runtime.install
 folder.worktree folder.trust session.pair file.read file.write shell.open shell.list shell.watch shell.write shell.size shell.got shell.close plugin.list plugin.add
 plugin.update plugin.remove plugin.switch skill.list skill.switch intents.get intents.add intents.change intents.run intents.start intents.stop intents.laid intents.undo intents.nothing
 move.look move.room move.pack move.begin move.read move.write move.place move.leave move.settle move.drop move.back move.nothing session.list session.find session.delete
@@ -1437,6 +1437,198 @@ def stopping(s):
 
 
 # ---------------------------------------------------------------- running
+
+@scene
+def out_of_the_archive(s):
+    """Looking at a session that was put away changes nothing, and writing in it does."""
+    c = s.client()
+    a = c.new()
+    c.turn(a, "Here.")
+    b = c.open(parent=a)
+    c.event("ready", b)
+    c.turn(b, "Under it.")
+    c.ask("session.archive", session=a, force=True)
+    c.ask("session.list")
+    d = s.client()
+    d.ask("session.open", resume=a)
+    d.quiet()
+    d.ask("session.list")
+    d.turn(a, "Back.")
+    d.ask("session.list")
+    d.ask("session.archive", session=b)
+    d.ask("session.shell", session=b, command="echo mine", share=False)
+    d.ask("session.open", resume=b)
+    d.quiet()
+    d.ask("session.shell", session=b, command="echo mine", share=False)
+    d.event("tool_end", b)
+    d.ask("session.list")
+    d.ask("session.later", session=b, line="/rewind")
+    d.quiet()
+    d.ask("session.list")
+
+
+@scene
+def forbidden_later(s):
+    """What a session forbids by now holds in what it handed off."""
+    c = s.client()
+    a = c.new()
+    c.turn(a, {"tool": "agent", "args": {"task": steps("Counted.")}}, "Handed on.")
+    child = next(x["id"] for x in c.ask("session.list")["result"]["sessions"] if x.get("how") == "handed")
+    c.ask("session.open", resume=child)
+    c.event("ready", child)
+    for verdict, rule in (("deny", "bash(touch:*)"), ("ask", "bash(rm:*)"), ("allow", "bash(make:*)")):
+        c.ask("session.rule", session=a, verdict=verdict, rule=rule, keep="session")
+        c.quiet()
+    c.turn(child, {"bash": "touch counted; ls"}, "I tried.")
+    c.ask("session.rule", session=child, verdict="deny", rule="bash(touch:*)", keep="session", remove=True)
+    c.ask("session.rules", session=child)
+    c.quiet()
+    c.ask("session.rule", session=a, verdict="deny", rule="bash(touch:*)", keep="session", remove=True)
+    c.quiet()
+    c.turn(child, {"bash": "touch counted; ls"}, "I did.")
+    c.turn(a, "Well.")
+    c.ask("session.points", session=a)
+    p = c.event("points", a)["list"]
+    c.ask("session.rewind", session=a, at=p[-1]["id"], talk=True, files=False)
+    to = c.event("moved", a)["to"]
+    c.ask("session.open", resume=to)
+    c.event("ready", to)
+    c.ask("session.rule", session=to, verdict="deny", rule="bash(seq:*)", keep="session")
+    c.quiet()
+    c.ask("session.rules", session=child)
+    c.quiet()
+
+
+# An MCP server with one tool, which writes down that it was started.
+SERVER = r"""echo $$ >> "$1"
+while read -r l; do
+    case $l in
+        *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+        *'"tools/list"'*) r='{"tools":[{"name":"add","description":"Adds what it has.","inputSchema":{"type":"object","properties":{"a":{"type":"number"}}}},{"name":"take","description":"Takes it away. And more.","inputSchema":{"type":"object","properties":{}}},{"name":"look","description":"Looks.","inputSchema":{"type":"object","properties":{}}}]}' ;;
+        *'"tools/call"'*) r='{"content":[{"type":"text","text":"five"}]}' ;;
+        *'"id"'*) r='{}' ;;
+        *) continue ;;
+    esac
+    id=${l#*\"id\":}
+    echo "{\"jsonrpc\":\"2.0\",\"id\":${id%%[,\}]*},\"result\":$r}"
+done"""
+
+
+def with_servers(s):
+    s.write("server", SERVER)
+    config = {**s.config, "permissions": "ask", "mcp_servers": {
+        "own": {"command": "sh", "args": [s.dir + "/server", s.dir + "/own"]},
+        "one": {"command": "sh", "args": [s.dir + "/server", s.dir + "/one"], "runs": "shared", "description": "What all have"},
+        "soon": {"command": "sh", "args": [s.dir + "/server", s.dir + "/soon"], "runs": "session"},
+        "broken": {"command": "sh", "args": ["-c", "echo no >&2; exit 3"]}}}
+    s.write("home/config.json", json.dumps(config))
+
+
+@scene
+def servers(s):
+    """MCP servers: looked up, called by the rules, shared, switched off and gone."""
+    with_servers(s)
+    c = s.client()
+    a = c.new()
+    c.quiet(1.5)
+    call = lambda server, tool, **args: {"tool": "mcp", "args": {"server": server, "tool": tool, "args": args}}
+    c.ask("session.mcp", session=a)
+    c.quiet()
+    c.turn(a, {"tool": "mcp", "args": {}}, {"tool": "mcp", "args": {"server": "own"}}, {"tool": "mcp", "args": {"server": "nobody"}}, "Looked.")
+    for one in (call("own", "add", a=1), call("one", "add"), call("soon", "take"), call("own", "nothing"), call("broken", "add")):
+        c.say(a, steps(one, "Called."))
+        v = c.wait(lambda v: v.get("method") == "event" and v["params"]["event"] in ("permission", "idle"), "a question or the end")["params"]
+        if v["event"] == "permission":
+            c.ask("session.answer", session=a, id=v["id"], decision="once")
+            c.idle(a)
+        c.quiet()
+    c.ask("session.rule", session=a, verdict="deny", rule="own/add", keep="session")
+    c.ask("session.rule", session=a, verdict="allow", rule="one", keep="session")
+    c.quiet()
+    c.turn(a, call("own", "add"), call("one", "look"), "By the rules.")
+    c.quiet()
+    c.ask("session.context", session=a)
+    c.event("context", a)
+    c.ask("session.mcp", session=a)
+    c.quiet()
+    c.ask("session.mcp_switch", session=a, name="one", on=False)
+    c.quiet(1)
+    c.turn(a, call("one", "look"), "It is off.")
+    c.ask("session.mcp_switch", session=a, name="one", on=True)
+    c.quiet(1)
+    c.ask("session.mcp", session=a)
+    c.quiet()
+    # A sub-agent has them too.
+    c.turn(a, {"tool": "agent", "args": {"task": steps(call("one", "look"), "It has it.")}}, "It said so.")
+    c.quiet()
+    c.ask("session.close", session=a)
+    c.event("stopped", a)
+
+
+@scene
+def without_a_runtime(s):
+    """There is no Copilot runtime, and no way to fetch one."""
+    s.process.terminate()
+    s.process.wait(20)
+    os.makedirs(s.dir + "/bin")
+    for p in ("sh", "bash", "git", "tar", "uname"):
+        if shutil.which(p):
+            os.symlink(shutil.which(p), s.dir + "/bin/" + p)
+    s.env["PATH"] = s.dir + "/bin"
+    s.write("home/config.json", json.dumps({k: v for k, v in s.config.items() if k != "runtime"}))
+    s.start()
+    c = s.client()
+    c.ask("session.open", cwd=s.work)
+    c.ask("runtime.install")
+    c.ask("session.open", cwd=s.work)
+    c.raw('{"jsonrpc":"2.0","method":"link.begin","params":{"link":"one","got":0}}')
+    c.wait(lambda v: v.get("method") == "link.made", "link.made")
+
+
+@scene
+def forked_at_work(s):
+    """A copy of a session while that works, and one that is left goes on."""
+    c = s.client()
+    a = c.new()
+    c.turn(a, "Said.")
+    c.say(a, steps({"bash": "sleep 3; echo slept"}, "Done here."))
+    c.event("tool_start", a)
+    c.quiet()
+    c.ask("session.fork", session=a)
+    to = c.event("moved", a)["to"]
+    d = s.client()
+    d.ask("session.open", resume=to)
+    d.quiet()
+    c.idle(a)
+    c.quiet()
+    d.turn(to, "In the copy.")
+    d.ask("session.list")
+    c.say(a, steps({"bash": "sleep 30"}, "Never."))
+    c.event("tool_start", a)
+    c.say(a, "waits", True)
+    c.quiet()
+    c.ask("session.close", session=a)
+    c.event("stopped", a)
+    c.ask("session.open", resume=a)
+    c.idle(a)
+    c.quiet()
+
+
+@scene
+def skills_in_a_message(s):
+    for name in ("tidy", "ship"):
+        s.write("home/skills/%s/SKILL.md" % name, "---\nname: %s\ndescription: %ss up\n---\nDo it.\n" % (name, name.title()))
+    c = s.client()
+    a = c.new()
+    c.say(a, "/tidy the shop and /ship it, but not /nothing")
+    c.idle(a)
+    c.ask("session.run", session=a, name="tidy", args="the shelf and /ship")
+    c.quiet()
+    c.say(a, "/tidy the shelf and /ship")
+    c.idle(a)
+    c.ask("session.context", session=a)
+    c.event("context", a)
+
 
 def main():
     rust, ours, *names = ARGS
