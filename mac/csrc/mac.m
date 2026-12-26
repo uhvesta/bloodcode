@@ -99,6 +99,7 @@ int32_t ch_mac_place(float *out, size_t n) {
 int32_t ch_mac_front(void) {
     NSWindow *it = window_now();
     if (!it || !it.isVisible) return 0;
+    note_state("front", nil);
     if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
     if (!it.isKeyWindow) {
         [it makeKeyAndOrderFront:nil];
@@ -338,6 +339,20 @@ void ch_mac_menus(const uint8_t *b, size_t n) {
 // ------------------------------------------------------------ from the program
 
 // Puts all of this onto the window. Says whether there is one.
+static NSEvent *(*next_was)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+static void note_state(const char *what, NSEvent *e) {
+    FILE *f = fopen("/tmp/ch.log", "a"); if (!f) return;
+    fprintf(f, "%.3f %s type %ld window %p chars %s | active %d key %p main %p first %s ime %p of %p\n", NSProcessInfo.processInfo.systemUptime, what, e ? (long)e.type : -1, e ? (__bridge void *)e.window : 0,
+        e && e.type == NSEventTypeKeyDown ? e.characters.UTF8String : "", NSApp.isActive, (__bridge void *)NSApp.keyWindow, (__bridge void *)NSApp.mainWindow,
+        NSApp.keyWindow ? class_getName([NSApp.keyWindow.firstResponder class]) : "", (__bridge void *)NSTextInputContext.currentInputContext, (__bridge void *)(window_now() ? page_in(window_now().contentView).inputContext : nil));
+    fclose(f);
+}
+static NSEvent *next_seen(id me, SEL c, NSEventMask m, NSDate *d, NSRunLoopMode r, BOOL q) {
+    NSEvent *e = next_was(me, c, m, d, r, q);
+    if (e && (e.type == NSEventTypeKeyDown || e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeAppKitDefined)) note_state("event", e);
+    return e;
+}
+
 int32_t ch_mac_dress(void) {
     @autoreleasepool {
         if (dressed) return 1;
@@ -366,6 +381,9 @@ int32_t ch_mac_dress(void) {
             tell(TOLD_LOOKS, 0, NSZeroPoint, nil);
         }];
         dressed = w;
+        Method next = class_getInstanceMethod(NSApplication.class, @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+        next_was = (void *)method_setImplementation(next, (IMP)next_seen);
+        note_state("dressed", nil);
         return 1;
     }
 }
