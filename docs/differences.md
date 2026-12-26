@@ -106,7 +106,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 ## A chat
 
 - `Chat.copy` is `Chat.copy_text`, since the language keeps `copy` for itself.
-- The Rust app ends with a panic when a part of the conversation is folded into its pill while what stood there before the connection was lost still shows (`put_aside` in `chat/events.rs`, by the place that the entries had before). Here the pill stands at the end then.
+- The Rust app ends with a panic when a part of the conversation is folded into its pill while what stood there before the connection was lost still shows (`put_aside` in `chat/events.rs`, by the place that the entries had before). Here the pill stands at the end then. So does what is said right after such a thought or answer, which makes the Rust app panic too (`stands_after`).
 
 ## A session
 
