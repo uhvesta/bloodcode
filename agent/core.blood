@@ -63,10 +63,7 @@ pub enum agent.Ask {
     SwapGo
     GoalCheck
     Aside { question: str }
-    Mcp { show: bool }
     McpLogin { name: str }
-    /// An MCP server was turned on or off. A failure is only `told` where the user asked for it.
-    McpSwitch { name: str, told: bool }
     /// The conversation as it was written down, for a turn that goes on in another runtime.
     Caught
     /// Nothing depends on the reply.
@@ -132,6 +129,8 @@ pub struct agent.AgentSpec {
     /// The model that is asked for, and whether that is its id by now and not what people call it.
     pub model: str = ""
     pub named: bool = false
+    /// How hard that is to think, or empty.
+    pub effort: str = ""
     /// It isn't the user's word that led to it.
     pub guest: bool = false
 }
@@ -166,6 +165,8 @@ pub struct agent.Fx {
     pub sizes: Option<Map<str, bool>> = .None
     pub jobs: Vec<agent.JobSpec> = []
     pub agents: Vec<agent.AgentSpec> = []
+    /// Calls of the tools of MCP servers, and what each wants.
+    pub served: Vec<(str, agent.Wish)> = []
     /// How far the agent says that it is with its intent: the call, and its arguments.
     pub progress: Vec<(str, std.json.Value)> = []
     /// What requests took, to be written down.
@@ -342,6 +343,8 @@ pub struct agent.Core {
     starting: bool = false
     /// Summaries that the runtime wrote by itself, for which there is no pill.
     lone: Vec<protocol.Checkpoint> = []
+    /// What the summary that is being written took so far.
+    summing: protocol.Tally = protocol.Tally {}
     /// What a summary is being written of.
     put: Option<agent.pills.Put> = .None
     /// The user stopped it, and which one of a part that is asked for now.
@@ -357,7 +360,7 @@ pub struct agent.Core {
     withheld: Vec<agent.swap.Withheld> = []
     stage: agent.swap.Stage = .None
     /// The conversation is being summarized between turns.
-    compacting: bool = false
+    pub compacting: bool = false
     /// The session or its model is new, and it isn't known yet how full the context is.
     sizing: bool = false
     /// The context after the last summary, below which another would gain nothing.
@@ -432,6 +435,8 @@ pub struct agent.Core {
     held: Option<str> = .None
     /// The front ends have pieces of an answer that isn't whole yet.
     writing: bool = false
+    /// What there is of the answer that is being written.
+    part: str = ""
     /// What the model was given last, and the same once it is known that it never got there.
     sent: str = ""
     unsent: Option<str> = .None
@@ -446,6 +451,8 @@ pub struct agent.Core {
     pub was_over: bool = false
     /// It was closed at work, which ends a turn like a stop by the user.
     pub was_at_work: bool = false
+    /// What waited goes since the session was opened, and no turn came to its end after that.
+    goes_by_itself: bool = false
     /// The user was told so, and nothing was said since.
     cut_off: bool = false
     last_answer: str = ""
@@ -527,19 +534,13 @@ pub fn agent.Core.suit(mut c: agent.Core, mut fx: agent.Fx) -> bool {
 /// The system prompt.
 pub fn agent.Core.system(c: agent.Core) -> str {
     let .Some(p) = c.profile else { return "" }
-    "${c.opts.prompts.text(p, c.tools, c.own_prompt)}${c.opts.role}".replace("{context}", c.context_path())
+    c.opts.prompts.text(p, c.tools, c.own_prompt, c.opts.role).replace("{context}", c.context_path())
 }
 
-/// What the model has in every request, piece by piece. `mcp` is the size of the MCP tools,
-/// which the runtime knows.
-pub fn agent.Core.loaded(c: agent.Core, mcp: u64) -> Vec<protocol.ContextPart> {
+/// What the model has in every request, piece by piece.
+pub fn agent.Core.loaded(c: agent.Core) -> Vec<protocol.ContextPart> {
     let all: Vec<(str, u64)> = []
-    if c.profile is .Some(p) {
-        all = c.opts.prompts.sizes(p, c.tools, c.own_prompt, c.opts.bash_timeout)
-        let first = all[0].1
-        all[0].1 = first + agent.prompt.tokens_of(c.opts.role)
-    }
-    all.push(("the tools of MCP servers", mcp))
+    if c.profile is .Some(p) { all = c.opts.prompts.sizes(p, c.tools, c.own_prompt, c.opts.role, c.opts.bash_timeout) }
     all.push(("the pinned intent", agent.prompt.tokens_of(c.told_intent.clone() ?? "")))
     parts_of(all)
 }
@@ -559,6 +560,7 @@ pub fn agent.Core.own_id(c: agent.Core) -> std.json.Value { serde.obj([("session
 /// Counts what a request took.
 pub fn agent.Core.charge(mut c: agent.Core, what: agent.For, model: str, used: protocol.Tally, mut fx: agent.Fx) needs { rt.Disk } {
     let own = what is .Talk
+    if what is .Compacting { c.summing.add(used) }
     let one = agent.Charge { what: what.clone(), model: model.clone(), used: used.clone() }
     c.ledger.add(one)
     fx.charges.push(one)
@@ -571,12 +573,22 @@ pub fn agent.Core.charge(mut c: agent.Core, what: agent.For, model: str, used: p
 pub fn agent.Core.tell_cost(c: agent.Core, mut fx: agent.Fx) {
     if c.opts.child || c.ledger.turns.is_empty() { return }
     let t = c.ledger.turns[c.ledger.turns.len() - 1]
-    let used = t.used.total()
+    let used = t.used.but_compacting()
     if !used.is_empty() { fx.events.push(.Spent { turn: t.id.clone(), used }) }
 }
 
 /// The tool calls that wait for their result.
 pub fn agent.Core.open_calls(c: agent.Core) -> Vec<str> { c.open_calls.clone() }
+
+/// The user stopped this call before it did anything, and it won't. Says whether it is one of this
+/// session's.
+pub fn agent.Core.stop_early(mut c: agent.Core, call: str) -> bool {
+    let works = !c.is_doomed(call) && c.calls_at_work().contains(call)
+    if works { c.doomed.push((call.clone(), "${BY_USER}.${not_again(BY_USER)}")) }
+    works
+}
+
+fn agent.Core.is_doomed(c: agent.Core, call: str) -> bool { c.doomed.any { d => d.0 == call } }
 
 pub fn agent.Core.has_point(c: agent.Core, id: str) -> bool needs { rt.Disk } { c.all_points().any { p => p.id == id } }
 
@@ -596,7 +608,7 @@ pub fn agent.Core.has_tasks(c: agent.Core) -> bool { !c.tasks.is_empty() }
 /// The runtime has nothing to do for it, and nothing is on its way to or from it.
 pub fn agent.Core.is_idle(c: agent.Core) -> bool {
     c.ready && !c.busy && !c.running && !c.compacting && !c.sizing && c.stage is .None && c.sending == 0 && c.model_asked == 0
-        && c.moving is .None && c.pending.is_empty() && c.questions.is_empty() && c.unkept is .None && !c.login.is_open() && !c.servers.is_moving()
+        && c.moving is .None && c.pending.is_empty() && c.questions.is_empty() && c.unkept is .None && !c.login.is_open()
 }
 
 /// It isn't looked at for a while.
@@ -612,19 +624,22 @@ pub fn agent.Core.is_begun(c: agent.Core) -> bool { !c.points.all { p => c.read.
 /// conversation in parts, was asked for something that can't be asked twice, or the user stops
 /// the turn.
 pub fn agent.Core.can_go_on(c: agent.Core) -> bool {
-    c.ready && c.stage is .None && !c.compacting && !c.stopping && c.moving is .None && c.unkept is .None && !c.login.is_open() && !c.servers.is_moving()
+    c.ready && c.stage is .None && !c.compacting && !c.stopping && c.moving is .None && c.unkept is .None && !c.login.is_open()
 }
 
 /// The runtime ended in the middle of a turn, and the next one has what was written down.
-pub fn agent.Core.goes_on_elsewhere(mut c: agent.Core, mut fx: agent.Fx) {
+pub fn agent.Core.goes_on_elsewhere(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
     c.sending = 0
     c.model_asked = 0
     c.sizing = false
+    c.ask_no_more(mut fx)
+    c.settle_all(mut fx)
     if !c.busy { return }
     fx.note("The Copilot runtime stopped by itself and is started again. The turn goes on.")
     c.running = false
     c.failed = true
     c.again = true
+    c.part = ""
     if std.mem.replace(mut c.writing, false) { fx.events.push(.Again) }
     if std.mem.take(mut c.begins) is .Some(p) { c.comes_again(p) }
     let steered = std.mem.take(mut c.steered)
@@ -659,6 +674,16 @@ pub fn agent.Core.give_back_unwritten(mut c: agent.Core, r: std.json.Value, mut 
     fx.repointed = true
     let after = std.mem.take(mut c.unsent)
     for l in lost { c.comes_again(l.1) }
+    if after is .Some(p) { c.comes_again(p) }
+}
+
+/// The runtime ended, and nobody can ask it what it wrote down. So whoever opens the session next
+/// gets the messages of this turn again, but for those that are there then.
+pub fn agent.Core.may_lack_words(mut c: agent.Core) {
+    let read = std.mem.take(mut c.read)
+    c.points.retain { p => !read.any({ r => r.0 == p.id }) }
+    let after = std.mem.take(mut c.unsent)
+    for r in read { c.comes_again(r.1) }
     if after is .Some(p) { c.comes_again(p) }
 }
 
@@ -702,10 +727,7 @@ pub fn agent.Core.command(mut c: agent.Core, move cmd: protocol.Command, now: u6
     if cmd is .Compact { show, .. } && !show && c.put_off(cmd, now, mut fx) { return }
     if cmd is .Uncompact { .. } && c.put_off(cmd, now, mut fx) { return }
     match move cmd {
-        .Prompt { text: t, queue } => {
-            let s = agent.line.Say.new(t)
-            c.say(if queue { agent.line.Say.later(move s) } else { s }, now, mut fx)
-        }
+        .Prompt { text: t, queue } => c.prompt(t, "", queue, now, mut fx)
         .Unqueue { id } => c.take_back(id, 0, true, now, mut fx)
         .TakeBack { id, to } => c.take_back(id, to, false, now, mut fx)
         .Later { line, then, to } => c.do_later(line, then, to, now, mut fx)
@@ -769,7 +791,7 @@ pub fn agent.Core.command(mut c: agent.Core, move cmd: protocol.Command, now: u6
         .AddDir { path } => c.add_dir(path, mut fx)
         .Mcp => c.tell_servers(mut fx)
         .McpLogin { name } => if c.ready {
-            fx.call("session.mcp.oauth.login", c.of(serde.obj([("serverName", serde.string(name)), ("clientName", serde.string("cheaphand"))])), .McpLogin { name })
+            fx.call(agent.servers.LOGIN_TO, c.of(serde.obj([("serverName", serde.string(name)), ("clientName", serde.string("cheaphand"))])), .McpLogin { name })
         } else { not_open(mut fx) }
         // The engine has written it down.
         .McpSwitch { name, on } => c.switch_server(name, on, mut fx)
@@ -780,6 +802,12 @@ pub fn agent.Core.command(mut c: agent.Core, move cmd: protocol.Command, now: u6
 }
 
 priv fn not_open(mut fx: agent.Fx) { fx.note("The session isn't open yet. Try again in a moment.") }
+
+/// The user's own message, and what goes along `with` it.
+pub fn agent.Core.prompt(mut c: agent.Core, whole: str, with: str, queue: bool, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let s = agent.line.Say.with(agent.line.Say.new(whole), with)
+    c.say(if queue { agent.line.Say.later(move s) } else { s }, now, mut fx)
+}
 
 /// A message that is kept under a name, of which the user sees what they typed.
 pub fn agent.Core.run(mut c: agent.Core, whole: str, shown: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
@@ -864,11 +892,18 @@ pub fn agent.Core.deliver(mut c: agent.Core, whole: str, mut fx: agent.Fx) needs
 pub fn agent.Core.flush_waiting(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
     // A message is a way on too.
     if std.mem.replace(mut c.again, false) && !c.has_next() { return c.retry(now, mut fx) }
-    if std.mem.replace(mut c.unfinished, false) && !c.was_over && !c.has_next() && !c.opts.child {
-        c.cut_off = true
-        fx.failed("The last turn wasn't finished.\nGo on with /retry.", .Retry)
+    if std.mem.replace(mut c.unfinished, false) && !c.was_over && !c.opts.child {
+        if !c.has_next() {
+            c.cut_off = true
+            fx.failed("The last turn wasn't finished.\nGo on with /retry.", .Retry)
+        } else if c.goes_by_itself { fx.note("The last turn wasn't finished. What waited for it goes now.") }
     }
     c.serve(now, mut fx)
+}
+
+/// Nobody waits for the answers to these any more.
+fn agent.Core.ask_no_more(mut c: agent.Core, mut fx: agent.Fx) {
+    for q in std.mem.take(mut c.questions) { fx.events.push(.Answered { id: q.id.clone(), text: "" }) }
 }
 
 pub fn agent.Core.abort(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
@@ -881,7 +916,7 @@ pub fn agent.Core.abort(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
         c.unsent = .Some(std.text.join(own, "\n\n"))
     }
     c.parked.clear()
-    for q in std.mem.take(mut c.questions) { fx.events.push(.Answered { id: q.id.clone(), text: "" }) }
+    c.ask_no_more(mut fx)
     c.give_up_summary(mut fx)
     if !(c.stage is .None) { return }
     if !c.busy {
@@ -951,7 +986,7 @@ pub fn agent.Core.owed(c: agent.Core) -> agent.Owed {
     let after = if own.is_empty() && waits.is_empty() { "" }
         else if c.points.is_empty() { c.owed_after.clone() ?? "" }
         else { c.points[c.points.len() - 1].id.clone() }
-    agent.Owed { said: own, waits, notices, after }
+    agent.Owed { said: own, waits, notices, after, went: c.goes_by_itself }
 }
 
 /// Takes up what an earlier run of the session still owed its agent.
@@ -960,7 +995,10 @@ pub fn agent.Core.owes(mut c: agent.Core, move o: agent.Owed) {
     c.unsent = if own == "" { .None } else { .Some(own) }
     c.notices.append_cloned(o.notices)
     if c.unsent is .Some(_) || !o.waits.is_empty() { c.owed_after = .Some(o.after.clone()) }
-    c.waits_again(o.waits.clone())
+    // Nobody stopped what was at work, so what waits for it goes on by itself. But that is done once:
+    // where it doesn't end well either, its user has to look.
+    c.goes_by_itself = !o.waits.is_empty() && c.was_at_work && !o.went && !c.opts.child
+    c.waits_again(o.waits.clone(), !c.goes_by_itself)
 }
 
 /// Forgets of that what the model did read while the session was closed.
@@ -983,7 +1021,7 @@ pub fn agent.Core.owes_less(mut c: agent.Core) needs { rt.Disk } {
 }
 
 /// Whether the last turn is at work or failed.
-pub fn agent.Core.is_unfinished(c: agent.Core) -> bool { c.busy || c.failed || c.cut_off || (c.unfinished && !c.was_over) }
+pub fn agent.Core.is_unfinished(c: agent.Core) -> bool { c.busy && !c.was_stopped() || c.failed || c.cut_off || (c.unfinished && !c.was_over) }
 
 pub fn agent.Core.switch_model(mut c: agent.Core, id: str, effort: str, mut fx: agent.Fx) {
     if !c.ready { return fx.note("The session isn't open yet. Pick the model again in a moment.") }
@@ -1060,6 +1098,7 @@ pub fn agent.Core.run_tool(mut c: agent.Core, data: std.json.Value, mut fx: agen
         let _ = c.doomed.try_remove(at)
         return c.refused(call, why, mut fx)
     }
+    if c.wish(name, args) is .Some(wish) { return fx.served.push((call, wish)) }
     let .Some(doer) = c.tools.doer(name) else { return refuse(mut fx, call, "There is no such tool.") }
     // Where a hook has let it run, nobody has asked the rules yet.
     let to_other = doer is .Agent && args.text("session") != ""
@@ -1070,6 +1109,7 @@ pub fn agent.Core.run_tool(mut c: agent.Core, data: std.json.Value, mut fx: agen
     let spec = match move doer {
         .Agent => return c.hand_on(call, args, mut fx)
         .Ask => return c.ask_user(call, args.unpacked(), mut fx)
+        .Servers(_) | .Served(_) => return
         .Progress => return fx.progress.push((call, args.unpacked()))
         .File => return c.work_on_file(call, name, args, mut fx)
         .Bash => {
@@ -1213,6 +1253,9 @@ pub fn agent.Core.hear(mut c: agent.Core, whole: str, now: u64, mut fx: agent.Fx
 }
 
 pub fn agent.Core.push_tasks(c: agent.Core, mut fx: agent.Fx) { fx.events.push(.Tasks { list: c.tasks.clone() }) }
+
+/// How a sub-agent ended that there never was. The model gets why with it.
+pub const NO_START: str = "nothing was started"
 
 /// How something ended that the user stopped, while the turn that it is of goes on.
 pub const BY_USER: str = "stopped by the user"

@@ -136,12 +136,13 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | --- | --- |
 | **In the message box** |  |
 | Enter | Sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over |
-| Esc | Stops the turn, or closes what you opened; twice it goes back to an earlier message. The first line of what is open stays at the top while you scroll in it. A click anywhere in it closes it too, and a drag marks text |
+| Esc | Stops the turn, or closes what you opened, or goes back to the list that this one was opened from; twice it goes back to an earlier message. The first line of what is open stays at the top while you scroll in it. A click anywhere in it closes it too, and a drag marks text |
 | Up, Ctrl-R | Takes back what waits, then earlier messages, one by one; or searches them |
 | Alt-M | Sends what is typed and what waits right now, without waiting for the turn (Option-M on a Mac) |
 | Shift-Tab, Ctrl-Shift-P | Chat, plan or autopilot; what runs without asking |
 | Ctrl-Shift-M | The model |
 | Ctrl-F | Finds words in the conversation |
+| PageUp, PageDown | Scroll; Ctrl-Home and Ctrl-End go to the first line and the last |
 | Ctrl-Shift-B | Puts the command that runs into the background |
 | 1, 2, 3 | Answer a question, and so do Up, Down and Enter. Tab adds words, Left and Right say for how long it holds |
 | Tab, Space, Ctrl-D | Where the agent asks you something: the next question, with Shift-Tab back; ticks an answer; declines. Escape cancels |
@@ -156,6 +157,7 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. With an intent, R is ready and D draft, and Alt with the arrows moves it |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the sessions, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
+| Ctrl +, Ctrl - | Everything larger, or smaller |
 | Ctrl-W, Ctrl-Q | Close the window, and leave |
 | **Beside the conversation** |  |
 | Ctrl-Shift-R | All changes of the checkout |
@@ -166,4 +168,4 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | Ctrl-<code>&#96;</code> | A terminal in the session's folder. In there, keys without Shift are for what runs in it, but for this one and Ctrl-Tab |
 | Ctrl-Shift-U | Marks the session as unread |
 
-On the page with the settings the arrows go from one to the next, Left and Right through what there is to pick, Enter takes it, and PageUp and PageDown scroll; the box at its top looks through all of them. `/help` shows all this in the window.
+On the page with the settings the arrows go from one to the next, Left and Right through what there is to pick, Enter takes it, and PageUp and PageDown scroll; what you type goes to the box at its top, which looks through all of them. `/help` shows all this in the window.

@@ -9,8 +9,11 @@ use cheaphand_protocol::{AgentMode, OwnPrompt};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::config::Env;
 use crate::mcp::ServersOff;
 use crate::runtime::CantOpen;
+use crate::served::{Wish, served};
+use crate::skills::{Skill, SkillFrom, also_named, named_in};
 
 fn ask(a: &Ask) -> Value {
     let name = format!("{a:?}");
@@ -22,14 +25,13 @@ fn ask(a: &Ask) -> Value {
         Ask::Pending(n) | Ask::PillWords(n) => json!([n]),
         Ask::Stopped(n) => json!([n]),
         Ask::Model { id, effort, waited } => json!([id, effort, waited]),
-        Ask::Tools { show } | Ask::Room { show } | Ask::Mcp { show } => json!([show]),
+        Ask::Tools { show } | Ask::Room { show } => json!([show]),
         Ask::Branch { at, title, rewind, start } => json!([at, title, rewind, start]),
         Ask::BranchIn { at, title, rewind } => json!([at, title, rewind]),
         Ask::PillKeep(w) => json!([w.focus, w.with, w.label, w.from, w.to]),
         Ask::PillBack { id } => json!([id]),
         Ask::Aside { question } => json!([question]),
         Ask::McpLogin { name } => json!([name]),
-        Ask::McpSwitch { name, told } => json!([name, told]),
         _ => json!([]),
     };
     json!([name, more])
@@ -57,7 +59,8 @@ fn told(fx: &Fx) -> Value {
         "flags": [fx.open, fx.anew, fx.kill, fx.leave, fx.repointed],
         "sizes": fx.sizes.as_ref().map(|s| { let mut all: Vec<_> = s.iter().collect(); all.sort(); json!(all) }),
         "jobs": fx.jobs.iter().map(|j| json!([j.call, work(&j.work), j.command, j.timeout, runner(j.runner), j.background])).collect::<Vec<_>>(),
-        "agents": fx.agents.iter().map(|a| json!([a.call, a.task, a.kind, a.background, a.session, a.title, a.model, a.named, a.guest])).collect::<Vec<_>>(),
+        "agents": fx.agents.iter().map(|a| json!([a.call, a.task, a.kind, a.background, a.session, a.title, a.model, a.named, a.effort, a.guest])).collect::<Vec<_>>(),
+        "served": fx.served.iter().map(|(call, w)| json!([call, w.server, w.tool, w.args.as_ref().map(|a| [a])])).collect::<Vec<_>>(),
         "progress": fx.progress,
         "charges": fx.charges.iter().map(|c| json!([c.model, c.used])).collect::<Vec<_>>(),
         "judge": fx.judge.iter().map(|j| json!([j.id, j.tool, j.detail, j.said])).collect::<Vec<_>>(),
@@ -74,17 +77,35 @@ fn told(fx: &Fx) -> Value {
     })
 }
 
+fn forbidden(c: &Core, tool: &str) -> Option<String> {
+    let (server, tool) = tool.split_once('/').unwrap();
+    c.forbids_served(&Wish { server: server.into(), tool: tool.into(), args: None })
+}
+
+fn servers_of(c: &Core) -> Vec<Event> {
+    let mut fx = Fx::default();
+    c.tell_servers(&mut fx);
+    fx.events
+}
+
+/// All that the model is told of its tools, as a number.
+fn tools_of(c: &Core) -> u64 {
+    let one = |t: copilot_sdk::types::Tool| format!("{}\n{}\n{}\n", t.name, t.description, serde_json::to_string(&t.parameters).unwrap());
+    let all: String = c.tools.declared(120).into_iter().map(one).collect();
+    crate::filetools::stamp(all.as_bytes()) & 0xffff_ffff
+}
+
 fn stands(c: &Core) -> Value {
     let o = c.owed();
     json!({
         "is": [c.ready, c.busy, c.running, c.stopping, c.compacting, c.sizing, c.failed, c.turning, c.forced, c.unanswered, c.rests, c.given_up,
             c.wording, c.squeeze, c.starting, c.greeted, c.sizes_asked, c.tiers, c.named, c.retried, c.new_turn, c.guest, c.writing, c.again, c.unfinished,
-            c.cut_off, c.locked, c.oriented, c.landing.checking],
+            c.cut_off, c.locked, c.oriented, c.landing.checking, c.goes_by_itself],
         "tells": [c.is_idle(), c.is_new(), c.is_begun(), c.is_moving(), c.can_go_on(), c.is_unfinished(), c.is_spent(), c.asks(), c.has_tasks(),
             c.goes_on_with_line(), c.goes_alone()],
         "counts": [c.context, c.limit, c.floor, c.pill_no, c.ids, c.calls_made, c.tools_run, c.turn_from, c.sending as u64, c.model_asked as u64,
             c.said_lines as u64, c.compact_at()],
-        "words": [c.model, c.effort, c.next_effort, c.title, c.hears, c.came, c.first, c.sent, c.last_answer, c.due, c.due_cost, c.own_after, c.open_goal()],
+        "words": [c.model, c.effort, c.next_effort, c.title, c.hears, c.came, c.first, c.sent, c.last_answer, c.due, c.due_cost, c.own_after, c.part, c.open_goal()],
         "maybe": [c.told_intent, c.told_prompt, c.owed_after, c.begins, c.held, c.unsent],
         "mode": [json!(c.mode), json!(c.permissions)],
         "stage": format!("{:?}", c.stage),
@@ -102,14 +123,19 @@ fn stands(c: &Core) -> Value {
         "moving": c.moving.as_ref().map(|m| json!([m.all, m.was, m.context, m.back])),
         "put": c.put.is_some(),
         "intent": c.intent,
-        "servers": [c.servers.any_on(), c.servers.is_moving()],
+        "summing": c.summing,
+        "parts_owed": c.parts_owed(),
+        "servers": [json!(servers_of(c)), json!(c.lacks_a_server()),
+            json!(c.tools.lists("a")), json!(c.tools.has_all_servers()), json!(["a/add", "b/find", "own/x"].map(|t| forbidden(c, t)))],
+        "tools": tools_of(c),
+        "loaded": c.loaded(),
         "own": c.own,
         "login": [c.login.is_open(), c.login.signed_out],
         "rules": c.rules.list(),
         "asks": [json!(c.pending.len()), json!(c.questions.iter().map(|q| &q.id).collect::<Vec<_>>())],
         "tasks": c.tasks,
         "due_at": c.next_due(),
-        "owed": [json!(o.said), json!(o.waits), json!(o.notices), json!(o.after)],
+        "owed": [json!(o.said), json!(o.waits), json!(o.notices), json!(o.after), json!(o.went)],
         "own_rules": c.own_rules(),
         "work": c.calls_at_work().collect::<Vec<_>>(),
         "profile": c.profile_name(),
@@ -204,6 +230,7 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
             let r = match s.text("how") {
                 "" => Ok(()),
                 "setup" => Err(CantOpen::Setup(of("why"))),
+                "lost" => Err(CantOpen::Lost(of("why"))),
                 _ => Err(CantOpen::Runtime(of("why"))),
             };
             c.opened(r, fx);
@@ -261,8 +288,52 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
         "elsewhere" => c.goes_on_elsewhere(fx),
         "branch" => c.branch(s.text("at"), s.text("title"), s.flag("rewind"), fx),
         "wrap_up" => c.wrap_up(fx),
-        "off" => c.turn_off(ServersOff { all: s.flag("all"), names: texts(s.at("names")) }, fx),
-        "servers" => c.servers.begin(texts(s.at("names")).into_iter()),
+        "off" => c.turn_off(ServersOff { all: s.flag("all"), names: texts(s.at("names")) }),
+        "servers" => {
+            // As the engine does it when it opens the session.
+            let all = s.at("all").as_object().cloned().unwrap_or_default();
+            let mcp = c.tools.servers(&all, &c.servers.off).unwrap_or(all);
+            let list: Vec<_> = served(&c.opts.home, mcp, &Env::default())
+                .iter()
+                .map(|x| match s.at("known").get(&x.name) {
+                    Some(t) => Arc::new(x.with(&Arc::new(t.as_array().unwrap().clone()))),
+                    None => x.clone(),
+                })
+                .collect();
+            c.servers.begin(&list);
+            if s.flag("anew") {
+                c.tools.offers_anew();
+            }
+            if s.flag("offer") {
+                let on = list.iter().filter(|x| !c.servers.off.has(&x.name)).cloned().collect();
+                c.tools.offer(on, s.flag("listed"));
+            }
+        }
+        "server_has" => c.server_has(s.text("name"), texts(s.at("tools"))),
+        "stop_early" => {
+            c.stop_early(s.text("call"));
+        }
+        "lack" => c.may_lack_words(),
+        "above" => {
+            let rules: Vec<Rule> = serde_json::from_value(s.at("rules").clone()).unwrap();
+            c.goes_by(&rules, fx);
+        }
+        "say" => {
+            // A message with the skills that it names.
+            let one = |x: &Value| Skill {
+                name: x.text("name").into(),
+                description: String::new(),
+                path: x.text("path").into(),
+                named: x.flag("named"),
+                told: true,
+                knows: Vec::new(),
+                from: if x.flag("own") { SkillFrom::Own } else { SkillFrom::User },
+            };
+            let all: Vec<Skill> = s.list("skills").iter().map(one).collect();
+            let named = named_in(s.text("text"), &all);
+            let with = also_named(&named).map_or_else(String::new, |t| format!("\n\n{t}"));
+            c.prompt(of("text"), &with, s.flag("queue"), now, fx);
+        }
         "prompt" => {
             let mut a = crate::store::load_about(&c.opts.home, &c.session);
             a.prompt = OwnPrompt { text: of("text"), theirs: s.flag("theirs"), ..OwnPrompt::default() };
