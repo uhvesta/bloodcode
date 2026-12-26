@@ -135,6 +135,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## The command line
 
+- In a folder whose own path isn't UTF-8 the program says so and does nothing. The Rust app begins there and goes by a path that doesn't exist, so its commands and files fail.
 - An argument that isn't UTF-8 is read with a sign in place of what is wrong in it. The Rust app ends with a panic.
 - `cheaphand --host` ends with code 130 when Ctrl-C comes before its window is there; the Rust app is ended by the signal, which a shell shows as the same.
 - `cheaphand serve` that somebody starts by hand on Linux holds more memory than one that a window started, which gets `MALLOC_ARENA_MAX=2` in both apps: each session has a thread here. The tests of many sessions set it.
