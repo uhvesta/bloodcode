@@ -1,0 +1,349 @@
+/// Other machines: which there are and how each can be reached, what their sessions are, and what
+/// `ssh` asks on the way. The window is on one machine at a time, and goes to another with the
+/// session that is picked there.
+namespace term.machines
+
+/// The setting that names them.
+priv const KEY: str = "machines"
+/// How long the list of sessions waits for a machine that is slow. After that what is known of it
+/// has to do.
+priv const PATIENCE: u64 = 1500 * rt.MILLI
+
+@derive(Eq, Default)
+pub struct Machine {
+    name: str = ""
+    up: bool = false
+    /// Why it isn't there, or nothing while it is being reached.
+    why: str = ""
+    need: Option<client.Need> = .None
+    door: bool = false
+    home: str = ""
+    /// The user asked for it here, and hears what comes of it.
+    wanted: bool = false
+}
+
+/// What a person calls a machine that `ssh` knows by this.
+pub fn term.short(name: str) -> str {
+    match try client.Host.parse(name) {
+        .Ok(h) => h.name()
+        .Err(_) => name.clone()
+    }
+}
+
+pub struct term.Machines {
+    all: Vec<Machine> = []
+    known: Map<str, Vec<protocol.SessionEntry>> = Map.new()
+    questions: Vec<(str, client.Question)> = []
+    typed: str = ""
+    /// What is done at the moment, to be said.
+    says: Option<str> = .None
+    /// What came of what the user asked for, to be read.
+    came: Option<str> = .None
+}
+
+pub fn term.Machines.new() -> term.Machines { term.Machines {} }
+
+priv fn term.Machines.find(m: term.Machines, name: str) -> Option<u64> { m.all.find_index({ x => x.name == name }) }
+
+/// The user's home directory there.
+pub fn term.Machines.home(m: term.Machines, name: str) -> Option<str> {
+    let i = m.find(name) ?? return .None
+    .Some(m.all[i].home.clone())
+}
+
+pub fn term.Machines.why(m: term.Machines, name: str) -> Option<str> {
+    let i = m.find(name) ?? return .None
+    if m.all[i].up { .None } else { .Some(m.all[i].why.clone()) }
+}
+
+/// Takes in what is told of a machine.
+pub fn term.Machines.news(mut m: term.Machines, name: str, n: client.News) {
+    if n is .Asks(a) {
+        match a {
+            .Asks(q) => m.questions.push((name.clone(), q.clone()))
+            .Settled(id) => {
+                if !m.questions.is_empty() && m.questions[0].1.id == id { m.typed = "" }
+                m.questions.retain({ q => q.1.id != id })
+            }
+        }
+        return
+    }
+    if n is .Known(list) { m.known.insert(name.clone(), list.clone()) }
+    let i = m.find(name) ?? return
+    if n is .Up(_) | .Away(_) | .Stuck(_, _) && m.all[i].wanted {
+        m.all[i].wanted = false
+        m.came = .Some(match n {
+            .Away(why) => "$why /machine $name shows what can be done."
+            .Stuck(_, why) => "$why /machine $name shows what can be done."
+            _ => "${term.short(name)} is connected. /resume lists its sessions too, and /machine $name begins one there."
+        })
+    }
+    match n {
+        .Up(home) => m.all[i] = Machine { name: name.clone(), up: true, home: home.clone() }
+        .Cut(why, door) => {
+            m.all[i].up = why is .None
+            m.all[i].why = why.clone() ?? ""
+            m.all[i].door = door
+        }
+        .Lost => m.all[i].up = false
+        .Away(why) => {
+            m.all[i].up = false
+            m.all[i].need = .None
+            m.all[i].why = why.clone()
+        }
+        .Stuck(need, why) => {
+            m.all[i].up = false
+            m.all[i].need = .Some(need)
+            m.all[i].why = why.clone()
+            if m.came is .None { m.says = .Some(why.clone()) }
+        }
+        .Doing(what) => m.says = .Some(what.clone())
+        _ => {}
+    }
+}
+
+/// Keeps up connections to the machines in the settings and no others.
+pub fn term.Machines.follow(mut m: term.Machines, f: client.Fleet<term.Letter>, settings: std.json.Value, new: Option<str>) needs { rt.World } {
+    let now: Option<str> = .None
+    let all = settings.get_view("settings") ?? return
+    for i in 0..all.len() {
+        let s = all.at_view(i) ?? continue
+        if now is .None && word_of(s, "key") == KEY { now = .Some(word_of(s, "value")) }
+    }
+    let said = now ?? return
+    let names: Vec<str> = []
+    for n in said.split(",") { if !text.is_blank(n) { names.push(text.trim(n).to_owned()) } }
+    let gone: Vec<str> = []
+    for x in m.all { if !names.contains(x.name) { gone.push(x.name.clone()) } }
+    for n in gone { f.part(n, true) }
+    m.all.retain({ x => names.contains(x.name) })
+    for n in names {
+        let .Ok(host) = try client.Host.parse(n) else { continue }
+        if m.has(n) { continue }
+        let wanted = if new is .Some(x) { x == n } else { false }
+        m.all.push(Machine { name: n.clone(), wanted })
+        f.join(n, .Host(host), .None, wanted)
+    }
+}
+
+/// A text under this key, or nothing.
+fn word_of(v: std.json.Value, key: str) -> str {
+    let x = v.get_view(key) ?? return ""
+    (x.as_str_view() ?? "").to_owned()
+}
+
+/// What the setting is to be with this machine, or without it.
+pub fn term.Machines.list_with(m: term.Machines, name: str, on: bool) -> std.json.Value {
+    let all: Vec<str> = []
+    for x in m.all { if x.name != name { all.push(x.name.clone()) } }
+    if on { all.push(name.clone()) }
+    serde.obj([("key", serde.string(KEY)), ("value", serde.string(std.text.join(all, ", ")))])
+}
+
+/// Where a session of the machine `on` can be moved to.
+pub fn term.Machines.targets(m: term.Machines, on: str) -> Vec<view.Target> {
+    let out: Vec<view.Target> = []
+    for x in m.all {
+        if x.name != on { out.push(view.Target { name: x.name.clone(), short: term.short(x.name), why: if x.up { .None } else { .Some(x.why.clone()) } }) }
+    }
+    if on != "" { out.push(view.Target { name: "", short: "", why: .None }) }
+    out
+}
+
+/// The user wants it to be reached now.
+pub fn term.Machines.want(mut m: term.Machines, name: str) { if m.find(name) is .Some(i) { m.all[i].wanted = true } }
+
+pub fn term.Machines.has(m: term.Machines, name: str) -> bool { m.find(name) is .Some(_) }
+
+// ------------------------------------------------------------ the sessions of all
+
+/// A list of sessions on its way: that of the machine that the window is on, and what the others say
+/// to the same question.
+pub struct term.Gathering {
+    /// Until when the others are waited for.
+    until: u64
+    /// What the machine of the window says, once it does.
+    here: Option<Result<std.json.Value, str>> = .None
+    /// The others: the number of the question, or 0 where none was asked, and what is known.
+    others: Vec<(u64, str, Vec<protocol.SessionEntry>)> = []
+}
+
+/// Asks all machines but the one that the window is on for their sessions.
+pub fn term.Machines.gather(m: term.Machines, f: client.Fleet<term.Letter>, on: str) -> term.Gathering needs { rt.World } {
+    let g = term.Gathering { until: std.sys.Clock.now() + PATIENCE }
+    let names: Vec<str> = [""]
+    for x in m.all { names.push(x.name.clone()) }
+    for name in names {
+        if name == on || !f.has(name) { continue }
+        let up = name == "" || m.why(name) is .None
+        let id: u64 = if up { f.ask(name, "session.list", serde.obj([("cwd", serde.string("")), ("elsewhere", serde.flag(true))])) } else { 0 }
+        g.others.push((id, name.clone(), m.known.lookup(name) ?? []))
+    }
+    g
+}
+
+/// Takes in an answer, if it is to one of its questions.
+pub fn term.Gathering.told(mut g: term.Gathering, id: u64, answer: Result<std.json.Value, protocol.RpcError>) -> bool {
+    let i = g.others.find_index({ o => o.0 != 0 && o.0 == id }) ?? return false
+    g.others[i].0 = 0
+    if answer is .Ok(v) { if (try serde.from_value<protocol.SessionList>(v)) is .Ok(l) { g.others[i].2 = l.sessions.clone() } }
+    true
+}
+
+/// Whether there is nothing left to wait for.
+pub fn term.Gathering.is_done(g: term.Gathering, now: u64) -> bool {
+    if g.here is .Some(h) { h is .Err(_) || now >= g.until || g.others.all({ o => o.0 == 0 }) } else { false }
+}
+
+/// All sessions among those of the machine that the window is on, the last used first.
+pub fn term.Gathering.end(move g: term.Gathering) -> Result<std.json.Value, str> {
+    let v = match move g.here {
+        .Some(.Ok(v)) => v
+        .Some(.Err(why)) => return .Err(why)
+        .None => return .Err("")
+    }
+    if g.others.is_empty() { return .Ok(v) }
+    let all = match try serde.from_value<protocol.SessionList>(v) { .Ok(l) => l.sessions, .Err(_) => [] }
+    for (_, name, theirs) in g.others {
+        for s in theirs {
+            // Of one that was moved the live one counts.
+            if s.about.went is .None { all.retain({ o => !(o.id == s.id && o.about.went is .Some(_)) }) }
+            if s.left || all.any({ o => o.id == s.id }) { continue }
+            all.push(protocol.SessionEntry { host: if name == "" { view.HERE } else { name.clone() }, ..s.clone() })
+        }
+    }
+    all.sort_by({ (a: protocol.SessionEntry, b: protocol.SessionEntry) -> Ordering => a.ago.cmp(b.ago) })
+    .Ok(serde.to_value(protocol.SessionList { sessions: all }))
+}
+
+// ------------------------------------------------------------ the lists
+
+/// The list of all machines; `on` is the one that the window is on.
+pub fn term.Machines.menu(m: term.Machines, on: str, user_home: str) -> view.Menu needs { std.sys.Fs } {
+    let items: Vec<view.Item> = []
+    for x in m.all {
+        let hint = if x.name == on { "you are on it" } else if x.up { "connected" } else if x.why == "" { "connecting" } else { x.why.clone() }
+        items.push(view.Item.new(x.name, hint, .Machine(.Show(x.name.clone()))))
+    }
+    if on != "" { items.push(view.Item.new("This computer", "a new session here", .Machine(.Begin(view.HERE)))) }
+    for n in client.ssh_names(user_home) {
+        if !m.has(n) { items.push(view.Item.new("Add $n", "from your ssh configuration", .Machine(.Add(n.clone())))) }
+    }
+    let menu = view.Menu.new("Machines", items)
+    menu.sought = .Some("")
+    menu.about = ["Their sessions show in /resume beside those here. /machine user@box adds one; it is reached with your own ssh."]
+    menu
+}
+
+/// What can be done with one.
+pub fn term.Machines.menu_of(m: term.Machines, name: str) -> Option<view.Menu> {
+    let i = m.find(name) ?? return .None
+    let x = m.all[i]
+    let items: Vec<view.Item> = []
+    if x.up {
+        items.push(view.Item.new("New session there", "", .Machine(.Begin(name.clone()))))
+        items.push(view.Item.new("Its sessions", "among all others", .AllSessions))
+    }
+    if !x.up || x.door {
+        if x.need is .Some(.Name) { items.push(view.Item.new("Correct its name", "it goes back into the message box", .Machine(.Rename(name.clone())))) }
+        items.push(helps(x))
+    }
+    items.push(view.Item.new("Take it off the list", "nothing on it changes", .Machine(.Remove(name.clone()))))
+    let menu = view.Menu.new(x.name, items)
+    if !x.up && x.why != "" { menu.about = [x.why.clone()] }
+    .Some(menu)
+}
+
+/// What may bring it back.
+priv fn helps(x: Machine) -> view.Item {
+    let need = x.need ?? client.Need.Other
+    if need == .Program { return view.Item.new("Put cheaphand there", "a copy of this one, into ~/.local/bin", .Machine(.Mend(x.name.clone()))) }
+    if need == .Runtime { return view.Item.new("Install the Copilot runtime there", "from npm, about 250 MB", .Machine(.Mend(x.name.clone()))) }
+    let reach: view.Pick = .Machine(.Reach(x.name.clone()))
+    if need == .SignIn || x.door { view.Item.new("Sign in", "ssh asks you here", reach) } else { view.Item.new("Try again now", "", reach) }
+}
+
+// ------------------------------------------------------------ what `ssh` asks
+
+pub fn term.Machines.asks(m: term.Machines) -> bool { !m.questions.is_empty() }
+
+/// Gives the keys to the question that is in view.
+pub fn term.Machines.key(mut m: term.Machines, f: client.Fleet<term.Letter>, k: term.KeyEvent) {
+    if m.questions.is_empty() { return }
+    let q = m.questions[0].1.clone()
+    let ctrl = k.has(term.CONTROL)
+    let says: Option<client.Hush> = .None
+    match k.code {
+        .Esc => {}
+        .Char(c) => {
+            if !ctrl { m.typed.push_char(std.text.Char(c)) }
+            if ctrl && c == 'u' { m.typed = "" }
+            if !ctrl || c != 'c' { return }
+        }
+        .Backspace => {
+            let at = m.typed.len()
+            if at > 0 {
+                at -= 1
+                while !m.typed.is_char_boundary(at) { at -= 1 }
+                m.typed = m.typed[0..at].clone()
+            }
+            return
+        }
+        .Enter => {
+            // Only the whole word means it.
+            if q.kind == .YesOrNo && text.trim(m.typed) != "yes" { return }
+            says = .Some(client.Hush { says: m.typed.clone() })
+        }
+        _ => return
+    }
+    m.typed = ""
+    let _ = try m.questions.remove(0)
+    f.answer(q.id, says)
+}
+
+pub fn term.Machines.paste(mut m: term.Machines, pasted: str) {
+    let n = pasted.len()
+    while n > 0 && (pasted.byte(n - 1) == '\r' || pasted.byte(n - 1) == '\n') { n -= 1 }
+    m.typed.push(pasted[0..n])
+}
+
+/// Draws the question over the lower part of the window.
+pub fn term.Machines.draw(m: term.Machines, mut buf: term.Buffer, theme: term.Theme) -> Option<term.Position> {
+    if m.questions.is_empty() { return .None }
+    let name = m.questions[0].0
+    let q = m.questions[0].1
+    let area = buf.area
+    let inner = area.width.saturating_sub(4)
+    let lines: Vec<term.Line> = [term.Line.of("ssh asks, for ${term.short(name)}", term.WARN.bold()), term.Line {}]
+    for l in text.lines(q.text) { lines.append_move(term.wrap(l, inner, term.TEXT)) }
+    lines.push(term.Line {})
+    let shown = match q.kind {
+        .YesOrNo => m.typed.clone()
+        .Secret => std.text.repeat("•", m.typed.char_count())
+        .Notice => ""
+    }
+    let at: Option<u64> = .None
+    if q.kind != .Notice {
+        at = .Some(lines.len())
+        let l = term.Line.of("> ", term.ACCENT)
+        l.add(term.fit(shown, inner.saturating_sub(3)), term.TEXT)
+        lines.push(l)
+        lines.push(term.Line {})
+    }
+    let help = match q.kind {
+        .YesOrNo => "Type yes and Enter if the fingerprint is the one of this machine; Esc leaves it."
+        .Secret => "Enter gives it to ssh, and it is kept nowhere; Esc leaves it."
+        .Notice => "Esc leaves it."
+    }
+    lines.append_move(term.wrap(help, inner, term.FAINT))
+    let height = std.num.min(lines.len() + 2, area.height)
+    let top = area.bottom() - height
+    term.sheet.draw(mut buf, term.Rect.new(area.x, top, area.width, height), theme, term.WARN, true)
+    // The end counts, where not all fits.
+    let skip = lines.len().saturating_sub(height.saturating_sub(2))
+    for i in skip..lines.len() { theme.put_at(mut buf, 2, top - area.y + 1 + i - skip, lines[i]) }
+    let row = at ?? return .None
+    if row < skip { return .None }
+    let width = 2 + std.num.min(shown.char_count(), inner.saturating_sub(3))
+    .Some(term.Position { x: area.x + 2 + width, y: top + 1 + row - skip })
+}
