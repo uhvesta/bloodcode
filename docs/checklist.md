@@ -185,9 +185,9 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `prompt_file` · text. A file whose text replaces the prompt of every profile for sessions. To change tools as well, write a profile. | x | ~ | ~ |
 | `runtime` · text. The path of the copilot-runtime program. Empty takes the one that cheaphand setup has put in. | x | ~ | ~ |
 | `provider` · object. A model provider with your own key, in place of GitHub Copilot. | x | ~ | ~ |
-| `mcp` · flag, by itself `true`. Use MCP servers. While this is off none starts, whatever brings it, also those that are added later. /mcp … | x | ~ | ~ |
-| `mcp_off` · list. MCP servers that are switched off, by name, wherever they come from. /mcp does the same. | x | ~ | ~ |
-| `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | ~ |
+| `mcp` · flag, by itself `true`. Use MCP servers. While this is off none starts, whatever brings it, also those that are added later. /mcp … | x | x | x |
+| `mcp_off` · list. MCP servers that are switched off, by name, wherever they come from. /mcp does the same. | x | x | x |
+| `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | x |
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. cheaphand mcp add writes one. | x | ~ | ~ |
 | `context` · no setting by itself: long or normal, a part of `model` on the page | x | x | ~ |
@@ -915,10 +915,13 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | x | x | ~ |
 | The tool `ask` · one question or several, choices, words | x | x | ~ |
 | The tool `mcp` · one for all MCP servers, with a line for each; its tools looked up when they are needed, or each listed as it is | x | x | x |
+| MCP servers · each in a session of its own, started when it is used, with the session (`runs`), or shared by all in a folder; stopped, called off, turned off, started again when it died | x | x | x |
+| MCP servers on the web · a sign-in, one that ran out, a key that is refused, an address where nobody answers | x | x | x |
+| MCP servers of sub-agents · those of their session, by its rules; only those that an agent's file names | x | x | x |
 | The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
 | The tool `progress` · steps, a link, later, done: in a session with an intent | x | x |  |
 | Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ |  |
-| Built-in tools of the runtime · such as `web_fetch`, `grep`; the search for tools where there are more than 20 | x | ~ | ~ |
+| Built-in tools of the runtime · such as `web_fetch`, `grep` | x | ~ | ~ |
 | Pictures · sent with a message, named in output as `image:PATH`, made smaller | x | x | ~ |
 | The prompt · built from the profile, the folder, skills, instructions, tools; what differs from session to session last | x | x | x |
 | Profiles · full, lean, side, intent, ask, by the model | x | x | x |
@@ -944,15 +947,15 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Trying again · after a failure, with the ways that help | x | x | ~ |
 | Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | x | x |
 | Context that the model edits · the conversation as a file | x | x | x |
-| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more | x | x | ~ |
-| Usage and credits · by turn, model, sub-agent, side chat; untold ones | x | x | ~ |
+| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more, a command in the background only for a while, copies that a killed server left | x | x | x |
+| Usage and credits · by turn, model, sub-agent, side chat; untold ones | x | x | x |
 | Sessions · new, resume, continue, rename, close, detach, archive, delete with what would be lost | x | ~ |  |
 | Sessions of Copilot CLI · listed, searched, gone on with in a copy; ours kept out of its list | x | x | x |
-| Rewind, undo, fork, diff · the conversation, the files, both; taking a rewind back; `mine` | x | ~ |  |
+| Rewind, undo, fork, diff · the conversation, the files, both; taking a rewind back; `mine`; a fork of a session that is at work | x | ~ | ~ |
 | Copies of files · before each message, shared by sessions, limits, cleaned up | x | x | ~ |
 | Worktrees and spaces · `.worktreeinclude`, folders of their own, what is lost with them | x | x |  |
-| Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | x | x |  |
-| A runtime that dies · is replaced, and the turn goes on | x | x | ~ |
+| Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | x | x | ~ |
+| A runtime that dies · is replaced, and the turn goes on | x | x | x |
 | Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | x | x | ~ |
 | Intents worked on by agents · run, at once, order, steps, later, three kills, pauses by itself | x | ~ |  |
 | The inbox | x | ~ |  |

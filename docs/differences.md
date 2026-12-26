@@ -46,7 +46,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - What happens in a session that nobody has open is dropped. The SDK keeps a little of it for whoever opens the session next, which this app never relied on.
 - When a runtime's output ends, calls fail up to a second later: the client waits that long for the process to say how it ended, so that a failure and the reason come together. The Rust app hears of the failure first and of the end after it.
-- The SDK asks for a list of all tools whenever a tool named `tool_search_tool` of the app's own is called. There is none, and so no such call here.
 - A runtime without `session.sendAndWait` can't be used for the second model: the SDK would send a message and wait for the events instead. The runtime that `cheaphand setup` installs has it.
 - The variables that an MCP server gets from the terminal are in the order of their names. In the Rust app they are in any order.
 - `$/cancelRequest` goes out for a call that isn't waited for any more under the same methods as with the SDK. One that opens a session is given up at once, also where it was only at the settings that come after.
@@ -114,12 +113,14 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - (From the Rust app) A copy of a session, by `/rewind` or `/fork`, is told of before its record is written, and a window that opens it at once may hear that there is no such session. Here it is written first.
 - (From the Rust app) A command that `Command.Force` stops may end without a word (`tool_end`) where the turn goes on at the same moment, about one time in three.
 - (From the Rust app) Work on a file that is stopped or put into the background before its turn came is left out and never answered (`work_on_files` in `engine/jobs.rs`).
-- (From the Rust app) If the runtime is killed right after it told of a message, a moment before it writes that down, twice in a row, the message is gone, though it is said that what was said is kept.
 - What reaches a session comes in one queue, in the order in which it happened: commands, words of other sessions, what the runtime says and what helpers found. The Rust app has three, and takes any of them first that has something.
 - What a session started for itself, such as the second model or a request that keeps a cache warm, ends with it. The Rust app lets that run to its end, which nobody hears any more.
 - A session is one thread while it sleeps and two while it works. Memory that is free goes back to the system each time it falls asleep, and not a second later for all together.
 - An error of `cache.toml` that no TOML could have is told in the words of Blood's reader. That a field is wrong is told as in the Rust app.
 - A tool of an MCP server whose schema is no JSON object ends the Rust app with a panic of the SDK, where the tools of servers are listed one by one (`mcp_listed`). Here the model is told of it as the server told it.
+- One thread looks after the MCP servers of all sessions of a program (`agent/serving/keeper.blood`). In the Rust app each server has tasks of its own, and whoever looks for a shared one holds up all others that look for any. Here nobody waits for that.
+- When a session is closed in the middle of a call that hangs, its MCP server ends with it. In the Rust app the task that waits for the call keeps the server, until it answers or the program ends.
+- `agent.install_runtime` lets only one install at a time by a lock on a file, also where two programs begin at once. In the Rust app that holds only within one program.
 
 ## The server
 

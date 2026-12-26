@@ -982,6 +982,8 @@ def mixed(seed):
             if then == "pill": w.tell("compact", name, focus="", **{"with": "In short: %d." % k, "label": "L%d" % k, "from": "", "to": "", "show": False}); until_quiet(w, name)
             if then == "back": w.tell("uncompact", name, id=""); until_quiet(w, name)
             if then in ("rewind", "fork"):
+                # How far the copies of the files are by then is chance.
+                time.sleep(QUIET)
                 w.tell("points", name)
                 list = w.event("points", name)["list"]
                 at = list[len(list) // 2]["id"] if list else ""

@@ -87,6 +87,22 @@ engine's thread ── rt.Mail<M> ◄── events, questions, answers ── Li
 - `Heard.Over` is the last that comes, however the runtime ended. Calls that had no answer have failed by then.
 - `agent.Runtime` is one with its temporary folder and its thread, `agent.Runtimes` are those that sessions share, and an `agent.Lease` is a place on one. They are linear: the compiler sees to it that each place is left.
 
+### MCP servers
+
+The runtime starts MCP servers in the session that has them, one after another, and one that never answers holds up the rest. So each server has a session of its own on the runtime, which says nothing to a model:
+
+```
+engines ── agent.serving.Order ──► the Keeper, one thread for all ◄── events, questions, answers ── the runtimes
+   ▲                                   │
+   └── Said.Server, Served, Serves ────┘
+```
+
+- The [Keeper](../agent/serving/keeper.blood) is an actor that never waits. For every question to a runtime it notes what the answer is for, and goes on with something else. In Rust each call and each server is a task that waits.
+- A server has a queue of its own for what must not happen at once: start, look, sign in, end. Only those for the same server wait for each other.
+- `Common.shared` is what all sessions of a program have of it. The thread begins with the first order, and ends with the last session that has a share.
+- A server that several sessions share ends with the last of them, one that runs on use with the session that used it. While that session rests, the server stays, and with it the runtime that it is on.
+- The model has one tool, `mcp`, or all tools of the servers as they are where `mcp_listed` says so (`agent/toolset.blood`). What a server has is kept on the disk (`agent/served.blood`), so most sessions know it without starting anything.
+
 ## Work in progress
 
 One package, one worker, one branch. Push small, finished pieces to `main`, rebased, with `blood check` and the tests of what changed passing. [checklist.md](checklist.md) has everything that there is to port, with what is done: whoever finishes something sets its marks there. [parity.md](parity.md) says what was compared with the Rust app by running both.
