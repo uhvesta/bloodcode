@@ -28,6 +28,7 @@ WORDS = ["x", "", "-", "--", "chat", "plan", "ask", "all", "text", "json", "5", 
 
 class Case:
     def __init__(self, name, args, stdin="", files=None, env=None, tty=False, before=None, cwd="work", keep=False, steps=None, limit=60):
+        limit = 15 if tty else limit
         self.name, self.args, self.stdin, self.files, self.env = name, args, stdin, files or {}, env or {}
         self.tty, self.before, self.cwd, self.keep, self.steps, self.limit = tty, before, cwd, keep, steps, limit
 
@@ -73,11 +74,13 @@ def prepare(root, case, runner):
         real = shutil.which(tool)
         if real:
             os.symlink(real, os.path.join(root, "bin", tool))
-    for name, body in case.files.items():
+    for n, (name, body) in enumerate(case.files.items()):
         path = os.path.join(root, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
             f.write(body.replace("ROOT", root) if isinstance(body, str) else json.dumps(body).replace("ROOT", root))
+        # No two at the same time, since some of them are listed by it.
+        os.utime(path, (1700000000 + 60 * n,) * 2)
     env = {"HOME": root + "/home", "PATH": root + "/bin", "TMPDIR": root + "/tmp", "LANG": "C.UTF-8", "TERM": "xterm", "USER": "you"}
     env.update({k: v.replace("ROOT", root) for k, v in case.env.items()})
     if runner:
@@ -178,7 +181,9 @@ review --title|--host a --connect b|doctor x|doctor --foo|models --m|-m x stop|-
 serve --leave --trust=1|-c --yolo=1|-c x --trust=1|mcp add -e A=b --trust=1|--leave serve|--prt serve|--port= serve|sessions -- read|mcp help --help|mcp help -x|help --help|-c=1|--jso|--ver|mcp add --zz|--max-turns 99999999999999999999999|sessions find --trust|--cd nowhere|-C nowhere doctor"""
     for line in lines.replace("\n", "|").split("|"):
         yield Case("wrong", line.split(" "))
-        if not line.startswith("help") and line not in ("--host a --connect b",):
+        # `serve foo` is a message, and would open the window.
+        first, second = (line.split(" ") + [""])[:2]
+        if first != "help" and (second[:1] in ("", "-") or first in ("mcp", "plugin", "completions", "intents") or second in SUBS.get(first, []) or first.startswith("-") and second not in VERBS):
             yield Case("wrong in a terminal", line.split(" ") + ["--nope"], tty=True)
     yield Case("wrong", ["--cd", ""])
     yield Case("wrong", ["--output", ""])
