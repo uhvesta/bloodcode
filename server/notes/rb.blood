@@ -7,13 +7,16 @@ namespace server
 /// write several, or go on with a thought. In milliseconds.
 priv const PAUSE: u64 = 30_000
 
+/// When something that review-base didn't take is tried again.
+priv const AGAIN: u64 = 60 * rt.SECOND
+
 /// What is known of a session's reviews in review-base.
 struct InRb {
     session: str
     /// Their checkouts, with their numbers there.
     reviews: Vec<(str, u64)> = []
     /// How its file was when it was read last.
-    stamp: Option<(i64, u64)> = .None
+    stamp: Option<agent.Stamp> = .None
     /// It is being read or written to.
     busy: bool = false
     /// When it didn't take something, until it is tried again; and whether the user knows.
@@ -274,4 +277,146 @@ fn read_rb(shelf: Shelf, home: str, env: Map<str, str>, session: str, reviews: V
         }
     }
     .Some(out)
+}
+
+/// What review-base's part of a helper does.
+@derive(Eq, Show)
+enum RbJob {
+    Read { env: Map<str, str>, session: str, reviews: Vec<(str, u64)> }
+    Write { env: Map<str, str>, session: str, all: Vec<ToWrite> }
+}
+
+fn RbJob.run(j: RbJob, shelf: Shelf, home: str) -> FromRb needs { rt.World } {
+    match j {
+        .Read { env, session, reviews } => .Read { session: session.clone(), there: read_rb(shelf, home, env, session, reviews) }
+        .Write { env, session, all } => {
+            let done: Vec<ToWrite> = []
+            let failed: Option<str> = .None
+            if agent.ReviewBase.find(env) is .Some(rb) {
+                for w in all {
+                    w.run(rb, session) catch { why => { failed = .Some(why.text.clone()); break } }
+                    done.push(w.clone())
+                }
+            } else { failed = .Some("rb isn't installed any more") }
+            .Wrote { session: session.clone(), done, failed }
+        }
+    }
+}
+
+priv fn Hub.rb_at(h: Hub, session: str) -> Option<u64> { h.in_rb.find_index { r => r.session == session } }
+
+/// Looks up which reviews of an open session are in review-base.
+fn Hub.know_reviews(mut h: Hub, session: str) needs { rt.World } {
+    let reviews = tree.in_review_base(h.shelf, h.s.home, session)
+    if reviews.is_empty() { h.in_rb.retain { r => r.session != session }; return }
+    if h.rb_at(session) is .None { h.in_rb.push(InRb { session: session.clone() }) }
+    if h.rb_at(session) is .Some(i) {
+        h.in_rb[i].reviews = reviews
+        h.in_rb[i].stamp = .None
+    }
+}
+
+/// Reads review-base's file where it is another one than before, and passes on what is due.
+fn Hub.look_at_rb(mut h: Hub) needs { rt.World } {
+    for session in h.in_rb.map({ r => r.session.clone() }) {
+        let .Some(l) = h.at(session) else { continue }
+        if !h.live[l].open() { continue }
+        let env = h.live[l].env.clone()
+        let stamp: Option<agent.Stamp> = if agent.rb_file(env) is .Some(f) { agent.stamp_at(f) } else { .None }
+        let .Some(i) = h.rb_at(session) else { continue }
+        let due = h.in_rb[i].failed is .Some(f) && std.sys.Clock.now() > f + AGAIN
+        if !h.in_rb[i].busy && stamp is .Some(_) && (h.in_rb[i].stamp != stamp || due) {
+            h.in_rb[i].busy = true
+            h.in_rb[i].stamp = stamp
+            let reviews = h.in_rb[i].reviews.clone()
+            h.help(.Rb(.Read { env, session: session.clone(), reviews }))
+        }
+        h.hand_over_ripe(session)
+    }
+}
+
+fn Hub.heard_rb(mut h: Hub, f: FromRb) needs { rt.World } {
+    match f {
+        .Read { session, there } => {
+            let .Some(i) = h.rb_at(session) else { return }
+            h.in_rb[i].busy = false
+            let .Some(there) = there else { return }
+            // Those of which another session is told are none of this one's business.
+            h.in_rb[i].reviews = there.map { t => (t.root.clone(), t.number) }
+            let closed: Vec<(u64, u64)> = []
+            for t in there { if t.closed is .Some(at) { closed.push((t.number, at)) } }
+            if tree.closed(h.shelf, h.s.home, session, closed) {
+                h.intents.news = true
+                h.announce()
+            }
+            let .Ok(n) = try h.notes_of(session) else { return }
+            let differs = false
+            for t in there { if h.reviews[n].take_in(t, session) { differs = true } }
+            for (id, i, text) in h.reviews[n].named() { h.ask_or_leave(session, id, i, text) }
+            if differs {
+                // Without a place to keep them they are read again next time.
+                let _ = try h.save_notes(session)
+                h.tell_notes(session)
+            }
+            if h.rb_at(session) is .Some(i) && h.in_rb[i].failed is .Some(f) && std.sys.Clock.now() > f + AGAIN { h.in_rb[i].failed = .None }
+            h.write_rb(session)
+        }
+        .Wrote { session, done, failed } => {
+            if h.reviews.find_index({ n => n.session == session }) is .Some(n) {
+                h.reviews[n].wrote(done)
+                let _ = try h.save_notes(session)
+            }
+            let .Some(i) = h.rb_at(session) else { return }
+            h.in_rb[i].busy = false
+            h.in_rb[i].stamp = .None
+            h.in_rb[i].failed = if failed is .Some(_) { .Some(std.sys.Clock.now()) } else { .None }
+            let told = std.mem.replace(mut h.in_rb[i].told, failed is .Some(_))
+            if failed is .Some(why) && !told { h.say(session, .Note { text: "review-base didn't take what was said to a comment: ${without_dots(why)}. It stands here, and is tried again." }) }
+            h.look_at_rb()
+        }
+    }
+}
+
+/// Hands what the user said there to the chat that they name, if they do.
+priv fn Hub.ask_or_leave(mut h: Hub, session: str, id: u64, i: u64, text: str) needs { rt.World } {
+    let to = try h.addressee(session, text)
+    let .Ok(n) = try h.notes_of(session) else { return }
+    match to {
+        .Ok(to) => if to != "" {
+            h.reviews[n].address(id, i, to)
+            h.put_question(session, id)
+        }
+        // Its writer is told there, and the agent can't take it for something to do.
+        .Err(e) => {
+            let to = if protocol.addressed(text) is .Some(a) { a.to } else { "" }
+            h.reviews[n].address(id, i, to)
+            h.reviews[n].told(id, to, "_${e.message}_")
+        }
+    }
+}
+
+/// Writes there what only stands here.
+fn Hub.write_rb(mut h: Hub, session: str) needs { rt.World } {
+    let .Some(i) = h.rb_at(session) else { return }
+    if h.in_rb[i].failed is .Some(_) { return }
+    // Until it was read, nobody knows what is there.
+    if h.in_rb[i].busy || h.in_rb[i].stamp is .None { return }
+    let .Some(l) = h.at(session) else { return }
+    let .Some(n) = h.reviews.find_index({ n => n.session == session }) else { return }
+    let all = h.reviews[n].to_write(h.in_rb[i].reviews)
+    if all.is_empty() { return }
+    h.in_rb[i].busy = true
+    h.help(.Rb(.Write { env: h.live[l].env.clone(), session: session.clone(), all }))
+}
+
+/// Gives the agent the comments that wait for it.
+priv fn Hub.hand_over_ripe(mut h: Hub, session: str) needs { rt.World } {
+    if !(h.at(session) is .Some(l) && h.live[l].open()) { return }
+    let .Some(n) = h.reviews.find_index({ n => n.session == session }) else { return }
+    let ripe = h.reviews[n].ripe(agent.now_ms())
+    // Since a rewind they wait in the one that goes on, too, and only its agent gets them.
+    if ripe.is_empty() || tree.is_left(h.shelf, h.s.home, session) { return }
+    let ids = h.reviews[n].give(ripe)
+    // Without a place to keep that they were sent, they were sent all the same.
+    let _ = try h.hand_over(0, session, .Some(ids))
 }

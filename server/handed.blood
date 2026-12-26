@@ -1,4 +1,10 @@
+/// Sessions that agents handed something off to. While one works for another it has no engine of its
+/// own: what happens in it comes from that one's, and what is said to it goes there. Once it has given
+/// its result it is a session like any other for whoever opens it.
 namespace server
+
+/// How long it isn't tidied up again.
+const TIDY: u64 = rt.SECOND
 
 /// Whose engine such a session is on.
 @derive(Eq, Show)
@@ -11,3 +17,260 @@ struct Handed {
     /// That engine is letting go of it.
     leaves: bool = false
 }
+
+/// How much of the end of a conversation an agent gets that asks what was said last.
+priv const END_OF_IT: u64 = 3000
+
+/// The end of a conversation, from the beginning of what somebody said.
+priv fn end_of(whole: str) -> str {
+    if whole.len() <= END_OF_IT { return whole.clone() }
+    let from = whole.len() - END_OF_IT
+    while !whole.is_char_boundary(from) { from += 1 }
+    let end = whole[from..].clone()
+    if text.split_once(end, "\n\n") is .Some((_, rest)) { rest.to_owned() } else { end }
+}
+
+priv fn Hub.handed(h: Hub, id: str) -> Option<Handed> { if h.at(id) is .Some(i) { h.live[i].handed.clone() } else { .None } }
+
+/// The session that the call `call` of an agent began, while it is on the engine of `main`.
+priv fn Hub.handed_by(h: Hub, main: str, call: str) -> Option<str> {
+    for i in 0..h.live.len_linear() { if h.live[i].handed is .Some(by) && by.main == main && by.call == call { return .Some(h.live[i].id.clone()) } }
+    .None
+}
+
+/// Those that handed this one off, the nearest first and the one with the engine last.
+fn Hub.above(h: Hub, id: str) -> Vec<str> {
+    let .Some(first) = h.handed(id) else { return [] }
+    let out: Vec<str> = []
+    let at = id.clone()
+    while h.handed(at) is .Some(by) {
+        at = by.by.clone()
+        out.push(by.by.clone())
+    }
+    // One between them may be on an engine of its own by now.
+    if at != first.main { out.push(first.main.clone()) }
+    out
+}
+
+/// Which session something happened in that came from the engine of `session`, and what as it is
+/// seen there. Those above it that show it have it by then.
+fn Hub.sort_out(mut h: Hub, session: str, it: protocol.Happened) -> (str, protocol.Happened) needs { rt.World } {
+    let of: Option<str> = if it.agent is .Some(c) { h.handed_by(session, c) } else { .None }
+    if it.event is .Child { call, child, title, handed } && handed { h.is_handed_off(session, of ?? session.clone(), call, child, title) }
+    let .Some(own) = of else { return (session.clone(), it.clone()) }
+    // It goes back to where they asked for it.
+    if it.event is .TakenBack { to, .. } {
+        if h.at(own) is .Some(i) {
+            if h.live[i].from_above.find_index({ a => a.0 == to }) is .Some(at) { if (try h.live[i].from_above.remove(at)) is .Ok(a) { return (a.1, it.clone()) } }
+        }
+    }
+    if it.event.shows_above() {
+        for up in h.above(own) {
+            if h.at(up) is .Some(i) { h.live[i].remember(it) }
+            h.publish(up, it)
+        }
+    }
+    (own, protocol.Happened.of(it.event.clone()))
+}
+
+priv fn Hub.is_handed_off(mut h: Hub, main: str, by: str, call: str, child: str, title: str) needs { rt.World } {
+    let .Some(i) = h.at(main) else { return }
+    // Both ways to it lead through that engine.
+    let l = Live.new(child, h.live[i].cwd, .None, h.live[i].env)
+    l.takes = false
+    l.made = true
+    l.handed = .Some(Handed { main: main.clone(), call: call.clone(), by: by.clone() })
+    l.told()
+    l.remember(protocol.Happened.of(.Title { text: title.clone() }))
+    if h.at(child) is .Some(j) { if (try h.live.remove(j)) is .Ok(was) { Live.end(move was) } }
+    h.live.push_linear(move l)
+    h.announce()
+}
+
+/// The engines that have to stay for what was handed off there, though nobody looks at them.
+fn Hub.needed(h: Hub) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.live.len_linear() {
+        let .Some(by) = h.live[i].handed else { continue }
+        if h.live[i].working() || h.is_watched(h.live[i].id) || !h.live[i].open() { out.push(by.main.clone()) }
+    }
+    out
+}
+
+/// Whether this one or another that it handed something off to is in `ids`.
+fn Hub.has_under(h: Hub, id: str, ids: Vec<str>) -> bool { ids.any { i => i == id || h.above(i).contains(id) } }
+
+/// Whoever opens one that has given its result goes on with it by an engine of its own. Where
+/// somebody watched it work, others join them.
+fn Hub.opens_handed(mut h: Hub, id: str) { if h.at(id) is .Some(i) && !h.live[i].working() && !h.is_watched(id) { h.release(id) } }
+
+/// Has the engine let go of a session that works there no more.
+fn Hub.release(mut h: Hub, id: str) {
+    let .Some(i) = h.at(id) else { return }
+    let .Some(by) = h.live[i].handed.clone() else { return }
+    if by.leaves { return }
+    h.live[i].handed = .Some(Handed { leaves: true, ..by.clone() })
+    h.tell(by.main, .Release { session: id.clone() })
+}
+
+/// Lets a session end, or go to an engine of its own.
+fn Hub.shut(mut h: Hub, id: str) {
+    if h.handed(id) is .Some(_) { h.release(id); return }
+    if h.at(id) is .Some(i) { h.live[i].close() }
+}
+
+/// The engine has let go of a session, or is over itself.
+fn Hub.is_let_go(mut h: Hub, id: str) needs { rt.World } {
+    let .Some(i) = h.at(id) else { return }
+    if h.live[i].handed is .None { return }
+    let (working, open) = (h.live[i].working(), h.live[i].open())
+    if working { h.happened(id, protocol.Happened.of(.Idle { aborted: true })) }
+    if open { h.happened(id, protocol.Happened.of(.Stopped)) }
+    h.ended(id)
+}
+
+/// The engine of `main` is over, and with it all that worked there.
+fn Hub.all_let_go(mut h: Hub, main: str) needs { rt.World } {
+    let on: Vec<str> = []
+    for i in 0..h.live.len_linear() { if h.live[i].handed is .Some(by) && by.main == main { on.push(h.live[i].id.clone()) } }
+    for id in on { h.is_let_go(id) }
+}
+
+/// Passes on what a client says to a session, wherever that one's engine is.
+fn Hub.give(mut h: Hub, peer: u64, id: str, c: protocol.Command) needs { rt.World } fails { protocol.RpcError } {
+    if is_theirs(c) && h.at(id) is .Some(i) && h.live[i].made { tree.wrote(h.shelf, h.s.home, id) }
+    if c is .Say { agent: call, .. } { if h.handed_by(id, call) is .Some(child) { tree.wrote(h.shelf, h.s.home, child) } }
+    if c is .Within { agent: call, command } && command is .TakeBack { if h.handed_by(id, call) is .Some(child) { if h.at(child) is .Some(i) { h.live[i].from_above.push((peer, id.clone())) } } }
+    let i = h.at(id) ?? fail protocol.RpcError.failed("The session $id isn't open.")
+    let working = h.live[i].working()
+    let .Some(by) = h.live[i].handed.clone() else { h.live[i].give(peer, c); return }
+    let to: protocol.Command = match c {
+        .Prompt { text, .. } if working => .Say { agent: by.call.clone(), text: text.clone() }
+        .Abort if working => .Halt { agent: by.call.clone() }
+        .TakeBack { .. } | .Unqueue { .. } | .Force if working => .Within { agent: by.call.clone(), command: c.clone() }
+        .Abort => return
+        .Answer { .. } | .Reply { .. } | .Say { .. } | .Within { .. } | .Report { .. } | .Halt { .. } => c.clone()
+        _ if working => fail protocol.RpcError.failed("It works for \"${h.title_of(by.main)}\". Stop it there or wait until it is done.")
+        _ => {
+            if !says(c) { fail protocol.RpcError.failed("It has given its result. Your next message goes on with it by itself.") }
+            // The client opens it again and says it to the engine that it has then.
+            h.live[i].late.push((peer, c.clone()))
+            h.happened(id, protocol.Happened.of(.Stopped))
+            h.release(id)
+            return
+        }
+    }
+    if h.at(by.main) is .Some(m) { h.live[m].give(peer, to) }
+}
+
+/// Whether a turn that is over leaves something for the user to read: not in a session where
+/// nobody but another agent ever wrote.
+fn Hub.is_for_user(h: Hub, id: str) -> bool needs { rt.World } { h.handed(id) is .None || h.shelf.about(h.s.home, id).wrote }
+
+/// What `session.report` does for a session that isn't on the engine of the one that handed it
+/// off any more: the agent there hears what was said last. `None` where that engine does it.
+fn Hub.report(mut h: Hub, session: str, call: str) -> Option<Result<(), protocol.RpcError>> needs { rt.World } {
+    let child = session.clone()
+    if call != "" {
+        if h.handed_by(session, call) is .Some(_) || h.handed(session) is .Some(_) { return .None }
+        child = h.shelf.list(h.s.home).find({ s => s.origin.how == agent.HANDED && s.origin.call == call })?.id.clone()
+    }
+    .Some(try h.report_of(child))
+}
+
+priv fn Hub.report_of(mut h: Hub, child: str) needs { rt.World } fails { protocol.RpcError } {
+    let s = agent.load_session(h.s.home, child) ?? fail protocol.RpcError.failed("No agent handed anything off to it.")
+    if s.origin.how != agent.HANDED { fail protocol.RpcError.failed("No agent handed anything off to it.") }
+    if h.handed(child) is .Some(by) { h.give(0, by.main, .Report { agent: by.call.clone() })?; return }
+    let last = h.last_words(child) ?? fail protocol.RpcError.failed("What was said there can only be read once it has been opened again.")
+    let up = h.above(s.origin.from)
+    let to = if up.is_empty() { s.origin.from.clone() } else { up[up.len() - 1].clone() }
+    h.wake(to, .None, .None)?
+    if h.at(to) is .Some(i) { h.live[i].told() }
+    h.tell(to, .Says { text: "What you handed off as `${s.title}` was gone on with, and now says:\n\n$last" })
+}
+
+/// What was said last in a session, or the end of what was.
+priv fn Hub.last_words(h: Hub, id: str) -> Option<str> needs { rt.World } {
+    if h.at(id) is .Some(i) {
+        let all = h.live[i].all()
+        let at = all.len()
+        while at > 0 {
+            at -= 1
+            if all[at].agent is .None && all[at].event is .Answer { text } { return .Some(text.clone()) }
+        }
+    }
+    let whole = std.sys.Fs.read_text(agent.conversation_path(h.s.home, id)) catch { _ => return .None }
+    .Some(text.trim(end_of(whole)).to_owned())
+}
+
+/// Has a session open that somebody has something to say to.
+fn Hub.wake(mut h: Hub, id: str, env: Option<Map<str, str>>, by: Option<agent.Errand>) needs { rt.World } fails { protocol.RpcError } {
+    if h.at(id) is .Some(i) {
+        if h.live[i].open() { return }
+        fail protocol.RpcError.failed("That session is closing. Try again.")
+    }
+    let known = agent.load_session(h.s.home, id) ?? fail protocol.RpcError.failed("That session is gone.")
+    // One that an agent made and nobody took over may do no more than whoever wants something
+    // of it now.
+    let made = known.origin.how == agent.HANDED || known.origin.how == "agent"
+    let how = agent.Start { env: if env is .Some(env) { env.clone() } else { h.env.clone() }, cwd: known.cwd.clone(), resume: id.clone(), sessions: true }
+    if by is .Some(e) && made && !h.shelf.about(h.s.home, id).wrote {
+        how.at_most = .Some(e.permissions)
+        how.ask = e.rules_that(.Ask)
+        how.deny = e.rules_that(.Deny)
+    }
+    let _ = h.launch(how)?
+}
+
+/// Which open sessions can't be put away now.
+priv fn Hub.in_use(h: Hub) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.live.len_linear() {
+        let here = h.here(h.live[i])
+        if here.working || here.asks || h.is_watched(here.id) { out.push(here.id) }
+    }
+    out
+}
+
+/// A turn is over in a session. If its user began it, they are done with what was handed off
+/// before that, so what they never touched goes to the archive.
+fn Hub.tidy(mut h: Hub, session: str) needs { rt.World } {
+    let .Some(i) = h.at(session) else { return }
+    let .Some(began) = std.mem.replace(mut h.live[i].began, .None) else { return }
+    h.untidy.push((session.clone(), began))
+    h.tidy_up()
+}
+
+/// Does so for all that wait for it. That reads the whole tree, so it is done now and then.
+fn Hub.tidy_up(mut h: Hub) needs { rt.World } {
+    if h.untidy.is_empty() || h.tidies { return }
+    h.tidies = true
+    let used = h.in_use()
+    let over = std.mem.replace(mut h.untidy, [])
+    h.help(.Tidy { over, used })
+}
+
+/// Puts away what a session's agent asked for with a command.
+fn Hub.mind_away(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
+    if it.agent is .Some(_) || !(it.event is .ToolEnd | .Idle) { return }
+    for id in agent.take_away(agent.sends_of(h.s.home, session)) {
+        let why = agent.why_kept(h.s.home, session, id)
+        if why is .None {
+            why = match try tree.archive(h.shelf, h.s.home, id, true, false, h.in_use()) {
+                .Ok(a) => if a.busy.is_empty() { .None } else { .Some("it is at work, waits for the user or is open") }
+                .Err(e) => .Some(e.message)
+            }
+        }
+        if why is .Some(why) { h.tell_agent(session, "\"${h.title_of(id)}\" wasn't put away: $why.") } else { h.announce() }
+    }
+}
+
+/// The agent of a session hears something with the next message.
+priv fn Hub.tell_agent(h: Hub, session: str, words: str) {
+    let up = h.above(session)
+    h.tell(if up.is_empty() { session.clone() } else { up[up.len() - 1].clone() }, .Heard { text: words.clone() })
+}
+
+/// Those, with what was handed off from them and never touched, and the chats beside each.
+fn Hub.with_all(h: Hub, ids: Vec<str>) -> Vec<str> needs { rt.World } { h.with_beside(agent.with_handed(h.s.home, ids)) }

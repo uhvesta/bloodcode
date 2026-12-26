@@ -5,8 +5,90 @@ namespace server
 
 /// What the agent of a session hears first that was made with an intent.
 const HEARS: str = "The user has a tree of sessions, and this one stands in it."
+
+/// What the agent of an intent is told by its user's leave: when it begins or is taken up again, and
+/// when it stopped without a word.
+priv const BEGIN: str = "Work on the intent of this session until all of what done means holds."
+priv const NUDGE: str = "You stopped, and didn't say that it is done. If all of what done means holds, say so with the tool progress. If you need something from me, ask. Otherwise go on."
+priv const NOT_YET: str = "It isn't done yet."
+priv const CHANGED: str = "I changed the intent of this session."
+
+/// Why one goes no further, and why nothing is begun any more.
+priv const SPENT: str = "The AI credits that you allow in the settings are used up. Start it again to give it as many more."
+priv const ALL_SPENT: str = "The AI credits that you allow in the settings are used up. Run gives the agents as many again."
+
+/// What an agent is told that calls its tool some other way.
+priv const TAKES: str = "It takes steps: a list of {text, state: open, doing or done}, link: a text, later: {title, and intent or open}, and done: a text."
+/// Longest title that is made of what an intent says.
+priv const TITLE: u64 = 60
+
 /// Why one stands still that its user stopped. They know that, so it isn't in the inbox.
 const BY_HAND: str = "You stopped it."
+
+/// What an intent is called by what it says: by what is wanted, or else by when it is done.
+priv fn title_by(whole: str) -> Option<str> {
+    let all = protocol.parts_of(whole)
+    if all.is_empty() { return .None }
+    let what = all[0].1.clone()
+    if all.find({ p => p.0 == "What" }) is .Some(p) { what = p.1.clone() }
+    let title = text.first_line(what, TITLE)
+    while title.ends_with(".") { title = title[0..title.len() - 1].clone() }
+    if title == "" { .None } else { .Some(title) }
+}
+
+/// A question that waits, of any session.
+struct Wait { session: str, why: protocol.Why }
+
+/// How far the agent of a session says that it is, with its tool. A model writes a step as the thing
+/// itself, or as its words alone, and so with what it notes for later: the schema of the tool only
+/// names the parts, to be short.
+priv struct Says { steps: Option<Vec<protocol.Step>> = .None, link: str = "", later: Option<Later> = .None, done: str = "" }
+
+@derive(serde.Json, Eq, Show)
+struct Later { title: str = "", intent: str = "", open: str = "" }
+
+priv fn Says.read(v: std.json.Value) -> Says fails { serde.Bad } {
+    serde.object(v, "struct Says")?
+    let s = Says {}
+    if v.get_view("steps") is .Some(all) && !(all is .Null) {
+        let steps: Vec<protocol.Step> = []
+        for one in serde.from_value<Vec<std.json.Value>>(all)? { steps.push(if one is .Str(text) { protocol.Step { text: text.clone() } } else { serde.from_value<protocol.Step>(one)? }) }
+        s.steps = .Some(steps)
+    }
+    if v.get_view("later") is .Some(l) && !(l is .Null) { s.later = .Some(if l is .Str(title) { Later { title: title.clone() } } else { serde.from_value<Later>(l)? }) }
+    if v.get_view("link") is .Some(t) { s.link = serde.from_value<str>(t)? }
+    if v.get_view("done") is .Some(t) { s.done = serde.from_value<str>(t)? }
+    s
+}
+
+/// Whether every intent would meet with it, so that going on with the next is of no use. What may be
+/// over by the next one is only taken for that when it comes `again`.
+fn stops_all(way: protocol.Way, again: bool) -> bool {
+    match way { .Login | .Model => true, .Retry => again, .None | .Compact => false }
+}
+
+/// Writes down a session with an intent that nobody has opened yet, under another one.
+priv fn write_new(home: str, title: str, parent: str) -> str needs { rt.World } fails { protocol.No } {
+    try {
+        let id = agent.write_session(home, title, "", HEARS)?
+        put_under(home, id, parent)?
+        id
+    } catch { e => fail protocol.No { why: "The session can't be written down: ${rt.io_text(e)}." } }
+}
+
+priv fn put_under(home: str, id: str, parent: str) needs { rt.World } fails { std.sys.IoError } {
+    let about = agent.read_about(home, id)?
+    about.parent = if parent == "" { "-" } else { parent.clone() }
+    agent.save_about(home, id, about)?
+}
+
+/// Why nothing is done in this one now.
+priv fn held(t: protocol.Intents, id: str) -> Option<str> {
+    if t.of(id)?.draft { return .Some("It is a draft. Say what done means, and mark it as ready.") }
+    .Some("\"${t.held_by(id)?.title}\" above it isn't ready, so nothing in it starts.")
+}
+
+priv fn failed(e: protocol.No) -> protocol.RpcError { protocol.RpcError.failed(e.why.clone()) }
 
 /// Fills in what the files of the sessions say: all that waits for the user, the latest first.
 fn whole_intents(shelf: Shelf, home: str, move t: protocol.Intents, move inbox: Vec<protocol.Waiting>) -> protocol.Intents needs { rt.World } {
@@ -34,4 +116,680 @@ fn whole_intents(shelf: Shelf, home: str, move t: protocol.Intents, move inbox: 
     inbox.sort_by { (a: protocol.Waiting, b: protocol.Waiting) -> std.Ordering => b.why.at.cmp(a.why.at) }
     t.inbox = inbox
     t
+}
+
+// ------------------------------------------------------------ the sessions
+
+/// Does what a request `intents.NAME` asks for.
+fn Hub.in_intents(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    if (try serde.from_value<std.BTreeMap<str, str>>(p.under("env"))) is .Ok(env) {
+        let own: Map<str, str> = Map.new()
+        env.for_each { k, v => own.insert(k.clone(), v.clone()) }
+        h.intents.env = own
+    }
+    if h.intents.broken() is .Some(why) && name != "get" && name != "add" { fail protocol.RpcError.failed(why) }
+    let session = p.text("session").to_owned()
+    let done = serde.none()
+    match name {
+        "get" => {
+            h.tell_of_intents(peer)
+            if h.intents.broken() is .Some(why) { fail protocol.RpcError.failed(why) }
+            h.away(peer, id, h.seen_intents())
+            return
+        }
+        "add" => {
+            let n = serde.from_value<protocol.NewIntent>(p) catch { e => fail protocol.RpcError.bad("intents.add: ${serde.text(e)}.") }
+            let new = h.add_intent(n) catch { e => fail failed(e) }
+            done = serde.obj([("session", serde.string(new))])
+        }
+        "change" => {
+            let c = serde.from_value<protocol.IntentChange>(p.under("change")) catch { e => fail protocol.RpcError.bad("intents.change: \"change\": ${serde.text(e)}.") }
+            h.change_intent(session, c)?
+        }
+        "run" => {
+            let on: Option<bool> = if p.get_view("on") is .Some(.Bool(b)) { .Some(b) } else { .None }
+            let at_once: Option<u64> = if p.get_view("at_once") is .Some(n) { n.as_u64() } else { .None }
+            h.run_intents(on, at_once)?
+        }
+        "start" => h.start_intent(session)?
+        "stop" => {
+            h.known_intent(session)?
+            h.stop_intent(session)
+        }
+        "laid" => {
+            // Another of its commands may leave one at the same time, and hears of its own.
+            let lists = agent.take_trees(agent.sends_of(h.s.home, session), .Some(p.text("name").to_owned()))
+            let told = ""
+            if !lists.is_empty() { told = h.lay(session, lists[lists.len() - 1]) catch { e => fail failed(e) } }
+            done = serde.obj([("told", serde.string(told))])
+        }
+        "undo" => done = serde.obj([("said", serde.string(h.undo_lot(session)?))])
+        _ => fail no_method("intents.$name")
+    }
+    h.reply(peer, id, .Ok(done))
+}
+
+priv fn Hub.known_intent(h: Hub, id: str) fails { protocol.RpcError } { if h.intents.all().of(id) is .None { fail protocol.RpcError.failed("That session has no intent here.") } }
+
+/// Makes a session with an intent, which is a draft, and gives its id.
+priv fn Hub.add_intent(mut h: Hub, given: protocol.NewIntent) -> str needs { rt.World } fails { protocol.No } {
+    if given.parent != "" && agent.load_session(h.s.home, given.parent) is .None { fail protocol.No { why: "The session it is to stand under is gone, or nothing was said in it yet." } }
+    // What is refused leaves no session behind.
+    let n = protocol.NewIntent.trimmed(given.clone())?
+    h.intents.hold(n.parent)
+    let id = write_new(h.s.home, n.title, n.parent)?
+    let done = try h.intents.change<()>({ mut t => try t.add(id, n.clone(), agent.now_ms()) })
+    h.or_drop([id.clone()], done)?
+    h.announce()
+    id
+}
+
+/// Takes the sessions `new` away again where their intents can't be kept, which whoever wanted them
+/// hears.
+priv fn Hub.or_drop(mut h: Hub, new: Vec<str>, done: Result<(), protocol.No>) needs { rt.World } fails { protocol.No } {
+    if done is .Err(e) {
+        for id in new { let _ = try agent.drop_session(h.s.home, id) }
+        h.intents.refresh()
+        fail protocol.No { why: e.why.clone() }
+    }
+}
+
+priv fn Hub.run_intents(mut h: Hub, on: Option<bool>, at_once: Option<u64>) needs { rt.World } fails { protocol.RpcError } {
+    if on == .Some(true) {
+        h.look_at_servers()
+        h.intents.count_anew()
+    }
+    h.intents.change<()>({ mut t =>
+        t.at_once = std.num.max(at_once ?? t.at_once, 1)
+        if on == .Some(true) {
+            // What stood still for a reason that is gone by now is tried again.
+            for i in mut t.intents {
+                if i.stage is .NeedsYou && i.why is .Some(w) && (w.kind is .Failed || w.text == BY_HAND || w.text == SPENT) {
+                    i.stage = .Open
+                    i.why = .None
+                }
+            }
+        }
+        if on is .Some(on) {
+            t.run = on
+            t.paused = ""
+        }
+        .Ok(())
+    }) catch { e => fail failed(e) }
+}
+
+/// Has an agent begin one, or go on with one that stood still, whether the others run or not.
+priv fn Hub.start_intent(mut h: Hub, id: str) needs { rt.World } fails { protocol.RpcError } {
+    h.known_intent(id)?
+    let .Some(i) = h.intents.all().of(id) else { return }
+    if i.at_work() { fail protocol.RpcError.failed("An agent is at it already.") }
+    if held(h.intents.all(), id) is .Some(why) { fail protocol.RpcError.failed(why) }
+    if h.intents.all().holds_others(id) { fail protocol.RpcError.failed("It is done by doing what stands under it.") }
+    if i.is_over() { fail protocol.RpcError.failed("It is over. Open it again first.") }
+    h.take_up(id, BEGIN)?
+}
+
+/// Gives an intent to the agent of its session, which is told `says`.
+priv fn Hub.take_up(mut h: Hub, id: str, says: str) needs { rt.World } fails { protocol.RpcError } {
+    if h.at(id) is .Some(i) {
+        if !h.live[i].open() {
+            // It still writes its files.
+            h.intents.later.push((id.clone(), says.clone()))
+            h.intents.set(id, .Working, .None)
+            return
+        }
+    } else {
+        let o = protocol.OpenSession { resume: id.clone() }
+        for k in h.intents.env.keys() { o.env.insert(k.clone(), h.intents.env.lookup(k) ?? "") }
+        let _ = h.launch(h.start(o)?)?
+    }
+    let _ = h.intents.nudged.remove(id)
+    let _ = h.intents.said.remove(id)
+    let _ = h.intents.wrong.remove(id)
+    let _ = h.intents.only_asked.remove(id)
+    let _ = h.intents.spent.remove(id)
+    if !h.intents.counted.contains(id) { let _ = h.intents.count(id, agent.millicredits_of(h.s.home, id)) }
+    h.intents.set(id, .Working, .None)
+    h.write_intent(id)
+    h.say_in(id, says)
+    h.announce()
+}
+
+/// Says something in a session in the name of its user, who asked for that.
+priv fn Hub.say_in(mut h: Hub, session: str, words: str) {
+    let .Some(i) = h.at(session) else { return }
+    h.live[i].give(0, .Prompt { text: words.clone(), queue: false })
+    // It has something to do, so it isn't let go of before it gets to it.
+    h.live[i].told()
+}
+
+/// Sees to it that a session with an intent has a folder to work in: one of its own, in that of
+/// the one above it if that has one. It is made at first use.
+fn Hub.house(h: Hub, id: str) needs { rt.World } fails { protocol.RpcError } {
+    let home = h.s.home.clone()
+    let .Some(s) = agent.load_session(home, id) else { return }
+    if s.cwd != "" || h.intents.all().of(id) is .None { return }
+    let over: Option<str> = .None
+    for i in h.intents.all().above(id) {
+        if i.plain { break }
+        if agent.load_session(home, i.id) is .Some(up) && agent.space_of(home, up.cwd) is .Some(_) { over = .Some(up.cwd.clone()); break }
+    }
+    let taken = h.shelf.list(home).map { s => s.cwd.clone() }
+    try {
+        let at = agent.make_named_space(home, over, s.title, { at => taken.contains(at) })?
+        agent.edit_session(home, id, { mut s => s.cwd = at.clone() })?
+    } catch { e => fail protocol.RpcError.failed("There can't be a folder for it: ${rt.io_text(e)}.") }
+}
+
+/// Writes down how the intent of a session stands, which its agent hears with the next message.
+priv fn Hub.write_intent(h: Hub, id: str) needs { rt.World } {
+    let .Some(i) = h.intents.all().of(id) else { return }
+    if i.parent != "" { h.write_down_to(i.parent, agent.above_path(h.s.home, id)) }
+    words.write_words(h.s.home, h.intents.all(), i)
+}
+
+/// Before a message of the user's goes to a session.
+fn Hub.before_message(mut h: Hub, session: str) needs { rt.World } {
+    if h.intents.all().of(session) is .Some(_) {
+        h.write_intent(session)
+        h.is_minded(session)
+    }
+    if h.intents.is_news_to(session) {
+        let under = h.intents.all().words_under(session)
+        h.tell(session, .Heard { text: if under == "" { "Nothing stands under this session any more." } else { "What stands under this session is different. It is like this now:\n\n$under" } })
+    }
+}
+
+/// Its user has something to do with it now, so it isn't only laid out any more.
+fn Hub.is_minded(mut h: Hub, session: str) needs { rt.World } {
+    if h.intents.all().of(session) is .Some(i) && i.laid { h.edit_intent(session) { mut i => i.laid = false } }
+}
+
+/// Changes what stands in the tree for a session. What can't be written shows as it is all the same.
+priv fn Hub.edit_intent(mut h: Hub, session: str, change: (mut protocol.Intent) -> ()) needs { rt.World } { let _ = try h.kept_intent(session, change) }
+
+priv fn Hub.kept_intent(mut h: Hub, session: str, change: (mut protocol.Intent) -> ()) needs { rt.World } fails { protocol.No } {
+    h.intents.change<()>({ mut t =>
+        if t.find(session) is .Some(i) { change(mut t.intents[i]) }
+        .Ok(())
+    })?
+}
+
+/// Those that agents are at.
+priv fn at_work(t: protocol.Intents) -> Vec<str> { [i.id.clone() for i in t.intents if i.at_work()] }
+
+priv fn Hub.change_intent(mut h: Hub, id: str, c: protocol.IntentChange) needs { rt.World } fails { protocol.RpcError } {
+    h.known_intent(id)?
+    let before = at_work(h.intents.all())
+    if c is .NotYet { if held(h.intents.all(), id) is .Some(why) { fail protocol.RpcError.failed(why) } }
+    if c is .Text { text } && h.intents.all().of(id) is .Some(i) && i.title == "" {
+        // Else it is called by the first thing that its agent is told, as all of them are.
+        if title_by(text) is .Some(text) { h.change_intent(id, .Title { text })? }
+    }
+    if c is .Move { parent, .. } { h.move_session(id, parent)? }
+    if c is .Title { text } { h.rename(id, text) }
+    h.intents.change<()>({ mut t => try t.change(id, c.clone(), agent.now_ms()) }) catch { e => fail failed(e) }
+    let after = at_work(h.intents.all())
+    for session in before { if !after.contains(session) { h.halt(session) } }
+    if c is .Agree { tree.through(h.shelf, h.s.home, id) }
+    if c is .Text && after.contains(id) {
+        h.write_intent(id)
+        h.say_in(id, CHANGED)
+    }
+    if c is .NotYet { text: words } && !h.intents.all().holds_others(id) { h.take_up(id, if text.is_blank(words) { NOT_YET } else { text.trim(words).to_owned() })? }
+    h.announce()
+}
+
+priv fn Hub.move_session(mut h: Hub, id: str, parent: str) needs { rt.World } fails { protocol.RpcError } {
+    let to = if parent == "" { "-" } else { parent.clone() }
+    let _ = tree.change(h.shelf, h.s.home, id, h.is_live(id), .Move { parent: to.clone() })?
+    h.intents.hold(to)
+}
+
+priv fn Hub.rename(h: Hub, id: str, given: str) needs { rt.World } {
+    let title = protocol.title_line(given)
+    if title == "" { return }
+    if h.is_live(id) { h.tell(id, .Called { title }); return }
+    let _ = try agent.edit_session(h.s.home, id, { mut s =>
+        s.title = title.clone()
+        s.named = true
+    })
+}
+
+/// What the user or the skill intent does with the intent of a session as with any other, for one
+/// that stands in the tree. Whether it is one.
+fn Hub.takes_intent(mut h: Hub, session: str, to: protocol.IntentTo, words: str) -> bool needs { rt.World } {
+    if h.intents.all().of(session) is .None { return false }
+    if to is .Clear { let _ = try h.change_intent(session, .Text { text: "" }) }
+    else if to is .Pin | .Draft && !text.is_blank(words) { let _ = try h.change_intent(session, .Text { text: words.clone() }) }
+    true
+}
+
+/// The agent of a draft wrote down what was found out.
+fn Hub.fill_in(mut h: Hub, session: str, words: str) needs { rt.World } {
+    if !(h.intents.all().of(session) is .Some(i) && i.draft && !i.is_over()) { return }
+    let named = agent.load_session(h.s.home, session) is .Some(s) && s.named
+    if !named { if title_by(words) is .Some(title) { h.rename(session, title) } }
+    let _ = try h.change_intent(session, .Text { text: words.clone() })
+}
+
+/// A session is called something else.
+priv fn Hub.mind_title(mut h: Hub, session: str, title: str) needs { rt.World } {
+    if h.intents.all().get(session) is .Some(i) && i.title != title {
+        h.edit_intent(session) { mut i =>
+            i.title = title.clone()
+            i.laid = false
+        }
+    }
+}
+
+/// Takes in what the agent of a session laid out under it, where its command didn't have that done
+/// itself.
+priv fn Hub.mind_laid(mut h: Hub, session: str) needs { rt.World } {
+    let from = agent.sends_of(h.s.home, session)
+    if !rt.exists(from) { return }
+    for list in agent.take_trees(from, .None) {
+        let words = h.lay(session, list) catch { e => e.why.clone() }
+        // For one that works for another here, the agent of that hears it.
+        let up = h.above(session)
+        if up.is_empty() { h.tell(session, .Came { text: words }) }
+        else { h.tell(up[up.len() - 1], .Came { text: "What `${h.title_of(session)}` laid out: $words" }) }
+    }
+}
+
+/// Makes sessions of what an agent laid out. Gives what it is told of that.
+priv fn Hub.lay(mut h: Hub, by: str, list: Vec<protocol.Laid>) -> str needs { rt.World } fails { protocol.No } {
+    if h.at(by) is .Some(i) && h.live[i].beside is .Some(_) { fail protocol.No { why: "This is a chat beside a session, and nothing can stand under it. Ask the user to have it laid out in that session." } }
+    let home = h.s.home.clone()
+    h.intents.hold(by)
+    let t = h.intents.all().to_owned()
+    if t.get(by) is .None { fail protocol.No { why: "This session isn't kept, so nothing can stand under it." } }
+    // Their ids are given first, so that a refusal leaves nothing behind.
+    let n: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    let lot = t.lay(by, list, { => n.set(n.get() + 1); "new-${n.get()}" }, agent.now_ms())?
+    for (id, _, _) in lot.prompts {
+        if h.shelf.about(home, id).prompt.theirs {
+            let title = if t.get(id) is .Some(i) { i.title.clone() } else { "" }
+            fail protocol.No { why: "Nothing was laid out. The user has changed the instructions of \"$title\" and they are theirs now. Leave them out, and say what you would change there." }
+        }
+    }
+    let ids: Map<str, str> = Map.new()
+    let added: Vec<str> = []
+    for new in lot.added {
+        let i: protocol.Intent = if t.get(new) is .Some(i) { i.to_owned() } else { protocol.Intent {} }
+        let id = write_new(home, i.title, ids.lookup(i.parent) ?? i.parent.clone())?
+        ids.insert(new.clone(), id.clone())
+        added.push(id)
+    }
+    for i in mut t.intents {
+        if ids.lookup(i.id) is .Some(id) { i.id = id }
+        if ids.lookup(i.parent) is .Some(id) { i.parent = id }
+    }
+    for p in mut lot.prompts { if ids.lookup(p.0) is .Some(id) { p.0 = id } }
+    lot.added = added
+    let named = agent.load_session(home, by) is .Some(s) && s.named
+    let goal = false
+    for c in mut lot.changed {
+        if c.1.id == by && named {
+            // The user gave it its title.
+            c.1.title = c.0.title.clone()
+            if t.find(by) is .Some(own) { t.intents[own].title = c.0.title.clone() }
+        } else if c.0.title != c.1.title { h.rename(c.1.id, c.1.title) }
+        if c.1.id == by && c.0.text != c.1.text { goal = true }
+    }
+    let done = try h.intents.change<()>({ mut all => all = t.clone(); .Ok(()) })
+    h.or_drop(lot.added, done)?
+    // The rest is there by now, so what can't be written is only told.
+    let not = ""
+    let prompts: Vec<(str, protocol.OwnPrompt, protocol.OwnPrompt)> = []
+    for (id, _, now) in lot.prompts {
+        match try tree.instruct(h.shelf, home, id, now) {
+            .Ok(had) => prompts.push((id.clone(), had, now.clone()))
+            .Err(e) => {
+                let title = if h.intents.all().get(id) is .Some(i) { i.title.clone() } else { "" }
+                not.push("\n\n\"$title\" didn't get its prompt: ${e.why}")
+            }
+        }
+    }
+    lot.prompts = prompts
+    h.intents.laid(by, lot)
+    h.announce()
+    let under = h.intents.all().words_under(by)
+    let told = if goal { "The goal of this session is written down. " } else { "" }
+    told.push(if under == "" { "Nothing stands under it yet." } else { "What stands under this session now:\n\n$under" })
+    told.push(not)
+    told
+}
+
+/// Takes back what the agent of a session laid out last. Gives what there is to say of that.
+priv fn Hub.undo_lot(mut h: Hub, by: str) -> str needs { rt.World } fails { protocol.RpcError } {
+    let lot = h.intents.lot(by) ?? protocol.Lot {}
+    if lot.added.is_empty() && lot.changed.is_empty() && lot.prompts.is_empty() { fail protocol.RpcError.failed("Nothing was laid out here that could be taken back.") }
+    // One that is open, or that something else stands under, stays too.
+    let home = h.s.home.clone()
+    let holds: Map<str, u64> = Map.new()
+    for s in h.shelf.list(home) {
+        let up = server.keeper.parent_of(home, s.id)
+        let n = (holds.lookup(up) ?? 0) + 1
+        holds.insert(up, n)
+    }
+    let kept: Vec<str> = []
+    for id in lot.added {
+        let own = h.intents.all().under(id).count { i => !i.plain }
+        if h.is_live(id) || (holds.lookup(id) ?? 0) > own { kept.push(id.clone()) }
+    }
+    for id in kept { h.is_minded(id) }
+    let (gone, back, stay) = h.intents.change<(Vec<str>, Vec<protocol.Intent>, u64)>({ mut t => .Ok(t.undo(lot, agent.now_ms())) }) catch { e => fail failed(e) }
+    for i in back {
+        h.rename(i.id, i.title)
+        if i.plain { let _ = try std.sys.Fs.remove(agent.aim_path(home, i.id)) }
+    }
+    let at = lot.prompts.len()
+    while at > 0 {
+        at -= 1
+        let (id, was, now) = lot.prompts[at].clone()
+        // One that stays keeps what it was given.
+        if lot.added.contains(id) || lot.changed.any({ c => c.0.id == id }) && !back.any({ b => b.id == id }) { continue }
+        if h.shelf.about(home, id).prompt == now { let _ = try tree.instruct(h.shelf, home, id, was) }
+    }
+    for id in gone {
+        if agent.load_session(home, id) is .Some(s) { agent.drop_empty_space(home, s.cwd) }
+        // Its record is only one more line in a list if it stays.
+        let _ = try agent.drop_session(home, id)
+    }
+    h.intents.laid(by, protocol.Lot {})
+    h.tell(by, .Heard { text: "The user took back what you laid out last, but for what they had to do with themselves." })
+    let said = "Took back ${text.plural(gone.len() + back.len(), "draft")}"
+    if stay > 0 { said.push(". $stay ${if stay == 1 { "stays" } else { "stay" }}, since you had to do with ${if stay == 1 { "it" } else { "them" }}") }
+    said.push(".")
+    h.say(by, .Note { text: said.clone() })
+    h.announce()
+    said
+}
+
+priv fn Hub.stop_intent(mut h: Hub, id: str) needs { rt.World } {
+    if !(h.intents.all().of(id) is .Some(i) && i.at_work()) { return }
+    h.stand_still(id, .Stopped, BY_HAND)
+    h.intents.later.retain { l => l.0 != id }
+    h.halt(id)
+}
+
+/// Stops the agent of a session, which nothing but a message has go on.
+priv fn Hub.halt(mut h: Hub, id: str) { if h.at(id) is .Some(i) { h.live[i].halt() } }
+
+/// These were put away though something is at work there, which their user was asked about.
+fn Hub.stop_away(mut h: Hub, ids: Vec<str>) needs { rt.World } {
+    for id in ids {
+        h.stop_intent(id)
+        if h.at(id) is .Some(i) && h.live[i].handed is .Some(_) { let _ = try h.give(0, id, .Abort) } else { h.halt(id) }
+    }
+}
+
+/// It goes no further without its user.
+priv fn Hub.stand_still(mut h: Hub, id: str, kind: protocol.WhyKind, words: str) needs { rt.World } {
+    h.intents.set(id, .NeedsYou, .Some(protocol.Why { kind, text: words.clone(), at: agent.now_ms() }))
+}
+
+/// Has agents take what is next, as many as may be at work at once.
+fn Hub.drive_intents(mut h: Hub) needs { rt.World } {
+    while true {
+        if h.intents.at_rest || !h.intents.all().run || h.intents.all().working() >= h.intents.all().at_once { return }
+        let id: Option<str> = if h.intents.all().next() is .Some(i) { .Some(i.id.clone()) } else { .None }
+        let .Some(id) = id else { h.intents.at_rest = true; return }
+        h.take_up(id, BEGIN) catch { e => {
+            h.stand_still(id, .Failed, e.message)
+            h.pause_intents(e.message)
+        } }
+    }
+}
+
+/// What agents may use since their user had them run is used up. Those at work come to an end.
+priv fn Hub.out_of_credits(mut h: Hub) needs { rt.World } {
+    h.pause_intents(ALL_SPENT)
+    for id in at_work(h.intents.all()) { if h.at(id) is .Some(i) { h.live[i].give(0, .WrapUp) } }
+}
+
+priv fn Hub.pause_intents(mut h: Hub, why: str) needs { rt.World } {
+    let _ = try h.intents.change<()>({ mut t =>
+        if t.run { t.paused = why.clone() }
+        t.run = false
+        .Ok(())
+    })
+}
+
+/// Goes on with those whose sessions were just closing.
+fn Hub.take_up_later(mut h: Hub) needs { rt.World } {
+    for (id, says) in std.mem.replace(mut h.intents.later, []) {
+        // Its user may have taken it back meanwhile.
+        if !(h.intents.all().of(id) is .Some(i) && i.at_work()) { continue }
+        h.take_up(id, says) catch { e => h.stand_still(id, .Failed, e.message) }
+    }
+}
+
+/// Takes in how far an agent says that it is. Gives what it is told.
+fn Hub.progress(mut h: Hub, session: str, said: std.json.Value) -> str needs { rt.World } fails { protocol.RpcError } {
+    let s = Says.read(said) catch { _ => fail protocol.RpcError.bad(TAKES.clone()) }
+    let i = h.intents.all().of(session) ?? fail protocol.RpcError.failed("This session has no intent any more.")
+    if i.draft { fail protocol.RpcError.failed("The intent of this session is a draft, so there is nothing to do for it yet.") }
+    let out: Vec<str> = []
+    if s.steps is .Some(steps) {
+        h.kept_intent(session, { mut i => i.steps = steps.clone() }) catch { e => fail failed(e) }
+        out.push("The steps are kept.")
+    }
+    if !text.is_blank(s.link) {
+        let _ = tree.change(h.shelf, h.s.home, session, true, .Attach { target: s.link.clone() })?
+        h.announce()
+        out.push("The link is attached.")
+    }
+    if s.later is .Some(l) {
+        h.note_later(session, l) catch { e => fail failed(e) }
+        out.push("It is noted for the user. Leave it to them.")
+    }
+    if !text.is_blank(s.done) {
+        h.intents.said.insert(session.clone(), text.trim(s.done).to_owned())
+        out.push("The user hears that it is done once your turn ends.")
+    }
+    if out.is_empty() { fail protocol.RpcError.failed("There is nothing in it.") }
+    std.text.join(out, " ")
+}
+
+priv fn Hub.note_later(mut h: Hub, by: str, l: Later) needs { rt.World } fails { protocol.No } {
+    let n = protocol.NewIntent.trimmed(protocol.NewIntent { title: l.title.clone(), text: l.intent.clone(), open: l.open.clone() })?
+    if n.title == "" { fail protocol.No { why: "It has no title." } }
+    let parent = if h.intents.all().get(by) is .Some(i) { i.parent.clone() } else { "" }
+    let id = write_new(h.s.home, n.title, parent)?
+    let done = try h.intents.change<()>({ mut t => try t.add_later(by, id, n.clone(), agent.now_ms()) })
+    h.or_drop([id], done)?
+    h.announce()
+}
+
+priv fn question_of(kind: protocol.WhyKind, words: str, id: str, choices: Vec<protocol.Choice>) -> Option<protocol.Why> needs { std.sys.Clock } {
+    .Some(protocol.Why { kind, text: words.clone(), id: id.clone(), choices: choices.clone(), at: agent.now_ms() })
+}
+
+/// Takes in what happened in a session, for its intent and for the inbox.
+fn Hub.mind_intents(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
+    let main = it.agent is .None
+    let why: Option<protocol.Why> = .None
+    match it.event {
+        .Permission { id, detail, .. } => why = question_of(.Permission, detail, id, [])
+        .Question { id, text: words, choices, fields, .. } => {
+            if fields.is_empty() { why = question_of(.Question, words, id, choices) }
+            else if fields.len() == 1 && fields[0].kind != .Several { why = question_of(.Question, words, id, fields[0].choices) }
+            else {
+                // It is answered part by part where the session shows.
+                let parts: Vec<str> = []
+                if fields.len() > 1 { for f in fields { parts.push(without_end("- ${f.title}: ${f.about}")) } }
+                why = question_of(.Question, text.trim("$words\n\n${std.text.join(parts, "\n")}").to_owned(), id, [])
+            }
+        }
+        .Settled { id, .. } | .Answered { id, .. } => h.settled { w => w.why.id == id }
+        .Idle { .. } | .Stopped if main => h.settled { w => w.session == session }
+        .Title { text: title } if main => h.mind_title(session, title)
+        _ => {}
+    }
+    if why is .Some(why) {
+        h.waits.push(Wait { session: session.clone(), why })
+        h.intents.news = true
+    }
+    if it.event is .ToolEnd | .Idle { h.mind_laid(session) }
+    if h.intents.all().of(session) is .Some(_) { h.mind_intent(session, it) } else if main { h.mind_landing(session, it.event) }
+    // One that works on its intent waits as long as something waits that it handed off.
+    let above = h.above(session)
+    if !above.is_empty() {
+        let a = above[above.len() - 1].clone()
+        if h.intents.all().of(a) is .Some(_) { h.mind_intent(a, protocol.Happened { agent: .Some(""), event: it.event.clone() }) }
+    }
+}
+
+priv fn without_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && (s.byte(n - 1) == ':' || s.byte(n - 1) == ' ') { n -= 1 }
+    s[0..n].clone()
+}
+
+priv fn Hub.settled(mut h: Hub, over: Wait -> bool) {
+    let before = h.waits.len()
+    h.waits.retain { w => !over(w) }
+    if h.waits.len() < before { h.intents.news = true }
+}
+
+/// What an agent came to that worked by itself, in a session that isn't in the tree.
+priv fn Hub.mind_landing(mut h: Hub, session: str, e: protocol.Event) needs { rt.World } {
+    let (kind, words): (protocol.WhyKind, str) = match e {
+        .Landed { how, why } => (if how == "done" { .SaysDone } else if how == "failed" { .Failed } else { .Stopped }, why.clone())
+        .Goal { state, text, .. } if state is .Met => (.SaysDone, text.clone())
+        .Goal { state, why, .. } if state is .Impossible => (.Stopped, why.clone())
+        _ => return
+    }
+    if h.at(session) is .Some(i) && h.live[i].beside is .Some(_) { return }
+    if h.is_looked_at(session) { return }
+    tree.says(h.shelf, h.s.home, session, protocol.Why { kind, text: words, at: agent.now_ms() })
+    h.intents.news = true
+}
+
+priv fn Hub.mind_intent(mut h: Hub, id: str, it: protocol.Happened) needs { rt.World } {
+    let main = it.agent is .None
+    let .Some(found) = h.intents.all().of(id) else { return }
+    let i = found.to_owned()
+    let was_at_work = i.at_work()
+    match it.event {
+        .Busy if main => {
+            let _ = h.intents.wrong.remove(id)
+            let _ = h.intents.spent.remove(id)
+            // Its user wrote to it by hand. If the agent only answers, it stands as it did.
+            if !i.draft && !i.is_over() && !was_at_work {
+                let _ = h.intents.nudged.insert(id.clone())
+                if i.why is .Some(w) && w.kind is .SaysDone { h.intents.said.insert(id.clone(), w.text.clone()) }
+                else if i.stage is .Open && i.steps.is_empty() { let _ = h.intents.only_asked.insert(id.clone()) }
+                h.intents.set(id, .Working, .None)
+            }
+        }
+        .Answer { text } if main => {
+            h.intents.failing = false
+            let _ = h.intents.wrong.remove(id)
+            h.intents.last.insert(id.clone(), text.clone())
+        }
+        .Error { text, way } if main => {
+            // Without a turn there is no end of one to wait for.
+            if was_at_work && !(h.at(id) is .Some(l) && h.live[l].working()) { h.went_wrong(id, text, way) } else { h.intents.wrong.insert(id.clone(), (text.clone(), way)) }
+        }
+        .Usage { millicredits, .. } if main => {
+            let used = h.intents.count(id, millicredits)
+            let most = h.most_credits.saturating_mul(1000)
+            if most > 0 && used >= most && was_at_work && h.intents.all().run { h.out_of_credits() }
+        }
+        .Landed { how, .. } if main && how == "credits" => { let _ = h.intents.spent.insert(id.clone()) }
+        .Idle { aborted } if main && was_at_work => h.turn_over(id, aborted)
+        .Stopped if main && was_at_work && !h.stopping => {
+            let later = h.intents.later.any { l => l.0 == id }
+            let wrong = h.intents.wrong.remove(id)
+            if later { return }
+            if wrong is .Some((text, way)) { h.went_wrong(id, text, way) } else { h.stand_still(id, .Stopped, BY_HAND) }
+        }
+        _ => {
+            if !was_at_work { return }
+            let why: Option<protocol.Why> = .None
+            for w in h.waits { if h.has_under(id, [w.session.clone()]) { why = .Some(w.why.clone()); break } }
+            if why is .None && !server.keeper.asks(i.why) { return }
+            let stage: protocol.Stage = if why is .Some(_) { .NeedsYou } else { .Working }
+            if i.stage != stage || i.why != why { h.intents.set(id, stage, why) }
+        }
+    }
+}
+
+/// The turn of an item's agent ended.
+priv fn Hub.turn_over(mut h: Hub, id: str, aborted: bool) needs { rt.World } {
+    let only_asked = h.intents.only_asked.remove(id)
+    if h.intents.said.remove(id) is .Some(words) { h.stand_still(id, .SaysDone, words); return }
+    if h.intents.wrong.remove(id) is .Some((words, way)) { h.went_wrong(id, words, way); return }
+    if h.intents.spent.remove(id) { h.stand_still(id, .Stopped, SPENT); return }
+    if aborted { h.stand_still(id, .Stopped, BY_HAND); return }
+    let at = h.at(id)
+    // It hears when a command in the background ends, and goes on.
+    if at is .Some(l) && h.live[l].has_tasks() { h.intents.set(id, .Working, .None); return }
+    if h.intents.all().holds_others(id) {
+        // It goes on once what it laid out under itself is done.
+        h.intents.set(id, .Open, .None)
+        h.settle_intents()
+        return
+    }
+    let reports = if at is .Some(l) { h.live[l].reports } else { true }
+    if reports && h.intents.nudged.insert(id.clone()) {
+        h.intents.set(id, .Working, .None)
+        h.say_in(id, NUDGE)
+        return
+    }
+    let last = h.intents.last.remove(id) ?? ""
+    // Its turn is still to come.
+    if only_asked && h.intents.all().of(id) is .Some(i) && i.steps.is_empty() { h.intents.set(id, .Open, .None); return }
+    h.stand_still(id, if reports { .Stopped } else { .SaysDone }, last)
+}
+
+priv fn Hub.went_wrong(mut h: Hub, id: str, words: str, way: protocol.Way) needs { rt.World } {
+    h.stand_still(id, .Failed, words)
+    let again = std.mem.replace(mut h.intents.failing, way is .Retry)
+    if stops_all(way, again) { h.pause_intents(words) }
+}
+
+/// The tree and what waits in open sessions, for whoever asks. The rest is read from the files.
+priv fn Hub.seen_intents(h: Hub) -> folder.Task needs { rt.World } {
+    let inbox: Vec<protocol.Waiting> = []
+    for w in h.waits {
+        if h.is_looked_at(w.session) || h.above(w.session).any({ a => h.is_looked_at(a) }) { continue }
+        let main = w.session.clone()
+        if h.at(w.session) is .Some(l) && h.live[l].beside is .Some(b) { main = b.0.clone() }
+        inbox.push(protocol.Waiting { title: text.first_line(w.why.text, 200), why: w.why.clone(), session: w.session.clone(), chat: h.title_of(main) })
+    }
+    .Intents { inbox, all: h.intents.all().to_owned() }
+}
+
+/// Something under one of them came or went.
+fn Hub.settle_intents(mut h: Hub) needs { rt.World } {
+    if h.intents.broken() is .Some(_) { return }
+    let _ = try h.intents.change<()>({ mut t => t.settle(agent.now_ms()); .Ok(()) })
+}
+
+/// The user sent comments on what this session's agent did in these checkouts.
+fn Hub.told(mut h: Hub, session: str, roots: Vec<str>) needs { rt.World } {
+    tree.told(h.shelf, h.s.home, session, roots)
+    h.intents.news = true
+}
+
+/// Whether this session has an intent in the tree. One that goes on with it after a rewind takes
+/// its place, with all that stands under it.
+fn Hub.has_intent(mut h: Hub, session: str) -> bool needs { rt.World } {
+    if h.intents.all().intents.is_empty() || session == "" { return false }
+    if h.intents.all().get(session) is .None {
+        for was in tree.left_to(h.shelf, h.s.home, session) {
+            let .Some(i) = h.intents.all().get(was) else { continue }
+            // Where one can't be written it stands where it stood.
+            let _ = try put_under(h.s.home, session, i.parent)
+            for under in h.intents.all().under(was) { let _ = try put_under(h.s.home, under.id, session) }
+            h.intents.goes_on_as(was, session)
+            h.intents.refresh()
+            break
+        }
+    }
+    h.intents.all().of(session) is .Some(_)
 }

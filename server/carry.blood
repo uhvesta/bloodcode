@@ -1,0 +1,252 @@
+/// Moves sessions to another machine and takes them in from one. A front end that knows both servers
+/// asks the one what goes and the other how it would stand there, and carries the parcel between
+/// them. A session is let go of here only once all of it is there, and shows there only after that.
+namespace server
+
+/// How long nobody may ask for anything of a session on its way before it is free again.
+priv const HOLD: u64 = 120 * rt.SECOND
+/// Most of a parcel in one answer.
+priv const MOST_OF_IT: u64 = 1_048_576
+
+/// Sessions on their way, which nobody opens meanwhile.
+struct Moving {
+    ids: Vec<str>
+    /// Their parcel, once there is one.
+    parcel: str = ""
+    /// It is being packed, however long that takes.
+    busy: bool = true
+    peer: u64
+    at: u64
+}
+
+/// Sessions to pack once those of them that are closing have closed.
+struct Packing { peer: u64, id: std.json.Value, ids: Vec<str>, take: protocol.Take, room: protocol.Room }
+
+/// Who waits for the answer to which call.
+fn Packing.asked(p: Packing) -> (u64, std.json.Value) { (p.peer, p.id.clone()) }
+
+/// What comes after the answer to a call.
+@derive(Eq, Show)
+enum After {
+    Nothing
+    /// The list of sessions is another.
+    Changed
+    Packed(Vec<str>)
+}
+
+/// What a helper does for a move.
+@derive(Eq, Show)
+enum MoveJob {
+    Look { known: Vec<str>, bare: bool, busy: Vec<str>, ends: Vec<str> }
+    Pack { ids: Vec<str>, take: protocol.Take, room: protocol.Room }
+    Read { parcel: str, at: u64, most: u64 }
+    Leave { parcel: str, to: str, session: str }
+    Back { session: str }
+    Room { going: protocol.Going, open: Vec<str> }
+    Begin(protocol.Parcel)
+    Place { parcel: str, room: protocol.Room }
+    Settle { parcel: str, session: str }
+    Drop { parcel: str, session: str }
+}
+
+priv fn part<T: serde.Json>(p: std.json.Value, method: str, key: str) -> T fails { protocol.RpcError } {
+    serde.from_value<T>(p.under(key)) catch { e => fail protocol.RpcError.bad("move.$method: \"$key\": ${serde.text(e)}.") }
+}
+
+priv fn cant(why: agent.Why) -> protocol.RpcError { protocol.RpcError.failed(if why.text.ends_with(".") { why.text.clone() } else { "${why.text}." }) }
+
+fn MoveJob.run(j: MoveJob, d: folder.Desk) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let home = d.home.clone()
+    match j {
+        .Look { known, bare, busy, ends } => {
+            let found = agent.carry.look(home, d.env, known, bare) catch { e => fail cant(e) }
+            found.busy = busy.clone()
+            found.ends = ends.clone()
+            serde.to_value(found)
+        }
+        .Pack { ids, take, room } => {
+            let known = tree.family(d.shelf, home, take.session, take.alone)
+            if known.any({ s => !ids.contains(s) }) { fail protocol.RpcError.failed("There is another session under it by now. Try it again.") }
+            serde.to_value(agent.carry.pack(home, d.env, known, take, room) catch { e => fail cant(e) })
+        }
+        .Read { parcel, at, most } => {
+            let data = agent.carry.read_parcel(home, parcel, at, std.num.min(most, MOST_OF_IT)) catch { e => fail cant(e) }
+            serde.obj([("data", serde.string(base64.encode(data)))])
+        }
+        .Leave { parcel, to, session } => {
+            // It may be asked again, where the answer got lost.
+            if !(d.shelf.about(home, session).went is .Some(w) && w.parcel == parcel) {
+                agent.carry.is_same(home, parcel) catch { e => fail cant(e) }
+                let ids = agent.carry.left_at(home, parcel) catch { e => fail cant(e) }
+                tree.leave(d.shelf, home, parcel, ids, to)?
+            }
+            serde.none()
+        }
+        .Back { session } => {
+            let (ids, parcel) = tree.come_back(d.shelf, home, session)?
+            agent.carry.drop_move(home, parcel)
+            serde.obj([("sessions", serde.texts(ids))])
+        }
+        .Room { going, open } => serde.to_value(agent.carry.room(home, d.env, going, open))
+        .Begin(parcel) => serde.obj([("at", serde.num(agent.carry.begin_part(home, parcel) catch { e => fail cant(e) }))])
+        .Place { parcel, room } => serde.to_value(agent.carry.place(home, d.env, parcel, room) catch { e => fail cant(e) })
+        .Settle { parcel, session } => {
+            let ids: Vec<str> = agent.carry.settle(home, d.env, parcel) catch { e => {
+                // It was done, and the answer got lost.
+                if agent.load_session(home, session) is .None || d.shelf.about(home, session).went is .Some(_) { fail cant(e) }
+                let own: Vec<str> = [session.clone()]
+                own
+            } }
+            serde.obj([("sessions", serde.texts(ids))])
+        }
+        .Drop { parcel, session } => {
+            if parcel == "" { agent.carry.drop_moves(home, session) } else { agent.carry.drop_move(home, parcel) }
+            serde.none()
+        }
+    }
+}
+
+/// Does it, and answers.
+fn move_job(d: folder.Desk, notes: std.sync.Sink<Note>, who: u64, id: std.json.Value, after: After, j: MoveJob) needs { rt.World } {
+    let r = try j.run(d)
+    // It has to be known before the client asks for more.
+    if after is .Packed(ids) { let _ = notes.send(.Packed { ids: ids.clone(), parcel: if r is .Ok(v) { .Some(v.text("id").to_owned()) } else { .None } }) }
+    let done = r is .Ok(_)
+    let _ = notes.send(.Say { who, line: reply_of(id, r) })
+    if done && after is .Changed { let _ = notes.send(.Changed) }
+}
+
+/// Why a session can't be opened, if it is elsewhere or on its way there.
+fn Hub.is_gone(h: Hub, session: str) -> Option<protocol.RpcError> needs { rt.World } {
+    if session == "" { return .None }
+    let now = std.sys.Clock.now()
+    if h.moving.any({ m => (m.busy || now < m.at + HOLD) && m.ids.contains(session) }) { return .Some(protocol.RpcError.failed("The session is on its way to another machine. Stop that first.")) }
+    let went = h.shelf.about(h.s.home, session).went?
+    .Some(protocol.RpcError.failed("The session was moved to ${went.to}, and goes on there."))
+}
+
+/// Those that a client had under way are free again once it is gone.
+fn Hub.sweep_moving(mut h: Hub) { h.moving.retain { m => m.busy || h.peers.has(m.peer) } }
+
+priv fn is_of(ids: Vec<str>, session: str) -> bool { !ids.is_empty() && ids[0] == session }
+
+priv fn Hub.free(mut h: Hub, parcel: str, session: str) needs { rt.World } {
+    h.moving.retain { m => m.parcel != parcel && !is_of(m.ids, session) }
+    let gone = h.packing.filter { p => is_of(p.ids, session) }
+    h.packing.retain { p => !is_of(p.ids, session) }
+    for p in gone { h.reply(p.peer, p.id, .Err(protocol.RpcError.failed("It was stopped."))) }
+}
+
+/// Does work that may take a while, and answers when it is done.
+priv fn Hub.away_with(mut h: Hub, peer: u64, id: std.json.Value, move after: After, move job: MoveJob) needs { rt.World } {
+    if h.who_is(peer) is .Some(who) { h.help(.Move { who, id: id.clone(), after, job }) }
+}
+
+fn Hub.packed(mut h: Hub, ids: Vec<str>, parcel: Option<str>) needs { rt.World } {
+    let .Some(p) = parcel else { h.moving.retain { m => m.ids != ids }; return }
+    let .Some(i) = h.moving.find_index({ m => m.ids == ids && m.busy }) else {
+        // It was stopped meanwhile.
+        h.help(.Drop { parcel: p.clone() })
+        return
+    }
+    h.moving[i].busy = false
+    h.moving[i].at = std.sys.Clock.now()
+    h.moving[i].parcel = p.clone()
+}
+
+fn Hub.in_move(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    // What was begun before it was turned off comes to its end.
+    let begins = method == "look" || method == "room" || method == "pack" || method == "begin"
+    if begins && !((try agent.Config.load(h.env)) is .Ok(c) && c.move_sessions) {
+        fail protocol.RpcError { code: protocol.RpcError.OFF, message: "Moving sessions is off on this machine. The setting move_sessions turns it on." }
+    }
+    let which = p.text("id").to_owned()
+    let session = p.text("session").to_owned()
+    // Somebody still wants something of it.
+    for m in mut h.moving { if m.parcel == which { m.at = std.sys.Clock.now() } }
+    let after: After = if method == "leave" || method == "back" || method == "settle" { .Changed } else { .Nothing }
+    let job: MoveJob = match method {
+        "look" => { h.look_at_going(peer, id, p)?; return }
+        "pack" => {
+            let ids = h.with_beside(part<Vec<str>>(p, method, "sessions")?)
+            let take = part<protocol.Take>(p, method, "take")?
+            h.pack(Packing { peer, id: id.clone(), ids, take, room: part<protocol.Room>(p, method, "room")? })?
+            return
+        }
+        "read" => {
+            let most: Option<u64> = if p.get_view("most") is .Some(n) { n.as_u64() } else { .None }
+            .Read { parcel: which, at: p.num("at"), most: most ?? MOST_OF_IT }
+        }
+        "leave" => .Leave { parcel: which, to: p.text("to").to_owned(), session }
+        "back" => {
+            if h.is_live(session) { fail protocol.RpcError.failed("The session is open.") }
+            .Back { session }
+        }
+        "room" => {
+            let going = part<protocol.Going>(p, method, "going")?
+            let open: Vec<str> = []
+            for i in 0..h.live.len_linear() { if h.live[i].open() { open.push(h.live[i].cwd.clone()) } }
+            .Room { going, open }
+        }
+        "begin" => .Begin(part<protocol.Parcel>(p, method, "parcel")?)
+        "write" => {
+            let data = base64.decode(p.text("data").to_owned()) catch { e => fail protocol.RpcError.bad("\"data\" has to be Base64: ${e.why}.") }
+            // They come one after the other, and each is short.
+            let at = agent.carry.write_part(h.s.home, which, p.num("at"), data) catch { e => fail cant(e) }
+            h.reply(peer, id, .Ok(serde.obj([("at", serde.num(at))])))
+            return
+        }
+        "place" => .Place { parcel: which, room: part<protocol.Room>(p, method, "room")? }
+        "settle" => .Settle { parcel: which, session }
+        "drop" => {
+            // Before it is packed nobody knows its parcel.
+            h.free(which, session)
+            .Drop { parcel: which, session }
+        }
+        _ => fail no_method("move.$method")
+    }
+    h.away_with(peer, id, after, job)
+}
+
+/// What goes with a session, and what is under way in it.
+priv fn Hub.look_at_going(mut h: Hub, peer: u64, id: std.json.Value, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    let take = serde.from_value<protocol.Take>(p) catch { e => fail protocol.RpcError.bad("move.look: ${serde.text(e)}.") }
+    if h.is_gone(take.session) is .Some(e) { fail e }
+    let known = tree.family(h.shelf, h.s.home, take.session, take.alone)
+    for s in known { h.has_no_intent(s)? }
+    let ids = h.with_beside(known)
+    let (busy, ends): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..h.live.len_linear() {
+        if !ids.contains(h.live[i].id) { continue }
+        if h.live[i].at_work() || h.here(h.live[i]).asks { busy.push(h.live[i].id.clone()) }
+        ends.append_move(h.live[i].runs())
+    }
+    h.away_with(peer, id, .Nothing, .Look { known, bare: take.bare, busy, ends })
+}
+
+priv fn Hub.has_no_intent(mut h: Hub, session: str) needs { rt.World } fails { protocol.RpcError } {
+    if h.has_intent(session) { fail protocol.RpcError.failed("The session has an intent, or one under it has, and those stay on this machine.") }
+}
+
+/// Closes what goes, and packs it once that has written its files.
+fn Hub.pack(mut h: Hub, p: Packing) needs { rt.World } fails { protocol.RpcError } {
+    for s in p.ids {
+        if h.at(s) is .Some(i) && h.live[i].open() && (h.live[i].at_work() || h.here(h.live[i]).asks) { fail protocol.RpcError.failed("The session is at work. Wait until its turn is over, or stop it.") }
+        if h.is_gone(s) is .Some(e) { fail e }
+        h.has_no_intent(s)?
+    }
+    if p.ids.any({ s => h.is_live(s) }) {
+        for s in p.ids {
+            if h.at(s) is .Some(i) && h.live[i].open() { h.publish(s, protocol.Happened.of(.Stopped)) }
+            h.shut(s)
+            for i in 0..h.peers.len() {
+                h.peers.all[i].watching.retain { w => w != s }
+                h.peers.all[i].pairing.retain { w => w != s }
+            }
+        }
+        h.packing.push(p.clone())
+        return
+    }
+    h.moving.push(Moving { ids: p.ids.clone(), peer: p.peer, at: std.sys.Clock.now() })
+    h.away_with(p.peer, p.id, .Packed(p.ids.clone()), .Pack { ids: p.ids.clone(), take: p.take.clone(), room: p.room.clone() })
+}

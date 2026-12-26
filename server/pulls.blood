@@ -331,3 +331,138 @@ fn pull_for(shelf: server.Shelf, home: str, session: str) -> Option<protocol.Pul
 
 /// How a session is about a pull request from its beginning.
 fn attached(p: protocol.PullOf) -> protocol.AboutChange { .Attach { target: p.url() } }
+
+// ------------------------------------------------------------ the sessions
+
+/// How often it is looked whether an open session's pull request has something new.
+priv const LOOK_AGAIN: u64 = 300 * rt.SECOND
+
+/// What came of work on the pull request of a session.
+@derive(Eq, Show)
+enum server.Pull {
+    /// It is checked out, and the session can begin.
+    Ready { ticket: u64, got: Result<(str, protocol.PullOf), protocol.RpcError> }
+    /// It was looked at, or brought up to date, of which the agent hears.
+    Seen { session: str, pull: protocol.PullOf, hears: str }
+}
+
+/// The sessions that wait for their code, and when each open one was last looked at.
+struct server.Pulls {
+    last: u64 = 0
+    waiting: Map<u64, (u64, std.json.Value, protocol.OpenSession)> = Map.new()
+    looked: Map<str, u64> = Map.new()
+}
+
+/// The client `old` has another wire now.
+fn server.Pulls.moved(mut p: server.Pulls, old: u64, peer: u64) {
+    for ticket in p.waiting.keys() { if p.waiting.lookup(ticket) is .Some(w) && w.0 == old { p.waiting.insert(ticket, (peer, w.1, w.2)) } }
+}
+
+/// What a helper does about pull requests.
+@derive(Eq, Show)
+enum server.PullJob {
+    CheckOut { ticket: u64, env: Map<str, str>, url: str }
+    Look { session: str, env: Map<str, str>, pull: protocol.PullOf }
+    /// What `pull.NAME` asks for.
+    Do { who: u64, id: std.json.Value, name: str, session: str, cwd: str, env: Map<str, str>, pull: protocol.PullOf, words: str, threads: Vec<(protocol.Thread, str)> }
+}
+
+priv fn answers(notes: std.sync.Sink<server.Note>, who: u64, id: std.json.Value, move v: std.json.Value) { let _ = notes.send(.Say { who, line: server.reply_of(id, .Ok(v)) }) }
+
+fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: std.sync.Sink<server.Note>) needs { rt.World } {
+    match j {
+        .CheckOut { ticket, env, url } => { let _ = notes.send(.Pull(.Ready { ticket, got: try check_out(home, env, url) })) }
+        // Without an answer it shows what was known before, and is asked again later.
+        .Look { session, env, pull } => if (try look(env, pull)) is .Ok(pull) { let _ = notes.send(.Pull(.Seen { session: session.clone(), pull, hears: "" })) }
+        .Do { who, id, name, session, cwd, env, pull, words, threads } => {
+            try {
+                if name == "post" {
+                    let url = post(env, pull, words, threads)?
+                    answers(notes, who, id, serde.obj([("url", serde.string(url))]))
+                    let _ = notes.send(.Posted { session: session.clone(), ids: threads.map({ t => t.0.id }) })
+                    return
+                }
+                let now = if name == "look" { look(env, pull)? } else { update(env, cwd, pull)? }
+                let hears = ""
+                if name == "update" && now.head != pull.head {
+                    // What is kept of its diff is an old one now.
+                    let _ = try read(shelf, home, env, pull.name, true)
+                    hears = "The pull request has new commits, and the checkout is at ${if now.head.len() >= 9 { now.head[0..9].clone() } else { now.head.clone() }} now."
+                }
+                answers(notes, who, id, serde.obj([("pull", serde.to_value(now))]))
+                let _ = notes.send(.Pull(.Seen { session: session.clone(), pull: now, hears }))
+            } catch { e => { let _ = notes.send(.Say { who, line: server.reply_of(id, .Err(e)) }) } }
+        }
+    }
+}
+
+/// Checks out what a new session is about, and opens it then.
+fn server.Hub.open_pull(mut h: server.Hub, peer: u64, id: std.json.Value, o: protocol.OpenSession) needs { rt.World } {
+    h.pulls.last += 1
+    let ticket = h.pulls.last
+    h.pulls.waiting.insert(ticket, (peer, id.clone(), o.clone()))
+    h.help(.Pull(.CheckOut { ticket, env: h.env_of(o), url: o.pull.clone() }))
+}
+
+fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { rt.World } {
+    match p {
+        .Ready { ticket, got } => {
+            let .Some((peer, id, o)) = h.pulls.waiting.remove(ticket) else { return }
+            match got {
+                .Err(e) => h.reply(peer, id, .Err(e.clone()))
+                .Ok((at, p)) => {
+                    if !h.peers.has(peer) {
+                        if agent.space_of(h.s.home, at) is .Some(space) { let _ = try agent.remove_space(space) }
+                        return
+                    }
+                    h.begin_with(peer, id, protocol.OpenSession { cwd: at.clone(), ..o }, .Some(p.clone()))
+                }
+            }
+        }
+        .Seen { session, pull, hears } => {
+            if pull_for(h.shelf, h.s.home, session) != .Some(pull.clone()) {
+                let _ = try server.tree.set_pull(h.shelf, h.s.home, session, pull)
+                h.publish(session, protocol.Happened.of(.Pull { pull: pull.clone() }))
+            }
+            if hears != "" { h.tell(session, .Heard { text: hears.clone() }) }
+        }
+    }
+}
+
+/// Where a session works and what it is about.
+priv fn server.Hub.about_pull(h: server.Hub, session: str) -> (str, protocol.PullOf, Map<str, str>) needs { rt.World } fails { protocol.RpcError } {
+    let none = "This session isn't about a pull request. /pr LINK starts one that is."
+    let pull = pull_for(h.shelf, h.s.home, session) ?? fail failed(none)
+    if h.at(session) is .Some(i) { return (h.live[i].cwd.clone(), pull, h.live[i].env.clone()) }
+    let s = agent.load_session(h.s.home, session) ?? fail failed(none)
+    (s.cwd.clone(), pull, h.env.clone())
+}
+
+/// Looks whether those that somebody watches have something new, though not all the time.
+fn server.Hub.look_at_pulls(mut h: server.Hub) needs { rt.World } {
+    for s in h.pulls.looked.keys() { if !h.is_live(s) { let _ = h.pulls.looked.remove(s) } }
+    let due: Vec<str> = []
+    for s in h.pulls.looked.keys() { if h.is_watched(s) && h.pulls.looked.lookup(s) is .Some(at) && std.sys.Clock.now() > at + LOOK_AGAIN { due.push(s.clone()) } }
+    for s in due { h.look_at_pull(s) }
+}
+
+/// Looks what is new about the pull request of an open session, if it has one.
+fn server.Hub.look_at_pull(mut h: server.Hub, session: str) needs { rt.World } {
+    let .Ok((_, pull, env)) = try h.about_pull(session) else { return }
+    h.pulls.looked.insert(session.clone(), std.sys.Clock.now())
+    h.help(.Pull(.Look { session: session.clone(), env, pull }))
+}
+
+/// What `pull.NAME` does with the pull request of a session.
+fn server.Hub.with_pull(mut h: server.Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    let session = p.text("session").to_owned()
+    let (cwd, pull, env) = h.about_pull(session)?
+    let threads: Vec<(protocol.Thread, str)> = []
+    if name == "post" {
+        let want: Vec<protocol.PullNote> = if p.under("notes") is .Null { [] } else { serde.from_value<Vec<protocol.PullNote>>(p.under("notes")) catch { e => fail protocol.RpcError.bad("pull.post: \"notes\": ${serde.text(e)}.") } }
+        threads = h.threads_for(session, want)?
+    }
+    if name == "update" && h.at(session) is .Some(i) && h.live[i].working() { fail failed("The agent is at work in the checkout. Update once it is done.") }
+    let .Some(who) = h.who_is(peer) else { return }
+    h.help(.Pull(.Do { who, id: id.clone(), name: name.clone(), session, cwd, env, pull, words: p.text("text").to_owned(), threads }))
+}

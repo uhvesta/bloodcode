@@ -1,9 +1,1030 @@
 /// The middle of the server: one thread that owns every connection and every open session.
 namespace server
 
-/// What reaches the hub.
-@derive(Eq, Show)
+/// How long a server that may leave waits for a client.
+priv const LINGER: u64 = 5 * rt.SECOND
+/// How long sessions may take to end when the server does.
+priv const GOODBYE: u64 = 10 * rt.SECOND
+
+/// How long a session has nothing to do before it leaves its Copilot runtime, and how many times as
+/// long a runtime stays without one. The first is `$CHEAPHAND_RESTS_AFTER` if that is set, in seconds.
+priv const RESTS: u64 = 60 * rt.SECOND
+priv const STAYS: u64 = 5
+
+priv fn rests_after(env: Map<str, str>) -> u64 {
+    let .Some(s) = env.lookup("CHEAPHAND_RESTS_AFTER") else { return RESTS }
+    let n = std.num.parse_f64(s) ?? -1.0
+    if n >= 0.0 && n < 18_000_000_000.0 { (n * 1_000_000_000.0).to_u64() } else { RESTS }
+}
+
+/// How long after something happened it is looked who has nothing left to do. That looks at all.
+priv const SOON: u64 = 50 * rt.MILLI
+
+/// How often those are let go of who never came back.
+priv const ROUNDS: u64 = 5 * rt.SECOND
+
+/// How many may be at the port at once who haven't shown the token.
+priv const MOST_STRANGERS: u64 = 16
+
+/// How long clients may take to read what was sent to them.
+priv const LAST_WORDS: u64 = rt.SECOND
+
+/// How often what is no longer needed is looked for. A server can stay for months.
+priv const SWEEP: u64 = 21_600 * rt.SECOND
+
+/// What reaches the hub, besides what its sessions report.
 enum Note {
     Line { peer: u64, text: str }
     Left { peer: u64 }
+    /// A line that a helper has for the client with this number.
+    Say { who: u64, line: str }
+    /// Sessions are deleted, and nobody else worked in their folders.
+    Clear(Clear)
+    /// What goes to another machine is in that parcel, or isn't in any.
+    Packed { ids: Vec<str>, parcel: Option<str> }
+    Pull(Pull)
+    /// Those whose turn was over were tidied up after.
+    Tidied
+    /// These comments of a session are on GitHub.
+    Posted { session: str, ids: Vec<u64> }
+    /// Changes that a session's agent sent for review were looked at: whether one is new, and what
+    /// its user is to know.
+    Took { session: str, any: bool, says: Vec<str> }
+    Rb(FromRb)
+    /// Work elsewhere changed what the list of sessions says.
+    Changed
+    /// And this where sessions stand in the tree, or whether they are still there.
+    Moved
+    /// These sessions were put away though something was at work there.
+    PutAway(Vec<str>)
+    /// And this what a setting is.
+    Set
+    /// A shell of the user's wrote something, or is over.
+    Shell { id: str }
+    /// The program was told to end.
+    Stop
+}
+
+linear struct Hub {
+    s: Serving
+    env: Map<str, str>
+    shelf: Shelf
+    names: Names
+    /// What the open sessions run on, and how long one does nothing before it leaves that.
+    common: agent.Common
+    rests: u64
+    /// The MCP servers that were off when that was last looked up.
+    servers_off: Option<agent.ServersOff>
+    /// How many AI credits may be used after the user's last word, by what they were told of last.
+    most_credits: u64
+    keep_warm: bool
+    peers: Peers
+    gone: Leavers
+    helpers: Helpers
+    live: Vec<Live>
+    /// Requests to open a session that is just closing.
+    later: Vec<(u64, std.json.Value, protocol.OpenSession)> = []
+    /// Sessions to delete once those of them that are closing have closed.
+    leaving: Vec<(u64, std.json.Value, Vec<str>, bool)> = []
+    /// The same for those that go to another machine, and what is on its way there.
+    packing: Vec<Packing> = []
+    moving: Vec<Moving> = []
+    /// What sessions want of others that are just closing.
+    held: Vec<(str, agent.Errand)> = []
+    /// Questions that wait, each with the session that asks.
+    asks: Map<str, str> = Map.new()
+    /// The intents of sessions, and all that is asked in any session.
+    intents: Keeper
+    waits: Vec<Wait> = []
+    /// Whose turn is over, with when it began, to be tidied up after, when that is to be, and whether
+    /// it is at work.
+    untidy: Vec<(str, u64)> = []
+    tidy_at: Option<u64> = .None
+    tidies: bool = false
+    shells: Shells
+    pulls: Pulls = Pulls {}
+    /// The commands at work that send a review with review-base.
+    submits: Set<str> = Set.new()
+    /// The chats that answer comments.
+    questions: Vec<Question> = []
+    /// Comments whose chat is just closing.
+    questions_later: Vec<(str, u64)> = []
+    /// The comments of the sessions that were asked for them.
+    reviews: Vec<Notes> = []
+    /// The open sessions with a review in review-base.
+    in_rb: Vec<InRb> = []
+    last_peer: u64 = 0
+    /// What whoever comes by the port has to say.
+    token: str
+    notes: std.sync.Sink<Note>
+    reports: std.sync.Sink<agent.Report>
+    stopping: bool = false
+}
+
+/// A port of this machine, and the word that opens it.
+linear struct Port { listener: std.os.Fd, token: str }
+
+/// Where the hub gets its messages.
+linear struct Inbox { notes: std.sync.Channel<Note>, reports: std.sync.Channel<agent.Report> }
+
+fn Inbox.new() -> Inbox { Inbox { notes: std.sync.Channel.new(0), reports: std.sync.Channel.new(0) } }
+
+fn Inbox.end(move i: Inbox) {
+    let Inbox { notes, reports } = move i
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move reports)
+}
+
+/// What the hub's thread begins with.
+linear struct Begins { s: Serving, env: Map<str, str>, listener: std.os.Fd, port: Option<Port>, inbox: Inbox, lock: std.os.Fd, over: std.sync.Sink<()> }
+
+/// Where there is no thread for it.
+fn Begins.drop(move b: Begins) needs { rt.World } {
+    let Begins { listener, port, inbox, lock, over, .. } = move b
+    std.sys.Net.close_quiet(move listener)
+    if move port is .Some(p) { Port.close(move p) }
+    Inbox.end(move inbox)
+    std.sys.Fs.close_quiet(move lock)
+    std.sync.Sink.release(move over)
+}
+
+fn Hub.new(s: Serving, env: Map<str, str>, token: str, inbox: Inbox) -> Hub needs { rt.World } {
+    let settings = (try agent.Config.load(env)).ok()
+    let rests = rests_after(env)
+    let shelf = Shelf.new()
+    let names = Names.new()
+    let notes = inbox.notes.sink()
+    let helpers = Helpers.new(s.home, env, shelf, names, notes)
+    Hub {
+        s: s.clone(), env: env.clone(), shelf: move shelf, names: move names, common: agent.Common.staying(rests * STAYS), rests,
+        servers_off: if settings is .Some(c) { .Some(c.servers_off.clone()) } else { .None },
+        most_credits: if settings is .Some(c) { c.most_credits } else { 0 }, keep_warm: settings is .Some(c) && c.keep_warm,
+        peers: Peers.new(), gone: Leavers.new(), helpers: move helpers, live: Vec.new_linear<Live>(), intents: Keeper.load(s.home, env), shells: Shells.new(),
+        token: token.clone(), notes: move notes, reports: inbox.reports.sink(),
+    }
+}
+
+/// Lets go of all that it has. The sessions are over by then.
+priv fn Hub.end(move h: Hub) needs { rt.World } {
+    let Hub { shelf, names, common, peers, gone, helpers, live, shells, notes, reports, .. } = move h
+    let gone = move gone
+    Vec.drain_with(move live) { move l => Live.end(move l) }
+    agent.Common.end(move common)
+    Shells.end(move shells)
+    Peers.end(move peers, mut gone)
+    Leavers.end(move gone, std.sys.Clock.now() + LAST_WORDS)
+    Helpers.end(move helpers)
+    Names.release(move names)
+    Shelf.release(move shelf)
+    std.sync.Sink.release(move notes)
+    std.sync.Sink.release(move reports)
+}
+
+/// Until the server is told to stop, or nobody needs it any more.
+fn run_hub(move b: Begins) needs { rt.World } {
+    let Begins { s, env, listener, port, inbox, lock, over } = move b
+    // The folder it serves stays its own.
+    env.insert("CHEAPHAND_HOME", s.home.clone())
+    let token = if port is .Some(p) { p.token.clone() } else { "" }
+    let h = Hub.new(s, env, token, inbox)
+    let slot = std.sync.IoSlot.new()
+    inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => h.serve(mut slot, notes, reports, listener, port) } }
+    // From here on nobody is taken in. One that knocks meanwhile, such as a client that was just let
+    // go of, would wait for an answer, and not every system tells it when the door is taken away.
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sys.Net.close_quiet(move listener)
+    if move port is .Some(p) { Port.close(move p) }
+    h.stopping = true
+    h.intents.ends()
+    for i in 0..h.live.len_linear() { h.live[i].close() }
+    let bye = std.sync.IoSlot.new()
+    inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => h.last(mut bye, notes, reports) } }
+    let _ = try std.sync.IoSlot.close(move bye)
+    Hub.end(move h)
+    Inbox.end(move inbox)
+    let _ = try std.sys.Fs.remove(protocol.socket_path(s.home))
+    std.sys.Fs.close_quiet(move lock)
+    let _ = over.send(())
+    std.sync.Sink.release(move over)
+}
+
+priv fn Port.close(move p: Port) needs { std.sys.Net } {
+    let Port { listener, token: _ } = move p
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(std.num.min(a ?? b, b)) }
+
+priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>, listener: std.os.Fd, port: Option<Port>) needs { rt.World } {
+    let said = slot.chan<Note>(notes)
+    defer { let _ = slot.remove_chan<Note>(move said) }
+    let happened = slot.chan<agent.Report>(reports)
+    defer { let _ = slot.remove_chan<agent.Report>(move happened) }
+    let door = slot.io(listener.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }
+    let sources: Vec<std.sync.WaitSource> = [said.source(), happened.source(), door]
+    if port is .Some(p) { sources.push(slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }) }
+    let alone = std.sys.Clock.now()
+    let rounds = alone
+    let sweep_files = alone
+    let first = true
+    let sweeps: Option<u64> = .None
+    h.mind_tree()
+    while !h.stopping {
+        if h.peers.len() > 0 || h.live.len_linear() > 0 { alone = std.sys.Clock.now() }
+        // What has come meanwhile is dealt with before anyone is let go of.
+        let (any, asked) = (false, false)
+        loop {
+            let some = false
+            if slot.chan_recv<Note>(said) is .Ok(n) { h.take(n); some = true; asked = true }
+            if slot.chan_recv<agent.Report>(happened) is .Ok(r) {
+                if !(r is .Happened) { asked = true }
+                h.hear(r)
+                some = true
+            }
+            if !some { break }
+            any = true
+        }
+        let now = std.sys.Clock.now()
+        if asked || (sweeps is .Some(at) && at <= now) {
+            sweeps = .None
+            h.sweep()
+        } else if any && sweeps is .None { sweeps = .Some(now + SOON) }
+        if rounds <= now {
+            rounds = now + ROUNDS
+            h.round()
+        }
+        if sweep_files <= now {
+            sweep_files = now + SWEEP
+            h.help(.Sweep { first })
+            first = false
+        }
+        if h.tidy_at is .Some(at) && at <= now {
+            h.tidy_at = .None
+            h.tidies = false
+            h.tidy_up()
+        }
+        let leaves = h.s.leave && h.peers.len() == 0 && h.live.len_linear() == 0
+        if leaves && alone + LINGER <= now { break }
+        h.mind_tree()
+        if h.stopping { break }
+
+        let due = std.num.min(rounds, sweep_files)
+        if sweeps is .Some(at) { due = std.num.min(due, at) }
+        if h.tidy_at is .Some(at) { due = std.num.min(due, at) }
+        if leaves { due = std.num.min(due, alone + LINGER) }
+        let now = std.sys.Clock.now()
+        let until = std.sync.wait_clock_ns() + if due > now { due - now } else { 0 }
+        let ready = std.sync.wait_any(mut slot, sources, .Some(until)) catch { _ => break }
+        if ready == .Some(2) { if (try rt.Sockets.accept(listener)) is .Ok(fd) { h.welcome(move fd, false) } }
+        if ready == .Some(3) { if port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) { h.welcome(move fd, true) } } }
+    }
+}
+
+/// The sessions write their files and end, but nobody waits for them any longer than that takes.
+priv fn Hub.last(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>) needs { rt.World } {
+    let said = slot.chan<Note>(notes)
+    defer { let _ = slot.remove_chan<Note>(move said) }
+    let happened = slot.chan<agent.Report>(reports)
+    defer { let _ = slot.remove_chan<agent.Report>(move happened) }
+    let until = std.sync.wait_clock_ns() + GOODBYE
+    while h.live.len_linear() > 0 {
+        let some = false
+        if slot.chan_recv<Note>(said) is .Ok(n) {
+            some = true
+            if !(n is .Line | .Left | .Shell) { h.take(n) }
+        }
+        if slot.chan_recv<agent.Report>(happened) is .Ok(r) { some = true; h.hear(r) }
+        if some { continue }
+        let ready = std.sync.wait_any(mut slot, [said.source(), happened.source()], .Some(until)) catch { _ => break }
+        if ready is .None { break }
+    }
+}
+
+/// What is to be done every few seconds.
+priv fn Hub.round(mut h: Hub) needs { rt.World } {
+    let over: Vec<u64> = []
+    for i in 0..h.peers.len() { if h.peers.all[i].overdue() { over.push(h.peers.all[i].id) } }
+    for id in over { h.drop_peer(id) }
+    if !over.is_empty() { h.sweep() }
+    h.gone.sweep()
+    h.press()
+    h.look_at_servers()
+    h.look_at_pulls()
+    h.look_at_rb()
+}
+
+/// Where an open session is in the list of them.
+fn Hub.at(h: Hub, id: str) -> Option<u64> {
+    for i in 0..h.live.len_linear() { if h.live[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Hub.is_live(h: Hub, id: str) -> bool { h.at(id) is .Some(_) }
+
+fn Hub.help(mut h: Hub, move job: Job) needs { rt.World } { h.helpers.do(job) }
+
+priv fn Hub.welcome(mut h: Hub, move fd: std.os.Fd, strange: bool) needs { rt.World } {
+    let strangers: u64 = 0
+    for i in 0..h.peers.len() { if h.peers.all[i].is_strange() { strangers += 1 } }
+    if strange && strangers >= MOST_STRANGERS { std.sys.Net.close_quiet(move fd); return }
+    h.last_peer += 1
+    if Peer.new(h.last_peer, move fd, strange, h.notes.share()) is .Some(p) { h.peers.add(move p) }
+}
+
+/// Closes the connection of a client, and forgets it.
+fn Hub.drop_peer(mut h: Hub, id: u64) needs { rt.World } { if h.peers.take(id) is .Some(p) { Peer.drop(move p, mut h.gone) } }
+
+fn Hub.take(mut h: Hub, n: Note) needs { rt.World } {
+    match n {
+        .Line { peer, text } => h.answer(peer, text)
+        .Left { peer } => {
+            // One whose connection outlives its wire may come back.
+            let .Some(i) = h.peers.at(peer) else { return }
+            if !h.peers.all[i].cut(mut h.gone) { h.drop_peer(peer) }
+        }
+        .Say { who, line } => if h.peers.of(who) is .Some(peer) { h.send(peer, line) }
+        .Tidied => h.tidy_at = .Some(std.sys.Clock.now() + TIDY)
+        .Changed => {
+            h.intents.news = true
+            h.announce()
+        }
+        .Moved => {
+            h.intents.refresh()
+            h.settle_intents()
+            h.announce()
+        }
+        .PutAway(ids) => h.stop_away(ids)
+        .Took { session, any, says } => h.took(session, any, says)
+        .Rb(r) => h.heard_rb(r)
+        .Set => {
+            h.tell_all(.Settings)
+            h.look_at_servers()
+        }
+        .Clear(c) => { let open = h.open_beside([]); h.help(.Clear { c: c.clone(), open }) }
+        .Packed { ids, parcel } => h.packed(ids, parcel)
+        .Pull(p) => h.pulled(p)
+        .Posted { session, ids } => h.posted(session, ids)
+        .Shell { id } => h.shell_wrote(id)
+        .Stop => h.stopping = true
+    }
+}
+
+/// Takes in what a session reports.
+fn Hub.hear(mut h: Hub, r: agent.Report) needs { rt.World } {
+    match r {
+        .Happened { session, h: happened } => {
+            // It changed one, which is for all of them.
+            if happened.event is .Settings {
+                h.tell_all(.Settings)
+                h.look_at_servers()
+                return
+            }
+            h.happened(session, happened)
+        }
+        .Wants { session, want } => match want {
+            .Errand(e) => h.reach(session, e)
+            .Gone { session: other } => h.is_let_go(other)
+            .Bounds(b) => {
+                if h.at(session) is .Some(i) { h.live[i].bounds = b.clone() }
+                h.hold_beside(session)
+            }
+        }
+        .Ended { session } => h.ended(session)
+    }
+}
+
+fn Hub.happened(mut h: Hub, of: str, what: protocol.Happened) needs { rt.World } {
+    let (session, it) = h.sort_out(of, what)
+    let shows = it.agent is .None && it.event is .Busy | .Idle | .Title | .Stopped || it.event is .Permission | .Question | .Settled | .Answered
+    let .Some(i) = h.at(session) else { return }
+    if it.event is .Unheard { commands } { h.live[i].missed(commands); return }
+    h.live[i].remember(it)
+    if h.live[i].halted && it.agent is .None && it.event is .Busy {
+        // A command in the background ended, and woke the agent.
+        h.live[i].give(0, .Abort)
+    }
+    if it.event is .Due { to, id, .. } | .TakenBack { to, id, .. } { h.tell_one(session, to, id, it); return }
+    // One that is closed for everybody has said its last already.
+    if h.live[i].open() || !(it.event is .Stopped) { h.publish(session, it) }
+    if it.event is .Stopped {
+        h.live[i].close()
+        let late = std.mem.replace(mut h.live[i].late, [])
+        let peers: Vec<u64> = []
+        for (peer, _) in late { if !peers.contains(peer) { peers.push(peer) } }
+        peers.sort()
+        for peer in peers {
+            let commands = [c.clone() for (p, c) in late if p == peer]
+            h.send(peer, protocol.event_line(session, protocol.Happened.of(.Unheard { commands })))
+        }
+    }
+    h.mind(session, it)
+    if it.event is .Moved { to, how, .. } && how == "back" { h.went_back(to) }
+    if it.agent is .None && it.event is .Idle { aborted } && !aborted {
+        h.over(session)
+        h.tidy(session)
+    }
+    h.mind_notes(session, it)
+    h.mind_questions(session, it)
+    h.mind_reviews(session, it)
+    h.mind_intents(session, it)
+    h.mind_away(session, it)
+    if shows { h.announce() }
+}
+
+/// The session is over, and its files are written.
+fn Hub.ended(mut h: Hub, session: str) needs { rt.World } {
+    h.all_let_go(session)
+    if h.at(session) is .Some(i) {
+        if (try h.live.remove(i)) is .Ok(l) {
+            let cwd = l.cwd.clone()
+            Live.end(move l)
+            let same = false
+            for j in 0..h.live.len_linear() { if h.live[j].cwd == cwd { same = true } }
+            if !same { agent.drop_empty_space(h.s.home, cwd) }
+        }
+    }
+    h.asks.retain { _, s => s != session }
+    h.take_up_later()
+    h.in_rb.retain { r => r.session != session }
+    h.answered(session)
+    for (main, id) in std.mem.replace(mut h.questions_later, []) { h.put_question(main, id) }
+    if !h.questions.any({ q => q.main == session }) { h.reviews.retain { n => n.session != session } }
+    for (by, e) in std.mem.replace(mut h.held, []) { h.reach(by, e) }
+    for (peer, id, o) in std.mem.replace(mut h.later, []) { h.open(peer, id, o) }
+    for (peer, id, ids, force) in std.mem.replace(mut h.leaving, []) {
+        if (try h.delete(peer, id, ids, force)) is .Err(e) { h.reply(peer, id, .Err(e)) }
+    }
+    for p in std.mem.replace(mut h.packing, []) {
+        let (peer, id) = p.asked()
+        if (try h.pack(p)) is .Err(e) { h.reply(peer, id, .Err(e)) }
+    }
+    h.announce()
+}
+
+/// Sends a line to those whom it is for, and lets go of who can't take it.
+priv fn Hub.send_to(mut h: Hub, line: str, to: Peer -> bool) needs { rt.World } {
+    let gone: Vec<u64> = []
+    for i in 0..h.peers.len() { if to(h.peers.all[i]) && !h.peers.all[i].send(line) { gone.push(h.peers.all[i].id) } }
+    for id in gone { h.drop_peer(id) }
+}
+
+fn Hub.publish(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
+    // What only matters to those who look on goes to nobody else.
+    let on = it.event is .Writing | .Wrote
+    if !h.peers.any({ p => hears_of(p, session, on) }) { return }
+    h.send_to(protocol.event_line(session, it), { p => hears_of(p, session, on) })
+}
+
+priv fn hears_of(p: Peer, session: str, on: bool) -> bool { if on { p.pairing.contains(session) } else { p.watching.contains(session) } }
+
+/// Tells the one client that this is for.
+priv fn Hub.tell_one(mut h: Hub, session: str, to: u64, id: u64, it: protocol.Happened) needs { rt.World } {
+    for i in 0..h.peers.len() {
+        if h.peers.all[i].who == to && h.peers.all[i].watching.contains(session) { h.send(h.peers.all[i].id, protocol.event_line(session, it)); return }
+    }
+    if it.event is .Due { if h.at(session) is .Some(i) { h.live[i].give(0, .Done { id }) } }
+}
+
+/// Tells whoever watches a session something that the server has to say about it, also those that
+/// come later.
+fn Hub.say(mut h: Hub, session: str, e: protocol.Event) needs { rt.World } {
+    let it = protocol.Happened.of(e.clone())
+    if h.at(session) is .Some(i) {
+        h.live[i].remember(it)
+        h.publish(session, it)
+    }
+}
+
+/// A turn is over. Unless somebody has its end before their eyes there is something unread now.
+priv fn Hub.over(h: Hub, session: str) needs { rt.World } { if !h.is_looked_at(session) && h.is_for_user(session) { tree.unread(h.shelf, h.s.home, session) } }
+
+fn Hub.is_looked_at(h: Hub, session: str) -> bool { h.peers.any { p => p.looks == session } }
+
+/// Goes on with the intents, and tells those who show them when they aren't what they were.
+priv fn Hub.mind_tree(mut h: Hub) needs { rt.World } {
+    if h.stopping { return }
+    h.drive_intents()
+    if std.mem.replace(mut h.intents.news, false) { h.send_to(protocol.event_line("", protocol.Happened.of(.Intents)), { p => p.intents }) }
+}
+
+/// Whoever asked for the intents hears when they are different.
+fn Hub.tell_of_intents(mut h: Hub, peer: u64) { if h.peers.at(peer) is .Some(i) { h.peers.all[i].intents = true } }
+
+/// The person at `peer` has the end of this session before their eyes, or no more.
+priv fn Hub.looks(mut h: Hub, peer: u64, session: str, on: bool) needs { rt.World } {
+    let .Some(i) = h.peers.at(peer) else { return }
+    if on && h.peers.all[i].looks != session {
+        h.peers.all[i].looks = session.clone()
+        if tree.read(h.shelf, h.s.home, session) { h.announce() }
+    } else if !on && h.peers.all[i].looks == session { h.peers.all[i].looks = "" }
+    else { return }
+    // What it waits for is only in the inbox of those who don't see it.
+    h.intents.news = true
+}
+
+/// Tells those who show the list of sessions that it isn't what it was.
+fn Hub.announce(mut h: Hub) needs { rt.World } { h.tell_all(.Sessions) }
+
+priv fn Hub.tell_all(mut h: Hub, e: protocol.Event) needs { rt.World } { h.send_to(protocol.event_line("", protocol.Happened.of(e.clone())), { p => p.lists }) }
+
+fn Hub.send(mut h: Hub, peer: u64, line: str) needs { rt.World } { if h.peers.at(peer) is .Some(i) { if !h.peers.all[i].send(line) { h.drop_peer(peer) } } }
+
+/// Has every open session look which MCP servers the user turned off, how many credits it may use
+/// and whether it keeps the cache warm, if that isn't what it was. They do so by themselves before
+/// each request to the model, and one that is only looked at would keep the servers running.
+fn Hub.look_at_servers(mut h: Hub) needs { rt.World } {
+    if h.live.len_linear() == 0 { return }
+    let c = agent.Config.load(h.env) catch { _ => return }
+    let most = std.mem.replace(mut h.most_credits, c.most_credits)
+    let warm = std.mem.replace(mut h.keep_warm, c.keep_warm)
+    let before = std.mem.replace(mut h.servers_off, .Some(c.servers_off.clone()))
+    let same = if before is .Some(b) { b == c.servers_off } else { true }
+    if same && most == c.most_credits && warm == c.keep_warm { return }
+    for i in 0..h.live.len_linear() { h.live[i].word(.Servers) }
+}
+
+/// One that was opened again has all that was said before, and no turn ends that would press it.
+priv fn Hub.press(mut h: Hub) needs { rt.World } {
+    let much: Vec<str> = []
+    for i in 0..h.live.len_linear() { if !h.live[i].working() && h.live[i].is_much() { much.push(h.live[i].id.clone()) } }
+    for id in much { h.write_down(id) }
+}
+
+/// Ends the sessions that nobody watches and that have nothing left to do.
+priv fn Hub.sweep(mut h: Hub) needs { rt.World } {
+    let needed = h.needed()
+    for i in 0..h.live.len_linear() {
+        let id = h.live[i].id.clone()
+        let on = h.peers.any { p => h.has_under(id, p.pairing) }
+        if on != h.live[i].paired {
+            h.live[i].paired = on
+            h.live[i].order(.Pair { on })
+        }
+        let there = h.peers.watchers(id)
+        h.live[i].let_go { who => there.contains(who) }
+        if h.live[i].is_through() && !h.is_watched(id) && !needed.contains(id) { h.live[i].close() }
+    }
+    let there = h.peers.ids()
+    h.shells.sweep { p => there.contains(p) }
+    h.sweep_moving()
+}
+
+priv fn Hub.answer(mut h: Hub, peer: u64, text: str) needs { rt.World } {
+    let frame = try protocol.read_frame(text)
+    let .Some(i) = h.peers.at(peer) else { return }
+    if frame is .Ok(.Request { method, params, .. }) && method.starts_with("link.") { h.linked(peer, method, params); return }
+    if h.peers.all[i].is_strange() {
+        // Such as a page in a browser that tries every port.
+        h.drop_peer(peer)
+        return
+    }
+    h.peers.all[i].hears()
+    h.peers.all[i].taken += 1
+    match frame {
+        .Ok(.Request { id, method, params }) => if (try h.act(peer, id, method, params)) is .Err(e) { h.reply(peer, id, .Err(e)) }
+        .Ok(_) => {}
+        .Err(e) => h.send(peer, protocol.fault_line(.Null, e))
+    }
+}
+
+/// A line of the connection itself.
+priv fn Hub.linked(mut h: Hub, peer: u64, method: str, params: std.json.Value) needs { rt.World } {
+    if method == protocol.link.BEGIN { h.begins(peer, serde.from_value<protocol.link.Begin>(params) ?? protocol.link.Begin {}) }
+    else if method == protocol.link.PING {
+        let got = serde.from_value<protocol.link.Got>(params) ?? protocol.link.Got {}
+        if h.peers.at(peer) is .Some(i) { h.peers.all[i].ping(got.got) }
+    } else if method == protocol.link.END { h.drop_peer(peer) }
+}
+
+priv fn Hub.begins(mut h: Hub, peer: u64, begin: protocol.link.Begin) needs { rt.World } {
+    let p = match h.peers.take(peer) { .Some(p) => p, .None => return }
+    if begin.link == "" || p.is_strange() && !same(begin.token, h.token) {
+        Peer.refuse(move p, protocol.fault_line(.Null, protocol.RpcError.failed("The token is wrong.")), mut h.gone)
+        return
+    }
+    let old: Option<u64> = .None
+    for i in 0..h.peers.len() { if h.peers.all[i].is(begin.link) { old = .Some(h.peers.all[i].id); break } }
+    let before: Option<Peer> = if old is .Some(id) { h.peers.take(id) } else { .None }
+    if old is .Some(old) {
+        for i in 0..h.later.len() { if h.later[i].0 == old { h.later[i].0 = peer } }
+        h.pulls.moved(old, peer)
+        h.shells.moved(old, peer)
+    }
+    let known = before is .Some(_)
+    let (env, s) = (h.env.clone(), h.s.clone())
+    let there = p.link(begin, move before, mut h.gone, { got => made(env, s, got, known) })
+    // Without all of its lines a client can't go on, and it is told by being let go.
+    if there { h.peers.add(move p) } else { Peer.drop(move p, mut h.gone) }
+}
+
+fn Hub.reply(mut h: Hub, peer: u64, id: std.json.Value, r: Result<std.json.Value, protocol.RpcError>) needs { rt.World } {
+    // A request with no id wants no answer.
+    if !(id is .Null) { h.send(peer, reply_of(id, r)) }
+}
+
+/// The answer to one that only has something done.
+fn Hub.agree(mut h: Hub, peer: u64, id: std.json.Value) needs { rt.World } { h.reply(peer, id, .Ok(serde.none())) }
+
+/// Whether this parameter is there and isn't `true`.
+priv fn is_not(p: std.json.Value, key: str) -> bool { p.get_view(key) is .Some(.Bool(b)) && !b }
+
+/// A parameter that is a list of texts.
+fn texts_in(p: std.json.Value, method: str, key: str) -> Vec<str> fails { protocol.RpcError } {
+    serde.from_value<Vec<str>>(p.under(key)) catch { e => fail protocol.RpcError.bad("$method: \"$key\": ${serde.text(e)}.") }
+}
+
+priv fn Hub.all_open(h: Hub) -> Vec<folder.Here> {
+    let out: Vec<folder.Here> = []
+    for i in 0..h.live.len_linear() { if h.live[i].open() { out.push(h.here(h.live[i])) } }
+    out
+}
+
+/// Does what a request asks for and answers it, unless it fails here.
+priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    let task: folder.Task = match method {
+        "server.info" => {
+            let sessions: u64 = 0
+            for i in 0..h.live.len_linear() { if h.live[i].open() { sessions += 1 } }
+            let info = protocol.ServerInfo { version: protocol.VERSION, build: h.s.build.clone(), protocol: protocol.PROTOCOL, pid: std.sys.Process.pid(), sessions }
+            h.reply(peer, id, .Ok(serde.to_value(info)))
+            return
+        }
+        "file.put" => {
+            let at = folder.put_file(h.s.home, p.text("name").to_owned(), p.text("data").to_owned())?
+            h.reply(peer, id, .Ok(serde.obj([("path", serde.string(at))])))
+            return
+        }
+        "server.stop" => {
+            let working = false
+            for i in 0..h.live.len_linear() { if h.live[i].working() { working = true } }
+            h.stopping = p.flag("force") || !working
+            h.reply(peer, id, .Ok(serde.obj([("stopped", serde.flag(h.stopping))])))
+            return
+        }
+        "session.list" => {
+            let main = p.text("beside").to_owned()
+            if main != "" {
+                h.take_along(main)
+                .Beside { main, open: h.all_open() }
+            } else {
+                if h.peers.at(peer) is .Some(i) { h.peers.all[i].lists = true }
+                .List { cwd: p.text("cwd").to_owned(), elsewhere: p.flag("elsewhere"), near: p.text("near").to_owned(), open: h.all_open() }
+            }
+        }
+        "session.find" => .Find { text: p.text("text").to_owned() }
+        "session.delete" => {
+            h.delete(peer, id, texts_in(p, method, "sessions")?, p.flag("force"))?
+            return
+        }
+        "session.archive" => {
+            let busy: Vec<str> = []
+            for i in 0..h.live.len_linear() {
+                let here = h.here(h.live[i])
+                if here.working || here.asks { busy.push(here.id) }
+            }
+            .Archive { session: p.text("session").to_owned(), on: !is_not(p, "on"), force: p.flag("force"), busy }
+        }
+        "session.losses" => {
+            let sessions = h.with_all(texts_in(p, method, "sessions")?)
+            let open = h.open_beside(sessions)
+            .Losses { sessions, open }
+        }
+        "about.change" => {
+            let session = p.text("session").to_owned()
+            h.is_minded(session)
+            let live = h.is_live(session)
+            let change = serde.from_value<protocol.AboutChange>(p.under("change")) catch { e => fail protocol.RpcError.bad("about.change: \"change\": ${serde.text(e)}.") }
+            .About { live, session, change }
+        }
+        "session.look" => {
+            h.looks(peer, p.text("session").to_owned(), p.flag("on"))
+            h.agree(peer, id)
+            return
+        }
+        "pull.read" => .Pull { url: p.text("url").to_owned(), again: p.flag("again") }
+        "pull.list" => .Pulls
+        "pull.look" => { h.with_pull(peer, id, "look", p)?; return }
+        "pull.update" => { h.with_pull(peer, id, "update", p)?; return }
+        "pull.post" => { h.with_pull(peer, id, "post", p)?; return }
+        "folder.worktree" => .Worktree { cwd: p.text("cwd").to_owned(), name: p.text("name").to_owned() }
+        "file.read" => .Read { cwd: p.text("cwd").to_owned(), path: p.text("path").to_owned() }
+        "file.write" => .Write { cwd: p.text("cwd").to_owned(), path: p.text("path").to_owned(), text: p.text("text").to_owned(), stamp: p.text("stamp").to_owned() }
+        "settings.get" => .Settings
+        "settings.set" => .Set { key: p.text("key").to_owned(), value: p.text("value").to_owned() }
+        "kinds.get" => .Kinds { cwd: p.text("cwd").to_owned(), change: .None }
+        "kinds.set" => {
+            let value: Option<str> = if p.get_view("value") is .Some(.Str(s)) { .Some(s.clone()) } else { .None }
+            .Kinds { cwd: p.text("cwd").to_owned(), change: .Set { name: p.text("name").to_owned(), key: p.text("key").to_owned(), value } }
+        }
+        "kinds.add" => .Kinds { cwd: p.text("cwd").to_owned(), change: .Add { name: p.text("name").to_owned(), of: p.text("of").to_owned(), models: p.text("models").to_owned() } }
+        "kinds.remove" => .Kinds { cwd: p.text("cwd").to_owned(), change: .Remove { name: p.text("name").to_owned() } }
+        "folder.files" => .Files { cwd: p.text("cwd").to_owned() }
+        "folder.github" => .GitHub { cwd: p.text("cwd").to_owned() }
+        "folder.info" => .Folder { cwd: p.text("cwd").to_owned(), trust: false }
+        "folder.trust" => .Folder { cwd: p.text("cwd").to_owned(), trust: true }
+        "plugin.list" => .Plugins { cwd: p.text("cwd").to_owned() }
+        "plugin.add" => .Add { cwd: p.text("cwd").to_owned(), source: p.text("source").to_owned() }
+        "plugin.update" => .Update { name: p.text("name").to_owned() }
+        "plugin.remove" => .Remove { name: p.text("name").to_owned() }
+        "skill.list" => .Skills { cwd: p.text("cwd").to_owned() }
+        "plugin.switch" | "skill.switch" => {
+            let on = if p.get_view("on") is .Some(.Bool(b)) { b } else { fail protocol.RpcError.bad("$method: \"on\" is true or false.") }
+            .Switch { skill: method == "skill.switch", name: p.text("name").to_owned(), on }
+        }
+        "session.open" => {
+            let own = p.clone()
+            // An older way to say it.
+            if p.flag("yolo") && p.under("permissions") is .Null { serde.put_key(mut own, "permissions", serde.string("all")) }
+            let o = serde.from_value<protocol.OpenSession>(own) catch { e => fail protocol.RpcError.bad("session.open: ${serde.text(e)}.") }
+            h.open(peer, id, o)
+            return
+        }
+        "review.list" => .Checkouts { cwd: p.text("cwd").to_owned() }
+        "review.diff" => {
+            h.follow_notes()
+            .Checkout { root: p.text("root").to_owned() }
+        }
+        "code.names" => .Names { ask: p.clone() }
+        "review.read" => {
+            h.follow_notes()
+            .Review { session: p.text("session").to_owned(), id: p.num("id") }
+        }
+        _ => {
+            if text.strip_prefix(method, "notes.") is .Some(name) {
+                let r = h.note(peer, name.to_owned(), p)?
+                h.reply(peer, id, .Ok(r))
+            }
+            else if text.strip_prefix(method, "intents.") is .Some(name) { h.in_intents(peer, id, name.to_owned(), p)? }
+            else if text.strip_prefix(method, "move.") is .Some(name) { h.in_move(peer, id, name.to_owned(), p)? }
+            else if text.strip_prefix(method, "shell.") is .Some(name) { h.in_shell(peer, id, name.to_owned(), p)? }
+            else if text.strip_prefix(method, "session.") is .Some(name) { h.in_session(peer, id, name.to_owned(), p)? }
+            else { fail no_method(method) }
+            return
+        }
+    }
+    h.away(peer, id, task)
+}
+
+fn no_method(name: str) -> protocol.RpcError { protocol.RpcError { code: protocol.RpcError.NO_METHOD, message: "There is no method $name." } }
+
+/// Where the open sessions work that aren't among these.
+fn Hub.open_beside(h: Hub, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.live.len_linear() { if !ids.contains(h.live[i].id) { out.push(h.live[i].cwd.clone()) } }
+    out
+}
+
+/// Whether another client than this one watches the session.
+fn Hub.is_elsewhere(h: Hub, peer: u64, session: str) -> bool { h.peers.any { p => p.id != peer && p.watching.contains(session) } }
+
+/// Deletes sessions, and the folders that were made for them once nobody else works there. What
+/// is nowhere else than in those only goes with `force`.
+priv fn Hub.delete(mut h: Hub, peer: u64, id: std.json.Value, some: Vec<str>, force: bool) needs { rt.World } fails { protocol.RpcError } {
+    let ids = h.with_all(some)
+    for s in ids {
+        let .Some(i) = h.at(s) else { continue }
+        if h.live[i].beside is .Some(_) && h.live[i].open() && h.is_elsewhere(peer, s) { fail protocol.RpcError.failed("This chat is open in another window. Close it there first.") }
+        if !h.live[i].open() { continue }
+        let why = if h.live[i].working() { "is at work. Stop it first." } else if h.is_elsewhere(peer, s) { "is open in another window. Close it there first." } else { continue }
+        let title = if agent.load_session(h.s.home, s) is .Some(s) && s.title != "" { "\"${s.title}\"" } else { "This session" }
+        fail protocol.RpcError.failed("$title $why")
+    }
+    if ids.any({ s => h.is_live(s) }) {
+        for s in ids {
+            h.shut(s)
+            if h.peers.at(peer) is .Some(i) { h.peers.all[i].watching.retain { w => w != s } }
+        }
+        h.leaving.push((peer, id.clone(), ids, force))
+        return
+    }
+    let .Some(who) = h.who_is(peer) else { return }
+    let open = h.open_beside(ids)
+    h.help(.Delete { who, id: id.clone(), ids, force, open })
+}
+
+/// The number of the client whose wire this is.
+fn Hub.who_is(h: Hub, peer: u64) -> Option<u64> { if h.peers.at(peer) is .Some(i) { .Some(h.peers.all[i].who) } else { .None } }
+
+/// Does work that reads files elsewhere, and answers when it is done.
+fn Hub.away(mut h: Hub, peer: u64, id: std.json.Value, move t: folder.Task) needs { rt.World } { if h.who_is(peer) is .Some(who) { h.help(.Away { who, id: id.clone(), task: t }) } }
+
+priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    let session = p.text("session").to_owned()
+    if session == "" { fail protocol.RpcError.bad("\"session\" is missing.") }
+    if name == "report" {
+        if h.report(session, p.text("agent").to_owned()) is .Some(done) {
+            h.reply(peer, id, match done { .Ok(_) => .Ok(serde.none()), .Err(e) => .Err(e) })
+            return
+        }
+    }
+    let i = h.at(session) ?? fail protocol.RpcError.failed("The session $session isn't open.")
+    if !h.live[i].open() { fail protocol.RpcError.failed("The session $session isn't open.") }
+    match name {
+        "leave" | "close" => {
+            // Where it is open in another window as well, one that closes only leaves.
+            if name == "close" && !h.is_elsewhere(peer, session) {
+                h.publish(session, protocol.Happened.of(.Stopped))
+                if h.at(session) is .Some(i) { h.live[i].close() }
+            }
+            if h.peers.at(peer) is .Some(i) {
+                h.peers.all[i].watching.retain { w => w != session }
+                h.peers.all[i].pairing.retain { w => w != session }
+            }
+            h.looks(peer, session, false)
+        }
+        "pair" => if h.peers.at(peer) is .Some(i) {
+            h.peers.all[i].pairing.retain { w => w != session }
+            if p.flag("on") { h.peers.all[i].pairing.push(session.clone()) }
+        }
+        "export" => {
+            let l = h.live[i]
+            h.away(peer, id, .Export { cwd: l.cwd.clone(), path: p.text("path").to_owned(), title: l.title(), log: l.all(), inline: p.flag("inline") })
+            return
+        }
+        _ => {
+            let c = protocol.Command.from_params(name, p) catch { e => fail protocol.RpcError { code: if e is .Unknown { protocol.RpcError.NO_METHOD } else { protocol.RpcError.BAD_PARAMS }, message: e.text() } }
+            if c is .Intent { to, text } && h.takes_intent(session, to, text) { h.agree(peer, id); return }
+            if c is .Prompt | .Run | .Later {
+                h.write_said(session)
+                h.before_message(session)
+            }
+            let to = h.asker(session, c) ?? session.clone()
+            let who = h.who_is(peer) ?? 0
+            if h.at(to) is .Some(i) { c = h.live[i].sign(c, who) }
+            h.give(peer, to, c)?
+        }
+    }
+    h.agree(peer, id)
+}
+
+/// What is said of a session that was opened, or joined where `past` of it follows.
+priv fn Hub.opened(h: Hub, session: str, past: Option<u64>) -> std.json.Value needs { rt.World } {
+    serde.to_value(protocol.Opened {
+        session: session.clone(), joined: past is .Some(_), past: past ?? 0, turns: h.shelf.about(h.s.home, session).turns, intent: h.intents.all().of(session) is .Some(_),
+        works: if h.at(session) is .Some(i) { h.live[i].works() } else { 0 },
+    })
+}
+
+/// Opens a session, or joins the client to one that is open already.
+fn Hub.open(mut h: Hub, peer: u64, id: std.json.Value, how: protocol.OpenSession) needs { rt.World } {
+    if how.beside != "" { h.take_along(how.beside) }
+    let o = h.beside(how) catch { e => { h.reply(peer, id, .Err(e)); return } }
+    h.opens_handed(o.resume)
+    if h.at(o.resume) is .Some(i) {
+        if !h.live[i].open() {
+            // It is on its way out, and still writes its files.
+            h.later.push((peer, id.clone(), o))
+            return
+        }
+        let past = h.live[i].replay()
+        h.reply(peer, id, .Ok(h.opened(o.resume, .Some(past.len()))))
+        for it in past { h.send(peer, protocol.event_line(o.resume, it)) }
+        h.send_notes(peer, o.resume)
+        h.watch(peer, o.resume)
+        return
+    }
+    if o.pull != "" && o.resume == "" { h.open_pull(peer, id, o); return }
+    let o = h.taken_over(o) catch { e => { h.reply(peer, id, .Err(e)); return } }
+    h.begin_with(peer, id, o, .None)
+}
+
+/// What the session has of whoever opens it.
+fn Hub.env_of(h: Hub, o: protocol.OpenSession) -> Map<str, str> {
+    if o.env.is_empty() { return h.env.clone() }
+    let env: Map<str, str> = Map.new()
+    o.env.for_each { k, v => env.insert(k.clone(), v.clone()) }
+    env.insert("CHEAPHAND_HOME", h.s.home.clone())
+    env
+}
+
+/// Goes on in a copy where the session is one that Copilot CLI keeps.
+priv fn Hub.taken_over(h: Hub, o: protocol.OpenSession) -> protocol.OpenSession needs { rt.World } fails { protocol.RpcError } {
+    let env = h.env_of(o)
+    if o.resume != "" && agent.is_foreign(env, h.s.home, o.resume) {
+        let copy = agent.copy_foreign(env, h.s.home, o.resume) catch { e => fail protocol.RpcError.failed(e.text()) }
+        return protocol.OpenSession { resume: copy, ..o.clone() }
+    }
+    o.clone()
+}
+
+/// Opens a session that isn't open. A new one may be about a pull request, which is checked out.
+fn Hub.begin_with(mut h: Hub, peer: u64, id: std.json.Value, o: protocol.OpenSession, pull: Option<protocol.PullOf>) needs { rt.World } {
+    let session = h.begins_with(o, pull) catch { e => {
+        // The code was only fetched for it.
+        if pull is .Some(_) { if agent.space_of(h.s.home, o.cwd) is .Some(space) { let _ = try agent.remove_space(space) } }
+        h.reply(peer, id, .Err(e))
+        return
+    } }
+    if o.resume == "" && (pull is .Some(_) || o.parent != "") {
+        let about = protocol.About { parent: o.parent.clone() }
+        if pull is .Some(p) {
+            let _ = try about.apply(pulls.attached(p), agent.now_ms(), { _ => "" })
+            if !about.attachments.is_empty() { about.attachments[0].about = "${p.state} · ${p.title}" }
+            about.pull = .Some(p.clone())
+        }
+        let _ = try agent.save_about(h.s.home, session, about)
+    }
+    h.reply(peer, id, .Ok(h.opened(session, .None)))
+    h.send_notes(peer, session)
+    h.watch(peer, session)
+    h.announce()
+}
+
+priv fn Hub.begins_with(mut h: Hub, o: protocol.OpenSession, pull: Option<protocol.PullOf>) -> str needs { rt.World } fails { protocol.RpcError } {
+    let s = h.start(o)?
+    if pull is .Some(p) {
+        s.title = p.title.clone()
+        s.hears = pulls.line_of(p)
+    }
+    // A chat beside such a session is in the same checkout.
+    if pull is .Some(_) || pulls.pull_for(h.shelf, h.s.home, o.resume) is .Some(_) || pulls.pull_for(h.shelf, h.s.home, o.beside) is .Some(_) { s.ask.append_move(pulls.asks()) }
+    h.launch(s)?
+}
+
+/// Starts a session, which reports to the hub from then on.
+fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { rt.World } fails { protocol.RpcError } {
+    if h.is_gone(how.resume) is .Some(e) { fail e }
+    let reports = h.has_intent(how.resume)
+    let beside = beside_of(h.s.home, how)
+    let known = agent.load_session(h.s.home, how.resume)
+    let made = beside is .None && how.maker != "" || (known is .Some(k) && (k.origin.how == agent.HANDED || k.origin.how == "agent"))
+    let bounds: Option<agent.Bounds> = if beside is .Some(b) { h.bounds_of(b.0) } else { .None }
+    let s = agent.Start { intent: reports, rests: .Some(h.rests), bounds, ..how }
+    let a = agent.start(s, h.common, h.reports.share()) catch { e => fail protocol.RpcError.failed(e.why.clone()) }
+    let session = a.id.clone()
+    let held = a.bounds.clone()
+    let l = Live.new(session, s.cwd, .Some(move a), s.env)
+    l.beside = beside
+    l.made = made
+    l.reports = reports
+    l.bounds = held
+    h.live.push_linear(move l)
+    h.hold_beside(session)
+    h.know_reviews(session)
+    h.look_for_reviews(session, false, [])
+    session
+}
+
+priv fn Hub.send_notes(mut h: Hub, peer: u64, session: str) needs { rt.World } {
+    if h.notes_for(session) is .Some(e) { h.send(peer, protocol.event_line(session, protocol.Happened.of(e))) }
+    if pulls.pull_for(h.shelf, h.s.home, session) is .Some(pull) {
+        h.send(peer, protocol.event_line(session, protocol.Happened.of(.Pull { pull })))
+        h.look_at_pull(session)
+    }
+}
+
+fn Hub.is_watched(h: Hub, session: str) -> bool { h.peers.any { p => p.watching.contains(session) } }
+
+priv fn Hub.watch(mut h: Hub, peer: u64, session: str) {
+    if h.peers.at(peer) is .Some(i) && !h.peers.all[i].watching.contains(session) { h.peers.all[i].watching.push(session.clone()) }
+}
+
+/// Where a new session works: in the folder that is named, where the session over it does, or
+/// in one that is made for it.
+fn Hub.folder_for(h: Hub, o: protocol.OpenSession) -> str needs { rt.World } fails { protocol.RpcError } {
+    if o.cwd != "" {
+        if o.parent != "" && !h.is_live(o.parent) && agent.load_session(h.s.home, o.parent) is .None { fail protocol.RpcError.failed("There is no session ${o.parent}.") }
+        if agent.space_of(h.s.home, o.cwd) is .Some(_) { let _ = try rt.make_dirs(o.cwd, 0o777) }
+        return folder.folder_of(o.cwd)?
+    }
+    if o.parent == "" { return agent.make_space(h.s.home) catch { e => fail protocol.RpcError.failed("There can't be a folder for it: ${rt.io_text(e)}.") } }
+    if h.at(o.parent) is .Some(i) { return folder.folder_of(h.live[i].cwd)? }
+    let known = agent.load_session(h.s.home, o.parent) ?? fail protocol.RpcError.failed("There is no session ${o.parent}.")
+    if agent.space_of(h.s.home, known.cwd) is .Some(_) { let _ = try rt.make_dirs(known.cwd, 0o777) }
+    folder.folder_of(known.cwd)?
+}
+
+fn Hub.start(h: Hub, o: protocol.OpenSession) -> agent.Start needs { rt.World } fails { protocol.RpcError } {
+    let cwd = ""
+    if o.resume == "" { cwd = h.folder_for(o)? } else {
+        h.house(o.resume)?
+        let known = agent.load_session(h.s.home, o.resume) ?? fail protocol.RpcError.failed("There is no session ${o.resume}.")
+        // Without a folder its record is damaged.
+        cwd = if known.cwd == "" { h.folder_for(o)? } else { known.cwd.clone() }
+        // One of its own that somebody took away is made again, empty.
+        if agent.space_of(h.s.home, cwd) is .Some(_) { let _ = try rt.make_dirs(cwd, 0o777) }
+    }
+    agent.Start {
+        env: h.env_of(o), cwd: cwd.clone(), sessions: true, maker: o.beside.clone(), side: o.side.clone(), resume: o.resume.clone(), model: o.model.clone(), effort: o.effort.clone(),
+        mode: o.mode, permissions: o.permissions, like_model: o.like_model.clone(), like_effort: o.like_effort.clone(), allow: o.allow.clone(), ask: o.ask.clone(), deny: o.deny.clone(),
+        dirs: o.dirs.map { d => joined(cwd, d) }, agent: o.agent.clone(), profile: o.profile.clone(), most_turns: o.most_turns, most_credits: o.most_credits, unattended: o.unattended,
+    }
+}
+
+fn reply_of(id: std.json.Value, r: Result<std.json.Value, protocol.RpcError>) -> str { match r { .Ok(v) => protocol.reply_line(id, v), .Err(e) => protocol.fault_line(id, e) } }
+
+/// Whether two words are the same, without telling by the time it takes how much of them is.
+priv fn same(a: str, b: str) -> bool {
+    let differ: u32 = 0
+    for i in 0..std.num.min(a.len(), b.len()) { differ = differ | (a.byte(i).to_u32() ^ b.byte(i).to_u32()) }
+    b != "" && a.len() == b.len() && differ == 0
+}
+
+/// What the server says to a client that wants a connection which outlives its wire.
+priv fn made(env: Map<str, str>, s: Serving, got: u64, known: bool) -> str needs { rt.World } {
+    let runtime = if (try agent.Config.load(env)) is .Ok(c) { agent.find_runtime(c, env) is .Some(_) } else { true }
+    let host = rt.Machine.name()
+    protocol.link.link_line(protocol.link.MADE, protocol.link.Made {
+        got, known, version: protocol.VERSION, protocol: protocol.PROTOCOL, host: if text.split_once(host, ".") is .Some((first, _)) { first.to_owned() } else { host.clone() }, home: env.lookup("HOME") ?? "", folder: s.home.clone(), runtime,
+    })
 }

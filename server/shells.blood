@@ -1,0 +1,397 @@
+/// The user's own shells, each on a terminal of its own. No session and no model knows of them.
+/// One lives until it ends by itself, is closed, or nobody has it open any more, like a window of
+/// a terminal program.
+///
+/// Each has a thread that reads what the shell writes and writes what is typed. The hub sends it
+/// a [[ShellWord]], and hears by [[Note.Shell]] that there is more.
+namespace server
+
+/// How much of what a shell wrote is kept, for one that opens it again.
+priv const KEPT: u64 = 1_048_576
+/// A program that writes faster than those who look on can take it waits when this much is on its
+/// way, as it does in any terminal.
+priv const AHEAD: u64 = 786_432
+/// But not longer than this for somebody who takes nothing at all.
+priv const PATIENCE: u64 = 2 * rt.SECOND
+/// How much is sent to a client before it says that it has it, and how much at once.
+priv const ON_ITS_WAY: u64 = 524_288
+priv const PIECE: u64 = 49_152
+/// Shells at once.
+priv const MOST_SHELLS: u64 = 64
+
+/// What a shell wrote.
+struct Written {
+    /// The last of it, from `from` on.
+    bytes: Vec<u8> = []
+    from: u64 = 0
+    /// How much it ever was.
+    end: u64 = 0
+    /// How much all have who keep up.
+    taken: u64 = 0
+    /// The hub knows that there is more.
+    told: bool = false
+    over: bool = false
+}
+
+fn Written.len(w: Written) -> u64 { w.bytes.len() - w.from }
+fn Written.begin(w: Written) -> u64 { w.end - w.len() }
+
+fn Written.add(mut w: Written, b: [u8]) {
+    for x in b { w.bytes.push(x) }
+    w.end += b.len()
+    if w.len() <= KEPT { return }
+    // From the beginning of a line, so that nothing is cut in the middle.
+    let from = w.bytes.len() - KEPT
+    let to = from
+    while to < w.bytes.len() && to < from + 4096 && w.bytes[to] != '\n' { to += 1 }
+    w.from = std.num.min(to + 1, w.bytes.len())
+    if w.from < KEPT { return }
+    w.bytes = w.bytes.slice(w.from, w.bytes.len())
+    w.from = 0
+}
+
+/// What a shell's thread is told.
+enum ShellWord {
+    /// This was typed.
+    Typed(Vec<u8>)
+    /// Those who look on took some.
+    Room
+    /// It is closed, and is to end, or else is ended.
+    End
+}
+
+/// Somebody who has it open.
+struct Watcher {
+    peer: u64
+    /// How far they were sent it, and how far they have it.
+    sent: u64
+    got: u64
+    anew: bool = true
+}
+
+linear struct Shell {
+    id: str
+    session: str
+    cwd: str
+    end: std.os.Fd
+    pid: i32
+    to: std.sync.Sink<ShellWord>
+    written: std.sync.Shared<std.sync.Mutex<Written>>
+    thread: std.sys.Thread<()>
+    watchers: Vec<Watcher> = []
+}
+
+/// What its thread has.
+linear struct ShellSide { id: str, end: std.os.Fd, pid: i32, words: std.sync.Channel<ShellWord>, written: std.sync.Shared<std.sync.Mutex<Written>>, hub: std.sync.Sink<Note> }
+
+linear struct Shells {
+    list: Vec<Shell>
+    /// The threads of those that were closed.
+    crew: rt.Crew
+    count: u64 = 0
+}
+
+priv fn number_of(p: std.json.Value, key: str, usual: u64, most: u64) -> u16 {
+    let n: Option<u64> = if p.get_view(key) is .Some(v) { v.as_u64() } else { .None }
+    std.num.clamp(n ?? usual, 1, most).to_u16()
+}
+
+priv fn cols_of(p: std.json.Value) -> u16 { number_of(p, "cols", 80, 1000) }
+priv fn rows_of(p: std.json.Value) -> u16 { number_of(p, "rows", 24, 500) }
+
+/// Starts the user's shell in `cwd` on a terminal of its own.
+priv fn start_shell(cwd: str, env: Map<str, str>, cols: u16, rows: u16) -> (std.os.Fd, i32) needs { rt.World } fails { std.sys.IoError } {
+    let shell = env.lookup("SHELL") ?? ""
+    if shell == "" { shell = "/bin/sh" }
+    // Terminals of a Mac begin with a shell that signs in, and people's settings count on it.
+    let name = if std.os.linux() { shell.clone() } else { "-${if text.rsplit_once(shell, "/") is .Some((_, last)) { last.to_owned() } else { shell.clone() }}" }
+    let own = env.clone()
+    let _ = own.remove("NO_COLOR")
+    own.insert("TERM", "xterm-256color")
+    own.insert("COLORTERM", "truecolor")
+    own.insert("TERM_PROGRAM", "cheaphand")
+    own.insert("PWD", cwd.clone())
+    // A terminal says that it takes more than ASCII, which nobody else may have.
+    let said = false
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] { if (env.lookup(k) ?? "") != "" { said = true } }
+    if !said { own.insert("LANG", if std.os.linux() { "C.UTF-8" } else { "en_US.UTF-8" }) }
+    rt.Terminals.open(rt.on_path(shell, own.lookup("PATH") ?? "/bin:/usr/bin"), [name], cwd, rt.env_list(own), cols, rows)?
+}
+
+/// Takes in what the shell writes and passes on what is typed, until it is over and closed.
+priv fn ShellSide.run(move s: ShellSide) needs { rt.World } {
+    let ShellSide { id, end, pid, words, written, hub } = move s
+    let slot = std.sync.IoSlot.new()
+    words.with_receiver { rx => mind_shell(id, end, written, hub, rx, mut slot) }
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sync.Channel.release(move words)
+    std.sync.Shared.release_mutex(move written)
+    std.sync.Sink.release(move hub)
+    std.sys.Fs.close_quiet(move end)
+    // Those that it started went too, by a signal of the hub's. Who doesn't hear it is ended.
+    for _ in 0..20 {
+        if rt.Groups.ended(pid) is .Some(_) { return }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    if rt.Groups.ended(pid) is .Some(_) { return }
+    rt.Groups.kill(pid)
+    while rt.Groups.ended(pid) is .None { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+priv fn mind_shell(id: str, end: std.os.Fd, written: std.sync.Shared<std.sync.Mutex<Written>>, hub: std.sync.Sink<Note>, rx: std.sync.Receiver<ShellWord>, mut slot: std.sync.IoSlot) needs { rt.World } {
+    let words = slot.chan<ShellWord>(rx)
+    defer { let _ = slot.remove_chan<ShellWord>(move words) }
+    let reads = slot.io(end.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }
+    // The same one again, since a source waits for one thing alone.
+    let typed = rt.Wires.second(end) catch { _ => return }
+    defer std.sys.Fs.close_quiet(move typed)
+    let writes = slot.io(typed.borrow(), std.sys.Interest.of(.Writable)) catch { _ => return }
+    // What came and has no room yet, since when, and how much was taken then.
+    let held = std.bytes.Bytes.new()
+    let late: Option<(u64, u64)> = .None
+    let input: Vec<u8> = []
+    let over = false
+    while true {
+        while slot.chan_recv<ShellWord>(words) is .Ok(w) {
+            match w {
+                .Typed(b) => input.append_copy(b)
+                .Room => {}
+                .End => return
+            }
+        }
+        // A program that doesn't read what is typed holds up nobody but itself.
+        while !input.is_empty() && !over {
+            let n = rt.Terminals.write(end, input) catch { e => { if !(e.kind is .WouldBlock) { input = [] }; break } }
+            input = input.slice(n, input.len())
+        }
+        if !held.is_empty() {
+            let now = std.sys.Clock.now()
+            let (took, tells) = written.with_mutex { mut w =>
+                let ahead = w.end - std.num.min(w.taken, w.end) > AHEAD
+                if ahead && late is .Some((since, taken)) && now >= since + PATIENCE && w.taken == taken { w.taken = w.end; ahead = false }
+                if ahead {
+                    if !(late is .Some((_, taken)) && taken == w.taken) { late = .Some((now, w.taken)) }
+                    return (false, false)
+                }
+                w.add(held)
+                (true, !std.mem.replace(mut w.told, true))
+            }
+            if took { held.clear(); late = .None }
+            if tells { let _ = hub.send(.Shell { id: id.clone() }) }
+        }
+        if held.is_empty() && !over {
+            match try std.sys.Fs.read_some(end, mut held) {
+                .Ok(n) if n > 0 => continue
+                .Err(e) if e.kind is .WouldBlock => {}
+                // Linux says that it is over with an error.
+                _ => {
+                    over = true
+                    written.with_mutex { mut w =>
+                        w.over = true
+                        w.told = true
+                    }
+                    let _ = hub.send(.Shell { id: id.clone() })
+                    continue
+                }
+            }
+        }
+        let sources: Vec<std.sync.WaitSource> = [words.source()]
+        if !over && held.is_empty() { sources.push(reads) }
+        if !over && !input.is_empty() { sources.push(writes) }
+        let until: Option<u64> = .None
+        if late is .Some((since, _)) {
+            let due = since + PATIENCE
+            let now = std.sys.Clock.now()
+            until = .Some(std.sync.wait_clock_ns() + if due > now { due - now } else { 0 })
+        }
+        let _ = std.sync.wait_any(mut slot, sources, until) catch { _ => return }
+    }
+}
+
+/// The program in front, if it isn't the shell itself.
+priv fn Shell.runs(s: Shell) -> str needs { rt.World } {
+    let front = rt.Terminals.front(s.end)
+    if front == 0 || front == s.pid { return "" }
+    let name = if (try rt.Program { args: ["ps", "-o", "comm=", "-p", "$front"] }.run()) is .Ok(r) { text.trim(r.out).to_owned() } else { "" }
+    if text.rsplit_once(name, "/") is .Some((_, last)) { name = last.to_owned() }
+    if name == "" { "a command" } else { name }
+}
+
+priv fn Shell.info(s: Shell) -> std.json.Value needs { rt.World } { serde.to_value(protocol.ShellInfo { id: s.id.clone(), session: s.session.clone(), cwd: s.cwd.clone(), runs: s.runs() }) }
+
+/// Lets the program go on as far as those are who look on.
+priv fn Shell.make_room(s: Shell) {
+    let got: Option<u64> = .None
+    for w in s.watchers { got = .Some(std.num.min(got ?? w.got, w.got)) }
+    s.written.with_mutex { mut w => w.taken = got ?? w.end }
+    let _ = s.to.send(.Room)
+}
+
+priv fn Shell.watch(mut s: Shell, peer: u64) {
+    s.watchers.retain { w => w.peer != peer }
+    let from = s.written.with_mutex { mut w => w.begin() }
+    s.watchers.push(Watcher { peer, sent: from, got: from })
+}
+
+/// The next pieces for each who has it open.
+priv fn Shell.pieces(mut s: Shell) -> Vec<(u64, protocol.Event)> {
+    let out: Vec<(u64, protocol.Event)> = []
+    let all = std.mem.replace(mut s.watchers, [])
+    let id = s.id.clone()
+    s.written.with_mutex { mut w =>
+        for to in mut all {
+            if to.sent < w.begin() {
+                // They were away for too long. What is on its way comes first.
+                if to.got < to.sent { continue }
+                to.sent = w.begin()
+                to.got = to.sent
+                to.anew = true
+            }
+            while (to.sent < w.end || to.anew) && to.sent - std.num.min(to.got, to.sent) < ON_ITS_WAY {
+                let from = w.from + (to.sent - w.begin())
+                let n = std.num.min(PIECE, w.bytes.len() - from)
+                let data = base64.encode(w.bytes[from..from + n])
+                to.sent += n
+                out.push((to.peer, .ShellOutput { shell: id.clone(), at: to.sent, anew: std.mem.replace(mut to.anew, false), data }))
+            }
+        }
+    }
+    s.watchers = all
+    out
+}
+
+/// Ends it, and those that it started, as when a window of a terminal program is closed.
+priv fn Shell.close(move s: Shell, mut crew: rt.Crew) needs { rt.World } {
+    let front = rt.Terminals.front(s.end)
+    let Shell { end, pid, to, written, thread, .. } = move s
+    if front != 0 { rt.Terminals.hang_up(front) }
+    rt.Terminals.hang_up(pid)
+    let _ = to.send(.End)
+    std.sync.Sink.release(move to)
+    std.sync.Shared.release_mutex(move written)
+    std.sys.Fs.close_quiet(move end)
+    crew.keep(move thread)
+}
+
+fn Shells.new() -> Shells { Shells { list: Vec.new_linear<Shell>(), crew: rt.Crew.new() } }
+
+/// Ends all of them, and waits until they are over.
+fn Shells.end(move s: Shells) needs { rt.World } {
+    let Shells { list, crew, .. } = move s
+    let crew = move crew
+    Vec.drain_with(move list) { move one => Shell.close(move one, mut crew) }
+    rt.Crew.end(move crew)
+}
+
+priv fn Shells.close(mut s: Shells, i: u64) needs { rt.World } { if (try s.list.remove(i)) is .Ok(one) { Shell.close(move one, mut s.crew) } }
+
+/// Lets go of those that nobody has open. `there` says whether a client still is.
+fn Shells.sweep(mut s: Shells, there: u64 -> bool) needs { rt.World } {
+    let i: u64 = 0
+    while i < s.list.len_linear() {
+        let before = s.list[i].watchers.len()
+        let stay: Vec<Watcher> = []
+        for w in s.list[i].watchers { if there(w.peer) { stay.push(w.clone()) } }
+        s.list[i].watchers = stay
+        if s.list[i].watchers.len() < before { s.list[i].make_room() }
+        if s.list[i].watchers.is_empty() { s.close(i) } else { i += 1 }
+    }
+}
+
+/// A client goes on under another number.
+fn Shells.moved(mut s: Shells, old: u64, new: u64) { for i in 0..s.list.len_linear() { for w in mut s.list[i].watchers { if w.peer == old { w.peer = new } } } }
+
+priv fn Shells.at(s: Shells, id: str) -> Option<u64> {
+    for i in 0..s.list.len_linear() { if s.list[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Gives its place in the list.
+priv fn Shells.open(mut s: Shells, session: str, cwd: str, env: Map<str, str>, p: std.json.Value, hub: std.sync.Sink<Note>) -> u64 needs { rt.World } fails { std.sys.IoError } {
+    let (end, pid) = start_shell(cwd, env, cols_of(p), rows_of(p))?
+    let mine = rt.Wires.second(end) catch { e => {
+        rt.Groups.kill(pid)
+        std.sys.Fs.close_quiet(move end)
+        fail e
+    } }
+    s.count += 1
+    let id = "shell-${std.sys.Process.pid()}-${s.count}"
+    let written = std.sync.Shared.new_mutex(Written {})
+    let words: std.sync.Channel<ShellWord> = std.sync.Channel.new(0)
+    let to = words.sink()
+    let side = ShellSide { id: id.clone(), end: move end, pid, words: move words, written: written.share(), hub: hub.share() }
+    match std.sys.Thread.spawn(move side, rt.named("shell"), { move side => ShellSide.run(move side) }) {
+        .Ok(t) => s.list.push_linear(Shell { id, session: session.clone(), cwd: cwd.clone(), end: move mine, pid, to: move to, written: move written, thread: move t })
+        .Err(e) => {
+            let _ = to.send(.End)
+            std.sync.Sink.release(move to)
+            std.sync.Shared.release_mutex(move written)
+            std.sys.Fs.close_quiet(move mine)
+            rt.Groups.kill(pid)
+            ShellSide.run(rt.arg_of(move e))
+            fail std.sys.io_of(std.os.EAGAIN, "a terminal")
+        }
+    }
+    s.list.len_linear() - 1
+}
+
+/// What a client asks of a shell.
+fn Hub.in_shell(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+    let answer = serde.none()
+    match name {
+        "open" => {
+            if h.shells.list.len_linear() >= MOST_SHELLS { fail protocol.RpcError.failed("$MOST_SHELLS terminals are open already.") }
+            let session = p.text("session").to_owned()
+            let live = h.at(session)
+            let cwd = ""
+            if p.get_view("cwd") is .Some(.Str(at)) { cwd = folder.folder_of(at)? } else if live is .Some(i) { cwd = folder.folder_of(h.live[i].cwd)? } else { fail protocol.RpcError.bad("\"cwd\" is missing.") }
+            let env = if live is .Some(i) { h.live[i].env.clone() } else { h.env.clone() }
+            // The window says to run it here, and brings one that is in no folder of the PATH.
+            agent.name_program(h.s.home, mut env)
+            let i = h.shells.open(session, cwd, env, p, h.notes) catch { e => fail protocol.RpcError.failed("No terminal: ${rt.io_text(e)}.") }
+            h.shells.list[i].watch(peer)
+            answer = h.shells.list[i].info()
+        }
+        "list" => {
+            let of = p.text("session").to_owned()
+            let all: Vec<std.json.Value> = []
+            for i in 0..h.shells.list.len_linear() { if of == "" || h.shells.list[i].session == of { all.push(h.shells.list[i].info()) } }
+            answer = serde.obj([("shells", serde.list(all))])
+        }
+        _ => {
+            let shell = p.text("shell").to_owned()
+            let i = h.shells.at(shell) ?? fail protocol.RpcError.failed("That terminal is closed.")
+            match name {
+                "watch" => h.shells.list[i].watch(peer)
+                "got" => {
+                    let got = p.num("at")
+                    for w in mut h.shells.list[i].watchers { if w.peer == peer { w.got = std.num.min(got, w.sent) } }
+                    h.shells.list[i].make_room()
+                }
+                "write" => {
+                    let bytes = base64.decode(p.text("data").to_owned()) catch { e => fail protocol.RpcError.bad("\"data\" has to be Base64: ${e.why}.") }
+                    let _ = h.shells.list[i].to.send(.Typed(bytes))
+                }
+                "size" => rt.Terminals.resize(h.shells.list[i].end, cols_of(p), rows_of(p))
+                "close" => h.shells.close(i)
+                _ => fail no_method("shell.$name")
+            }
+            h.shell_wrote(shell)
+        }
+    }
+    h.reply(peer, id, .Ok(answer))
+}
+
+/// Passes on what there is of a shell.
+fn Hub.shell_wrote(mut h: Hub, id: str) needs { rt.World } {
+    let .Some(i) = h.shells.at(id) else { return }
+    h.shells.list[i].written.with_mutex { mut w => w.told = false }
+    let out = h.shells.list[i].pieces()
+    let (end, ended) = h.shells.list[i].written.with_mutex { mut w => (w.end, w.over) }
+    let session = h.shells.list[i].session.clone()
+    if ended && !h.shells.list[i].watchers.any({ w => w.sent != end }) {
+        for w in h.shells.list[i].watchers { out.push((w.peer, .ShellEnded { shell: id.clone() })) }
+        h.shells.close(i)
+    }
+    for (peer, e) in out { h.send(peer, protocol.event_line(session, protocol.Happened.of(e.clone()))) }
+}

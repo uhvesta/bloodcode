@@ -45,19 +45,175 @@ pub fn ServeError.text(e: ServeError) -> str {
 /// Where the token for the port is kept. It stays the same from one start to the next.
 pub fn token_path(home: str) -> str { std.path.join(home, agent.TOKEN) }
 
+/// How long a lock may outlast its server.
+priv const STILL_HELD: u64 = rt.SECOND
+
+/// How many files may be open at once. Each command at work takes a few, and a Mac lets a program
+/// have 256 unless that asks for more, of which it gives as many as this.
+priv const MOST_FILES: u64 = 10_240
+
+priv fn at_path(path: str, e: std.sys.IoError) -> ServeError { .Io { path: path.clone(), why: rt.io_text(e) } }
+
+/// Connections of a server that just left may hold it for a moment, on a Mac above all.
+priv fn listen_at(n: u16) -> std.os.Fd needs { rt.World } fails { ServeError } {
+    for _ in 0..30 {
+        match try std.sys.Net.listen(std.sys.SocketAddr.localhost(n), std.sys.ListenOptions {}) {
+            .Ok(fd) => return move fd
+            .Err(e) => if rt.errno_of(e.kind) != .Some(std.os.EADDRINUSE) { fail .Port { port: n, why: rt.io_text(e) } }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(n), std.sys.ListenOptions {}) catch { e => fail .Port { port: n, why: rt.io_text(e) } }
+}
+
+/// Whoever is on this machine can reach a port, so only one who knows the token gets in.
+priv fn open_port(home: str, n: u16) -> Port needs { rt.World } fails { ServeError } {
+    let listener = listen_at(n)?
+    let token = token_for(home) catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        fail at_path(token_path(home), e)
+    } }
+    let real = std.sys.Net.local_port(listener) catch { _ => n }
+    complain("Port $real, for whoever has the token in ${token_path(home)}.\n")
+    Port { listener: move listener, token }
+}
+
+/// Says it where a program says what is wrong.
+priv fn complain(line: str) needs { rt.World } {
+    let raw = std.os.from_raw(2)
+    let _ = try std.sys.Fs.write_all(raw, line)
+    let _ = std.os.into_raw(move raw)
+}
+
+priv fn token_for(home: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let path = token_path(home)
+    let token = if (try std.sys.Fs.read(path)) is .Ok(b) { text.trim(std.text.from_utf8_lossy(b)).to_owned() } else { "" }
+    if token.len() < 32 {
+        token = agent.carry.hex(std.sys.Random.bytes(32) catch { e => fail std.sys.io_of(e.code, path) })
+        let _ = try std.sys.Fs.remove(path)
+        let fd = rt.open_mode(path, .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$token\n")?
+    }
+    rt.set_mode(path, 0o600)?
+    token
+}
+
+/// Waits for the lock of a server that is on its way out, or fails with [[ServeError.Running]] where
+/// that stays. A server that just stopped can also have a command starting, whose process holds it
+/// for a moment.
+///
+/// It looks a thousand times a second: a window of an earlier version starts its own server again
+/// as soon as that is gone, and nobody could come to a newer one.
+fn its_turn(path: str, move lock: std.os.Fd) -> std.os.Fd needs { rt.World } fails { ServeError } {
+    let until = std.sys.Clock.now() + STILL_HELD
+    while true {
+        match try std.sys.Fs.lock(lock, .ExclusiveNonBlocking) {
+            .Ok(_) => return move lock
+            .Err(e) => if !(e.kind is .WouldBlock) {
+                std.sys.Fs.close_quiet(move lock)
+                fail at_path(path, e)
+            }
+        }
+        if std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    std.sys.Fs.close_quiet(move lock)
+    fail .Running
+}
+
 /// Serves until told to stop, by a client or by a signal. The lock, not the socket file, says
 /// whether a server runs, so a file that a crash left behind is no obstacle.
-pub fn serve(s: Serving) needs { rt.World, std.sys.Signals } fails { ServeError } { fail .Running } // TODO(port)
+pub fn serve(s: Serving) needs { rt.World, std.sys.Signals } fails { ServeError } {
+    // They are held back for all threads that begin after this.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail at_path(protocol.socket_path(s.home), e) }
+    let server = start(s, rt.Own.env()) catch { e => {
+        let _ = try std.sys.Signals.close(move signals)
+        fail e
+    } }
+    server.serve_until(signals)
+    let _ = try std.sys.Signals.close(move signals)
+    Server.wait(move server)
+}
 
 /// A server at work in this program.
-pub linear struct Server {}
+pub linear struct Server { notes: std.sync.Sink<Note>, over: std.sync.Channel<()>, thread: std.sys.Thread<()> }
+
+/// Until it is over by itself, or a signal comes, which it is told.
+priv fn Server.serve_until(s: Server, signals: std.sys.SignalWatcher) needs { rt.World, std.sys.Signals } {
+    let slot = std.sync.IoSlot.new()
+    s.over.with_receiver { rx =>
+        let over = slot.chan<()>(rx)
+        defer { let _ = slot.remove_chan<()>(move over) }
+        let sources: Vec<std.sync.WaitSource> = [over.source()]
+        if std.sys.Signals.poll_fd(signals) is .Some(fd) { if (try slot.io(fd, std.sys.Interest.of(.Readable))) is .Ok(src) { sources.push(src) } }
+        let ready = (try std.sync.wait_any(mut slot, sources, .None)).ok() ?? .None
+        if ready != .Some(0) { s.stop() }
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+}
 
 /// The same with another environment than this program's, in which the user's folders are found. It
 /// listens when this returns.
-pub fn start(s: Serving, env: Map<str, str>) -> Server needs { rt.World } fails { ServeError } { fail .Running } // TODO(port)
+pub fn start(s: Serving, env: Map<str, str>) -> Server needs { rt.World } fails { ServeError } {
+    agent.make_home(s.home)
+    rt.Machine.may_open(MOST_FILES)
+    // The terminal of the front end that started it isn't its own.
+    if s.leave { rt.Wires.leave_terminal() }
+    let at = std.path.join(s.home, "server.lock")
+    let lock = its_turn(at, std.sys.Fs.open(at, .Truncate) catch { e => fail at_path(at, e) })?
+    match try listen(s, move lock) {
+        .Ok((listener, port, lock)) => {
+            let inbox = Inbox.new()
+            let notes = inbox.notes.sink()
+            let over: std.sync.Channel<()> = std.sync.Channel.new(1)
+            let b = Begins { s: s.clone(), env: env.clone(), listener: move listener, port: move port, inbox: move inbox, lock: move lock, over: over.sink() }
+            match std.sys.Thread.spawn(move b, rt.named("hub"), { move b => run_hub(move b) }) {
+                .Ok(t) => Server { notes: move notes, over: move over, thread: move t }
+                .Err(e) => {
+                    Begins.drop(rt.arg_of(move e))
+                    std.sync.Sink.release(move notes)
+                    std.sync.Channel.release(move over)
+                    fail .Io { path: s.home.clone(), why: "There is no room for a thread" }
+                }
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Opens the ways in, once it is its turn.
+priv fn listen(s: Serving, move lock: std.os.Fd) -> (std.os.Fd, Option<Port>, std.os.Fd) needs { rt.World } fails { ServeError } {
+    agent.end_leftovers(s.home)
+    let path = protocol.socket_path(s.home)
+    let gone: Option<std.sys.IoError> = match try std.sys.Fs.remove(path) { .Ok(_) => .None, .Err(e) => if e.kind is .NotFound { .None } else { .Some(e) } }
+    if gone is .Some(e) {
+        std.sys.Fs.close_quiet(move lock)
+        fail at_path(path, e)
+    }
+    // Whoever can open it can run commands as the user, so nobody else ever may.
+    let listener = rt.Sockets.listen(path, 0o600) catch { e => {
+        std.sys.Fs.close_quiet(move lock)
+        fail if e.kind is .Invalid || rt.io_text(e).contains("too long") { ServeError.TooLong { home: s.home.clone() } } else { at_path(path, e) }
+    } }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let .Some(n) = s.port else { return (move listener, .None, move lock) }
+    let port = open_port(s.home, n) catch { e => {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(path)
+        std.sys.Fs.close_quiet(move lock)
+        fail e
+    } }
+    (move listener, .Some(move port), move lock)
+}
 
 /// Tells it to stop, and doesn't wait.
-pub fn Server.stop(s: Server) {}
+pub fn Server.stop(s: Server) { let _ = s.notes.send(.Stop) }
 
 /// Waits until it is over.
-pub fn Server.wait(move s: Server) { let Server {} = move s }
+pub fn Server.wait(move s: Server) {
+    let Server { notes, over, thread } = move s
+    std.sync.Sink.release(move notes)
+    std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move over)
+}

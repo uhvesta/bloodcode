@@ -1,0 +1,347 @@
+/// Comments that ask another kind of chat, such as `@ask why?`: each goes to a chat of that kind
+/// beside the session, whose answer comes back into its thread. The session's agent hears nothing of
+/// it.
+namespace server
+
+/// Where to find the change of a session in `at`, what it is measured against and what is said of it.
+priv fn pointers(shelf: Shelf, home: str, session: str, env: Map<str, str>, at: str) -> str needs { rt.World } {
+    let about = shelf.about(home, session)
+    let own = real(at)
+    let sent: Option<protocol.Attachment> = .None
+    for a in about.attachments { if a.review is .Some(_) && real(a.target) == own { sent = .Some(a.clone()) } }
+    let title = if sent is .Some(a) { a.name.clone() } else { "" }
+    let r = protocol.Review {}
+    if sent is .Some(a) { if a.review is .Some(of) { r = of.clone() } }
+    let base = r.base.clone()
+    if base == "" { if about.pull is .Some(p) { base = p.base.clone() } }
+    let out = agent.whereabouts(at, r.branch, base)
+    if title != "" { out.push("Its title: $title\n") }
+    if about.pull is .Some(p) { out.push("On GitHub: ${p.url()}\n") }
+    if r.rb is .Some(rb) && agent.rb_file(env) is .Some(file) { out.push("In review-base: review ${rb.number}, with its description and all comments in $file under \"reviews\"\n") }
+    out
+}
+
+/// The full path without links, or as it is where there is nothing.
+priv fn real(path: str) -> str needs { rt.World } { rt.canonical(path) catch { _ => path.clone() } }
+
+/// What a command in a comment has its chat do, in place of answering.
+@derive(Eq, Show)
+enum Wish {
+    /// With what the summary is to keep.
+    Compact(str)
+    Rewind
+    /// The model, and how hard it thinks.
+    Model(str, str)
+}
+
+/// What somebody says to a chat, where it begins with a command.
+@derive(Eq, Show)
+enum Slash {
+    /// Another chat, which is asked this if it is anything.
+    Clear(str)
+    Do(Wish)
+    /// What a skill or a kept message makes of it.
+    Say(str)
+    /// What is wrong with it.
+    No(str)
+}
+
+/// Whether what was said before this is over for the chat, or for one that has nothing left.
+priv fn begins_anew(whole: str, empty: bool) -> bool {
+    let words = text.words(whole)
+    if words.is_empty() { return false }
+    match words[0].to_owned() {
+        "/clear" | "/new" | "/reset" => true
+        "/rewind" | "/undo" | "/checkpoint" => empty
+        _ => false
+    }
+}
+
+/// The command at the beginning of what is said, with what it has to say on it. The names are those
+/// that the same has in the message box.
+priv fn slash(whole: str, kit: || -> Option<agent.Kit> from {}) -> Option<Slash> needs { rt.World } {
+    if !whole.starts_with("/") { return .None }
+    let line = whole[1..].clone()
+    let end = line.len()
+    for i in 0..line.len() { if line.is_char_boundary(i) && text.is_space(std.text.scalar_at(line, i)) { end = i; break } }
+    let name = line[0..end].clone()
+    // Such as a path.
+    if name == "" { return .None }
+    for c in name.chars() { if !(text.is_word(c) && c != '_' || c == '-' || c == '_' || c == ':' || c == '.') { return .None } }
+    let rest = text.trim(line[end..line.len()]).to_owned()
+    .Some(match name {
+        "clear" | "new" | "reset" => .Clear(rest)
+        "compact" | "compress" => .Do(.Compact(rest))
+        "rewind" | "undo" | "checkpoint" => .Do(.Rewind)
+        "model" | "models" => {
+            let words = text.words(rest)
+            if words.len() == 1 { .Do(.Model(words[0].to_owned(), "")) } else if words.len() == 2 { .Do(.Model(words[0].to_owned(), words[1].to_owned())) }
+            else { .No("Name one, as in /model NAME, or /model NAME low. For all new questions it is set in the settings.") }
+        }
+        _ => {
+            // Elsewhere what a plugin brings goes by /PLUGIN:NAME.
+            let own = if text.split_once(name, ":") is .Some((_, last)) { last.to_owned() } else { name.clone() }
+            if kit() is .Some(k) {
+                for p in k.prompts { if p.name == name || p.name == own { return .Some(.Say(p.fill(rest))) } }
+                for s in k.skills {
+                    if s.name != name && s.name != own { continue }
+                    return .Some(.Say(s.handed(rest) ?? text.trim_end("Use the ${s.name} skill (${s.path}). $rest").to_owned()))
+                }
+            }
+            .No("There is no /$name in a comment. Here you have /clear, /compact, /rewind, /model NAME and your skills.")
+        }
+    })
+}
+
+/// A question at work in a chat.
+struct Question {
+    chat: str
+    /// The session with the comment, and the comment.
+    main: str
+    id: u64
+    kind: str
+    /// What was said last, and what went wrong.
+    last: str = ""
+    wrong: str = ""
+    /// What it does in place of answering, and whether it was told to.
+    wish: Option<Wish> = .None
+    begun: bool = false
+}
+
+fn Hub.question_at(h: Hub, chat: str) -> Option<u64> { h.questions.find_index { q => q.chat == chat } }
+
+/// The kind of chat that a comment is for by its first word, or nothing for the session's agent.
+fn Hub.addressee(h: Hub, session: str, whole: str) -> str needs { rt.World } fails { protocol.RpcError } {
+    let .Some(a) = protocol.addressed(whole) else { return "" }
+    let cwd = h.folder_of_session(session)?
+    let c = agent.Config.load(h.env) catch { e => fail protocol.RpcError.failed("${e.text()}.") }
+    let all = agent.Kit.gather(c, h.env, cwd).profiles
+    let names: Vec<str> = []
+    for p in all.kinds() { if !p.is_main() && p.offered.in_reviews() { names.push("@${p.name}") } }
+    let listed = std.text.join(names, ", ")
+    let failed: Option<agent.Why> = .None
+    let got: Option<agent.Profile> = try { .Some(all.get(a.to)?.to_owned()) } catch { why => { failed = .Some(why); .None } }
+    if got is .Some(p) && p.leads() && !p.is_main() {
+        if !p.offered.in_reviews() { fail protocol.RpcError.bad("@${a.to} is for a chat and answers no comments. Those that do: $listed.") }
+        if a.text == "" { fail protocol.RpcError.bad("There is nothing after @${a.to}.") }
+        return p.name.clone()
+    }
+    // It is meant to be one, and can't be used.
+    if failed is .Some(why) && all.broken.any({ b => b.name == a.to }) { fail protocol.RpcError.bad(why.text.clone()) }
+    if a.sure { fail protocol.RpcError.bad("There is no @${a.to} for comments. There is $listed.") }
+    // Such as a word of the code.
+    ""
+}
+
+priv fn Hub.folder_of_session(h: Hub, session: str) -> str needs { rt.World } fails { protocol.RpcError } {
+    if h.at(session) is .Some(i) { return h.live[i].cwd.clone() }
+    let known = agent.load_session(h.s.home, session) ?? fail protocol.RpcError.failed("There is no session $session.")
+    known.cwd.clone()
+}
+
+/// Whether this comment is with a chat, which has it already.
+fn Hub.is_question(mut h: Hub, session: str, id: Option<u64>) -> bool needs { rt.World } {
+    let .Some(id) = id else { return false }
+    let .Ok(n) = try h.notes_of(session) else { return false }
+    h.reviews[n].thread(id) is .Some(t) && t.with != ""
+}
+
+/// What is said to the chat of the kind `with` there.
+priv fn asks_of(s: protocol.Said, with: str) -> Option<str> { if !s.agent && protocol.addressed(s.text) is .Some(a) && a.to == with { .Some(a.text.clone()) } else { .None } }
+
+/// Hands what was said in a comment to the chat that it is with, if it is with one.
+fn Hub.put_question(mut h: Hub, main: str, id: u64) needs { rt.World } {
+    let .Ok(n) = try h.notes_of(main) else { return }
+    let .Some(t) = h.reviews[n].thread(id) else { return }
+    if t.with == "" { return }
+    if h.at(t.chat) is .Some(i) && !h.live[i].open() {
+        // It still writes its files.
+        h.reviews[n].asked(id, t.chat)
+        h.questions_later.push((main.clone(), id))
+        return
+    }
+    let wish: Option<Wish> = .None
+    // What was said before it began anew is over for it.
+    let last = if t.said.is_empty() { 0 } else { t.said.len() - 1 }
+    let at = last
+    while at > 0 {
+        at -= 1
+        if asks_of(t.said[at], t.with) is .Some(words) && begins_anew(words, t.chat == "") {
+            t.said = t.said.slice(std.num.min(at + 2, last), t.said.len())
+            break
+        }
+    }
+    let said: Option<str> = if t.said.is_empty() { .None } else { asks_of(t.said[t.said.len() - 1], t.with) }
+    let command: Option<Slash> = if said is .Some(words) { slash(words, { => h.kit_of(main) }) } else { .None }
+    match command {
+        .None => {}
+        .Some(.Say(words)) => t.said[t.said.len() - 1].text = words
+        .Some(.Clear(words)) => {
+            h.reviews[n].asked(id, "")
+            if words == "" { h.says_there(main, id, t.with, "What you ask next here goes to a chat that knows nothing of this."); return }
+            t.chat = ""
+            t.said = [protocol.Said { text: words, by: t.with.clone() }]
+        }
+        .Some(.No(why)) => { h.says_there(main, id, t.with, why); return }
+        .Some(.Do(w)) => {
+            if t.chat == "" { h.says_there(main, id, t.with, "Nothing was asked here yet."); return }
+            if h.question_at(t.chat) is .Some(_) { h.says_there(main, id, t.with, "It is still at work on your question. Try it again after that."); return }
+            wish = .Some(w)
+        }
+    }
+    let first = t.chat == ""
+    let about = if t.root != "" { t.root.clone() } else { (try h.folder_of_session(main)).ok() ?? "" }
+    let was_open = h.at(t.chat) is .Some(i) && h.live[i].open()
+    let chat = h.chat_for(main, t, about) catch { e => {
+        if (try h.notes_of(main)) is .Ok(n) { h.reviews[n].told(id, t.with, "_${e.message}_") }
+        let _ = try h.save_notes(main)
+        return
+    } }
+    h.write_said(chat)
+    if h.at(chat) is .Some(i) {
+        // One with a wish does it once it is open.
+        if wish is .None {
+            // It works elsewhere, so files go by their whole path.
+            let where_it_is: Option<str> = if first { .Some(pointers(h.shelf, h.s.home, main, h.live[i].env, about)) } else { .None }
+            let words = protocol.question_message(protocol.Thread { root: about.clone(), ..t.clone() }, where_it_is)
+            h.live[i].give(0, .Prompt { text: words, queue: false })
+        }
+        // It is let go of once it has answered.
+        h.live[i].told()
+    }
+    if (try h.notes_of(main)) is .Ok(n) { h.reviews[n].asked(id, chat) }
+    let _ = try h.save_notes(main)
+    let waits = wish is .Some(_) && was_open
+    h.questions.retain { q => q.chat != chat }
+    h.questions.push(Question { chat: chat.clone(), main: main.clone(), id, kind: t.with.clone(), wish })
+    if waits { h.begin_wish(chat) }
+}
+
+/// The skills and kept messages of a session's folder.
+priv fn Hub.kit_of(h: Hub, session: str) -> Option<agent.Kit> from {} needs { rt.World } {
+    let cwd = (try h.folder_of_session(session)).ok()?
+    let c = (try agent.Config.load(h.env)).ok()?
+    .Some(agent.Kit.gather(c, h.env, cwd))
+}
+
+/// Answers a command in the thread of a comment.
+priv fn Hub.says_there(mut h: Hub, main: str, id: u64, by: str, words: str) needs { rt.World } {
+    if (try h.notes_of(main)) is .Ok(n) { h.reviews[n].told(id, by, "_${words}_") }
+    let _ = try h.save_notes(main)
+    h.tell_notes(main)
+}
+
+/// Tells the chat what a command wants of it.
+priv fn Hub.begin_wish(mut h: Hub, chat: str) {
+    let .Some(q) = h.question_at(chat) else { return }
+    if h.questions[q].begun { return }
+    let .Some(w) = h.questions[q].wish.clone() else { return }
+    h.questions[q].begun = true
+    let c: protocol.Command = match w {
+        .Compact(focus) => .Compact { focus, with: "", label: "", from: "", to: "", show: false }
+        .Rewind => .Points
+        .Model(id, effort) => .Model { id, effort }
+    }
+    if h.at(chat) is .Some(i) { h.live[i].give(0, c) }
+}
+
+/// Takes in what comes of that.
+priv fn Hub.mind_wish(mut h: Hub, chat: str, e: protocol.Event) needs { rt.World } {
+    let .Some(at) = h.question_at(chat) else { return }
+    let q = h.questions[at].clone()
+    let .Some(w) = q.wish else { return }
+    if !q.begun { if e is .Ready { h.begin_wish(chat) }; return }
+    // Where it goes on: here, elsewhere or, with nothing left, in a new one.
+    let to = chat.clone()
+    let done = ""
+    if w is .Compact && e is .Pill { before, after, .. } | .Compacted { before, after, .. } {
+        done = "What was said here is a summary now: about ${text.count(after)} tokens in place of ${text.count(before)}."
+    } else if w is .Rewind && e is .Points { list, .. } {
+        if list.len() > 1 {
+            if h.at(chat) is .Some(i) { h.live[i].give(0, .Rewind { at: list[list.len() - 1].id.clone(), talk: true, files: false, mine: false }) }
+            return
+        }
+        to = ""
+        done = "The last question and its answer are taken back."
+    } else if w is .Rewind && e is .Moved { to: now, .. } {
+        to = now.clone()
+        done = "The last question and its answer are taken back."
+    } else if w is .Model && e is .ModelChanged { id, effort, .. } { done = "${text.trim_end("$id $effort")} answers here from now on." }
+    else if e is .Error { text, .. } | .Note { text } { done = text.clone() }
+    else { return }
+    h.questions.retain { q => q.chat != chat }
+    if h.at(chat) is .Some(i) { h.live[i].done() }
+    if (try h.notes_of(q.main)) is .Ok(n) { h.reviews[n].asked(q.id, to) }
+    h.says_there(q.main, q.id, q.kind, done)
+}
+
+/// The chat of a comment, opened again, or a new one.
+priv fn Hub.chat_for(mut h: Hub, main: str, t: protocol.Thread, place: str) -> str needs { rt.World } fails { protocol.RpcError } {
+    if h.at(t.chat) is .Some(i) && h.live[i].open() { return t.chat.clone() }
+    let env = if h.at(main) is .Some(i) { h.live[i].env.clone() } else { h.env.clone() }
+    if t.chat != "" {
+        if agent.load_session(h.s.home, t.chat) is .Some(known) {
+            // It was taken away if nothing was in it.
+            let _ = try rt.make_dirs(known.cwd, 0o777)
+            return h.launch(agent.Start { env, cwd: known.cwd.clone(), resume: t.chat.clone() })?
+        }
+    }
+    let about = folder.folder_of(place)?
+    let cwd = agent.make_space(h.s.home) catch { e => fail protocol.RpcError.failed("There can't be a folder for it: ${rt.io_text(e)}.") }
+    let saved = agent.load_session(h.s.home, main) ?? agent.SessionInfo {}
+    let words = if t.said.is_empty() { "" } else { t.said[t.said.len() - 1].text.clone() }
+    let live: Option<protocol.Permissions> = if h.at(main) is .Some(i) { h.live[i].permissions() } else { .None }
+    h.launch(agent.Start {
+        env, cwd, like_model: saved.model.clone(), like_effort: saved.effort.clone(),
+        // What asks first there does here as well.
+        permissions: if live is .Some(_) { live } else { saved.permissions },
+        mode: .Some(.Chat), maker: main.clone(), side: t.with.clone(), title: text.first_line(words, 60), brief: true, about,
+    })?
+}
+
+/// Takes in what a chat says to a question, and has its own questions asked where the user is.
+fn Hub.mind_questions(mut h: Hub, chat: str, it: protocol.Happened) needs { rt.World } {
+    let .Some(q) = h.question_at(chat) else { return }
+    if h.questions[q].wish is .Some(_) {
+        if it.agent is .None { h.mind_wish(chat, it.event) }
+        return
+    }
+    let main = h.questions[q].main.clone()
+    match it.event {
+        .Permission { .. } | .Settled { .. } | .Question { .. } | .Answered { .. } => {
+            let there = protocol.Happened { agent: .Some("@${h.questions[q].kind}"), event: it.event.clone() }
+            if h.at(main) is .Some(i) { h.live[i].remember(there) }
+            h.publish(main, there)
+        }
+        _ if it.agent is .Some(_) => {}
+        .Answer { text } => {
+            h.questions[q].last = text.clone()
+            h.questions[q].wrong = ""
+        }
+        .Error { text, .. } => h.questions[q].wrong = text.clone()
+        .Idle { .. } => h.answered(chat)
+        _ => {}
+    }
+}
+
+/// The chat is done with its question, or gone.
+fn Hub.answered(mut h: Hub, chat: str) needs { rt.World } {
+    let .Some(at) = h.question_at(chat) else { return }
+    let q = h.questions[at].clone()
+    h.questions.retain { q => q.chat != chat }
+    let (wrong, last) = (text.trim(q.wrong).to_owned(), text.trim(q.last).to_owned())
+    let words = if wrong != "" { "_This couldn't be answered: ${wrong}_" } else if last != "" { last } else { "_It ended without an answer. Reply to ask again._" }
+    if (try h.notes_of(q.main)) is .Ok(n) { h.reviews[n].told(q.id, q.kind, words) }
+    // They are still there while the server runs, and are written with the next change.
+    let _ = try h.save_notes(q.main)
+    h.tell_notes(q.main)
+}
+
+/// The session that waits for this answer, where that isn't the one it was given to.
+fn Hub.asker(h: Hub, session: str, c: protocol.Command) -> Option<str> {
+    let id = if c is .Answer { id, .. } | .Reply { id, .. } { id.clone() } else { return .None }
+    let by = h.asks.lookup(id)?
+    if by == session { return .None }
+    let q = h.question_at(by)?
+    if h.questions[q].main == session { .Some(by) } else { .None }
+}

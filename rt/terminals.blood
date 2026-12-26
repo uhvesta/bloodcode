@@ -1,0 +1,107 @@
+/// Programs on a terminal of their own, as a window of a terminal program has one. What they write
+/// is read from the descriptor that [[Terminals.open]] gives, and what is typed is written to it.
+namespace rt
+
+pub shareable service Terminals default Terminals.Live {
+    /// Makes a terminal of that size and starts `program` on it, which `args` tells its name and
+    /// the rest. It is the first of a session of its own, and that has this terminal. Gives our end,
+    /// which never waits, and the number of the program.
+    fn open(program: str, args: Vec<str>, dir: str, env: Vec<str>, cols: u16, rows: u16) -> (std.os.Fd, i32) from {} fails { std.sys.IoError };
+    fn resize(end: std.os.Fd, cols: u16, rows: u16);
+    /// The group of programs that is in front there, or 0.
+    fn front(end: std.os.Fd) -> i32;
+    /// Writes as much as there is room for. Without any it fails with `WouldBlock`.
+    fn write(end: std.os.Fd, bytes: [u8]) -> u64 fails { std.sys.IoError };
+    /// Tells a group of programs that its terminal is gone.
+    fn hang_up(group: i32);
+}
+
+/// `struct winsize`
+@derive(Copy) @repr(C)
+pub struct TerminalSize { rows: u16, cols: u16, x: u16 = 0, y: u16 = 0 }
+
+pub shareable extern service TerminalSys {
+    fn posix_openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt";
+    fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt";
+    fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt";
+    fn ptsname(fd: i32, mut name: [u8]) -> i32 = "ptsname_r";
+    fn set_size(fd: i32, request: u64, ...mut size: TerminalSize) -> i32 fails { std.os.Errno } = "ioctl";
+    fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp";
+}
+
+/// `TIOCSWINSZ`, `O_NOCTTY` and `O_CLOEXEC`
+priv const SET_SIZE: u64 = if std.os.linux() { 0x5414 } else { 0x80087467 }
+priv const NOCTTY: i32 = if std.os.linux() { 0o400 } else { 0x20000 }
+priv const CLOEXEC: i32 = if std.os.linux() { 0o2000000 } else { 0x1000000 }
+
+pub layer Terminals.Live: Terminals needs { TerminalSys, std.os.Libc, std.sys.ProcSys, ChdirSys } {
+    fn open(program: str, args: Vec<str>, dir: str, env: Vec<str>, cols: u16, rows: u16) -> (std.os.Fd, i32) fails { std.sys.IoError } {
+        try {
+            // Nothing that is started here may hold it.
+            let ours = std.os.from_raw(TerminalSys.posix_openpt(std.os.O_RDWR | NOCTTY | CLOEXEC)?)
+            errdefer std.os.close_quiet(move ours)
+            let raw = ours.borrow().raw_fd()
+            let _ = TerminalSys.grantpt(raw)?
+            let _ = TerminalSys.unlockpt(raw)?
+            std.os.fcntl_nonblocking(raw, true)?
+            let r#buf: [u8; 128] = [0; 128]
+            if TerminalSys.ptsname(raw, mut r#buf) != 0 { fail std.os.Errno { code: std.os.EINVAL } }
+            let name = ""
+            for b in r#buf { if b == 0 { break }; std.text.push_scalar(mut name, b.to_u32()) }
+            // A server that has no terminal itself would get this one by opening it, and end with it.
+            let theirs = std.os.from_raw(std.os.Libc.open(name, std.os.O_RDWR | NOCTTY | CLOEXEC, 0)?)
+            defer std.os.close_quiet(move theirs)
+            let size = TerminalSize { rows, cols }
+            let _ = TerminalSys.set_size(theirs.borrow().raw_fd(), SET_SIZE, mut size)?
+            let pid = on_terminal(program, args, dir, env, name)?
+            (move ours, pid)
+        } catch { e => fail std.sys.io_of(e.code, program) }
+    }
+
+    fn resize(end: std.os.Fd, cols: u16, rows: u16) {
+        let size = TerminalSize { rows, cols }
+        let _ = try TerminalSys.set_size(end.borrow().raw_fd(), SET_SIZE, mut size)
+    }
+
+    fn front(end: std.os.Fd) -> i32 { std.num.max(TerminalSys.tcgetpgrp(end.borrow().raw_fd()), 0) }
+
+    fn write(end: std.os.Fd, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        while true {
+            let n = std.os.Libc.write(end.borrow().raw_fd(), bytes) catch { e => { if e.code == std.os.EINTR { continue }; fail std.sys.io_of(e.code, "a terminal") } }
+            return n.to_u64()
+        }
+        0
+    }
+
+    fn hang_up(group: i32) { if group > 1 { let _ = std.sys.ProcSys.kill(0 - group, 1) } }
+}
+
+/// Starts it as the first of a session. Whoever is that and opens a terminal gets it for its own.
+priv fn on_terminal(program: str, args: Vec<str>, dir: str, env: Vec<str>, name: str) -> i32 needs { std.sys.ProcSys, ChdirSys } fails { std.os.Errno } {
+    let acts = std.sys.SpawnActions { words: [0; 12] }
+    ok(std.sys.ProcSys.actions_init(mut acts))?
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let begun = std.sys.ProcSys.attrs_init(mut attrs)
+    let r = try {
+        ok(begun)?
+        ok(std.sys.ProcSys.actions_open(mut acts, 0, name, std.os.O_RDWR, 0))?
+        ok(std.sys.ProcSys.actions_dup(mut acts, 0, 1))?
+        ok(std.sys.ProcSys.actions_dup(mut acts, 0, 2))?
+        provide { std.mem.Arena } {
+            let at = std.ffi.CStr.from_str(dir) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
+            ok(ChdirSys.add_dir(mut acts, at))?
+        }
+        ok(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF))?
+        let none = std.sys.SigSet { words: [0; 16] }
+        ok(std.sys.ProcSys.attrs_sigmask(mut attrs, mut none))?
+        let pipe = std.sys.SigSet { words: [0; 16] }
+        pipe.words[0] = 1u64 << (std.sys.SIGPIPE - 1).to_u64()
+        ok(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut pipe))?
+        let pid = std.sys.SpawnPid { value: 0 }
+        ok(std.sys.ProcSys.spawn_attrs(mut pid, program, .Some(acts), .Some(attrs), args, env)?)?
+        pid.value
+    }
+    if begun == 0 { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let _ = std.sys.ProcSys.actions_destroy(mut acts)
+    r?
+}

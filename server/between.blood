@@ -1,0 +1,112 @@
+/// What an agent wants of another session, because its user asked for it. Nothing else passes
+/// between sessions.
+namespace server
+
+fn Hub.here(h: Hub, l: Live) -> folder.Here {
+    let asks = false
+    for by in h.asks.values() { if h.has_under(l.id, [by.clone()]) || h.is_beside(by, l.id) { asks = true; break } }
+    folder.Here { id: l.id.clone(), working: l.working(), asks, failed: l.wrong && !l.working() }
+}
+
+/// Keeps in mind who asks what, and writes the conversation down where others can read it.
+fn Hub.mind(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
+    match it.event {
+        .Permission { id, .. } | .Question { id, .. } => h.asks.insert(id.clone(), session.clone())
+        .Settled { id, .. } | .Answered { id, .. } => { let _ = h.asks.remove(id) }
+        .Idle { .. } if it.agent is .None => {
+            h.asks.retain { _, s => s != session }
+            h.write_down(session)
+        }
+        // A turn may take an hour, and others look into it meanwhile.
+        .ToolEnd { .. } if it.agent is .None => h.write_down(session)
+        .Intent { draft, .. } if it.agent is .None && draft != "" => {
+            h.fill_in(session, draft)
+            h.pass_draft(session, draft)
+        }
+        _ => {}
+    }
+}
+
+fn Hub.write_down(mut h: Hub, session: str) needs { rt.World } {
+    let .Some(i) = h.at(session) else { return }
+    let (new, log) = h.live[i].unwritten()
+    let words = agent.told_in(log)
+    let at = agent.conversation_path(h.s.home, session)
+    // Without it others can't read this session, and nothing else is lost.
+    if new { let _ = try agent.write_whole(at, words) } else if words != "" { let _ = try add_to(at, words) }
+    h.live[i].press()
+}
+
+/// Writes at the end of a file that is there.
+priv fn add_to(at: str, words: str) needs { rt.World } fails { std.sys.IoError } {
+    if !rt.exists(at) { return }
+    let fd = std.sys.Fs.open(at, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, words)?
+}
+
+/// Does what the agent of session `by` wants of another one.
+fn Hub.reach(mut h: Hub, by: str, e: agent.Errand) needs { rt.World } {
+    if !text.is_blank(e.text) { h.opens_handed(e.to) }
+    if e.to != "" && h.at(e.to) is .Some(i) && !h.live[i].open() {
+        // It still writes its files.
+        h.held.push((by.clone(), e.clone()))
+        return
+    }
+    let new: Option<(str, str)> = .None
+    let ok = true
+    let said = h.does(by, e, mut new) catch { e => { ok = false; e.message.clone() } }
+    h.tell(by, .Back { call: e.call.clone(), text: said, ok, new })
+}
+
+priv fn Hub.does(mut h: Hub, by: str, e: agent.Errand, mut new: Option<(str, str)>) -> str needs { rt.World } fails { protocol.RpcError } {
+    if e.progress is .Some(said) { return h.progress(by, said)? }
+    if e.to != "" { return h.pass_on(by, e)? }
+    h.begin(by, e, mut new)?
+}
+
+fn Hub.tell(h: Hub, session: str, w: agent.Word) { if h.at(session) is .Some(i) { h.live[i].word(w) } }
+
+fn Hub.title_of(h: Hub, id: str) -> str needs { rt.World } {
+    let title = if h.at(id) is .Some(i) { h.live[i].title() } else { "" }
+    if title != "" { return title }
+    if agent.load_session(h.s.home, id) is .Some(s) { s.title.clone() } else { "" }
+}
+
+/// Starts a session, which stands under the one that asked for it and has nothing else to do
+/// with it.
+priv fn Hub.begin(mut h: Hub, by: str, e: agent.Errand, mut new: Option<(str, str)>) -> str needs { rt.World } fails { protocol.RpcError } {
+    let i = h.at(by) ?? fail protocol.RpcError.failed("The session is closing.")
+    let (env, cwd) = (h.live[i].env.clone(), h.live[i].cwd.clone())
+    let (prompt, task) = agent.own_prompt_of(e.text)
+    // A named agent may bring a model of its own.
+    let own = e.agent == ""
+    let id = h.launch(agent.Start {
+        prompt: prompt.clone(), env, cwd, like_model: if own { e.model.clone() } else { "" }, like_effort: if own { e.effort.clone() } else { "" },
+        mode: .Some(if e.mode is .Plan { protocol.AgentMode.Plan } else { protocol.AgentMode.Chat }), at_most: .Some(e.permissions), ask: e.rules_that(.Ask), deny: e.rules_that(.Deny),
+        agent: e.agent.clone(), sessions: true, maker: by.clone(),
+    })?
+    agent.save_about(h.s.home, id, protocol.About { prompt, parent: by.clone() }) catch { e => fail protocol.RpcError.failed("Its place can't be written down: ${rt.io_text(e)}.") }
+    let title = text.first_line(task, 60)
+    h.say_to(id, by, task)
+    new = .Some((id.clone(), title.clone()))
+    "Started the session \"$title\" ($id). It works by itself, and its answers don't come back here."
+}
+
+/// Gives a session a message, and opens it for that if it is closed.
+priv fn Hub.pass_on(mut h: Hub, by: str, e: agent.Errand) -> str needs { rt.World } fails { protocol.RpcError } {
+    let above = h.above(e.to)
+    if !above.is_empty() { fail protocol.RpcError.failed("It works for \"${h.title_of(above[above.len() - 1])}\", and its result goes there. Nothing was sent.") }
+    let env: Option<Map<str, str>> = if h.at(by) is .Some(i) { .Some(h.live[i].env.clone()) } else { .None }
+    h.wake(e.to, env, .Some(e.clone()))?
+    let title = h.title_of(e.to)
+    h.say_to(e.to, by, e.text)
+    "Told the session \"$title\" (${e.to}). Its answer doesn't come back here."
+}
+
+priv fn Hub.say_to(mut h: Hub, to: str, by: str, words: str) needs { rt.World } {
+    let title = h.title_of(by)
+    // It has something to do, so it isn't let go of before it gets to it.
+    if h.at(to) is .Some(i) { h.live[i].told() }
+    h.tell(to, .Told { session: by.clone(), title, text: words.clone() })
+}
