@@ -1,0 +1,775 @@
+/// The conversation with a runtime.
+///
+/// Two halves share one state, behind a mutex that nobody holds for longer than it takes to change
+/// it:
+///
+/// - A [[Link]] has the process and its pipes. One thread runs it ([[Link.run]]), and does all the
+///   reading and writing. It never waits for anybody but the process, so a runtime that is slow to
+///   read or silent holds up nothing here.
+/// - Any number of [[Client]]s ask for things, from any thread.
+///
+/// Whoever wants to hear of what happens gives a [[std.sync.Sink]] ([[Client.join]]), and gets
+/// everything through it as a [[Heard]], in the order in which the runtime said it: the events of
+/// its sessions, the runtime's questions, the answers to its calls, and last [[Heard.Over]].
+///
+/// - A call that is made is on its way before the function returns, so calls keep their order.
+/// - An answer comes after all that the runtime said before it.
+/// - A question comes right before the event that tells of it.
+/// - The events of a session are kept from the first on until it is open, and come right after the
+///   answer that says so. Who waits for that instead ([[Client.open_now]]) takes them
+///   ([[Client.events]]), or says where they go ([[Client.flow]]).
+/// - After [[Heard.Over]] nothing comes. What was asked and has no answer by then has none.
+namespace copilot
+
+/// What the runtime tells.
+@derive(Eq, Show)
+pub enum Heard {
+    /// Something happened in the session `who`.
+    Event { who: str, event: SessionEvent }
+    /// What came of the call `id`.
+    Answer { id: u64, result: Result<std.json.Value, Error> }
+    /// The model calls a tool of ours: `call` is the call's id, as the events have it.
+    Tool { who: str, call: str, ask: Ask }
+    /// A tool wants to be allowed.
+    Permit { who: str, id: str, ask: Ask }
+    /// An MCP server wants something filled in.
+    Form { who: str, id: str, ask: Ask }
+    /// The runtime with this number ([[Client.nr]]) ended, or is about to.
+    Over { nr: u64 }
+}
+
+/// The way back for the answer to a question. It has to be answered, if only by [[Client.dismiss]]:
+/// the runtime waits for that.
+@derive(Eq, Show)
+pub struct Ask { priv kind: AskKind, priv session: str, priv token: u64, priv request: str }
+
+@derive(Copy, Eq, Show) priv enum AskKind { Tool, Permit, Form }
+
+/// What an engine's messages have to be made of to come from a runtime as well.
+pub trait Hears {
+    fn hears(move h: Heard) -> Self
+    /// Nobody is there any more to whom it was sent.
+    fn unheard(move x: Self)
+}
+
+impl Hears for Heard {
+    fn hears(move h: Heard) -> Self { h }
+    fn unheard(move _x: Self) {}
+}
+
+/// A session that is open on the runtime. It stays open until [[Client.detach]].
+@derive(Eq, Show)
+pub struct Session { pub id: str, priv token: u64 }
+
+/// Somebody's hold on a runtime. Any thread may have one.
+pub linear struct Client<M> { priv common: std.sync.Shared<std.sync.Mutex<State<M>>> }
+
+pub fn Client.share<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> Client<M> { Client { common: c.common.share() } }
+
+/// Lets go of it. The runtime goes on until [[Client.end]] or [[Client.stay]] ends it.
+pub fn Client.release<M: ?Discard + std.Portable + Hears>(move c: Client<M>) {
+    let Client { common } = move c
+    std.sync.Shared.release_mutex_with(move common) { move s => State.end(move s) }
+}
+
+/// The number that it was started with.
+pub fn Client.nr<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> u64 { c.common.with_mutex { mut s => s.nr } }
+pub fn Client.pid<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> u32 { c.common.with_mutex { mut s => s.pid } }
+
+/// It ended, or is about to.
+pub fn Client.is_over<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> bool { c.common.with_mutex { mut s => s.stage != .Up } }
+
+/// How it ended, where that is known.
+pub fn Client.exit<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> Option<std.sys.Exit> { c.common.with_mutex { mut s => s.exit } }
+
+/// Lets it write its files, then ends it, which [[Link.run]] does.
+pub fn Client.end<M: ?Discard + std.Portable + Hears>(c: Client<M>) { c.common.with_mutex { mut s => s.begin_end() } }
+
+/// From when on it isn't needed, if nobody says something else by then, or that it is. False where
+/// it is over already.
+pub fn Client.stay<M: ?Discard + std.Portable + Hears>(c: Client<M>, until: Option<u64>) -> bool {
+    c.common.with_mutex { mut s =>
+        if s.stage != .Up { return false }
+        s.ends_at = until
+        let _ = s.out.send(.Look)
+        true
+    }
+}
+
+// ── Calls ──────────────────────────────────────────────────────────────────────────────────
+
+/// Takes in somebody who is to hear what happens. The number stands for them.
+pub fn Client.join<M: ?Discard + std.Portable + Hears>(c: Client<M>, move sink: std.sync.Sink<M>) -> u64 {
+    c.common.with_mutex { mut s =>
+        let nr = s.fresh()
+        s.ports.push_linear(Port { nr, sink: move sink })
+        // They come too late.
+        if s.stage != .Up { s.close() }
+        nr
+    }
+}
+
+/// They hear nothing more, and their sessions are nobody's.
+pub fn Client.part<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64) {
+    c.common.with_mutex { mut s =>
+        let theirs: Vec<str> = []
+        for r in s.routes { if r.port == port { theirs.push(r.who.clone()) } }
+        for who in theirs { s.unroute(who) }
+        for i in 0..s.ports.len_linear() {
+            if s.ports[i].nr != port { continue }
+            let .Ok(p) = try s.ports.swap_remove(i) else { return }
+            let Port { sink, nr: _ } = move p
+            std.sync.Sink.release(move sink)
+            return
+        }
+    }
+}
+
+/// Calls the runtime. The answer comes to the port as [[Heard.Answer]] with the number that this
+/// gives, also where the call can't be made; only when the runtime is over none comes.
+pub fn Client.ask<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64, method: str, params: std.json.Value) -> u64 {
+    let refused = refusal(method, params)
+    let said = if refused is .None { serde.encode(params) } else { "" }
+    let session = text_of(params, "sessionId")
+    c.common.with_mutex { mut s =>
+        if refused is .Some(e) {
+            s.calls += 1
+            let call = s.calls
+            s.tell(port, .Answer { id: call, result: .Err(e.clone()) })
+            return call
+        }
+        if s.stage != .Up { return 0 }
+        let call = s.calls + 1
+        s.ask(method, said, session, .Port { nr: port, call }, if method == "session.detach" { .Detached } else { .Done })
+    }
+}
+
+/// The answer to this call isn't waited for any more, and won't come.
+pub fn Client.forget<M: ?Discard + std.Portable + Hears>(c: Client<M>, call: u64) {
+    c.common.with_mutex { mut s => s.give_up { to => to is .Port { call: n, .. } && n == call } }
+}
+
+/// Calls the runtime and waits for what it says, for so many nanoseconds at most.
+pub fn Client.call<M: ?Discard + std.Portable + Hears>(c: Client<M>, method: str, params: std.json.Value, within: Option<u64>) -> std.json.Value fails { Error } {
+    if refusal(method, params) is .Some(e) { fail e }
+    let (said, session) = (serde.encode(params), text_of(params, "sessionId"))
+    c.held_up(within) { mut s, nr =>
+        let _ = s.ask(method, said, session, .Wait(nr), if method == "session.detach" { .Detached } else { .Done })
+    }?
+}
+
+/// Why the runtime can't be called with these.
+priv fn refusal(method: str, params: std.json.Value) -> Option<Error> {
+    if !nests_deeper(params, MOST_NESTED - 1) { return .None }
+    .Some(wrong("the $method request was not sent: it nests deeper than $MOST_NESTED levels of arrays and objects, which the CLI cannot read"))
+}
+
+/// Begins something, and waits until [[State.wake]] is called for it.
+priv fn Client.held_up<M: ?Discard + std.Portable + Hears>(c: Client<M>, within: Option<u64>, begin: |mut State<M>, u64| -> () from { begin }) -> std.json.Value fails { Error } {
+    let ch: std.sync.Channel<Result<std.json.Value, Error>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ch)
+    let nr = c.common.with_mutex { mut s =>
+        if s.stage != .Up { return 0 }
+        let nr = s.fresh()
+        s.waiting.push_linear(Waiting { nr, sink: ch.sink() })
+        begin(mut s, nr)
+        nr
+    }
+    if nr == 0 { fail shut() }
+    let r = match within { .Some(ns) => ch.recv_timeout(ns).ok(), .None => (try ch.recv()).ok() }
+    if r is .None {
+        c.common.with_mutex { mut s =>
+            s.give_up { to => to is .Wait(n) && n == nr }
+            s.wake(nr, .Err(Error { code: TIMED_OUT, message: "timed out after ${(within ?? 0) / 1_000_000_000}s" }))
+        }
+        // It may have come just now.
+        r = (try ch.recv()).ok()
+    }
+    match r { .Some(.Ok(v)) => v, .Some(.Err(e)) => fail e, .None => fail cut_off() }
+}
+
+// ── Sessions ───────────────────────────────────────────────────────────────────────────────
+
+/// Opens a session: a new one, or with `resume` one that the runtime knows. The answer comes to
+/// the port under the number that this gives, and right after it all that happened in the session
+/// so far and what happens from then on. `needs` are tools of the runtime's own: without one of
+/// them it isn't opened, and the error is [[NO_SUCH_TOOL]].
+pub fn Client.open<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64, o: SessionOptions, resume: bool, needs_tools: Vec<str>) -> (Session, u64) fails { Error } {
+    let (method, params, names) = opening(o, resume)?
+    c.common.with_mutex { mut s =>
+        if s.stage != .Up { return (Session { id: o.session_id.clone(), token: 0 }, 0) }
+        let session = s.register(o.session_id, names)
+        let call = s.calls + 1
+        s.open(session, method, params, needs_tools, .Port { nr: port, call })
+        (session, call)
+    }
+}
+
+/// Opens a session and waits for that. What happens in it is kept, see [[Client.flow]] and
+/// [[Client.events]].
+pub fn Client.open_now<M: ?Discard + std.Portable + Hears>(c: Client<M>, o: SessionOptions, resume: bool, needs_tools: Vec<str>, within: Option<u64>) -> Session fails { Error } {
+    let (method, params, names) = opening(o, resume)?
+    let session = Session { id: o.session_id.clone(), token: 0 }
+    let _ = c.held_up(within) { mut s, nr =>
+        session = s.register(o.session_id, names)
+        s.open(session, method, params, needs_tools, .Wait(nr))
+    }?
+    session
+}
+
+priv fn opening(o: SessionOptions, resume: bool) -> (str, str, Vec<str>) fails { Error } {
+    let method = if resume { "session.resume" } else { "session.create" }
+    let v = o.params(resume)?
+    if refusal(method, v) is .Some(e) { fail e }
+    let names: Vec<str> = []
+    for t in o.tools { names.push(t.name.clone()) }
+    (method, serde.encode(v), names)
+}
+
+priv fn State.open<M: ?Discard + std.Portable + Hears>(mut s: State<M>, session: Session, method: str, params: str, needs_tools: Vec<str>, move to: To) {
+    let _ = if needs_tools.is_empty() { s.ask(method, params, session.id, to, .Opened) }
+        else { s.ask("tools.list", "{}", session.id, to, .Listed { names: needs_tools.clone(), method: method.clone(), params: params.clone() }) }
+}
+
+/// Where the session is, if it is still ours and not another of its name.
+priv fn State.at<M: ?Discard + std.Portable + Hears>(s: State<M>, who: str, token: u64) -> Option<u64> {
+    let i = s.route_of(who)?
+    if s.routes[i].token == token { .Some(i) } else { .None }
+}
+
+/// What happened in the session goes to this port, and what happens from now on.
+pub fn Client.flow<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: Session, port: u64) {
+    c.common.with_mutex { mut s => if s.at(session.id, session.token) is .Some { s.flow(session.id, port) } }
+}
+
+/// The events of a session that goes nowhere, up to the first of one of these types. Without one
+/// within so many nanoseconds, or before the end, it is those that there are. Each is given once.
+pub fn Client.events<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: Session, until: Vec<str>, within: u64) -> Vec<SessionEvent> {
+    let there = c.common.with_mutex { mut s =>
+        let .Some(i) = s.at(session.id, session.token) else { return true }
+        for h in s.routes[i].held { if h is .Event { event, .. } && until.contains(event.event_type) { return true } }
+        false
+    }
+    if !there {
+        let _ = try c.held_up(.Some(within)) { mut s, nr =>
+            let i = s.at(session.id, session.token)
+            if i is .None { return s.wake(nr, .Ok(.Null)) }
+            let i = i ?? 0
+            // It may have come since.
+            for h in s.routes[i].held { if h is .Event { event, .. } && until.contains(event.event_type) { return s.wake(nr, .Ok(.Null)) } }
+            s.routes[i].until = until.clone()
+            s.routes[i].waiting = nr
+        }
+    }
+    c.common.with_mutex { mut s =>
+        let out: Vec<SessionEvent> = []
+        let .Some(i) = s.at(session.id, session.token) else { return out }
+        s.routes[i].until = []
+        s.routes[i].waiting = 0
+        let rest: Vec<Heard> = []
+        let done = false
+        for h in s.routes[i].held {
+            if !done && h is .Event { event, .. } {
+                out.push(event.clone())
+                done = until.contains(event.event_type)
+            } else { rest.push(h.clone()) }
+        }
+        s.routes[i].held = rest
+        out
+    }
+}
+
+/// Nothing more is heard of the session, and what it asked is left without an answer. The runtime
+/// has it open still: ask for `session.detach` first.
+pub fn Client.leave<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: Session) {
+    c.common.with_mutex { mut s => if s.at(session.id, session.token) is .Some { s.unroute(session.id) } }
+}
+
+/// Lets go of the session, once the runtime has written down what was said in it.
+pub fn Client.detach<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: Session, within: Option<u64>) fails { Error } {
+    defer c.leave(session)
+    let _ = c.call("session.detach", of_session(session.id), within)?
+}
+
+/// Stops what the session does.
+pub fn Client.abort<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: Session, within: Option<u64>) fails { Error } {
+    let _ = c.call("session.abort", of_session(session.id), within)?
+}
+
+/// Deletes a session with all that was said in it.
+pub fn Client.delete_session<M: ?Discard + std.Portable + Hears>(c: Client<M>, id: str, within: Option<u64>) fails { Error } {
+    let _ = c.call("session.delete", of_session(id), within)?
+}
+
+/// Says something to the model, and waits for the last of what it says to that, if there is any.
+pub fn Client.send_and_wait<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: Session, prompt: str, within: u64) -> Option<SessionEvent> fails { Error } {
+    let params = serde.obj([("sessionId", serde.string(session.id)), ("prompt", serde.string(prompt))])
+    let r = c.call("session.sendAndWait", params, .Some(within))?
+    let e: Option<SessionEvent> = if r.get_view("response") is .Some(v) && !v.is_null() { (try serde.from_value<SessionEvent>(v)).ok() } else { .None }
+    if e is .Some(x) {
+        if x.event_type != "assistant.message" || x.agent_id != "" { fail wrong("the runtime returned a non-assistant response") }
+    } else if says(r, "aborted", true) { fail wrong("session aborted before send_and_wait completed") }
+    e
+}
+
+/// No session at all, for where there has to be one.
+pub fn nowhere() -> Session { Session { id: "", token: 0 } }
+
+pub fn of_session(id: str) -> std.json.Value { serde.obj([("sessionId", serde.string(id))]) }
+
+// ── Answers to questions ───────────────────────────────────────────────────────────────────
+
+/// What the tool gave. It isn't sent where the runtime doesn't wait for it any more.
+pub fn Client.answer_tool<M: ?Discard + std.Portable + Hears>(c: Client<M>, ask: Ask, r: ToolResult) {
+    let v = serde.obj([("sessionId", serde.string(ask.session)), ("requestId", serde.string(ask.request)), ("result", serde.to_value(r))])
+    let said = serde.encode(v)
+    c.common.with_mutex { mut s =>
+        let .Some(i) = s.at(ask.session, ask.token) else { return }
+        if s.stage != .Up || ask.kind != .Tool || !s.routes[i].open.contains(ask.request) { return }
+        s.routes[i].open.retain { r => r != ask.request }
+        let _ = s.ask("session.tools.handlePendingToolCall", said, ask.session, .Nobody, .Tool { request: ask.request.clone() })
+    }
+}
+
+pub fn Client.answer_permit<M: ?Discard + std.Portable + Hears>(c: Client<M>, ask: Ask, r: PermissionResult) {
+    let v = serde.obj([("requestId", serde.string(ask.request)), ("result", serde.to_value(r)), ("sessionId", serde.string(ask.session))])
+    let said = serde.encode(v)
+    c.common.with_mutex { mut s =>
+        if s.stage != .Up || ask.kind != .Permit || s.at(ask.session, ask.token) is .None { return }
+        let _ = s.ask("session.permissions.handlePendingPermissionRequest", said, ask.session, .Nobody, .Done)
+    }
+}
+
+pub fn Client.answer_form<M: ?Discard + std.Portable + Hears>(c: Client<M>, ask: Ask, r: ElicitationResult) {
+    let said = serde.encode(form_params(ask.session, ask.request, r))
+    c.common.with_mutex { mut s =>
+        if s.stage != .Up || ask.kind != .Form || s.at(ask.session, ask.token) is .None { return }
+        let _ = s.ask("session.ui.handlePendingElicitation", said, ask.session, .Nobody, .Form { request: ask.request.clone() })
+    }
+}
+
+// ── The first words ────────────────────────────────────────────────────────────────────────
+
+/// The versions of the protocol that this speaks.
+const MIN_PROTOCOL: i64 = 4
+const MAX_PROTOCOL: i64 = 4
+
+/// Says hello, and sees whether it is one that this can talk to.
+pub fn Client.hello<M: ?Discard + std.Portable + Hears>(c: Client<M>, within: u64) fails { Error } {
+    let kinds = serde.obj([("supportedTaskKinds", serde.texts(["agent", "client", "shell"]))])
+    let v = c.call("connect", kinds, .Some(within)) catch {
+        e => if e.code == METHOD_NOT_FOUND { c.call("ping", serde.none(), .Some(within))? } else { fail e }
+    }
+    // One that doesn't say is taken as it is.
+    if v.get_view("protocolVersion") is .Some(x) && x.as_i64() is .Some(n) && (n < MIN_PROTOCOL || n > MAX_PROTOCOL) {
+        fail wrong("version mismatch: server=$n, supported=$MIN_PROTOCOL–$MAX_PROTOCOL")
+    }
+}
+
+// ── What both halves share ─────────────────────────────────────────────────────────────────
+
+priv enum Out {
+    Frame(Vec<u8>)
+    /// Something in the state is to be looked at.
+    Look
+}
+
+/// A call that has no answer.
+priv struct Pending {
+    id: u64
+    method: str
+    session: str
+    to: To
+    then: Then = .Done
+}
+
+priv enum To {
+    Nobody
+    /// The [[Waiting]] with this number.
+    Wait(u64)
+    /// The port, and the number that it knows its call by.
+    Port { nr: u64, call: u64 }
+}
+
+/// What comes after the answer to a call.
+priv enum Then {
+    Done
+    /// Whether these are among the runtime's own tools: then the session is opened.
+    Listed { names: Vec<str>, method: str, params: str }
+    Opened
+    /// It is open, and was told what it has to leave alone.
+    Settled
+    /// It is let go of again, for this reason.
+    Undone(Error)
+    /// It is to say that it did it.
+    Detached
+    /// The answer to a question that has to arrive.
+    Tool { request: str }
+    Form { request: str }
+}
+
+/// Somebody who is held up.
+priv linear struct Waiting { nr: u64, sink: std.sync.Sink<Result<std.json.Value, Error>> }
+
+priv linear struct Port<M> { nr: u64, sink: std.sync.Sink<M> }
+
+/// A session of ours, and where what happens in it goes.
+priv struct Route {
+    who: str
+    token: u64
+    /// 0 while it is held.
+    port: u64 = 0
+    held: Vec<Heard> = []
+    /// Until one of these came: then the [[Waiting]] goes on.
+    until: Vec<str> = []
+    waiting: u64 = 0
+    tools: Vec<str>
+    /// The tool calls that have no answer.
+    open: Vec<str> = []
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Up
+    /// It lets go of its sessions, and takes nothing more.
+    Ending
+    Over
+}
+
+linear struct State<M> {
+    nr: u64
+    pid: u32
+    stage: Stage = .Up
+    /// When it ends by itself, unless somebody comes.
+    ends_at: Option<u64> = .None
+    exit: Option<std.sys.Exit> = .None
+    /// The last number that was given to a call.
+    calls: u64 = 0
+    /// And to anything else.
+    last: u64 = 0
+    out: std.sync.Sink<Out>
+    pending: Vec<Pending> = []
+    waiting: Vec<Waiting>
+    ports: Vec<Port<M>>
+    routes: Vec<Route> = []
+}
+
+fn State.new<M: ?Discard + std.Portable + Hears>(nr: u64, pid: u32, move out: std.sync.Sink<Out>) -> State<M> {
+    State { nr, pid, out, waiting: Vec.new_linear<Waiting>(), ports: Vec.new_linear<Port<M>>() }
+}
+
+fn State.end<M: ?Discard + std.Portable + Hears>(move s: State<M>) {
+    let State { out, waiting, ports, nr: _, pid: _, stage: _, ends_at: _, exit: _, calls: _, last: _, pending: _, routes: _ } = move s
+    std.sync.Sink.release(move out)
+    waiting.drain_with { move w => let Waiting { sink, nr: _ } = move w; std.sync.Sink.release(move sink) }
+    ports.drain_with { move p => let Port { sink, nr: _ } = move p; std.sync.Sink.release(move sink) }
+}
+
+priv fn State.fresh<M: ?Discard + std.Portable + Hears>(mut s: State<M>) -> u64 { s.last += 1; s.last }
+
+/// Hands over a message for the runtime. That fails only once it is over, which all hear anyway.
+priv fn State.push<M: ?Discard + std.Portable + Hears>(s: State<M>, body: str) { let _ = s.out.send(.Frame(frame(body))) }
+
+/// Sends a request, whose answer goes through [[State.settle]]. `params` is JSON.
+priv fn State.ask<M: ?Discard + std.Portable + Hears>(mut s: State<M>, method: str, params: str, session: str, move to: To, move then: Then) -> u64 {
+    s.calls += 1
+    let id = s.calls
+    s.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${serde.encode(serde.string(method))},\"params\":$params}")
+    s.pending.push(Pending { id, method: method.clone(), session: session.clone(), to, then })
+    id
+}
+
+// ── Who hears what ─────────────────────────────────────────────────────────────────────────
+
+priv fn State.tell<M: ?Discard + std.Portable + Hears>(mut s: State<M>, port: u64, move h: Heard) {
+    for i in 0..s.ports.len_linear() {
+        if s.ports[i].nr != port { continue }
+        match s.ports[i].sink.send(Hears.hears(move h)) {
+            .Ok(_) => {}
+            .Err(e) => match move e { .Full { item } => Hears.unheard(move item), .Closed { item } => Hears.unheard(move item) }
+        }
+        return
+    }
+}
+
+fn State.wake<M: ?Discard + std.Portable + Hears>(mut s: State<M>, nr: u64, move r: Result<std.json.Value, Error>) {
+    for i in 0..s.waiting.len_linear() {
+        if s.waiting[i].nr != nr { continue }
+        let .Ok(w) = try s.waiting.swap_remove(i) else { return }
+        let Waiting { sink, nr: _ } = move w
+        let _ = sink.send(move r)
+        std.sync.Sink.release(move sink)
+        return
+    }
+}
+
+priv fn State.answer<M: ?Discard + std.Portable + Hears>(mut s: State<M>, to: To, move r: Result<std.json.Value, Error>) {
+    match to {
+        .Nobody => {}
+        .Wait(nr) => s.wake(nr, move r)
+        .Port { nr, call } => s.tell(nr, .Answer { id: call, result: move r })
+    }
+}
+
+priv fn State.route_of<M: ?Discard + std.Portable + Hears>(s: State<M>, who: str) -> Option<u64> {
+    for i in 0..s.routes.len() { if s.routes[i].who == who { return .Some(i) } }
+    .None
+}
+
+/// Takes in a session, in place of one of the same name.
+priv fn State.register<M: ?Discard + std.Portable + Hears>(mut s: State<M>, who: str, tools: Vec<str>) -> Session {
+    s.unroute(who)
+    let token = s.fresh()
+    s.routes.push(Route { who: who.clone(), token, tools: tools.clone() })
+    Session { id: who.clone(), token }
+}
+
+/// Nothing more is heard of it.
+priv fn State.unroute<M: ?Discard + std.Portable + Hears>(mut s: State<M>, who: str) {
+    let .Some(i) = s.route_of(who) else { return }
+    let r = s.routes.remove(i) catch { _ => return }
+    if r.waiting != 0 { s.wake(r.waiting, .Err(cut_off())) }
+}
+
+/// Something happened in the session.
+priv fn State.hear<M: ?Discard + std.Portable + Hears>(mut s: State<M>, at: u64, move h: Heard) {
+    let port = s.routes[at].port
+    if port != 0 { return s.tell(port, move h) }
+    let woken: u64 = 0
+    if h is .Event { event, .. } && s.routes[at].until.contains(event.event_type) {
+        woken = s.routes[at].waiting
+        s.routes[at].waiting = 0
+        s.routes[at].until = []
+    }
+    s.routes[at].held.push(move h)
+    if woken != 0 { s.wake(woken, .Ok(.Null)) }
+}
+
+priv fn State.flow<M: ?Discard + std.Portable + Hears>(mut s: State<M>, who: str, port: u64) {
+    let .Some(i) = s.route_of(who) else { return }
+    s.routes[i].port = port
+    let held: Vec<Heard> = []
+    std.mem.swap(mut held, mut s.routes[i].held)
+    for h in held { s.tell(port, h.clone()) }
+}
+
+priv fn State.pending_at<M: ?Discard + std.Portable + Hears>(s: State<M>, id: u64) -> Option<u64> {
+    for i in 0..s.pending.len() { if s.pending[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Lets go of the call that is made for this one.
+priv fn State.give_up<M: ?Discard + std.Portable + Hears>(mut s: State<M>, is_it: To -> bool) {
+    for i in 0..s.pending.len() {
+        if !is_it(s.pending[i].to) { continue }
+        let p = s.pending.remove(i) catch { _ => return }
+        // These would go on without an end.
+        if p.method == "session.sendAndWait" || p.method == "session.resume" {
+            s.push("{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancelRequest\",\"params\":{\"id\":${p.id}}}")
+        }
+        if p.then is .Listed || p.then is .Opened || p.then is .Settled { s.unroute(p.session) }
+        return
+    }
+}
+
+// ── What the runtime says ──────────────────────────────────────────────────────────────────
+
+fn State.take_in<M: ?Discard + std.Portable + Hears>(mut s: State<M>, move m: Message) {
+    match move m {
+        .Answer { id, result } => {
+            // Of a call that nobody waits for any more.
+            let .Some(i) = s.pending_at(id) else { return }
+            let p = s.pending.remove(i) catch { _ => return }
+            let r: Result<std.json.Value, Error> = match result {
+                .Ok(v) => .Ok(v)
+                .Err(f) => .Err(answered(f.code, f.message, f.data, p.session))
+            }
+            s.settle(move p, move r)
+        }
+        .Request { id, method, params } => s.push(reply_to(id, method, params, { who => s.route_of(who) is .Some }))
+        .Notice { method, params } => {
+            if method != "session.event" { return }
+            let .Some(at) = s.route_of(text_of(params, "sessionId")) else { return }
+            let .Ok(event) = try serde.from_value<SessionEvent>(params.get("event") ?? .Null) else { return }
+            s.happen(at, move event)
+        }
+        .Lost(f) => {
+            // It may have been any of them.
+            let why = wrong("the CLI rejected a frame it could not identify (code ${f.code}): ${without_quoted(f.message)}")
+            s.fail_all(why)
+        }
+        .BadRequest { id, why } => s.push(error_reply(id, PARSE_ERROR, why))
+        .BadNotice { .. } => {}
+    }
+}
+
+/// None of the calls so far will be answered.
+fn State.fail_all<M: ?Discard + std.Portable + Hears>(mut s: State<M>, why: Error) {
+    let all: Vec<Pending> = []
+    std.mem.swap(mut all, mut s.pending)
+    for p in all { s.settle(p.clone(), .Err(why.clone())) }
+}
+
+/// Goes on where a call was answered.
+priv fn State.settle<M: ?Discard + std.Portable + Hears>(mut s: State<M>, move p: Pending, move r: Result<std.json.Value, Error>) {
+    let Pending { session, to, then, id: _, method: _ } = move p
+    let me = serde.encode(serde.string(session))
+    match move then {
+        .Done => s.answer(to, move r)
+        .Listed { names, method, params } => {
+            let .Ok(v) = r else { s.unroute(session); return s.answer(to, move r) }
+            let missing: Option<str> = .None
+            for n in names { if missing is .None && !names_tool(v, n) { missing = .Some(n.clone()) } }
+            if missing is .Some(n) {
+                s.unroute(session)
+                return s.answer(to, .Err(Error { code: NO_SUCH_TOOL, message: n.clone() }))
+            }
+            let _ = s.ask(method, params, session, to, .Opened)
+        }
+        .Opened => {
+            let .Ok(v) = r else { s.unroute(session); return s.answer(to, move r) }
+            let got = text_of(v, "sessionId")
+            if got != session {
+                s.unroute(session)
+                return s.answer(to, .Err(wrong("CLI returned session ID $got after SDK registered $session")))
+            }
+            let _ = s.ask("session.options.update", serde.encode(defaults_of(session)), session, to, .Settled)
+        }
+        .Settled => {
+            if r is .Err(e) {
+                let _ = s.ask("session.detach", "{\"sessionId\":$me}", session, to, .Undone(e.clone()))
+                return
+            }
+            let port: u64 = if to is .Port { nr, .. } { nr } else { 0 }
+            s.answer(to, .Ok(.Null))
+            if port != 0 { s.flow(session, port) }
+        }
+        .Undone(why) => {
+            s.unroute(session)
+            s.answer(to, .Err(why))
+        }
+        .Detached => {
+            if r is .Ok(v) {
+                if v.get_view("success") is .Some(.Bool(true)) { s.unroute(session) }
+                else { return s.answer(to, .Err(wrong(if v.get_view("error") is .Some(e) { e.as_str() ?? "unknown error" } else { "unknown error" }))) }
+            }
+            s.answer(to, move r)
+        }
+        .Tool { request } => {
+            // The runtime still waits for the call to be answered.
+            if r is .Err(e) && s.stage == .Up && s.route_of(session) is .Some {
+                let _ = s.ask("session.tools.handlePendingToolCall", serde.encode(tool_error(session, request, text(e))), session, .Nobody, .Done)
+            }
+        }
+        .Form { request } => {
+            if r is .Err && s.stage == .Up && s.route_of(session) is .Some {
+                let _ = s.ask("session.ui.handlePendingElicitation", serde.encode(form_params(session, request, ElicitationResult { action: "cancel" })), session, .Nobody, .Done)
+            }
+        }
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn says(v: std.json.Value, key: str, x: bool) -> bool { v.get_view(key) is .Some(b) && b.as_bool() == .Some(x) }
+
+priv fn names_tool(v: std.json.Value, name: str) -> bool {
+    let .Some(tools) = v.get_view("tools") else { return false }
+    for i in 0..tools.len() {
+        let t = tools.at(i) ?? .Null
+        if text_of(t, "name") == name { return true }
+    }
+    false
+}
+
+priv fn tool_error(session: str, request: str, why: str) -> std.json.Value {
+    serde.obj([("sessionId", serde.string(session)), ("requestId", serde.string(request)), ("error", serde.string(why))])
+}
+
+priv fn form_params(session: str, request: str, r: ElicitationResult) -> std.json.Value {
+    serde.obj([("sessionId", serde.string(session)), ("requestId", serde.string(request)), ("result", serde.to_value(r))])
+}
+
+/// An event of a session of ours. What it asks for comes right before it.
+priv fn State.happen<M: ?Discard + std.Portable + Hears>(mut s: State<M>, at: u64, move e: SessionEvent) {
+    let (who, token) = (s.routes[at].who.clone(), s.routes[at].token)
+    let request = text_of(e.data, "requestId")
+    if request != "" {
+        match e.event_type {
+            // The first that answers a call has it.
+            "external_tool.completed" => s.routes[at].open.retain { r => r != request }
+            // A hook may have decided it.
+            "permission.requested" if !says(e.data, "resolvedByHook", true) =>
+                s.hear(at, .Permit { who: who.clone(), id: request.clone(), ask: Ask { kind: .Permit, session: who.clone(), token, request: request.clone() } })
+            "elicitation.requested" =>
+                s.hear(at, .Form { who: who.clone(), id: request.clone(), ask: Ask { kind: .Form, session: who.clone(), token, request: request.clone() } })
+            "external_tool.requested" if !says(e.data, "hasHandler", false) && s.routes[at].tools.contains(text_of(e.data, "toolName")) && !s.routes[at].open.contains(request) => {
+                let call = text_of(e.data, "toolCallId")
+                if call == "" {
+                    let _ = s.ask("session.tools.handlePendingToolCall", serde.encode(tool_error(who, request, "Missing toolCallId")), who, .Nobody, .Done)
+                } else {
+                    s.routes[at].open.push(request.clone())
+                    s.hear(at, .Tool { who: who.clone(), call, ask: Ask { kind: .Tool, session: who.clone(), token, request: request.clone() } })
+                }
+            }
+            _ => {}
+        }
+    }
+    s.hear(at, .Event { who, event: move e })
+}
+
+/// What it hears of a request of its own. We never offered any of these, so it gets what the SDK
+/// says when nobody looks after them.
+priv fn reply_to(id: u64, method: str, params: std.json.Value, knows: str -> bool) -> str {
+    let session = text_of(params, "sessionId")
+    if session == "" { return error_reply(id, INVALID_PARAMS, "missing required field: sessionId") }
+    if !knows(session) { return error_reply(id, INTERNAL_ERROR, "Session not found: $session") }
+    let result = match method {
+        "hooks.invoke" => serde.obj([("output", serde.none())])
+        "userInput.request" => {
+            if !(params.get_view("question") is .Some(q) && q.is_str()) { return error_reply(id, INVALID_PARAMS, "missing required field: question") }
+            serde.obj([("noResponse", serde.flag(true))])
+        }
+        "exitPlanMode.request" => serde.obj([("approved", serde.flag(true))])
+        "autoModeSwitch.request" => serde.obj([("response", serde.string("no"))])
+        "systemMessage.transform" => serde.obj([("sections", params.get("sections") ?? return error_reply(id, INVALID_PARAMS, "missing sections parameter"))])
+        _ => return error_reply(id, METHOD_NOT_FOUND, "unknown method: $method")
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":${serde.encode(result)}}"
+}
+
+priv fn error_reply(id: u64, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${serde.encode(serde.string(message))}}}"
+}
+
+// ── The end ────────────────────────────────────────────────────────────────────────────────
+
+/// Nobody hears anything from here on but that it is over.
+fn State.close<M: ?Discard + std.Portable + Hears>(mut s: State<M>) {
+    let ports = Vec.new_linear<Port<M>>()
+    std.mem.swap(mut ports, mut s.ports)
+    let nr = s.nr
+    ports.drain_with { move p =>
+        let Port { sink, nr: _ } = move p
+        match sink.send(Hears.hears(Heard.Over { nr })) {
+            .Ok(_) => {}
+            .Err(e) => match move e { .Full { item } => Hears.unheard(move item), .Closed { item } => Hears.unheard(move item) }
+        }
+        std.sync.Sink.release(move sink)
+    }
+}
+
+/// It is to end: it takes nothing more, and lets go of the sessions that it has.
+fn State.begin_end<M: ?Discard + std.Portable + Hears>(mut s: State<M>) {
+    if s.stage != .Up { return }
+    s.stage = .Ending
+    s.close()
+    for r in s.routes.clone() {
+        let _ = s.ask("session.detach", "{\"sessionId\":${serde.encode(serde.string(r.who))}}", r.who, .Nobody, .Detached)
+    }
+    let _ = s.out.send(.Look)
+}
+
+fn State.is_letting_go<M: ?Discard + std.Portable + Hears>(s: State<M>) -> bool {
+    for p in s.pending { if p.then is .Detached { return true } }
+    false
+}

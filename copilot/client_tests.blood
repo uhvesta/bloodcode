@@ -1,0 +1,372 @@
+/// The client against runtimes that are shell scripts, each good for one thing.
+namespace copilot.client.tests
+
+/// What they have in common: `say` sends a message, `reply` answers the one that was read, and
+/// `event TYPE DATA` tells of something in the session `s1`.
+priv const COMMON: str = r#"
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+reply() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+refuse() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$1,\"message\":\"$2\"}}"; }
+event() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"s1\",\"event\":{\"id\":\"e\",\"type\":\"$1\",\"data\":$2}}}"; }
+next() {
+  read -r h || exit ${over:-0}
+  read -r _; n=${h#*: }; body=$(head -c "${n%?}")
+  id=${body#*\"id\":}; id=${id%%,*}
+  params=${body#*\"params\":}; params=${params%?}
+  case $body in *'"method":'*) method=${body#*\"method\":\"}; method=${method%%\"*};; *) method=answer;; esac
+}
+"#
+
+/// One that does what a runtime does with calls that nobody asks about.
+priv const POLITE: str = r#"
+while next; do
+  case $method in
+    connect) reply '{"protocolVersion":4}';;
+    session.create) event session.start '{}'; reply '{"sessionId":"s1"}'; event first '{}';;
+    session.options.update) event second '{}'; reply '{"success":true}'; event third '{}';;
+    session.detach) reply '{"success":true}';;
+    SPECIAL
+    *) reply "{\"was\":$params}";;
+  esac
+done
+"#
+
+priv fn polite(special: str) -> str { POLITE.replace("SPECIAL", special) }
+
+priv linear struct Rig { mail: rt.Mail<copilot.Heard>, client: copilot.Client<copilot.Heard>, port: u64, crew: rt.Crew }
+
+priv fn rig(script: str) -> Rig needs { rt.World } fails { std.sys.IoError } { rig_of("/bin/sh", script)? }
+
+priv fn rig_of(program: str, script: str) -> Rig needs { rt.World } fails { std.sys.IoError } {
+    let how = copilot.How { program: program.clone(), args: ["-c", "$COMMON$script"], env: ["PATH=/usr/bin:/bin", "LC_ALL=C"] }
+    let (client, link) = copilot.start<copilot.Heard>(how, 7)?
+    let mail = rt.Mail.new<copilot.Heard>()
+    let port = client.join(mail.sink())
+    let crew = rt.Crew.new()
+    match std.sys.Thread.spawn(move link, rt.named("a runtime"), { move l => copilot.Link.run(move l) }) {
+        .Ok(t) => crew.keep(move t)
+        .Err(e) => copilot.Link.run(move rt.arg_of(move e))
+    }
+    Rig { mail: move mail, client: move client, port, crew: move crew }
+}
+
+/// Ends it, and gives what was still to be heard.
+priv fn Rig.done(move r: Rig) -> Vec<copilot.Heard> needs { rt.World } {
+    let Rig { mail, client, port: _, crew } = move r
+    client.end()
+    copilot.Client.release(move client)
+    rt.Crew.end(move crew)
+    rt.Mail.close(move mail)
+}
+
+/// The next that is heard, in short.
+priv fn Rig.next(r: Rig) -> str needs { rt.World } {
+    let h = r.mail.next(.Some(std.sys.Clock.now() + 10_000_000_000)) ?? return "nothing"
+    match h {
+        .Event { event, .. } => "event ${event.event_type} ${serde.encode(event.data)}"
+        .Answer { id: _, result: .Ok(v) } => "answer ${serde.encode(v)}"
+        .Answer { id: _, result: .Err(e) } => "no: ${copilot.text(e)}"
+        .Tool { call, .. } => "tool $call"
+        .Permit { id, .. } => "permit $id"
+        .Form { id, .. } => "form $id"
+        .Over { nr } => "over $nr"
+    }
+}
+
+priv fn said_of(r: Result<std.json.Value, copilot.Error>) -> str { match r { .Ok(v) => serde.encode(v), .Err(e) => "no: ${copilot.text(e)}" } }
+
+/// Asks something and waits for that, for ten seconds or less.
+priv fn Rig.call(r: Rig, method: str, params: str, within: u64 = 10_000_000_000) -> str {
+    said_of(try r.client.call(method, (try serde.parse(params)).ok() ?? .Null, .Some(within)))
+}
+
+priv fn Rig.hello(r: Rig) -> str { if (try r.client.hello(10_000_000_000)) is .Err(e) { copilot.text(e) } else { "" } }
+
+/// Opens `s1`, and gives the number of the call.
+priv fn Rig.open(r: Rig, needs_tools: Vec<str> = []) -> copilot.Session {
+    match try r.client.open(r.port, s1(), false, needs_tools) { .Ok((s, _)) => s, .Err(_) => copilot.nowhere() }
+}
+
+/// So many of the next that are heard.
+priv fn Rig.some(r: Rig, n: u64) -> Vec<str> needs { rt.World } {
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(r.next()) }
+    out
+}
+
+/// The files and threads that this program has open.
+priv fn held(what: str) -> u64 needs { rt.World } { ((try std.sys.Fs.list("/proc/self/$what")).ok() ?? []).len() }
+
+priv fn s1() -> copilot.SessionOptions { copilot.SessionOptions { session_id: "s1", client_name: "x", system: "", working_directory: "/", tools: [copilot.Tool.new("bash")] } }
+
+test "it says hello, answers in order, and ends" {
+    provide { rt.Real } {
+        let r = rig(polite(""))?
+        assert r.hello() == ""
+        assert r.call("a.b", "{\"x\":[1,\"é\"]}") == "{\"was\":{\"x\":[1,\"é\"]}}"
+        for i in 0..20 { let _ = r.client.ask(r.port, "n", serde.num(i)) }
+        for i in 0..20 { assert r.next() == "answer {\"was\":$i}" }
+        assert !r.client.is_over()
+        assert Rig.done(move r) == [copilot.Heard.Over { nr: 7 }]
+    }
+}
+
+test "a session is open before anything happens in it" {
+    provide { rt.Real } {
+        let r = rig(polite(""))?
+        let s = r.open()
+        assert r.some(5) == ["answer null", "event session.start {}", "event first {}", "event second {}", "event third {}"]
+        assert (try r.client.detach(s, .Some(10_000_000_000))).is_ok()
+        assert Rig.done(move r).len() == 1
+    }
+}
+
+test "who waits for a session has what happened in it kept" {
+    provide { rt.Real } {
+        let r = rig(polite(""))?
+        let .Ok(s) = try r.client.open_now(s1(), false, [], .Some(10_000_000_000)) else { let _ = Rig.done(move r); assert false; return }
+        assert r.client.events(s, ["third"], 10_000_000_000).map { e => e.event_type.clone() } == ["session.start", "first", "second", "third"]
+        assert r.client.events(s, ["fourth"], 50_000_000) == []
+        assert Rig.done(move r).len() == 1
+    }
+}
+
+test "a tool of the runtime's own has to be there" {
+    provide { rt.Real } {
+        let r = rig(polite("tools.list) reply '{\"tools\":[{\"name\":\"grep\"},{\"name\":\"web\"}]}';;"))?
+        let _ = r.open(["web", "fly"])
+        assert r.next() == "no: fly"
+        let _ = r.open(["web"])
+        assert r.some(2) == ["answer null", "event session.start {}"]
+        let _ = Rig.done(move r)
+    }
+}
+
+priv const ASKS: str = r#"
+    ask) reply null
+      event permission.requested '{"requestId":"h","resolvedByHook":true}'
+      event permission.requested '{"requestId":"p"}'
+      event external_tool.requested '{"requestId":"x","toolName":"other","toolCallId":"c0"}'
+      event external_tool.requested '{"requestId":"t","toolName":"bash","toolCallId":"c1"}'
+      event external_tool.requested '{"requestId":"t","toolName":"bash","toolCallId":"c1"}'
+      event external_tool.requested '{"requestId":"u","toolName":"bash","toolCallId":"c2"}'
+      event external_tool.completed '{"requestId":"u"}'
+      event elicitation.requested '{"requestId":"f"}';;
+    session.*andle*) event heard "$params"; case $params in *'"feedback"'*|*'"fine"'*) refuse -32000 bad;; *) reply null;; esac;;"#
+
+test "a question comes right before the event that tells of it, and its answer goes back" {
+    provide { rt.Real } {
+        let r = rig(polite(ASKS))?
+        let _ = r.open()
+        let _ = r.some(5)
+        let _ = r.client.ask(r.port, "ask", serde.none())
+        assert r.some(3) == ["answer null", "event permission.requested {\"requestId\":\"h\",\"resolvedByHook\":true}", "permit p"]
+        assert r.some(3)[1..] == ["event external_tool.requested {\"requestId\":\"x\",\"toolName\":\"other\",\"toolCallId\":\"c0\"}", "tool c1"]
+        assert r.next().contains("\"t\"") && r.next().contains("\"t\"")
+        assert r.next() == "tool c2" && r.next().contains("\"u\"")
+        assert r.next().starts_with("event external_tool.completed") && r.next() == "form f"
+        let _ = r.next()
+        let _ = Rig.done(move r)
+    }
+}
+
+test "answers go back as the SDK gives them, and once more where one is refused" {
+    provide { rt.Real } {
+        let r = rig(polite(ASKS))?
+        let _ = r.open()
+        let _ = r.some(5)
+        let _ = r.client.ask(r.port, "ask", serde.none())
+        let asks: Vec<copilot.Ask> = []
+        for _ in 0..13 {
+            let .Some(h) = r.mail.next(.Some(std.sys.Clock.now() + 10_000_000_000)) else { break }
+            match h {
+                .Tool { ask, .. } => asks.push(ask)
+                .Permit { ask, .. } => asks.push(ask)
+                .Form { ask, .. } => asks.push(ask)
+                _ => {}
+            }
+        }
+        assert asks.len() == 4
+        r.client.answer_permit(asks[0], copilot.PermissionResult.reject(.Some("no")))
+        assert r.next() == "event heard {\"requestId\":\"p\",\"result\":{\"feedback\":\"no\",\"kind\":\"reject\"},\"sessionId\":\"s1\"}"
+        // The runtime said itself that this one is done.
+        r.client.answer_tool(asks[2], copilot.ToolResult { text_result_for_llm: "late", result_type: "success" })
+        r.client.answer_tool(asks[1], copilot.ToolResult { text_result_for_llm: "fine", result_type: "success" })
+        r.client.answer_tool(asks[1], copilot.ToolResult { text_result_for_llm: "twice", result_type: "success" })
+        assert r.next() == "event heard {\"sessionId\":\"s1\",\"requestId\":\"t\",\"result\":{\"textResultForLlm\":\"fine\",\"resultType\":\"success\"}}"
+        assert r.next() == "event heard {\"sessionId\":\"s1\",\"requestId\":\"t\",\"error\":\"RPC error -32000: bad\"}"
+        r.client.answer_form(asks[3], copilot.ElicitationResult { action: "accept", content: .Some(serde.string("fine")) })
+        assert r.next().contains("\"accept\"")
+        assert r.next() == "event heard {\"sessionId\":\"s1\",\"requestId\":\"f\",\"result\":{\"action\":\"cancel\"}}"
+        let _ = Rig.done(move r)
+    }
+}
+
+test "requests of its own are answered as the SDK answers what it has no use for" {
+    provide { rt.Real } {
+        // It asks each of them once it is asked itself, and tells what it heard.
+        let r = rig(polite(r#"
+    ask) reply null
+      for p in '"a","params":{}' '"a","params":{"sessionId":"s9"}' '"hooks.invoke","params":{"sessionId":"s1"}' '"userInput.request","params":{"sessionId":"s1"}' '"exitPlanMode.request","params":{"sessionId":"s1"}' '"autoModeSwitch.request","params":{"sessionId":"s1"}' '"b","params":{"sessionId":"s1"}'; do
+        say "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":$p}"; next; event got "$body"
+      done;;"#))?
+        let _ = r.open()
+        let _ = r.some(5)
+        let _ = r.client.ask(r.port, "ask", serde.none())
+        assert r.some(8)[1..] == [
+            r#"event got {"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"missing required field: sessionId"}}"#,
+            r#"event got {"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Session not found: s9"}}"#,
+            r#"event got {"jsonrpc":"2.0","id":5,"result":{"output":{}}}"#,
+            r#"event got {"jsonrpc":"2.0","id":5,"error":{"code":-32602,"message":"missing required field: question"}}"#,
+            r#"event got {"jsonrpc":"2.0","id":5,"result":{"approved":true}}"#,
+            r#"event got {"jsonrpc":"2.0","id":5,"result":{"response":"no"}}"#,
+            r#"event got {"jsonrpc":"2.0","id":5,"error":{"code":-32601,"message":"unknown method: b"}}"#,
+        ]
+        let _ = Rig.done(move r)
+    }
+}
+
+test "it dies in the middle, and nothing is left waiting" {
+    provide { rt.Real } {
+        let r = rig(polite("die) event last '{}'; exit 3;;"))?
+        let _ = r.open()
+        let _ = r.some(5)
+        let _ = r.client.ask(r.port, "die", serde.none())
+        let _ = r.client.ask(r.port, "more", serde.none())
+        assert r.some(4) == ["event last {}", "no: request cancelled", "no: request cancelled", "over 7"]
+        assert r.client.is_over() && r.client.exit() == .Some(.Code(3))
+        assert r.call("a", "{}") == "no: the JSON-RPC connection is closed"
+        // Who comes now hears that as well.
+        let late = rt.Mail.new<copilot.Heard>()
+        let _ = r.client.join(late.sink())
+        assert rt.Mail.close(move late) == [copilot.Heard.Over { nr: 7 }]
+        assert Rig.done(move r) == []
+    }
+}
+
+test "a call that waits hears of the end" {
+    provide { rt.Real } {
+        let r = rig(polite("die) exit 3;;"))?
+        assert r.call("die", "{}") == "no: request cancelled"
+        let _ = Rig.done(move r)
+    }
+}
+
+test "what it left running doesn't keep it alive, and isn't stopped" {
+    provide { rt.Real } {
+        let r = rig(polite(r#"die) sleep 60 & reply $!; exit 0;;"#))?
+        let pid = r.call("die", "{}")
+        let from = std.sys.Clock.now()
+        assert r.next() == "over 7"
+        assert std.sys.Clock.now() - from < 2_000_000_000
+        let _ = Rig.done(move r)
+        let nr = std.num.parse_u64(pid)?
+        assert (try std.sys.Process.kill(nr, 9)).is_ok()
+    }
+}
+
+test "one that never answers holds nobody up" {
+    provide { rt.Real } {
+        let r = rig(r#"trap '' TERM HUP; exec 3<&0; sleep 9 <&3 & while :; do sleep 0.2; done"#)?
+        assert r.call("a", "{}", 100_000_000) == "no: timed out after 0s"
+        let call = r.client.ask(r.port, "b", serde.none())
+        r.client.forget(call)
+        let _ = r.client.ask(r.port, "c", serde.none())
+        let from = std.sys.Clock.now()
+        r.client.end()
+        // That is said at once, and then it has some seconds.
+        assert r.next() == "over 7"
+        assert std.sys.Clock.now() - from < 500_000_000
+        let pid = r.client.pid()
+        assert Rig.done(move r) == []
+        let took = std.sys.Clock.now() - from
+        assert took > 2_500_000_000 && took < 8_000_000_000
+        assert (try std.sys.Process.kill(pid.to_u64(), 9)).is_err()
+    }
+}
+
+test "a wait that is given up is given up at the runtime" {
+    provide { rt.Real } {
+        let r = rig(polite(r#"session.sendAndWait) next; next; reply "{\"was\":$params}";;"#))?
+        assert r.call("session.sendAndWait", "{}", 100_000_000) == "no: timed out after 0s"
+        assert r.call("x", "{}") == "{\"was\":{}}"
+        let _ = Rig.done(move r)
+    }
+}
+
+test "more than a pipe holds goes through as it is read" {
+    provide { rt.Real } {
+        let r = rig(polite(r#"slow) sleep 0.3; reply 1;; big) reply "${#body}";;"#))?
+        let _ = r.client.ask(r.port, "slow", serde.none())
+        let _ = r.client.ask(r.port, "big", serde.string("x".repeat(3_000_000)))
+        let _ = r.client.ask(r.port, "small", serde.num(1))
+        assert r.some(3) == ["answer 1", "answer 3000051", "answer {\"was\":1}"]
+        let _ = Rig.done(move r)
+    }
+}
+
+test "another version of the protocol is refused, and an old hello is understood" {
+    provide { rt.Real } {
+        let r = rig(r#"while next; do case $method in connect) refuse -32601 no;; ping) reply '{"protocolVersion":3}';; esac; done"#)?
+        assert r.hello() == "version mismatch: server=3, supported=4–4"
+        let _ = Rig.done(move r)
+        let r = rig(r#"while next; do case $method in connect) refuse -32601 no;; ping) reply '{"protocolVersion":4}';; esac; done"#)?
+        assert r.hello() == ""
+        let _ = Rig.done(move r)
+    }
+}
+
+test "a session that isn't let go of is said to be" {
+    provide { rt.Real } {
+        let r = rig(r#"while next; do case $method in session.create) reply '{"sessionId":"s1"}';; session.options.update) reply null;; *) reply '{"success":false,"error":"busy"}';; esac; done"#)?
+        let s = r.open()
+        assert r.next() == "answer null"
+        let .Err(e) = try r.client.detach(s, .None) else { let _ = Rig.done(move r); assert false; return }
+        assert e.message == "busy"
+        let _ = Rig.done(move r)
+    }
+}
+
+test "one that isn't needed ends by itself, and not before" {
+    provide { rt.Real } {
+        let r = rig(polite(""))?
+        assert r.client.stay(.Some(std.sync.wait_clock_ns() + 100_000_000))
+        assert r.client.stay(.None)
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert r.call("a", "{}") == "{\"was\":{}}"
+        assert r.client.stay(.Some(std.sync.wait_clock_ns() + 50_000_000))
+        assert r.next() == "over 7"
+        assert !r.client.stay(.None)
+        let _ = Rig.done(move r)
+    }
+}
+
+test "garbage ends it" {
+    provide { rt.Real } {
+        let r = rig(r#"printf 'hello\r\n\r\n'; exec sleep 60"#)?
+        let from = std.sys.Clock.now()
+        assert r.next() == "over 7"
+        assert std.sys.Clock.now() - from < 3_000_000_000
+        let _ = Rig.done(move r)
+    }
+}
+
+test "starting and stopping leaves nothing behind" {
+    provide { rt.Real } {
+        for round in 0..2 {
+            let (files, threads) = (held("fd"), held("task"))
+            for i in 0..30 {
+                let r = rig(polite(""))?
+                if i % 3 != 0 { let _ = r.open() }
+                if i % 3 == 2 { let _ = r.next() }
+                let _ = Rig.done(move r)
+            }
+            // The first round may have opened what stays for good.
+            if round == 1 { assert (held("fd"), held("task")) == (files, threads) }
+        }
+        match try rig_of("/nothing/here", "") {
+            .Ok(r) => { let _ = Rig.done(move r); assert false }
+            .Err(e) => { assert e.kind == .NotFound }
+        }
+    }
+}
