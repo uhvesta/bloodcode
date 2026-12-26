@@ -1,0 +1,393 @@
+/// The tools of a lean session that work on files: `read`, `edit` and `write`.
+namespace agent.filetools
+
+/// Most lines of a file at once, unless the model asks for more.
+priv const MOST_LINES: u64 = 2000
+/// Longer files aren't changed or compared: it would take long, and nobody would read it.
+priv const MOST_FILE: u64 = 20_971_520
+
+@derive(Eq, Show)
+pub enum FileCall {
+    /// `from` is the first line to show, from 1.
+    Read { path: str, from: u64, lines: u64 }
+    Edit { path: str, edits: Vec<Replace> }
+    Write { path: str, text: str }
+}
+
+@derive(Eq, Show)
+pub struct Replace { pub old: str, pub new: str }
+
+/// What came of it: what the model is told, and what the user sees where that is more.
+@derive(Eq, Show)
+pub struct Worked { pub text: str = "", pub shown: str = "" }
+
+/// The file that a call was judged by, and approved: where it really is, and what a new one would be
+/// put in place of.
+@derive(Eq, Show)
+pub struct Seen { pub at: Option<str>, pub held: Option<u64> }
+
+/// What a file holds, in short, unless it isn't there or is too long to be compared.
+pub fn agent.stamp_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    if (try rt.stat(path)) is .Ok(m) && m.kind is .File && m.len <= MOST_FILE {
+        if (try std.sys.Fs.read(path)) is .Ok(b) { return .Some(agent.stamp(b)) }
+    }
+    .None
+}
+
+/// The same for what it holds: Rust's `DefaultHasher`.
+pub fn agent.stamp(bytes: [u8]) -> u64 { std.crypto.siphash13(0, 0, bytes) }
+
+/// The first of these that there is: small models write a name in more than one way.
+priv fn either(args: std.json.Value, keys: [str]) -> Option<str> {
+    for k in keys {
+        if args.get_view(k) is .Some(v) {
+            if v.as_str() is .Some(s) { return .Some(s) }
+        }
+    }
+    .None
+}
+
+priv const PATH: [str; 3] = ["path", "file_path", "file"]
+priv const OLD: [str; 4] = ["old", "oldText", "old_string", "old_str"]
+priv const NEW: [str; 4] = ["new", "newText", "new_string", "new_str"]
+priv const TEXT: [str; 3] = ["content", "text", "file_text"]
+
+priv fn one(v: std.json.Value) -> Replace fails { agent.Why } {
+    let old = either(v, OLD) ?? ""
+    if old == "" { fail agent.said("\"old\" is missing: the text to replace, as it is in the file") }
+    let new = either(v, NEW) ?? fail agent.said("\"new\" is missing: the text to put in its place")
+    Replace { old, new }
+}
+
+priv fn replaces(args: std.json.Value) -> Vec<Replace> fails { agent.Why } {
+    let edits = args.under("edits")
+    // The list as text.
+    if edits.as_str() is .Some(s) { edits = serde.parse(s) ?? std.json.Value.Null }
+    if edits.is_array() && edits.len() > 0 {
+        let out: Vec<Replace> = []
+        for i in 0..edits.len() { if edits.at_view(i) is .Some(v) { out.push(one(v)?) } }
+        return out
+    }
+    if edits is .Object { .. } { return [one(edits)?] }
+    // One replacement without a list around it.
+    if either(args, OLD) is .Some(_) { return [one(args)?] }
+    fail agent.said("\"edits\" is missing: a list of {\"old\", \"new\"}")
+}
+
+/// What the model asks for, or what is wrong with it. Paths count from `cwd`.
+pub fn FileCall.parse(tool: str, args: std.json.Value, cwd: str, home: str) -> FileCall needs { std.sys.Fs } fails { agent.Why } {
+    let named = text.trim(either(args, PATH) ?? "").to_owned()
+    if named == "" || named.contains("\0") { fail agent.said("\"path\" is missing") }
+    let path = std.path.join(cwd, agent.expand_home(named, home))
+    // The way that users name a file in a message.
+    if named.starts_with("@") && !rt.exists(path) {
+        let rest = named[1..named.len()].clone()
+        path = std.path.join(cwd, agent.expand_home(rest, home))
+    }
+    if tool == "read" {
+        let lines = args.num("limit")
+        FileCall.Read { path, from: std.num.max(args.num("offset"), 1), lines: if lines == 0 { MOST_LINES } else { lines } }
+    } else if tool == "edit" { FileCall.Edit { path, edits: replaces(args)? } }
+    else { FileCall.Write { path, text: either(args, TEXT) ?? fail agent.said("\"content\" is missing: all that the file is to hold") } }
+}
+
+pub fn FileCall.path(c: FileCall) -> str { match c { .Read { path, .. } => path.clone(), .Edit { path, .. } => path.clone(), .Write { path, .. } => path.clone() } }
+
+/// Whether nothing stays of what the file held.
+pub fn FileCall.replaces(c: FileCall) -> bool { c is .Write { .. } }
+
+/// What it says with paths as they are in the folder `cwd`, which is shorter.
+pub fn short(text: str, cwd: str) -> str { text.replace("$cwd/", "") }
+
+/// The file as it is now.
+pub fn FileCall.seen(c: FileCall) -> Seen needs { std.sys.Fs } {
+    let path = c.path()
+    // What an edit replaces is looked for anew.
+    Seen { at: resolve(path), held: if c.replaces() { agent.stamp_of(path) } else { .None } }
+}
+
+/// Where a path leads, whether something is there yet or not. A link to nowhere leads to nothing.
+// TODO(port): `agent.shell.resolve` of shell/edits.rs, once it is there.
+priv fn resolve(path: str) -> Option<str> needs { std.sys.Fs } {
+    let there = if path.starts_with("/") { "/" } else { "" }
+    for c in rt.parts_of(path) {
+        if c == "." { continue }
+        // Taken back from a link it would lead somewhere else than it seems.
+        if c == ".." { there = std.path.parent(rt.canonical(there) ?? there.clone()) ?? there.clone() }
+        else { there = std.path.join(there, c) }
+    }
+    let missing: Vec<str> = []
+    while true {
+        if (try rt.canonical(there)) is .Ok(real) {
+            let at = real.clone()
+            missing.reverse()
+            for m in missing { at = std.path.join(at, m) }
+            return .Some(at)
+        }
+        // Writing through it makes a file wherever it says.
+        if rt.is_link(there) { return .None }
+        missing.push(std.path.file_name(there) ?? return .None)
+        there = std.path.parent(there) ?? return .None
+    }
+    .None
+}
+
+pub fn FileCall.writes(c: FileCall) -> bool { !(c is .Read { .. }) }
+
+/// What it would change, for the user to look at, or why it can't be done.
+pub fn FileCall.preview(c: FileCall) -> str needs { std.sys.Fs } fails { agent.Why } {
+    match c.change()? { .Some((old, new)) => diff(old, new), .None => "" }
+}
+
+/// The file before and after, for those that change one.
+priv fn FileCall.change(c: FileCall) -> Option<(str, str)> needs { std.sys.Fs } fails { agent.Why } {
+    match c {
+        .Read { .. } => .None
+        .Edit { path, edits } => {
+            let old = whole(path)?
+            let new = replaced(old, edits, path)?
+            .Some((old, new))
+        }
+        .Write { path, text } => {
+            let old = match try rt.stat(path) {
+                .Ok(m) => if m.kind is .Dir { fail agent.said("$path is a folder") } else {
+                    // What can't be compared is replaced all the same.
+                    whole(path) ?? ""
+                }
+                .Err(_) => ""
+            }
+            .Some((old, text.clone()))
+        }
+    }
+}
+
+/// Does it. At most `limit` bytes of a file are shown at once.
+pub fn FileCall.run(c: FileCall, limit: u64) -> Worked needs { rt.Disk } fails { agent.Why } {
+    if c is .Read { path, from, lines } {
+        let text = read(path, from, lines, limit)?
+        return Worked { shown: text.clone(), text }
+    }
+    let path = c.path()
+    let there = rt.exists(path)
+    let (old, new) = c.change()? ?? ("", "")
+    let put = try { put_new(path, old, new)? } catch { std.sys.IoError { kind, path: at } => fail agent.said("$path can't be written: ${rt.io_text(std.sys.io(kind, at))}") }
+    if !put { fail agent.said("$path was changed by somebody else just now; read it again") }
+    let did = match c {
+        .Edit { edits, .. } => if edits.len() == 1 { "changed" } else { "changed in ${edits.len()} places" }
+        _ => {
+            let lines = text.plural(text.lines(new).len(), "line")
+            if there { "replaced, $lines now" } else { "made, $lines" }
+        }
+    }
+    Worked { text: "$path $did", shown: diff(old, new) }
+}
+
+/// Whether the new text is in place of the old one. Somebody may have changed that since it was read,
+/// a moment ago.
+priv fn put_new(path: str, old: str, new: str) -> bool needs { rt.Disk } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) { rt.make_dirs(dir, 0o777)? }
+    agent.replace_file(path, new, { => (whole(path) ?? "") == old })?
+}
+
+/// How long the file is, if it is one.
+priv fn size_of(name: str) -> u64 needs { std.sys.Fs } fails { agent.Why } {
+    // Opening a pipe would wait for its other end.
+    let m = rt.stat(name) catch { e => fail agent.said(if e.kind is .NotFound { "there is no file $name" } else { "$name can't be read: ${rt.io_text(e)}" }) }
+    match m.kind {
+        .Dir => fail agent.said("$name is a folder; list it with bash")
+        .File => m.len
+        _ => fail agent.said("$name is no ordinary file")
+    }
+}
+
+/// The text of a file that is to be changed.
+priv fn whole(path: str) -> str needs { std.sys.Fs } fails { agent.Why } {
+    if size_of(path)? > MOST_FILE { fail agent.said("$path is too big for this tool; change it with bash") }
+    std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => fail agent.said("$path isn't UTF-8 text; change it with bash")
+        std.sys.IoError { kind, path: at } => fail agent.said("$path can't be read: ${rt.io_text(std.sys.io(kind, at))}")
+    }
+}
+
+priv fn read(name: str, from: u64, lines: u64, limit: u64) -> str needs { std.sys.Fs } fails { agent.Why } {
+    let size = size_of(name)?
+    if text.is_image(name) {
+        if size > agent.filetools.MOST_PICTURE { fail agent.said("$name is too big a picture to show; make a smaller copy") }
+        // The engine puts the picture beside a line like this.
+        return "image:$name"
+    }
+    try { read_lines(name, size, from, lines, limit)? } catch {
+        std.sys.IoError { kind, path } => fail agent.said("$name can't be read: ${rt.io_text(std.sys.io(kind, path))}")
+        e => fail e
+    }
+}
+
+/// The largest picture that a model gets, as in runtime.rs.
+// TODO(port): the constant of agent/runtime.blood.
+pub const MOST_PICTURE: u64 = 5_242_880
+
+priv fn read_lines(name: str, size: u64, from: u64, lines: u64, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, agent.Why } {
+    if starts_with_data(name)? { fail agent.said("$name isn't text, but $size bytes of data") }
+    let f = rt.Lines.open(name, 0, std.u64.MAX)?
+    defer rt.Lines.close(move f)
+    let out = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let (n, last): (u64, u64) = (0, 0)
+    let full = false
+    while f.next(mut line)? {
+        n += 1
+        if n < from || full { continue }
+        if n - from >= lines || out.len() + line.len() > limit {
+            full = true
+            if out.len() > 0 { continue }
+            // Not even one line fits, so its start has to do.
+            let end = floor_char(line, limit)
+            out.push_bytes(line.view_range(0, end))
+            out.push_str("\n[line $n goes on for ${line.len() - end} bytes]")
+        } else { out.push_bytes(line) }
+        last = n
+    }
+    if n == 0 { return "(the file is empty)" }
+    if from > n { fail agent.said("$name has only ${text.plural(n, "line")}") }
+    // One that begins as text can have zeros further on.
+    let text = std.text.from_utf8_lossy(out).replace("\0", "\u{fffd}")
+    if last == n && from == 1 { return text }
+    let more = if last < n { "; offset ${last + 1} goes on" } else { "" }
+    "${text[0..text.rskip_bytes(text.len(), { c => c == '\n' })]}\n[lines $from to $last of $n$more]"
+}
+
+priv fn starts_with_data(name: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(name, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0, 8192, mut start)?
+    std.bytes.find_byte(start, 0, n, 0) < n
+}
+
+/// Where bytes can be cut without splitting a character.
+priv fn floor_char(b: [u8], most: u64) -> u64 {
+    let at = std.num.min(most, b.len())
+    while at > 0 && at < b.len() && b[at] & 0xc0 == 0x80 { at -= 1 }
+    at
+}
+
+/// Where something is, and what goes there.
+priv struct Spot { from: u64, to: u64, new: str }
+
+/// The text with every replacement made. Each is looked for in the text as it was.
+priv fn replaced(text: str, edits: Vec<Replace>, name: str) -> str fails { agent.Why } {
+    let spots: Vec<Spot> = []
+    for i in 0..edits.len() {
+        let e = edits[i]
+        let which = if edits.len() > 1 { "edit ${i + 1}: " } else { "" }
+        if e.old == e.new { fail agent.said("$which\"old\" and \"new\" are the same") }
+        spots.push(find(text, e) catch { why => fail agent.said("$which${why.text} in $name; nothing was changed") })
+    }
+    spots.sort_by { (a: Spot, b: Spot) -> Ordering => a.from.cmp(b.from) }
+    let out = ""
+    let at: u64 = 0
+    for i in 0..spots.len() {
+        if i > 0 && spots[i - 1].to > spots[i].from { fail agent.said("two of the edits overlap in $name, so make them one; nothing was changed") }
+        out.push(text[at..spots[i].from])
+        out.push(spots[i].new)
+        at = spots[i].to
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+priv fn several(n: u64) -> agent.Why { agent.said("\"old\" is there $n times, so add lines around the one that is meant;") }
+
+/// Where the old text is, and what goes there.
+priv fn find(text: str, e: Replace) -> Spot fails { agent.Why } {
+    let windows = text.contains("\r\n") && !e.old.contains("\r")
+    for (old, new) in [(e.old.clone(), e.new.clone()), (ends(e.old, windows), ends(e.new, windows))] {
+        let .Ok(at) = try text.find(old) else { continue }
+        let n = text.count(old)
+        if n > 1 { fail several(n) }
+        return Spot { from: at, to: at + old.len(), new: ends(new, windows) }
+    }
+    let spots = like(text, e.old)
+    if spots.len() > 1 { fail several(spots.len()) }
+    if spots.is_empty() { fail agent.said("\"old\" isn't there. It has to be the text of the file, so read it again. No match") }
+    let new = ends(e.new, windows)
+    if !e.old.ends_with("\n") { new = new[0..line_end(new)].clone() }
+    Spot { from: spots[0].0, to: spots[0].1, new }
+}
+
+/// The text with the ends of lines that the file has.
+priv fn ends(s: str, windows: bool) -> str { if windows { s.replace("\r\n", "\n").replace("\n", "\r\n") } else { s.clone() } }
+
+/// Where a line ends without what ends it.
+priv fn line_end(l: str) -> u64 { l.rskip_bytes(l.len(), { c => c == '\r' || c == '\n' }) }
+
+/// A line without what models get wrong in copying it: blanks at its end, and quotes, dashes and
+/// spaces that only look like the plain ones.
+priv fn plain(line: str) -> str {
+    let out = ""
+    for c in text.trim_end(line).chars() {
+        if c == 0x2018 || c == 0x2019 { out.push("'") }
+        else if c == 0x201c || c == 0x201d { out.push("\"") }
+        else if c >= 0x2010 && c <= 0x2015 || c == 0x2212 { out.push("-") }
+        else if c == 0xa0 || c >= 0x2002 && c <= 0x200a || c == 0x202f || c == 0x3000 { out.push(" ") }
+        else { out.push_scalar(c) }
+    }
+    out
+}
+
+/// Where whole lines are the same as those of `old` but for such things.
+priv fn like(all: str, old: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let want: Vec<str> = []
+    for l in text.lines(old) { want.push(plain(l)) }
+    if want.all({ w => w == "" }) { return out }
+    // Each line with where it begins.
+    let have: Vec<str> = []
+    let at: Vec<u64> = [0]
+    let from: u64 = 0
+    while from < all.len() {
+        let to = std.num.min(std.bytes.find_byte(all, from, all.len(), '\n') + 1, all.len())
+        have.push(plain(all[from..to]))
+        at.push(to)
+        from = to
+    }
+    let n = want.len()
+    let i: u64 = 0
+    while i + n <= have.len() {
+        let same = true
+        for k in 0..n { if have[i + k] != want[k] { same = false; break } }
+        if same {
+            let last = at[i + n - 1]
+            let end = at[i + n]
+            out.push((at[i], if old.ends_with("\n") { end } else { last + line_end(all[last..end]) }))
+        }
+        i += 1
+    }
+    out
+}
+
+/// The lines that differ, each place with a few around it.
+priv fn diff(old: str, new: str) -> str { agent.similar.unified(old, new, 3) }
+
+/// The line in `now` where the change begins that is nearest to `line`, counted from 1. One that is
+/// far from it is not its own. With 0 it is the first change.
+pub fn agent.change_near(was: str, now: str, line: u64) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for o in agent.similar.steps(agent.similar.lines_of(was), agent.similar.lines_of(now)) {
+        if o.tag is .Equal { continue }
+        let away = if line == 0 { 0 } else { std.num.min(far(line, o.a, o.a + o.a_len), far(line, o.b, o.b + o.b_len)) }
+        if away > NEAR { continue }
+        let at = o.b + 1
+        if best is .Some(b) && (b.0 < away || b.0 == away && b.1 <= at) { continue }
+        best = .Some((away, at))
+    }
+    let .Some((_, at)) = best else { return .None }
+    .Some(std.num.min(at, std.num.max(text.lines(now).len(), 1)))
+}
+
+priv const NEAR: u64 = 40
+
+priv fn far(line: u64, from: u64, to: u64) -> u64 {
+    let at = line.saturating_sub(1)
+    if at < from { from - at } else if at >= to { at - to } else { 0 }
+}
