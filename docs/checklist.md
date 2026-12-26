@@ -362,96 +362,96 @@ Each does what the one behind it does, and is offered once it is typed.
 
 | Key | P | T | C |
 |---|---|---|---|
-| `Enter` · sends; while the model works it waits for its next step, and another one joins it | x | ~ |  |
-| `Shift-Enter`, `Ctrl-J` · starts a new line | x | ~ |  |
-| `Ctrl-Q` · sends once the turn is over | x | ~ |  |
-| `Alt-M`, `Ctrl-X Ctrl-S` · stops the model and sends what is typed and what waits; so does Ctrl-Enter where the terminal tells it from Enter | x | ~ |  |
-| `@` · names a file; a picture named that way is sent | x | ~ |  |
-| `!` · runs a command that the model sees, and !! one that it doesn't | x | ~ |  |
-| `Up`, `Ctrl-R` · takes back what still waits, to change it; then earlier messages, one by one or to search | x | ~ |  |
-| `Ctrl-S` · sets the message aside, and brings it back | x | ~ |  |
-| `Ctrl-G` · writes in your editor | x | ~ |  |
-| `Ctrl-V` · puts in the picture or files that you copied, as does dropping them here. Most terminals tell nothing of a Command-V with a picture | x | ~ |  |
-| `Ctrl-U`, `Ctrl-K`, `Ctrl-W` · cut, and Ctrl-Y puts it back | x | ~ |  |
-| `Tab` · opens a long text that you pasted, which is one pill; Backspace takes it out | x | ~ |  |
-| `Esc` · stops the model, or closes what you opened; twice it goes back to an earlier message | x | ~ |  |
-| `Shift-Tab` · chat, plan or autopilot; at a question about an edit, allows them all | x | ~ |  |
-| `Ctrl-P` · what runs without asking | x | ~ |  |
-| `Alt-P` · picks the model | x | ~ |  |
-| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Left and Right say for how long, Tab adds words | x | ~ |  |
-| `Ctrl-B` · puts the command that runs into the background | x | ~ |  |
-| `Ctrl-O` · opens everything, or folds it | x | ~ |  |
-| `Ctrl-T` · opens the thoughts | x | ~ |  |
-| `Tab` · goes from block to block: Enter opens one, Ctrl-Y copies it | x | ~ |  |
-| `Click` · opens a block, and closes it from anywhere in it | x | ~ |  |
-| `Ctrl-Y` · copies the last answer | x | ~ |  |
-| `Drag` · copies what you mark; two clicks take a word, three a line | x | ~ |  |
-| `Ctrl-F` · finds words | x | ~ |  |
-| `PgUp`, `PgDn`, `End` · scroll, and go to the bottom | x | ~ |  |
-| `Ctrl-X G`, `Ctrl-X L` · go to a review or a session, and back to the one before | x | ~ |  |
-| `Ctrl-X O`, `Ctrl-X S` · go to the side chat and back, and put its last answer into your message; Esc closes it | x | ~ |  |
-| `Ctrl-X P`, `Ctrl-X F` · show what the agent writes, and go along with it again after scrolling | x | ~ |  |
-| `?` · the keys at a glance, while nothing is typed | x | ~ |  |
-| `Ctrl-Z` · puts cheaphand aside | x | ~ |  |
-| `Ctrl-C twice`, `Ctrl-D` · leave | x | ~ |  |
-| `Ctrl-L` · draws all anew | x | ~ |  |
-| `Alt-Up`, `Alt-Down` · with nothing typed: from one of the user's messages to the next | x | ~ |  |
-| `Ctrl-Home`, `Ctrl-End` · to the top and the end | x | ~ |  |
-| `Option-M`, `Option-P` · where a Mac sends `µ` and `π` | x | ~ |  |
-| `Ctrl-X E`, `Ctrl-X B` · the editor, the background | x | ~ |  |
-| `Ctrl-A`, `Ctrl-E`, `Alt-Left`, `Alt-Right`, `Ctrl-Left`, `Ctrl-Right`, `Alt-Backspace` · in the message | x | x |  |
-| `Ctrl-C` · stops, empties the box, leaves the second time | x | ~ |  |
-| `Ctrl-D` · declines a form, or leaves | x | ~ |  |
-| `Ctrl-Y` · puts back what was cut, or copies the block, the id in a list, the last answer | x | ~ |  |
-| Wheel, click, double click, triple click, drag past the edge | x | ~ |  |
-| Paste, dropped files · one pill where it is long, a picture by its path | x | ~ |  |
-| An open paste · `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter` puts it in, `Delete` takes it out, `Esc` | x | ~ |  |
-| A list · letters look for something, `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter`, `Esc`, `Tab` completes | x | ~ |  |
-| The list of models · `Left`, `Right` how hard it thinks, `Tab` how much it holds | x | ~ |  |
-| The table of sessions · `Left`, `Right` the source, `Tab` the order, `Ctrl-Y` the id | x | ~ |  |
-| The list of what is at work · `x` stops one | x | ~ |  |
-| A question · `1` to `9`, `Up`, `Down`, `Enter`, `Left`, `Right`, `Tab`, words with a no, yes and ok by themselves | x | ~ |  |
-| Several questions, a form · `Tab`, `Shift-Tab`, `Space`, `Ctrl-D`, `Esc` | x | ~ |  |
-| Vim · `i a I A o O x X D C s S p P u r G gg j k h l w b e 0 ^ $`, `d`, `c` and `y` with a motion or doubled, counts, and Esc for its normal mode (`editor_mode`) | x | x |  |
+| `Enter` · sends; while the model works it waits for its next step, and another one joins it | x | ~ | x |
+| `Shift-Enter`, `Ctrl-J` · starts a new line | x | x | x |
+| `Ctrl-Q` · sends once the turn is over | x | ~ | x |
+| `Alt-M`, `Ctrl-X Ctrl-S` · stops the model and sends what is typed and what waits; so does Ctrl-Enter where the terminal tells it from Enter | x | x | x |
+| `@` · names a file; a picture named that way is sent | x | x | x |
+| `!` · runs a command that the model sees, and !! one that it doesn't | x | ~ | x |
+| `Up`, `Ctrl-R` · takes back what still waits, to change it; then earlier messages, one by one or to search | x | x | x |
+| `Ctrl-S` · sets the message aside, and brings it back | x | x | x |
+| `Ctrl-G` · writes in your editor | x | ~ | x |
+| `Ctrl-V` · puts in the picture or files that you copied, as does dropping them here. Most terminals tell nothing of a Command-V with a picture | x | ~ | ~ |
+| `Ctrl-U`, `Ctrl-K`, `Ctrl-W` · cut, and Ctrl-Y puts it back | x | x | x |
+| `Tab` · opens a long text that you pasted, which is one pill; Backspace takes it out | x | x | x |
+| `Esc` · stops the model, or closes what you opened; twice it goes back to an earlier message | x | x | x |
+| `Shift-Tab` · chat, plan or autopilot; at a question about an edit, allows them all | x | ~ | x |
+| `Ctrl-P` · what runs without asking | x | ~ | x |
+| `Alt-P` · picks the model | x | x | x |
+| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Left and Right say for how long, Tab adds words | x | x | x |
+| `Ctrl-B` · puts the command that runs into the background | x | ~ | x |
+| `Ctrl-O` · opens everything, or folds it | x | x | x |
+| `Ctrl-T` · opens the thoughts | x | x | x |
+| `Tab` · goes from block to block: Enter opens one, Ctrl-Y copies it | x | x | x |
+| `Click` · opens a block, and closes it from anywhere in it | x | x | x |
+| `Ctrl-Y` · copies the last answer | x | x | x |
+| `Drag` · copies what you mark; two clicks take a word, three a line | x | x | x |
+| `Ctrl-F` · finds words | x | x | x |
+| `PgUp`, `PgDn`, `End` · scroll, and go to the bottom | x | x | x |
+| `Ctrl-X G`, `Ctrl-X L` · go to a review or a session, and back to the one before | x | ~ | ~ |
+| `Ctrl-X O`, `Ctrl-X S` · go to the side chat and back, and put its last answer into your message; Esc closes it | x | x | x |
+| `Ctrl-X P`, `Ctrl-X F` · show what the agent writes, and go along with it again after scrolling | x | x | ~ |
+| `?` · the keys at a glance, while nothing is typed | x | x | x |
+| `Ctrl-Z` · puts cheaphand aside | x | ~ | x |
+| `Ctrl-C twice`, `Ctrl-D` · leave | x | x | x |
+| `Ctrl-L` · draws all anew | x | ~ | x |
+| `Alt-Up`, `Alt-Down` · with nothing typed: from one of the user's messages to the next | x | ~ | x |
+| `Ctrl-Home`, `Ctrl-End` · to the top and the end | x | ~ | x |
+| `Option-M`, `Option-P` · where a Mac sends `µ` and `π` | x | x | ~ |
+| `Ctrl-X E`, `Ctrl-X B` · the editor, the background | x | ~ | x |
+| `Ctrl-A`, `Ctrl-E`, `Alt-Left`, `Alt-Right`, `Ctrl-Left`, `Ctrl-Right`, `Alt-Backspace` · in the message | x | x | x |
+| `Ctrl-C` · stops, empties the box, leaves the second time | x | x | x |
+| `Ctrl-D` · declines a form, or leaves | x | x | x |
+| `Ctrl-Y` · puts back what was cut, or copies the block, the id in a list, the last answer | x | x | x |
+| Wheel, click, double click, triple click, drag past the edge | x | x | x |
+| Paste, dropped files · one pill where it is long, a picture by its path | x | x | x |
+| An open paste · `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter` puts it in, `Delete` takes it out, `Esc` | x | x | ~ |
+| A list · letters look for something, `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter`, `Esc`, `Tab` completes | x | x | x |
+| The list of models · `Left`, `Right` how hard it thinks, `Tab` how much it holds | x | x | x |
+| The table of sessions · `Left`, `Right` the source, `Tab` the order, `Ctrl-Y` the id | x | x | x |
+| The list of what is at work · `x` stops one | x | x | x |
+| A question · `1` to `9`, `Up`, `Down`, `Enter`, `Left`, `Right`, `Tab`, words with a no, yes and ok by themselves | x | x | x |
+| Several questions, a form · `Tab`, `Shift-Tab`, `Space`, `Ctrl-D`, `Esc` | x | x | x |
+| Vim · `i a I A o O x X D C s S p P u r G gg j k h l w b e 0 ^ $`, `d`, `c` and `y` with a motion or doubled, counts, and Esc for its normal mode (`editor_mode`) | x | x | x |
 
 ## Keys in the terminal: the tree and the inbox
 
 | Key | P | T | C |
 |---|---|---|---|
-| `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End` · from line to line | x | ~ |  |
-| `Left`, `Right` · fold, open, to the one above | x | ~ |  |
-| `Enter` · opens the session, or what was folded; in the inbox the chat or the review | x | ~ |  |
-| `Tab` · from the intent to its chat | x | ~ |  |
-| `Esc`, `Ctrl-C` · back, or closes the tree | x | ~ |  |
-| `/` · finds a session | x | ~ |  |
-| `a` · a new one; `Tab` under it, `Shift-Tab` beside it | x | ~ |  |
-| `e` · edits the intent | x | ~ |  |
-| `o` · its own instructions | x | ~ |  |
-| `t` · its title | x | ~ |  |
-| `r`, `R` · ready, with all under it; opens a done one again | x | ~ |  |
-| `d` · draft | x | ~ |  |
-| `s` · start now, stop, go on | x | ~ |  |
-| `x` · archives, or stops a sub-agent | x | ~ |  |
-| `p` · run or pause | x | ~ |  |
-| `+`, `-` · more or fewer at the same time | x | ~ |  |
-| `u` · takes back what was laid out last | x | ~ |  |
-| `y`, `n` · done, or not yet, with words | x | ~ |  |
-| `c` · the chat of what waits | x | ~ |  |
-| `i` · the inbox | x | ~ |  |
-| `1` to `9` · answers what waits | x | ~ |  |
-| `?` · the rest of the keys | x | ~ |  |
-| `Shift-arrows` · `Shift-Up`, `Shift-Down`, `Shift-Left`, `Shift-Right` move an intent | x | ~ |  |
-| `Ctrl-X O` · from the chat to the intent and back | x | ~ |  |
-| `Ctrl-L`, `Ctrl-Z` · as in the conversation | x | ~ |  |
-| A line that is written · the keys of the message box, `Enter` keeps it, `Shift-Enter` or `Ctrl-J` a new line, `Esc` leaves it | x | ~ |  |
-| Click · on a line, a sign, a key at the foot, Run | x | ~ |  |
+| `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End` · from line to line | x | x | x |
+| `Left`, `Right` · fold, open, to the one above | x | x | x |
+| `Enter` · opens the session, or what was folded; in the inbox the chat or the review | x | x | x |
+| `Tab` · from the intent to its chat | x | ~ | x |
+| `Esc`, `Ctrl-C` · back, or closes the tree | x | x | x |
+| `/` · finds a session | x | x | x |
+| `a` · a new one; `Tab` under it, `Shift-Tab` beside it | x | x | x |
+| `e` · edits the intent | x | x | x |
+| `o` · its own instructions | x | x | x |
+| `t` · its title | x | x | x |
+| `r`, `R` · ready, with all under it; opens a done one again | x | x | x |
+| `d` · draft | x | x | x |
+| `s` · start now, stop, go on | x | x | x |
+| `x` · archives, or stops a sub-agent | x | x | x |
+| `p` · run or pause | x | x | x |
+| `+`, `-` · more or fewer at the same time | x | x | x |
+| `u` · takes back what was laid out last | x | x | ~ |
+| `y`, `n` · done, or not yet, with words | x | x | x |
+| `c` · the chat of what waits | x | ~ | ~ |
+| `i` · the inbox | x | x | x |
+| `1` to `9` · answers what waits | x | x | x |
+| `?` · the rest of the keys | x | x | x |
+| `Shift-arrows` · `Shift-Up`, `Shift-Down`, `Shift-Left`, `Shift-Right` move an intent | x | x | x |
+| `Ctrl-X O` · from the chat to the intent and back | x | x | x |
+| `Ctrl-L`, `Ctrl-Z` · as in the conversation | x | ~ | ~ |
+| A line that is written · the keys of the message box, `Enter` keeps it, `Shift-Enter` or `Ctrl-J` a new line, `Esc` leaves it | x | x | x |
+| Click · on a line, a sign, a key at the foot, Run | x | x | x |
 
 ## Keys in the terminal: at a glance and for a machine
 
 | Key | P | T | C |
 |---|---|---|---|
-| `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc` stop, `Esc Esc` go back to a message, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put cheaphand aside | x | ~ |  |
-| A question of `ssh` · words, a passphrase that isn't shown, `yes` and `no`, `Ctrl-U`, `Enter`, `Esc` | x | ~ |  |
+| `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc` stop, `Esc Esc` go back to a message, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put cheaphand aside | x | x | x |
+| A question of `ssh` · words, a passphrase that isn't shown, `yes` and `no`, `Ctrl-U`, `Enter`, `Esc` | x | x |  |
 
 ## Keys in the desktop app
 
@@ -829,13 +829,13 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | the tree in a small window · the tree | x | x | x |
 | the tree with all its keys · the tree | x | x | x |
 | what is known of an intent · the tree | x | x | x |
-| Beside the conversation: what the agent writes · from 110 columns on | x | x |  |
-| Two sessions side by side: a chat beside the session | x | x |  |
-| The status line · mode, permissions, context, credits, model, what is new; `status_command` in its place | x | x |  |
-| The title of the window, notices by OSC 9, 99, 777 and `cmux notify`, tmux | x | x |  |
-| Colors · of the terminal, dark, light, colorblind, 16, 256 and all, none | x | x | ~ |
+| Beside the conversation: what the agent writes · from 110 columns on | x | x | ~ |
+| Two sessions side by side: a chat beside the session | x | x | x |
+| The status line · mode, permissions, context, credits, model, what is new; `status_command` in its place | x | x | x |
+| The title of the window, notices by OSC 9, 99, 777 and `cmux notify`, tmux | x | x | ~ |
+| Colors · of the terminal, dark, light, colorblind, 16, 256 and all, none | x | x | x |
 | Pictures from the clipboard · `wl-paste`, `xclip`, `pbpaste`, over ssh | x | ~ |  |
-| Putting aside and coming back · Ctrl-Z, a signal, a closed terminal, another size | x | ~ |  |
+| Putting aside and coming back · Ctrl-Z, a signal, a closed terminal, another size | x | ~ | x |
 
 ## Pages and parts of the desktop app
 
