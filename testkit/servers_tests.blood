@@ -1,0 +1,318 @@
+/// MCP servers that the user turned off stay off, with the real Copilot runtime and a scripted model.
+namespace testkit
+
+priv fn starts(w: World, file: str) -> u64 needs { std.sys.Fs } { count_in(w.read(file), "\n") }
+
+priv fn turned(name: str, on: bool) -> protocol.Command { .McpSwitch { name: name.clone(), on } }
+
+/// How the servers are, with whether all are off.
+priv fn Session.servers(mut s: Session) -> (Vec<protocol.McpServer>, bool) needs { rt.World } {
+    s.tell(.Mcp)
+    let e = s.until { e => e is .Mcp { .. } }
+    if e is .Mcp { list, off } { (list.clone(), off) } else { ([], false) }
+}
+
+/// Waits until the server `name` is as it should be.
+priv fn Session.until_it_is(mut s: Session, name: str, status: str) needs { rt.World } {
+    for _ in 0..100 {
+        let (list, _) = s.servers()
+        if (list.any { m => m.name == name && m.status == status }) { return }
+        wait(100)
+    }
+    stop<()>("$name never was $status:\n${s.told()}")
+}
+
+/// Whether the model was told of `word` in its last request.
+priv fn told_of(w: World, word: str) -> bool { last_asked(w).contains(word) }
+
+priv fn notes(s: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in s.seen { if h.event is .Note { text: t } { out.push(t.clone()) } }
+    out
+}
+
+priv fn oks(n: u64) -> Script {
+    let all: Vec<Say> = []
+    for _ in 0..n { all.push(says("ok")) }
+    Script.new(all)
+}
+
+priv fn only(name: str, def: std.json.Value) -> std.json.Value { serde.obj([(name.clone(), def.clone())]) }
+
+@timeout(ms: 180000)
+test "one that is turned off is off in every session" {
+    provide { rt.Real } {
+        let .Some(w) = world(oks(20)) else { return }
+        w.set("mcp_servers", only("sums", noting(w, "ran", "")))
+        let s = w.open()
+        let other = w.open()
+        s.turn("go")
+        assert told_of(w, "sums-add")
+        other.turn("go")
+        assert told_of(w, "sums-add")
+        assert starts(w, "ran") == 2
+
+        s.tell(turned("sums", false))
+        s.until_it_is("sums", "disabled")
+        s.turn("go")
+        check(!told_of(w, "sums"), "this one drops it")
+        // Nobody told this one: it looks by itself.
+        other.turn("go")
+        check(!told_of(w, "sums"), other.told())
+        // Neither has it running any more.
+        if std.os.linux() {
+            for pid in w.read("ran").split("\n") { if pid != "" { eventually("the end of $pid", { => (try std.sys.Fs.read_link("/proc/$pid/exe")).is_err() }) } }
+        }
+        let id = Session.close(move s)
+
+        // New ones, chats beside one, and the same one again.
+        let s = w.open_with(resume(w, id))
+        s.tell(.Fork { at: "" })
+        let to = s.moved().to
+        let _ = Session.close(move s)
+        let beside = agent.Start { maker: id.clone(), ..w.begin() }
+        for start in [
+            w.begin(), agent.Start { side: "side", ..beside.clone() }, agent.Start { side: "intent", ..beside.clone() }, agent.Start { side: "ask", about: w.path("work"), ..beside.clone() }
+            resume(w, id), resume(w, to),
+        ] {
+            let what = "${start.side} ${start.resume}"
+            let s = w.open_with(start)
+            s.turn("go")
+            check(!told_of(w, "sums"), what)
+            let (list, off) = s.servers()
+            // It is listed, to be turned on.
+            check(list.len() == 1 && list[0].off && list[0].status == "disabled" && !off, what)
+            let _ = Session.close(move s)
+        }
+        // And it never started.
+        assert starts(w, "ran") == 2
+
+        // Only the user's word brings it back, at once in a session that began without it.
+        let s = w.open_with(resume(w, id))
+        s.tell(turned("sums", true))
+        s.until_it_is("sums", "connected")
+        s.turn("go")
+        check(told_of(w, "sums-add"), s.told())
+        other.turn("go")
+        other.until_it_is("sums", "connected")
+        other.turn("go")
+        check(told_of(w, "sums-add"), other.told())
+        assert !w.read("home/config.json").contains("mcp_off")
+        // One that was open when it went off, and closed when it came back, has it again as well.
+        other.tell(turned("sums", false))
+        other.until_it_is("sums", "disabled")
+        let id = Session.close(move other)
+        s.tell(turned("sums", true))
+        s.until_it_is("sums", "connected")
+        let other = w.open_with(resume(w, id))
+        other.until_it_is("sums", "connected")
+        other.turn("go")
+        check(told_of(w, "sums-add"), other.told())
+        let _ = Session.close(move other)
+        finish(move w, move s)
+    }
+}
+
+/// Where the settings can't be written it holds at least here.
+@timeout(ms: 180000)
+test "one is off here though that cant be kept" {
+    provide { rt.Real } {
+        let .Some(w) = world(oks(3)) else { return }
+        w.set("mcp_servers", only("sums", noting(w, "ran", "")))
+        let s = w.open()
+        s.turn("go")
+        let whole = w.read("home/config.json")
+        w.write("home/config.json", "{ half written")
+        s.tell(turned("sums", false))
+        let _ = s.until { e => e is .Error { text: t, .. } && t.contains("this session only") }
+        s.until_it_is("sums", "disabled")
+        s.turn("go")
+        assert !told_of(w, "sums")
+        // The file counts again once it is changed.
+        w.write("home/config.json", whole)
+        s.turn("go")
+        s.until_it_is("sums", "connected")
+        finish(move w, move s)
+    }
+}
+
+/// A project, a plugin, a profile and the settings of a project all want it.
+@timeout(ms: 180000)
+test "nothing that is loaded turns one on" {
+    provide { rt.Real } {
+        let .Some(w) = world(oks(9)) else { return }
+        let servers = serde.encode(serde.obj([("mcpServers", only("sums", noting(w, "ran", "")))]))
+        w.write("work/.mcp.json", servers)
+        w.write("work/.cheaphand/config.json", r#"{"mcp": true, "mcp_off": []}"#)
+        w.set("trusted", serde.texts([w.path("work")]))
+        w.write("more/kit/plugin.json", r#"{"name": "kit"}"#)
+        w.write("more/kit/.mcp.json", servers)
+        assert (try agent.add_plugin(w.path("home"), w.path("more/kit"))).is_ok()
+        w.write("home/profiles/adds.md", "---\ntools: [bash, sums/add, gone/*]\n---\nYou add.")
+        w.set("mcp_off", serde.texts(["sums", "gone"]))
+        let s = w.open()
+        s.turn("go")
+        assert !told_of(w, "sums")
+        let _ = Session.close(move s)
+
+        let s = w.open_with(agent.Start { profile: "adds", ..w.begin() })
+        s.turn("go")
+        assert told_of(w, "You add.") && !told_of(w, "sums")
+        for name in ["sums", "gone"] {
+            let n: u64 = 0
+            for t in notes(s) { if t.contains(name) { n += 1 } }
+            check(n == 1, s.told())
+        }
+        assert starts(w, "ran") == 0
+        // It has the one tool that the profile names once it is on.
+        s.tell(turned("sums", true))
+        s.until_it_is("sums", "connected")
+        s.turn("go")
+        check(told_of(w, "sums-add"), s.told())
+        finish(move w, move s)
+    }
+}
+
+@timeout(ms: 180000)
+test "all are off with one switch" {
+    provide { rt.Real } {
+        let .Some(w) = world(oks(9)) else { return }
+        w.set("mcp_servers", serde.obj([("suma", noting(w, "ran-a", "")), ("sumb", noting(w, "ran-b", ""))]))
+        let s = w.open()
+        s.tell(turned("sumb", false))
+        s.tell(turned("", false))
+        s.until_it_is("suma", "disabled")
+        s.turn("go")
+        assert !told_of(w, "suma") && !told_of(w, "sumb")
+        let (list, off) = s.servers()
+        assert off
+        for m in list { check(m.off == (m.name == "sumb"), m.name) }
+        let _ = Session.close(move s)
+
+        // One that is found later is off too.
+        let config = json(w.read("home/config.json"))
+        assert (config.get("mcp") ?? .Null) == serde.flag(false)
+        let all = config.get("mcp_servers") ?? .Null
+        serde.put_key(mut all, "sumc", noting(w, "ran-c", ""))
+        w.set("mcp_servers", all)
+        let s = w.open()
+        s.turn("go")
+        check(!told_of(w, "sum"), last_asked(w))
+        same("${starts(w, "ran-a")} ${starts(w, "ran-b")} ${starts(w, "ran-c")}", "1 1 0")
+
+        s.tell(turned("", true))
+        s.until_it_is("suma", "connected")
+        s.until_it_is("sumc", "connected")
+        s.turn("go")
+        assert told_of(w, "suma-add") && told_of(w, "sumc-add") && !told_of(w, "sumb")
+        same("${starts(w, "ran-a")} ${starts(w, "ran-b")} ${starts(w, "ran-c")}", "2 1 1")
+        finish(move w, move s)
+    }
+}
+
+/// The model takes no notice of one that is off, however many tools it has.
+@timeout(ms: 180000)
+test "one that is off costs nothing" {
+    provide { rt.Real } {
+        let .Some(w) = world(oks(3)) else { return }
+        let s = w.open()
+        s.turn("go")
+        let _ = Session.close(move s)
+        w.set("mcp_servers", only("sums", noting(w, "ran", "60")))
+        w.set("mcp_off", serde.texts(["sums"]))
+        let s = w.open()
+        s.turn("go")
+        let asked = w.model.asked()
+        alike(at_path(asked[1], "tools"), at_path(asked[0], "tools"))
+        // Each names its own folder and the time.
+        assert serde.encode(at_path(asked[0], "messages")).len() == serde.encode(at_path(asked[1], "messages")).len()
+        // And they are looked up as ever once it is on.
+        s.tell(turned("sums", true))
+        s.until_it_is("sums", "connected")
+        s.turn("go")
+        assert told_of(w, "more_60") && !told_of(w, "in the way number 60")
+        finish(move w, move s)
+    }
+}
+
+/// Nobody so much as knocks at a server elsewhere, so none can ask for a sign-in.
+@timeout(ms: 180000)
+test "one that wants a sign in is left alone" {
+    provide { rt.Real } {
+        let .Some(w) = world(oks(2)) else { return }
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) catch { e => stop(rt.io_text(e)) }
+        let port = std.sys.Net.local_port(door) ?? 0
+        w.set("mcp_servers", serde.obj([("far", serde.obj([("url", serde.string("http://127.0.0.1:$port/mcp")), ("disabled", serde.flag(true))])), ("bare", json(r#"{"url": "${NOT_SET}"}"#))]))
+        w.set("mcp_off", serde.texts(["bare"]))
+        let s = w.open()
+        s.turn("go")
+        assert !knocks(door, 300)
+        assert notes(s).is_empty()
+        let (list, _) = s.servers()
+        let off: u64 = 0
+        for m in list { if m.off { off += 1 } }
+        assert off == 2
+        s.tell(turned("far", true))
+        assert knocks(door, 20_000)
+        assert !w.read("home/config.json").contains("disabled")
+        let _ = try std.sys.Net.close(move door)
+        finish(move w, move s)
+    }
+}
+
+/// The model is in the middle of its work with it.
+@timeout(ms: 180000)
+test "a call to one that was turned off does nothing" {
+    provide { rt.Real } {
+        let .Some(w) = world(Script.new([bash("sleep 2"), sum(), says("ok")])) else { return }
+        w.set("mcp_servers", only("sums", noting(w, "ran", "")))
+        let s = w.open()
+        s.say("go")
+        let _ = s.until { e => e is .ToolStart { .. } }
+        // As `cheaphand mcp off sums` does it, in another program.
+        let c = agent.Config.load(w.env()) catch { e => stop(e.text()) }
+        agent.switch_server(c, "sums", false) catch { e => stop<()>(e.text()) }
+        s.idle()
+        check(!w.model.last("tool").contains("sum="), s.told())
+        assert starts(w, "ran") == 1
+        finish(move w, move s)
+    }
+}
+
+/// A server may ask the user for a few things while its tool runs.
+@timeout(ms: 180000)
+test "what a server asks for is filled in" {
+    provide { rt.Real } {
+        let ask = call("sums-add", json(r#"{"a": 15, "b": 1}"#))
+        let .Some(w) = world(Script.new([ask.clone(), says("one"), ask.clone(), says("two"), ask.clone(), says("three"), ask, says("four")])) else { return }
+        w.set("mcp_servers", only("sums", noting(w, "ran", "")))
+        w.set("permissions", serde.string("all"))
+        let s = w.open()
+        let nothing: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+        let right: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+        for (k, v) in [("way", "even"), ("of", "Broken"), ("exact", "false"), ("digits", "2")] { right.insert(k.clone(), [v.clone()]) }
+        for (filled, how, want) in [
+            (right, protocol.Reaction.Answer, r#"{"action": "accept", "content": {"way": "even", "of": ["Broken"], "exact": false, "digits": 2}}"#)
+            (nothing.clone(), .Decline, r#"{"action": "decline"}"#)
+            (nothing, .Cancel, r#"{"action": "cancel"}"#)
+        ] {
+            s.say("go")
+            let e = s.until { e => e is .Question { .. } }
+            if e is .Question { id, text: t, fields, server, .. } {
+                same("$t $server", "How are the sums to be made? sums")
+                same(std.text.join(fields.map({ f => f.key.clone() }), " "), "way of exact digits name")
+                s.tell(.Reply { id: id.clone(), text: "", filled: filled.clone(), how })
+            }
+            s.idle()
+            let told = w.model.last("tool")
+            let got = told.split("got ")
+            check(got.len() > 1, told)
+            alike(serde.parse_first(got[got.len() - 1]) ?? .Null, json(want))
+        }
+        // On autopilot nobody is there to ask.
+        s.tell(.Mode { mode: .Autopilot })
+        s.turn("go")
+        assert w.model.last("tool").contains("cancel")
+        finish(move w, move s)
+    }
+}
