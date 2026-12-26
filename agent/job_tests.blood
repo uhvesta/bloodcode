@@ -1,0 +1,169 @@
+namespace agent.job.tests
+
+priv fn job(dir: str, command: str) -> agent.Job needs { rt.Own } {
+    agent.Job { command: command.clone(), cwd: dir.clone(), env: rt.Own.env(), log: std.path.join(dir, "log"), home: dir.clone(), timeout: 20, limit: 1000 }
+}
+
+priv linear struct Later { to: std.sync.Sink<agent.Control>, after: u64, what: agent.Control }
+
+/// What the user saw of it, and how it went. After so many milliseconds it is told something.
+priv fn go(j: agent.Job, after: u64 = 0, what: Option<agent.Control> = .None) -> (str, agent.JobDone) needs { rt.World } {
+    let ch: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
+    let own = ch.sink()
+    let crew = rt.Crew.new()
+    if what is .Some(w) {
+        match std.sys.Thread.spawn(Later { to: ch.sink(), after, what: w.clone() }, rt.named("later"), { move l => send_late(move l) }) {
+            .Ok(t) => crew.keep(move t)
+            .Err(e) => send_late(rt.arg_of(move e))
+        }
+    }
+    let seen = ""
+    let done = agent.JobDone { status: "nothing came" }
+    j.run(ch) { n =>
+        match n {
+            .Output(t) => seen.push(t)
+            .Detached(t) => seen.push("<detached $t>")
+            .Done(d) => { done = d.clone() }
+        }
+    }
+    rt.Crew.end(move crew)
+    std.sync.Sink.release(move own)
+    std.sync.Channel.release(move ch)
+    (seen, done)
+}
+
+priv fn send_late(move l: Later) needs { std.sys.Clock } {
+    let Later { to, after, what } = move l
+    std.sys.Clock.sleep(std.time.millis(after.to_i64()))
+    let _ = to.send(what)
+    std.sync.Sink.release(move to)
+}
+
+priv fn read(dir: str, name: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(dir, name)) ?? "?" }
+
+test "a command ends with its output and status" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let (_, d) = go(job(t.path(), "echo out; echo err >&2; cat; echo $$CHEAPHAND; exit 3"))
+        assert (d.text, d.status, d.ok) == ("out\nerr\n1\n", "exit 3", false)
+        assert !rt.exists(t.join("log")?)
+        let (_, d) = go(agent.Job { cwd: t.join("gone")?, ..job(t.path(), "true") })
+        assert d.status.contains("is gone")
+        rt.remove_file(t.join("log")?)?
+        // What it is given it finds on its standard input, and nobody else finds it.
+        let (_, d) = go(agent.Job { input: "given", vars: [("A", "b c")], ..job(t.path(), "cat; echo; echo $$A; ls") })
+        assert (d.text, d.ok) == ("given\nb c\nlog\nrunning\n", true)
+    }
+}
+
+test "output shows while it comes" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let (news, d) = go(job(t.path(), "echo one; sleep 0.3; echo two; sleep 0.3"))
+        assert (news, d.text) == ("one\ntwo\n", "one\ntwo\n")
+        let (_, d) = go(job(t.path(), "printf 'a\\0b\\377'"))
+        assert d.text == "a\u{FFFD}b\u{FFFD}"
+    }
+}
+
+test "a time limit and a stop end everything it started" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let hold = "sleep 30 & echo $$! > pid; echo early; wait"
+        let (_, d) = go(agent.Job { timeout: 1, ..job(t.path(), hold) })
+        assert (d.text, d.status) == ("early\n", "killed after 1s, its time limit")
+        let (_, e) = go(job(t.path(), hold), 300, .Some(.Kill("stopped by the user")))
+        assert e.status == "stopped by the user"
+        if std.os.target() is .Linux {
+            let left: u64 = 50
+            // Killed, though perhaps not yet collected.
+            while left > 0 && (agent.text_of_file("/proc/${text.trim(read(t.path(), "pid"))}/stat") ?? ") Z").contains(") Z") == false {
+                left -= 1
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert left > 0
+        }
+    }
+}
+
+test "one that goes on in the background has no limit" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let j = agent.Job { timeout: 1, ..job(t.path(), "echo a; sleep 1.5; echo b") }
+        let (news, d) = go(j, 400, .Some(.Detach))
+        assert (news, d.text, d.status) == ("a\n<detached a\n>", "a\nb\n", "exit 0")
+        assert rt.exists(t.join("log")?)
+    }
+}
+
+/// It goes by when something was written, and a command can be quiet for weeks.
+test "the output of what still runs is not swept" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = t.join("sessions/s")?
+        rt.make_dirs(dir, 0o755)?
+        let log = std.path.join(dir, "output-1-1.txt")
+        // The command is over, and what it left behind has the file.
+        let _ = go(agent.Job { log: log.clone(), background: true, ..job(t.path(), "echo a; sleep 30 & echo $$! > pid") })
+        let long_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 90 * 86_400_000_000_000 }
+        std.sys.Fs.set_times(log, .Omit, .At { value: long_ago })?
+        agent.sweep_output(t.path())
+        assert rt.exists(log)
+        std.sys.Process.kill(rt.whole(text.trim(read(t.path(), "pid")))?, 9)?
+        let tries: u64 = 0
+        while rt.exists(log) && tries < 200 {
+            tries += 1
+            std.sys.Clock.sleep(std.time.millis(10))
+            agent.sweep_output(t.path())
+        }
+        assert !rt.exists(log)
+    }
+}
+
+test "output without end is ended and fills no disk" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        // A file with a hole, which takes no room.
+        let (_, d) = go(job(t.path(), "echo a; dd if=/dev/zero bs=1 count=1 seek=1100000000 2>/dev/null; sleep 30"))
+        assert d.status.contains("the first 16 MB")
+        assert d.text.starts_with("a\n")
+        assert rt.stat(t.join("log")?)?.len == agent.job.KEPT_LOG
+        assert std.sys.Fs.list(t.join("running")?)?.len() == 0
+    }
+}
+
+test "long output keeps its start and end" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let log = t.join("log")?
+        rt.write_into(log, "é".repeat(1000))?
+        let (said, whole) = agent.read_output(log, 100)
+        assert !whole && said.starts_with("éé") && said.ends_with("éé") && !said.contains("\u{FFFD}")
+        assert said.contains("[... 1900 bytes left out; all of it is in ")
+    }
+}
+
+test "characters arent cut in two" {
+    let all: Vec<(Vec<u8>, u64)> = [([97, 98, 99], 3), ([97, 98, 0xe2, 0x82], 2), ([97, 98, 0xe2, 0x82, 0xac], 5), ([0xff, 0x80, 0x80, 0x80, 0x80], 5), ([0xff, 97, 0xc3], 2)]
+    for (b, n) in all { assert agent.job.whole_chars(b) == n }
+}
+
+test "nobody is left to tell, so it ends" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let ch: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
+        std.sync.Sink.release(ch.sink())
+        let told: u64 = 0
+        job(t.path(), "sleep 30").run(ch) { _ => told += 1 }
+        std.sync.Channel.release(move ch)
+        assert told == 0 && std.sys.Fs.list(t.join("running")?)?.len() == 0
+    }
+}

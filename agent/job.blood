@@ -1,0 +1,263 @@
+/// Running commands. Each writes to a file of its own, not a pipe: a process it leaves behind can
+/// keep writing without holding up the turn, and output too long for the model stays whole.
+namespace agent.job
+
+/// Most a command may write before it is ended, so that a runaway one doesn't fill the disk.
+priv const MOST_LOG: u64 = 1_073_741_824
+/// And how much of that stays then.
+const KEPT_LOG: u64 = 16_777_216
+/// When output comes faster than it can be shown, the user sees its latest part.
+priv const MOST_NEWS: u64 = 65_536
+/// How often its output is looked at.
+priv const LOOK: u64 = 100_000_000
+/// How often it is looked whether it ended: soon after its start, and then less and less.
+priv const SOON: u64 = 500_000
+priv const LATE: u64 = 20_000_000
+/// How much of a background command's output the model is told at its end.
+priv const LAST_WORDS: u64 = 2000
+
+pub struct agent.Job {
+    pub command: str
+    /// What it finds on its standard input, and more variables.
+    pub input: str = ""
+    pub vars: Vec<(str, str)> = []
+    pub cwd: str
+    pub env: Map<str, str>
+    pub log: str
+    /// Cheaphand's folder.
+    pub home: str
+    /// Seconds it may take, 0 for no limit.
+    pub timeout: u64
+    /// Most bytes of its output to hand on.
+    pub limit: u64
+    pub sandbox: Option<agent.Sandbox> = .None
+    /// It runs in the background from the start.
+    pub background: bool = false
+}
+
+@derive(Eq, Show)
+pub enum agent.Control {
+    /// End it; the text says why.
+    Kill(str)
+    /// Let it go on in the background.
+    Detach
+}
+
+/// How a command went: `text` is its output, cut to size, and `status` says how it ended.
+@derive(Eq, Show)
+pub struct agent.JobDone {
+    pub text: str = ""
+    /// Empty where the text says it all.
+    pub status: str = ""
+    pub ok: bool = false
+    pub ms: u64 = 0
+    /// What the user sees in place of the text and the status, where that is something else.
+    pub shown: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub enum agent.JobNews {
+    Output(str)
+    /// It goes on in the background; this is what it wrote so far.
+    Detached(str)
+    Done(agent.JobDone)
+}
+
+/// The input as a file without a name, so that a command that doesn't read it holds up nothing.
+priv fn given(input: str, log: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.with_extension(log, "in") ?? "$log.in"
+    let out = rt.open_mode(path, .CreateNew, 0o600)?
+    // Opened again to be read from its start.
+    let wrote = try std.sys.Fs.write_all(out, input)
+    std.sys.Fs.close_quiet(move out)
+    let read = try std.sys.Fs.open(path, .Read)
+    let gone = try rt.remove_file(path)
+    let fd = read?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    wrote?
+    gone?
+    fd
+}
+
+/// Starts the command, and gives its number, which is that of its group too.
+priv fn start(job: agent.Job) -> i32 needs { std.sys.Fs, rt.Own, rt.Groups } fails { std.sys.IoError } {
+    let out = rt.open_mode(job.log, .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move out)
+    // The command and all that it leaves behind have the same file open, so it stays locked as long
+    // as anybody may write to it. The sweep of old output goes by that.
+    let _ = try std.sys.Fs.lock(out, .ExclusiveNonBlocking)
+    let args: Vec<str> = if job.sandbox is .Some(s) { s.wrap(job.command) } else { ["bash", "-c", job.command.clone()] }
+    let env = job.env.clone()
+    for (k, v) in [("CHEAPHAND", "1"), ("PAGER", "cat"), ("GIT_PAGER", "cat")] { env.insert(k.clone(), v.clone()) }
+    for (k, v) in job.vars { env.insert(k.clone(), v.clone()) }
+    let to = out.borrow().raw_fd()
+    if job.input == "" { return rt.launch(args, job.cwd, rt.env_list(env), .None, to)? }
+    let input = given(job.input, job.log)?
+    defer std.sys.Fs.close_quiet(move input)
+    rt.launch(args, job.cwd, rt.env_list(env), .Some(input.borrow().raw_fd()), to)?
+}
+
+/// Runs the command to its end, and tells what comes of it. When `control` closes, nobody is there
+/// any more who wanted it, so it is ended without a word.
+pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, tell: |agent.JobNews| -> () from { tell }) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, rt.Own, rt.Groups } {
+    let from = std.sys.Clock.now()
+    let group = start(job) catch { e => {
+        let why = match agent.no_way_in(job.cwd) {
+            .Some(why) => "the folder ${job.cwd} $why, so nothing can run in it"
+            .None => "bash can't be started: ${rt.io_text(e)}"
+        }
+        return tell(.Done(agent.JobDone { status: why }))
+    } }
+    agent.at_work(job.home, group)
+    defer agent.not_at_work(job.home, group)
+    // A year at most, which is no limit.
+    let deadline = from.saturating_add(std.num.clamp(job.timeout, 1, 365 * 86_400) * 1_000_000_000)
+    let limited = job.timeout > 0 && !job.background
+    let background = job.background
+    let too_long = false
+    let shown: u64 = 0
+    let look = from
+    let pause = SOON
+    let over = false
+    let status = ""
+    let ok = false
+    while true {
+        if rt.Groups.ended(group) is .Some(e) {
+            let (how, well) = ended(e)
+            over = true
+            status = how
+            ok = well
+            break
+        }
+        let now = std.sys.Clock.now()
+        if limited && now >= deadline {
+            status = "killed after ${job.timeout}s, its time limit"
+            break
+        }
+        if now >= look {
+            look = now + LOOK
+            if (try rt.stat(job.log)) is .Ok(st) {
+                if st.len > MOST_LOG {
+                    too_long = true
+                    status = "killed, because it wrote more than 1 GB of output, of which the file keeps the first 16 MB"
+                    break
+                }
+                if !background && news(job.log, mut shown, st.len) is .Some(text) { tell(.Output(text)) }
+            }
+        }
+        match control.recv_timeout(pause) {
+            .Ok(.Detach) => if !background {
+                background = true
+                limited = false
+                tell(.Detached(agent.read_output(job.log, job.limit).0))
+            }
+            .Ok(.Kill(why)) => { status = why; break }
+            .Err(.Timeout) => {}
+            .Err(.Closed) => {
+                rt.Groups.kill(group)
+                gone(group)
+                return
+            }
+        }
+        pause = std.num.min(pause + pause / 4, LATE)
+    }
+    if !over { rt.Groups.kill(group) }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    // What it left running on purpose, detached with nohup, goes on where it ended by itself.
+    if !over { gone(group) }
+    let limit = if background { LAST_WORDS } else { job.limit }
+    let (said, whole) = agent.read_output(job.log, limit)
+    if std.path.parent_view(job.log) is .Some(dir) && agent.is_full(dir.to_owned()) {
+        said.push("\n[The disk is full, so some of the output is missing, and the command may have failed only because of that.]")
+    }
+    if whole && !background { let _ = try rt.remove_file(job.log) }
+    else if too_long { let _ = try cut(job.log) }
+    tell(.Done(agent.JobDone { text: said, status, ok, ms }))
+}
+
+/// Waits until the system has no more of it than that it ended.
+priv fn gone(group: i32) needs { std.sys.Clock, rt.Groups } {
+    while rt.Groups.ended(group) is .None { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+priv fn cut(log: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(log, .WriteOnly)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, KEPT_LOG)?
+}
+
+priv fn ended(s: std.sys.Exit) -> (str, bool) {
+    match s {
+        .Code(code) => ("exit $code", code == 0)
+        .Signal(n) => ("killed by signal $n", false)
+        .Unknown => ("ended", false)
+    }
+}
+
+/// Output that the user hasn't seen yet, of a file that has this size. `shown` is what they have.
+priv fn news(log: str, mut shown: u64, size: u64) -> Option<str> needs { std.sys.Fs } {
+    if size <= shown { return .None }
+    let skipped = size - shown > MOST_NEWS
+    if skipped { shown = size - MOST_NEWS / 4 }
+    let bytes = read_at(log, shown, MOST_NEWS)
+    let n = whole_chars(bytes)
+    shown += n
+    let t = std.text.from_utf8_lossy(bytes[..n])
+    if !skipped { return if t == "" { .None } else { .Some(t) } }
+    .Some("\n…\n${t[t.find("\n") ?? 0..]}")
+}
+
+/// As many bytes from there on as there are, but no more than so many.
+priv fn read_at(path: str, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return [] }
+    while out.len() < most {
+        let n = std.sys.Fs.read_at(fd, at + out.len(), most - out.len(), mut out) catch { _ => 0 }
+        if n == 0 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// How much of `b` is whole characters: one may be cut off at its end.
+fn whole_chars(b: [u8]) -> u64 {
+    for n in 1..4 {
+        if n > b.len() { break }
+        let c = b[b.len() - n]
+        if c < 0x80 { break }
+        // Only a character that could still be completed is held back.
+        if c >= 0xC0 { return if n < length_of(c) && could_go_on(b[b.len() - n..]) { b.len() - n } else { b.len() } }
+    }
+    b.len()
+}
+
+/// How many bytes a character has that begins with this one, or 0.
+priv fn length_of(c: u8) -> u64 { if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 0 } }
+
+/// Whether the second byte is one that may follow the first.
+priv fn could_go_on(b: [u8]) -> bool {
+    if b.len() < 2 { return true }
+    let (a, c) = (b[0], b[1])
+    if a == 0xE0 { c >= 0xA0 } else if a == 0xED { c < 0xA0 } else if a == 0xF0 { c >= 0x90 } else if a == 0xF4 { c < 0x90 } else { true }
+}
+
+/// What a command wrote or a file holds, as text. Some providers refuse a request with a zero in it, and so all that
+/// come after.
+pub fn agent.text_of_bytes(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes).replace("\0", "\u{FFFD}") }
+
+/// The output in `log`, and whether that is all of it. Too much keeps the start and, mostly, the
+/// end, and names the file.
+pub fn agent.read_output(log: str, limit: u64) -> (str, bool) needs { std.sys.Fs } {
+    let size: u64 = if (try rt.stat(log)) is .Ok(st) { st.len } else { 0 }
+    if size <= limit { return (agent.text_of_bytes(read_at(log, 0, limit)), true) }
+    let head = limit / 3
+    let tail = limit - head
+    let first = read_at(log, 0, head)
+    let last = read_at(log, size - tail, tail)
+    // The first character may have lost its start.
+    let from: u64 = 0
+    while from < 3 && from < last.len() && last[from] >= 0x80 && last[from] < 0xC0 { from += 1 }
+    let a = agent.text_of_bytes(first[..whole_chars(first)])
+    let b = agent.text_of_bytes(last[from..])
+    ("$a\n[... ${size - limit} bytes left out; all of it is in $log ...]\n$b", false)
+}
