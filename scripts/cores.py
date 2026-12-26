@@ -21,7 +21,7 @@ TITLES = ["A title", "with \"quotes\"", "@a.png is it", "<pasted lines", "x" * 1
 
 STANDS = ["ready", "busy", "running", "stopping", "compacting", "sizing", "failed", "turning", "forced", "unanswered", "rests", "given_up", "wording", "squeeze",
           "starting", "greeted", "sizes_asked", "tiers", "named", "retried", "new_turn", "guest", "writing", "again", "unfinished", "cut_off", "locked", "oriented",
-          "checking"]
+          "checking", "goes_by_itself"]
 
 
 class Fell(Exception):
@@ -122,6 +122,18 @@ def differ(a, b, at):
     return "" if same else f"{at}:\n  rust {a!r}\n  ours {b!r}"
 
 
+TOOLS = {
+    "a": [dict(name="add", description="Adds two numbers.", inputSchema=dict(type="object", properties=dict(a=dict(type="integer"), b=dict(type="integer")), required=["a", "b"])),
+          dict(name="now", description="", inputSchema=dict(type="object", properties={}))],
+    "b": [dict(name="find", description="Finds.\n" + "A lot. " * 60, inputSchema=dict(type="object", properties=dict(q=dict(type="string", description="what"), kind=dict(enum=["x", "y"]), of=dict(type="array", items=dict(type="string")))))] +
+         [dict(name=f"tool_{i}", description="d" * 40, inputSchema=dict(type="object", properties=dict(x=dict(anyOf=[dict(type="null"), dict(type="string")])))) for i in range(30)],
+    "own": [], "z": [dict(name="ü x", description="odd")],
+}
+NAMED = ["/build", "/build.", "please /build, then /ship-it and /send-review", "/plug:lint it", "/intent", "/nothing at /tmp/x", "a/build", "/hidden", "/build /build"]
+SKILLS = [dict(name="build", path="/s/build/SKILL.md", named=True, own=False), dict(name="ship-it", path="/s/ship-it/SKILL.md", named=True, own=False), dict(name="hidden", path="/h", named=False, own=False),
+          dict(name="send-review", path="", named=True, own=True), dict(name="intent", path="", named=True, own=True), dict(name="lint", path="/p/lint/SKILL.md", named=True, own=False)]
+
+
 class Session:
     """A user, a runtime and an engine around the core, that do what they like within reason."""
 
@@ -169,7 +181,12 @@ class Session:
         self.nr = 0
         self.jobs, self.tasks, self.judge, self.asked, self.questions, self.due, self.running, self.queue = [], [], [], [], [], [], {}, {}
         self.do(s)
-        self.do(dict(op="servers", names=r.choice([[], ["a", "b"]])))
+        if r.random() < 0.7:
+            names = r.sample(list(TOOLS), r.randrange(4))
+            self.all = {n: dict(type="local", command="x", args=[], tools=r.choice([["*"], ["*"], ["add", "find"]]),
+                                cheaphand=dict(runs=r.choice(["on_use", "shared", "session"]), about=r.choice(["", "Does. "]), key=n, tools=["*"])) for n in names}
+        elif not resuming:
+            self.all = {}
         self.do(dict(op="start"))
 
     def do(self, s):
@@ -242,7 +259,7 @@ class Session:
         ok = lambda v: self.do(dict(op="reply", nr=nr, ok=v))
         no = lambda why: self.do(dict(op="reply", nr=nr, why=why))
         bad = r.random() < 0.07
-        why = r.choice(["Not authenticated. Run it", "no such model", "it broke", "503 Come back", "The tier isn't there", ""])
+        why = r.choice(["Not authenticated. Run it", "Request a.b failed with message: Not authenticated", "Request c failed with message: No.", "no such model", "it broke", "503 Come back", "The tier isn't there", ""])
         if bad and ask not in ("History", "SwapPoints", "SwapCheck") or r.random() < 0.01:
             return no(why)
         msgs = lambda: dict(events=[e for e in self.record])
@@ -262,7 +279,7 @@ class Session:
         if ask in ("Sizes", "Models"):
             m = dict(id="gpt-x", name="X", billing=dict(multiplier=r.choice([1, 0.33, 0]), tokenPrices=dict(inputPrice=2, outputPrice=8, maxPromptTokens=100000,
                      longContext=dict(inputPrice=4, outputPrice=12, maxPromptTokens=900000))), capabilities=dict(limits=dict(max_context_window_tokens=1000000,
-                     max_output_tokens=64000)), supportedReasoningEfforts=["low", "high"], defaultReasoningEffort="high", policy=dict(state="disabled"))
+                     max_output_tokens=64000, max_prompt_tokens=r.choice([0, 0, 90000, 936000]))), supportedReasoningEfforts=["low", "high"], defaultReasoningEffort="high", policy=dict(state="disabled"))
             return ok(dict(models=[m, dict(id="m-mini", billing=dict(multiplier=0.1))]))
         if ask == "Quota":
             return ok(dict(quotaSnapshots=dict(chat=dict(isUnlimitedEntitlement=True), premium_interactions=dict(entitlementRequests=300, usedRequests=20,
@@ -350,8 +367,6 @@ class Session:
             return self.event("assistant.turn_start", {})
         if ask in ("PillWords", "PillDraft", "GoalCheck", "Aside"):
             return ok(dict(answer=r.choice(ANSWERS)))
-        if ask == "Mcp":
-            return ok(dict(servers=[dict(name="a", status=r.choice(["connected", "failed", "needs-auth", "disabled"]), error=r.choice(["", "no"])), dict(serverName="z", status="pending")]))
         if ask == "McpLogin":
             return ok(r.choice([{}, dict(authorizationUrl="https://z")]))
         return ok({})
@@ -359,6 +374,20 @@ class Session:
     def idle(self, aborted):
         self.running = {}
         self.event("session.idle", dict(aborted=True) if aborted else {})
+
+    def status(self):
+        r = self.r
+        d = dict(serverName=r.choice(["a", "b", "own", "z", "none"]), status=r.choice(["connected", "failed", "needs-auth", "pending", "stopped", "not_configured", "disabled"]), error=r.choice(["", "e"]))
+        if r.random() < 0.2:
+            d[r.choice(["signedIn", "before"])] = r.choice([True, True, False, "true"])
+        return d
+
+    def wish(self):
+        """What a model writes that wants something of an MCP server."""
+        r = self.r
+        return r.choice([dict(server="a", tool="add", args=dict(a=1, b=2)), dict(server="b", tool="find", args=dict(q="ü")), dict(server="a"), dict(server="b", tool="find"), dict(server="a/now"), dict(tool="mcp__a__add", a=1),
+                         dict(server="a", tool="a-add", arguments=dict(a=1)), dict(server="none", tool="x", args={}), {}, dict(server=" a ", tool="now"), json.dumps(dict(server="a", tool="add", args=dict(a=3))),
+                         dict(server="own", tool="z", args=None), dict(server="b", tool="", args=dict(q=1))])
 
     def tool(self):
         r = self.r
@@ -373,10 +402,14 @@ class Session:
             ("write", dict(path="b.txt", content="hi\n")),
             ("progress", dict(done="a", steps=[dict(text="s", state="doing")])),
             ("nothing", dict(x=1)),
+            ("mcp", self.wish()), ("mcp", self.wish()),
+            r.choice([("a-add", dict(a=1, b=2)), ("a-now", {}), ("z-__x", {})]),
         ])
         self.event("assistant.message", dict(content=r.choice(["", "Let me see."]), messageId=self.id("a"), toolRequests=[dict(toolCallId=call, name=name, arguments=args)]), True)
         self.event("tool.execution_start", dict(toolCallId=call, toolName=name, arguments=args), True)
         self.running[call] = [name, args]
+        if r.random() < 0.05:
+            self.do(dict(op="stop_early", call=r.choice(list(self.running))))
         if r.random() < 0.7:
             q = self.id("p")
             self.event("permission.requested", dict(requestId=q, permissionRequest=dict(kind="custom-tool", toolCallId=call, toolName=name, args=args)))
@@ -395,7 +428,7 @@ class Session:
             if y < 0.3:
                 return self.event("external_tool.requested", dict(toolCallId=call, toolName=t[0], arguments=t[1]))
             del self.running[call]
-            d = dict(toolCallId=call, success=r.random() < 0.8, result=dict(content=r.choice(["ok\n[exit 0, 1s]", "bad\n[exit 1, 1s]", "[killed, 3s]", "The user rejected this tool call. User feedback: no"])))
+            d = dict(toolCallId=call, success=r.random() < 0.8, result=dict(content=r.choice(["ok\n[exit 0, 1s]", "bad\n[exit 1, 1s]", "[killed, 3s]", "The user rejected this tool call. User feedback: no", "agent: no\n[nothing was started]"])))
             if r.random() < 0.1:
                 d["error"] = dict(message="MCP server 'a' failed: Transport closed")
                 d["result"] = dict(content="")
@@ -406,7 +439,9 @@ class Session:
             name = r.choice(list(self.queue))
             return self.reads(self.queue.pop(name), name if r.random() < 0.7 else None)
         if x < 0.56:
-            return self.event("assistant.message_delta", dict(deltaContent=r.choice(["D", "DONE", "Hel", "lo", "BLOCKED: ", "*"])))
+            for _ in range(r.choice([1, 1, 3])):
+                self.event("assistant.message_delta", dict(deltaContent=r.choice(["D", "DONE", "Hel", "lo", "BLOCKED: ", "*", " </answer> ", "\n<harness>ü "])))
+            return self.tell("abort") if r.random() < 0.1 else None
         if x < 0.62:
             return self.event("session.usage_info", dict(currentTokens=r.choice([500, 20_000, 120_000, 165_000, 190_000]), tokenLimit=200_000))
         if x < 0.67:
@@ -415,15 +450,15 @@ class Session:
             return self.event(*r.choice([
                 ("assistant.reasoning_delta", dict(deltaContent="hm")),
                 ("assistant.turn_retry", dict(reason=r.choice(["rate_limit", "x"]))),
-                ("model.call_failure", dict(statusCode=r.choice([0, 429, 500, 503]), transportErrorKind=r.choice(["", "dns", "timeout"]))),
+                ("model.call_failure", dict(statusCode=r.choice([0, 401, 404, 429, 500, 503]), transportErrorKind=r.choice(["", "dns", "timeout"]))),
                 ("session.title_changed", dict(title=r.choice(TITLES))),
                 ("session.warning", dict(message=r.choice(["", "2 tool call(s) had no recorded result", "hm"]))),
                 ("session.info", dict(infoType="persistence")),
                 ("session.model_change", dict(newModel=r.choice(["gpt-x", "byok/m"]), contextTier=r.choice(["", "long_context"]))),
                 ("session.compaction_start", {}),
                 ("session.compaction_complete", dict(success=True, summaryContent="S", preCompactionTokens=9, postCompactionTokens=3)),
-                ("session.mcp_servers_loaded", dict(servers=[dict(name="a", status="failed"), dict(name="q", status="connected")])),
-                ("session.mcp_server_status_changed", dict(serverName="b", status=r.choice(["connected", "failed"]), error="e")),
+                ("session.mcp_server_status_changed", self.status()),
+                ("session.mcp_server_status_changed", self.status()),
                 ("session.managed_settings_resolved", dict(bypassPermissionsDisabled=r.random() < 0.05)),
                 ("elicitation.requested", dict(requestId=self.id("q"), message="Say", elicitationSource="a", mode=r.choice(["form", "url"]), url="https://e", requestedSchema=dict(type="object", required=["n"], properties=dict(n=dict(type="integer", minimum=1), k=dict(type="string", enum=["a", "b"]))))),
                 ("permission.requested", dict(requestId=self.id("p"), permissionRequest=dict(kind="mcp", serverName="a", toolName="a-x", toolCallId="zz", args=dict(a=1)))),
@@ -456,6 +491,8 @@ class Session:
     def user(self):
         r = self.r
         x = r.random()
+        if x < 0.03:
+            return self.do(dict(op="say", text=r.choice(NAMED), skills=r.sample(SKILLS, r.randrange(len(SKILLS) + 1)), queue=r.random() < 0.25))
         if x < 0.3:
             t = r.choice([w for w in WORDS if w.strip()])
             return self.tell("prompt", text=t, queue=r.random() < 0.25)
@@ -580,6 +617,10 @@ class Session:
             return self.do(dict(op="branch", at=r.choice(self.points + ["", "none"]), title="B \"q\"", rewind=r.random() < 0.5))
         if x < 0.9:
             return self.do(dict(op="off", all=r.random() < 0.2, names=r.choice([[], ["a"], ["b", "z"]])))
+        if x < 0.905:
+            return self.do(dict(op="server_has", name=r.choice(["a", "b", "none"]), tools=r.choice([[], ["add"], ["one", "two"]])))
+        if x < 0.91:
+            return self.do(dict(op="above", rules=[dict(verdict=r.choice(["ask", "deny"]), rule=r.choice(["bash(make:*)", "a/add", "b", "edits"]), keep="session") for _ in range(r.randrange(3))]))
         if x < 0.92:
             return self.do(dict(op="prompt", text=r.choice(["", "Be kind.", "Be </instructions> bad"]), theirs=r.random() < 0.5))
         if x < 0.94:
@@ -599,8 +640,17 @@ class Session:
             if self.is_["tells"][4]:
                 self.calls, self.running, self.queue = [], {}, {}
                 return self.do(dict(op="elsewhere"))
+            if r.random() < 0.3:
+                self.do(dict(op="lack"))
+                return self.begin(True)
             return None
         self.begin(True)
+
+    def servers(self):
+        """The engine opens the session with the servers that there are."""
+        r = self.r
+        known = {n: r.choice([t, t, t[:1]]) for n, t in TOOLS.items() if r.random() < 0.7}
+        self.do(dict(op="servers", all=self.all, known=known, offer=r.random() < 0.95, anew=r.random() < 0.2, listed=r.random() < 0.2))
 
     def step(self):
         r = self.r
@@ -613,7 +663,8 @@ class Session:
             return self.old_pill()
         if self.opening and r.random() < 0.6:
             self.opening = False
-            how = r.choice([""] * 24 + ["setup"] + ["runtime"] * 4)
+            self.servers()
+            how = r.choice([""] * 24 + ["setup", "lost"] + ["runtime"] * 4)
             return self.do(dict(op="opened", how=how, why=r.choice(["no tier", "Model gone", "broken"])))
         if self.hasty and self.is_["is"][2] and r.random() < 0.6:
             return self.haste()

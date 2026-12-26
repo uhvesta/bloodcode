@@ -103,6 +103,7 @@ class Asks(Session):
             ("write", dict(path=r.choice(["b.txt", "a.txt", "sub/n/e/w", "/etc/x", "sub"]), content=r.choice(["hi\n", "one\ntwo\n", ""]))),
             ("progress", dict(done="a", steps=json.dumps([dict(text="s", state="doing")]))),
             ("nothing", dict(x=1)),
+            ("mcp", self.wish()), ("mcp", self.wish()), ("a-add", dict(a=1, b=2)),
         ])
         self.event("assistant.message", dict(content="", messageId=self.id("a"), toolRequests=[dict(toolCallId=call, name=name, arguments=args)]), True)
         self.event("tool.execution_start", dict(toolCallId=call, toolName=name, arguments=args), True)
@@ -141,7 +142,7 @@ class Asks(Session):
                 d["requestedSchema"] = schema(r)
             return self.event("elicitation.requested", d)
         if x < 0.55:
-            return self.event("session.mcp_server_status_changed", dict(serverName=r.choice(["a", "b", "own", "new"]), status=r.choice(["connected", "failed", "needs-auth", "disabled", "pending"]), error=r.choice(["", "e"])))
+            return self.event("session.mcp_server_status_changed", self.status())
         if x < 0.58:
             return self.event("tool.execution_complete", dict(toolCallId="zz", success=False, error=dict(message=r.choice(["MCP server 'a' failed: Transport closed", "MCP server 'b': transport CLOSED", "MCP server 'n", "MCP server 'own' broke"]))))
         if x < 0.6:

@@ -12,7 +12,7 @@ windows talk to. In place of build/window it can be the whole program (`blood bu
 build/cheaphand`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
 With KEEP=1 a scene goes on after a difference, and with SHOW=1 it prints what each step shows.
 """
-import os, random, re, subprocess, sys, tempfile, time
+import json, os, random, re, subprocess, sys, tempfile, time
 
 SOCKET = f"windows-{os.getpid()}"
 ESC = "\x1b"
@@ -56,12 +56,12 @@ def size(w, h):
     return Do(f"{w} by {h}", lambda t: t.tmux("resize-window", "-t", t.name, "-x", str(w), "-y", str(h)))
 
 
-def press_on(text, dx=0, times=1):
-    """Clicks on the place where `text` stands."""
+def press_on(text, dx=0, times=1, low=False):
+    """Clicks on the place where `text` stands, or with `low` on the last such place."""
 
     def f(t):
         rows = [r for r, _ in t.rows()]
-        for y, r in enumerate(rows):
+        for y, r in reversed(list(enumerate(rows))) if low else enumerate(rows):
             if text in r:
                 x = r.index(text) + dx
                 t.keys(click(x, y) * times)
@@ -89,6 +89,24 @@ def drag(a, b, dx=0, ex=0):
         t.keys(mouse("drag", u + ex, v))
 
     return Do(f"select from {a!r} to {b!r}", f)
+
+
+def told(*args):
+    """Runs the program with these arguments beside the window, as in another terminal."""
+    return Do("cheaphand " + " ".join(args), lambda t: subprocess.run([t.program, *args], env=t.all, cwd=t.cwd, capture_output=True, stdin=subprocess.DEVNULL))
+
+
+def config(**k):
+    """Changes the settings in their file."""
+
+    def f(t):
+        path = os.path.join(t.env["CHEAPHAND_HOME"], "config.json")
+        with open(path) as was:
+            now = json.load(was)
+        with open(path, "w") as out:
+            json.dump(now | k, out)
+
+    return Do(f"set {', '.join(k)}", f)
 
 
 def again(t):
@@ -127,6 +145,7 @@ def file(path, text):
     """Writes a file into the project."""
 
     def f(t):
+        os.makedirs(os.path.dirname(os.path.join(t.env["HOME"], path)), exist_ok=True)
         with open(os.path.join(t.env["HOME"], path), "w") as out:
             out.write(text)
 
@@ -187,6 +206,7 @@ SECONDS = re.compile(r"\b\d+(\.\d)?(?= ?(s|ms|min)\b)")
 class Terminal:
     def __init__(self, name, demo, program, w, h, more):
         self.name = name
+        self.program = program.split()[-1]
         self.world = subprocess.Popen([demo], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self.env = {}
         self.cwd = ""
@@ -375,6 +395,28 @@ SCENES = {
 }
 
 
+SKILL = "---\nname: %s\ndescription: %s\n---\nDo it.\n"
+# What came with 95e387d.
+SCENES |= {
+    "way back": [READY, "/settings", ENTER, QUIET, "side_model", ENTER, QUIET, ESC, QUIET, ESC, "/settings credit", ENTER, DOWN, ENTER, ESC, ESC, ESC, "/settings zebra", ENTER, "/settings compact", ENTER, ESC, ESC, "/kinds", ENTER, QUIET, DOWN, DOWN, ENTER, "Tools", UP, ESC, QUIET, ESC, QUIET, DOWN, ENTER, DOWN, ENTER, QUIET, DOWN, " ", ENTER, QUIET, ESC, QUIET, ESC, QUIET,
+                 ESC, QUIET, "/kinds ask", ENTER, QUIET, ENTER, QUIET, ESC, QUIET, "x", ctrl("u"), "/permissions", ENTER, END, UP, ENTER, QUIET, ESC, ESC, ESC, "/model", ENTER, "zzz", BACK, BACK, BACK, BACK, QUIET, "/skills", ENTER, QUIET, ENTER, QUIET, ESC, ESC, "/machine", ENTER, ESC],
+    "around the box": [READY, *DONE, press_on("Asks first", 1, 2, True), press_on("Asks first", 1, 3, True), WAIT, press_on("scripted", 2, 2, True), gone("Sent to the terminal", 15), QUIET, press_on("work", 1, 1, True), ESC, "one two three four five six seven", press_on("three", 2, 2, True), press_on("three", 2, 3, True), QUIET, drag("two", "five", 0, 2), mouse("up", 20, 28), QUIET, "x", ctrl("u"),
+                       "/", QUIET, press_on("/clear", 1, 2, True), QUIET, ESC, ctrl("u"), "word " * 80, press_on("word word", 1, 2, True), UP, UP, UP, press_on("word", 1, 1, True), ctrl("u"), "/model", ENTER, QUIET, press_on("closes", 1, 2, True), QUIET, ESC, ESC, gone("Sent to the terminal", 15), END, QUIET],
+    "marked while it works": [READY, *TASK, press_on("Read src/cart.rs", 1, 1), press_on("Enter answers", 1, 2, True), QUIET, press_on("Yes", 1, 2, True), QUIET, ESC, QUIET],
+    "scrolling past": [READY, *DONE, "/compact", ENTER, until("Compaction completed", 60), QUIET, *[mouse("wheel up", 5, 5)] * 12, QUIET, PGUP, PGUP, QUIET, END, press_on("Compaction completed"), press_on("Compaction completed"), QUIET, "/context", ENTER, QUIET, "/usage", ENTER, QUIET, ctrl("d"), until("To go on with"), Do("again", again), until("scripted"), QUIET,
+                       *[mouse("wheel up", 5, 5)] * 3, QUIET, *[mouse("wheel up", 5, 5)] * 9, QUIET, PGUP, PGUP, QUIET, "/uncompact", ENTER, QUIET, "/session checkpoints", ENTER, QUIET, ESC],
+    "skills": [READY, file("home/skills/tidy/SKILL.md", SKILL % ("tidy", "Puts things in their place")), file("home/skills/ship/SKILL.md", SKILL % ("ship", "Sends a release")), "/new", ENTER, QUIET, "please /ti", TAB, "the shop", QUIET, ctrl("u"), "use /", DOWN, DOWN, UP, ENTER, "and", QUIET, ctrl("u"), "see /usr/bin", ENTER, QUIET, ESC, ESC, "look at @ca and more", *[LEFT] * 9, " ", BACK, TAB,
+               ctrl("u"), "with /shi in it", *[LEFT] * 6, " ", BACK, ENTER, QUIET, ctrl("u"), "/tidy the shop", ENTER, QUIET, ESC, QUIET],
+    "going on": [READY, *TASK, "/sub", ENTER, QUIET, ctrl("u"), ESC, "/go -", ENTER, QUIET, ctrl("u"), ESC, QUIET, "/sub", ENTER, READY, QUIET, "/go -", ENTER, QUIET, "/go -", ENTER, QUIET, "/fork", ENTER, QUIET, ENTER, QUIET, "/go -", ENTER, QUIET, "/cd /tmp", ENTER, QUIET, "/new", ENTER, QUIET, "/tree", ENTER, QUIET, ESC, "/tasks", ENTER, QUIET],
+    "fork at work": [READY, "try the shop out", ENTER, until("asks", 20), WAIT, ENTER, QUIET, "/fork", ENTER, QUIET, DOWN, UP, ENTER, QUIET, "/tasks", ENTER, QUIET, ESC, "/go -", ENTER, QUIET, ESC, ESC],
+    "names": [READY, "/rename", ENTER, "/rename The parser", ENTER, QUIET, "/rename", ENTER, " of it", ENTER, QUIET, "/status", ENTER, "/doctor", ENTER, QUIET, WAIT, QUIET, size(130, 32), size(60, 32), size(46, 24), size(30, 20), "/resume", ENTER, QUIET, size(46, 24), size(100, 32), ctrl("y"), QUIET, ESC],
+    "servers": [READY, "/mcp", ENTER, told("mcp", "add", "db", os.path.join(os.path.dirname(os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else ".")), "sums")), "/mcp", ENTER, QUIET, "/clear", ENTER, QUIET, "/mcp", ENTER, QUIET, ENTER, QUIET, ESC, QUIET, ESC, "/deny db", ENTER, QUIET, "/allow db/add", ENTER, QUIET, "/permissions", ENTER, END, ENTER, QUIET, DOWN, ENTER, ESC, ESC, ESC, "/context", ENTER, QUIET, "/mcp off db", ENTER, QUIET, "/mcp", ENTER, QUIET, ESC],
+    # Only of the whole programs, as the window by itself doesn't ask before it opens.
+    "no runtime": [until("[Y/n]"), "n", ENTER, until("isn't here yet"), QUIET, ESC, "hello", ENTER, until("isn't here yet"), DOWN, "x", ctrl("u"), "again", ENTER, until("isn't here yet"), QUIET, ENTER, QUIET, WAIT, QUIET],
+}
+# What is done before the window opens.
+BEFORE = {"no runtime": [config(runtime="")]}
+
 LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN, *OFF, "/model", ENTER, ESC, "/intents", ENTER, ESC, "!ls", ctrl("u"), BTAB, BTAB, drag("The coupon", "twice"), mouse("up", 30, 12), "/side", ENTER, size(140, 40), ESC]
 SCENES |= {"no colors": LOOK, "few colors": LOOK, "light": LOOK}
 # What of its environment a scene has otherwise.
@@ -421,6 +463,8 @@ def run(name, demo, rust, ours):
     bad = steps = 0
     try:
         for t in (a, b):
+            for d in BEFORE.get(name, []):
+                d.f(t)
             t.start()
         for i, s in enumerate(steps_of):
             if isinstance(s, Do):

@@ -70,7 +70,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - `ui` can't turn off the joined letters of a font on every platform, so the fonts come without them. It doesn't slant a font either, as GPUI does for comments, so there is a slanted JetBrains Mono, made by `scripts/fonts.py`.
 - Icons are letters of a font and not drawings, since `ui` draws no SVG. They stand up to half a pixel elsewhere.
 - The pointer looks the same everywhere: `ui` has no other pointers. What it should look like is known (`Frame.cursor_at`).
-- The page is one thing for the window, which reads no names of buttons or lines to somebody who can't see it. The Rust app names them.
+- On Linux the page is one thing for the window, which reads no names of buttons or lines to somebody who can't see it. On a Mac it names them, as the Rust app does.
 - What an input method has not finished yet isn't shown in the page's own fields. What it sends in the end is taken.
 - Lines are broken by the rules of UAX #14 that matter to prose and code, and words are marked by those of UAX #29, not by all of both. Text that is cut ends after a whole character, not a whole cluster.
 - The editor has no bars to scroll by. The wheel, two fingers and the keys scroll it.
@@ -84,12 +84,13 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
 - The time beside a message goes by how far the time here is ahead of UTC (`view.Wall`), and not by the rules of a time zone.
-- The window has its size again the next time, but not its place, which `ui` neither tells nor takes.
-- There is no menu bar of its own on a Mac, and files can't be let go of over the window: `ui` has neither. Every item of the menus has its key, and files can be pasted.
+- The place of the window and its size are kept however it is left. The Rust app keeps them only when the window is closed, and not when the program is told to quit.
+- On Linux files can't be let go of over the window, since `ui` tells of none there, and on Wayland the window stands where the system puts it. Files can be pasted.
+- The app on a Mac is called `CheapHand.app`, and says so to the system by the same name as the Rust app's, `dev.cheaphand.desktop`: of the two only one should be in the folder with the applications.
 - HTML in an answer shows as the text in it, without its tags, and a picture in one by its words.
 - Text that is fainter because something lies over it is drawn in the mixed colour, and not seen through a layer. What shows is the same but for pictures, which stay as bright.
-- Which colours the system has is asked for when the window comes to the front, since `ui` doesn't tell of a change.
-- A key, a click or a drag means the same, but nothing has a name for a screen reader yet.
+- On Linux, which colours the system has is asked for when the window comes to the front, since `ui` doesn't tell of a change.
+- On a Mac all that can be read or pressed has a name for a screen reader. On Linux nothing has.
 
 ## The connection to the server
 
@@ -106,7 +107,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 ## A chat
 
 - `Chat.copy` is `Chat.copy_text`, since the language keeps `copy` for itself.
-- The Rust app ends with a panic when a part of the conversation is folded into its pill while what stood there before the connection was lost still shows (`put_aside` in `chat/events.rs`, by the place that the entries had before). Here the pill stands at the end then.
+- The Rust app ends with a panic when a part of the conversation is folded into its pill while what stood there before the connection was lost still shows (`put_aside` in `chat/events.rs`, by the place that the entries had before). Here the pill stands at the end then. So does what is said right after such a thought or answer, which makes the Rust app panic too (`stands_after`).
 
 ## A session
 
@@ -121,6 +122,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - What a session started for itself, such as the second model or a request that keeps a cache warm, ends with it. The Rust app lets that run to its end, which nobody hears any more.
 - A session is one thread while it sleeps and two while it works. Memory that is free goes back to the system each time it falls asleep, and not a second later for all together.
 - An error of `cache.toml` that no TOML could have is told in the words of Blood's reader. That a field is wrong is told as in the Rust app.
+- A tool of an MCP server whose schema is no JSON object ends the Rust app with a panic of the SDK, where the tools of servers are listed one by one (`mcp_listed`). Here the model is told of it as the server told it.
 
 ## The server
 

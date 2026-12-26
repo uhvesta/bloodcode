@@ -10,29 +10,34 @@ tried() { local n=$1 name=$2; shift 2
     grep -E "^(ok|pass|test result|[0-9]+ )" "$out/$name-$i.txt" | tail -1; rm "$out/$name-$i.txt"
   done; echo "ok  $name, $n times"; }
 
-echo "## the window ends when it is told to"
-tried 15 ends cli/window_tests.blood -k 'picked as the window opens'
-
 echo "## the lost message"
 mkdir -p "$out/wire"
-export WIRETAP_RUNTIME=$real WIRETAP_LOGS="$out/wire" CHEAPHAND_TEST_RUNTIME="$PWD/scripts/wiretap.py"
-for i in 1 2 3; do rm -f "$out"/wire/*; tried 1 late testkit/late_tests.blood || break; done
+printf '#!/bin/sh\nWIRETAP_RUNTIME=%s WIRETAP_LOGS=%s exec %s %s "$@"\n' "$real" "$out/wire" "$(command -v python3)" "$PWD/scripts/wiretap.py" > "$out/tap"
+chmod +x "$out/tap"; export CHEAPHAND_TEST_RUNTIME="$out/tap"
+for i in 1 2 3 4 5 6; do rm -f "$out"/wire/*; tried 1 late testkit/late_tests.blood || break; done
 if [ ! -s "$out/late-1.txt" ]; then
-  for i in 1 2 3 4; do rm -f "$out"/wire/*; tried 1 back testkit/waiting_tests.blood -k 'taking back while' || break; done
+  for i in 1 2 3 4 5 6; do rm -f "$out"/wire/*; tried 1 back testkit/waiting_tests.blood -k 'taking back while' || break; done
 fi
 export CHEAPHAND_TEST_RUNTIME=$real
 
 echo "## the server's memory"
 export CHEAPHAND_TEST_NUMBERS="$out/numbers.txt"
-blood test cli/speed_tests.blood -k 'no more and more' > "$out/long.txt" 2>&1 &
+TURNS=800 blood test cli/speed_tests.blood -k 'no more and more' > "$out/long.txt" 2>&1 &
 job=$!
 n=0
 while kill -0 $job 2>/dev/null; do
-  sleep 6
-  p=$(pgrep -f 'cheaphand serve' | head -1); [ -n "$p" ] || continue
+  sleep 15
+  p=$(pgrep -nf 'cheaphand serve'); [ -n "$p" ] || continue
   n=$((n + 1))
   sudo vmmap -summary "$p" > "$out/vmmap-$n.txt" 2>&1
   sudo heap "$p" > "$out/heap-$n.txt" 2>&1
-  grep -E "Physical footprint:|^MALLOC_[A-Z]+ |^Stack |DefaultMallocZone" "$out/vmmap-$n.txt" | cut -c1-120
+  echo "$n $(grep -E "Physical footprint:" "$out/vmmap-$n.txt") $(grep -E '^[A-Za-z]*MallocZone|^MallocHelper' "$out/vmmap-$n.txt" | tr -s ' ' | tr '\n' ';')"
 done
 cut -c1-300 "$out/long.txt" | tail -15; cat "$out/numbers.txt"
+
+for i in 1 "$n"; do echo "# vmmap $i"; sed -n '/REGION TYPE/,$p' "$out/vmmap-$i.txt" | cut -c1-130; echo "# heap $i"; sed -n '/COUNT/,$p' "$out/heap-$i.txt" | head -40; done
+f=$(ls "$out"/late-*.txt "$out"/back-*.txt 2>/dev/null | tail -1)
+if [ -n "$f" ]; then
+  echo "# what it said"; cut -c1-300 "$f" | grep -v system | tail -120
+  for w in "$out"/wire/*; do echo "# $w"; cut -c1-700 "$w" | tail -400; done
+fi

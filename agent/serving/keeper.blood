@@ -1,0 +1,1181 @@
+/// The one that looks after all MCP servers of a program, see [[agent.serving]].
+///
+/// What takes several steps is a [[Task]]: a call, a sign-in, a look at what a server has. It goes on
+/// from step to step as the runtime answers. A server runs in a [[Place]], and what changes how that is
+/// goes one after another ([[Op]]), so whoever comes while it starts waits for the same start. A place
+/// is there for as long as a [[Slot]] of a session or a task has it, and is closed after that.
+namespace agent.serving
+
+/// How far a server is.
+@derive(Eq, Show)
+priv enum On {
+    /// The runtime hasn't heard of it.
+    Never
+    /// It runs, for the how manyth time, and has these tools.
+    Yes { n: u64, tools: Vec<std.json.Value> }
+    No(u64)
+    /// It ended by itself.
+    Fell(u64)
+    /// It runs, but was connected to anew, and the runtime wants to look at its tools again.
+    Changed(u64)
+}
+
+/// A session of the user's that waits for a call.
+priv struct Caller {
+    /// The call as the runtime knows it here. Two sessions can have calls of the same name.
+    id: str
+    call: str
+    who: str
+    root: str
+    /// Its session waits no longer.
+    left: bool = false
+}
+
+/// What has to be the same for two sessions to share a server. What it can see and reach is that of
+/// the one that started it.
+@derive(Eq, Show)
+priv struct Same { name: str, setup: str, cwd: Vec<str>, hooks: Vec<str>, env: Vec<(str, str)> }
+
+priv fn Same.of(h: Home, s: agent.Served) -> Same {
+    let env: Vec<(str, str)> = []
+    let names: Vec<str> = []
+    for k in h.on.env.keys_view() { if !agent.of_terminal(k) { names.push(k.clone()) } }
+    names.sort()
+    for k in names { env.push((k.clone(), h.on.env.lookup(k) ?? "")) }
+    let cwd = std.path.join(h.setup.cwd, s.setup.text("cwd").to_owned())
+    Same { name: s.name.clone(), setup: serde.encode(s.setup), cwd: rt.parts_of(cwd), hooks: h.setup.hook_dirs.clone(), env }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// There is no session yet.
+    Opening
+    Ready
+    /// Its session is being deleted.
+    Closing
+}
+
+/// What is done to a server, one after another.
+priv enum Op {
+    /// Has it run for this task.
+    Start(u64)
+    /// Whether it runs is wanted by a sign-in.
+    Look(u64)
+    Stop { who: str, name: str }
+    /// It ended, or has other tools, if it still runs for the how manyth time.
+    Fell(u64)
+    Changed(u64)
+    /// The user signed in to it, which connected it.
+    Anew { who: str, name: str }
+}
+
+/// The start that is under way.
+priv struct Run { task: u64, server: agent.Served, last: u64, tools: Vec<std.json.Value> = [] }
+
+/// A question of the runtime's about a call of the session `who`.
+priv struct Asked { id: str, who: str, ask: Option<copilot.Ask> }
+
+/// A sign-in that goes on in the browser, and only the runtime hears of its end.
+priv struct SignsIn { task: u64, who: str, name: str, told: bool = false, done: bool = false }
+
+/// Where servers run: a session that is there for them.
+priv linear struct Place {
+    nr: u64
+    session: str
+    /// What another session has to have to share it.
+    same: Option<Same> = .None
+    stage: Stage = .Opening
+    lease: Option<agent.Lease<agent.engine.Said>> = .None
+    /// It is a session of somebody else, which is only asked for something.
+    theirs: Option<copilot.Client<agent.engine.Said>> = .None
+    port: u64 = 0
+    opened: Option<copilot.Session> = .None
+    env: Map<str, str>
+    setup: Option<agent.SessionSetup> = .None
+    /// Those that wait until it is open, and the task that it is for alone.
+    slots: Vec<u64> = []
+    only: u64 = 0
+    on: On = .Never
+    busy: bool = false
+    run: Option<Run> = .None
+    ops: Vec<Op> = []
+    callers: Vec<Caller> = []
+    /// Questions that the runtime told no more of yet, and those that a session was asked.
+    early: Vec<(str, copilot.Ask)> = []
+    asked: Vec<Asked> = []
+    logins: Vec<SignsIn> = []
+}
+
+/// Where a session has a server run. The sub-agents of a session use what runs for that.
+priv struct Slot { id: u64, place: Option<u64> = .None, opening: bool = false, waits: Vec<InSlot> = [] }
+
+/// What waits until the place of a slot is open.
+priv enum InSlot { Start(u64), Login(u64), Off { who: str, name: str } }
+
+/// One server of a session.
+priv struct One {
+    /// With its tools as they are known by now.
+    server: agent.Served
+    slot: u64
+    /// The tools that the model has seen all of.
+    seen: Vec<str> = []
+}
+
+/// The servers of a session.
+priv linear struct Serving {
+    who: str
+    /// The user's session, whose own servers these are, or that a sub-agent works for.
+    root: str
+    all: Vec<One>
+    home: Home
+    to: std.sync.Sink<agent.engine.Said>
+    /// How many times the calls were called off.
+    stops: u64 = 0
+}
+
+priv enum What {
+    /// Runs it from the beginning on.
+    Begin
+    /// Starts it once to see what it has.
+    Look
+    Tell { call: str, tool: str }
+    Call { call: str, tool: str, args: std.json.Value }
+    Login(agent.Ask)
+    /// The runtime brought it.
+    Keep(agent.Served)
+}
+
+priv struct Task {
+    id: u64
+    who: str
+    name: str
+    what: What
+    place: Option<u64> = .None
+    /// The runtime that it began on ended.
+    second: bool = false
+    /// Whether the call may be made once more.
+    again: bool = true
+    /// Which run of the server the call is made to.
+    n: u64 = 0
+    /// How often the calls were called off when it began.
+    stops: u64 = 0
+    /// When to say that the server takes a while, and whether that was said.
+    slow: Option<u64> = .None
+    said: bool = false
+}
+
+/// A call to a runtime that has no answer yet.
+priv struct Pending { key: u64, nr: u64, id: u64, place: u64, then: Then }
+
+priv enum Then { Opened, Named, Started, Tools, Listed, InOrder, Status, Stopped { who: str, name: str, n: u64 }, Called { id: str, task: u64 }, Login(u64), Nothing, Gone }
+
+/// Looks later whether a server is still at a call that nobody waits for.
+priv struct Later { at: u64, who: str, call: str }
+
+priv linear struct Ending { until: u64, done: std.sync.Sink<bool> }
+
+pub linear struct Keeper {
+    mail: rt.Mail<agent.engine.Said>
+    runtimes: agent.Runtimes<agent.engine.Said>
+    sessions: Vec<Serving>
+    slots: Vec<Slot> = []
+    places: Vec<Place>
+    tasks: Vec<Task> = []
+    pending: Vec<Pending> = []
+    /// Calls that no runtime took.
+    lost: Vec<u64> = []
+    /// Those that were started once to see what they have, by their files, with how one is that didn't
+    /// start.
+    looked: Map<str, std.json.Value> = Map.new()
+    later: Vec<Later> = []
+    ends: Vec<Ending>
+    crew: rt.Crew
+    last: u64 = 0
+    /// The program ends: until when what is closed may take.
+    stops: Option<u64> = .None
+}
+
+pub fn Keeper.new(move runtimes: agent.Runtimes<agent.engine.Said>) -> Keeper {
+    Keeper { mail: rt.Mail.new(), runtimes: move runtimes, sessions: Vec.new_linear<Serving>(), places: Vec.new_linear<Place>(), ends: Vec.new_linear<Ending>(), crew: rt.Crew.new() }
+}
+
+pub fn Keeper.sink(k: Keeper) -> std.sync.Sink<agent.engine.Said> { k.mail.sink() }
+
+/// Goes on until the program ends.
+pub fn Keeper.run(move k: Keeper) needs { rt.World } {
+    while !k.is_through() {
+        if move k.mail.next(k.due()) is .Some(m) { agent.engine.take_in(mut k, move m) }
+        k.look_at_times()
+        while (try k.lost.pop()) is .Ok(key) { if k.pending.find_index({ p => p.key == key }) is .Some(i) { k.came(i, .Err(copilot.shut())) } }
+        k.settle()
+    }
+    Keeper.close(move k)
+}
+
+priv fn Keeper.is_through(k: Keeper) -> bool needs { std.sys.Clock } { if k.stops is .Some(until) { k.places.len_linear() == 0 || std.sys.Clock.now() >= until } else { false } }
+
+/// Lets go of all that it has, which ends the servers with their runtimes.
+pub fn Keeper.close(move k: Keeper) {
+    let Keeper { mail, runtimes, sessions, places, ends, crew, .. } = move k
+    // Whoever is still about to get a place on a runtime.
+    rt.Crew.end(move crew)
+    for m in move rt.Mail.close(move mail) { agent.engine.Said.drop(move m) }
+    Vec.drain_with(move sessions) { move s => Serving.close(move s) }
+    Vec.drain_with(move places) { move p => Place.leave(move p) }
+    Vec.drain_with(move ends) { move e => Ending.end(move e) }
+    agent.Runtimes.release(move runtimes)
+}
+
+priv fn Serving.close(move s: Serving) {
+    let Serving { to, .. } = move s
+    std.sync.Sink.release(move to)
+}
+
+priv fn Ending.end(move e: Ending) {
+    let Ending { done, until: _ } = move e
+    let _ = done.send(true)
+    std.sync.Sink.release(move done)
+}
+
+/// It is on no runtime any more.
+priv fn Place.leave(move p: Place) {
+    let Place { lease, theirs, port, opened, .. } = move p
+    if move theirs is .Some(c) {
+        c.part(port)
+        copilot.Client.release(move c)
+    }
+    if move lease is .Some(l) {
+        if opened is .Some(s) { l.client.leave(s) }
+        l.client.part(port)
+        let _ = agent.Lease.release(move l)
+    }
+}
+
+// ── What there is ──────────────────────────────────────────────────────────────────────────
+
+priv fn Keeper.next(mut k: Keeper) -> u64 { k.last += 1; k.last }
+
+priv fn Keeper.session_at(k: Keeper, who: str) -> Option<u64> {
+    for i in 0..k.sessions.len_linear() { if k.sessions[i].who == who { return .Some(i) } }
+    .None
+}
+
+priv fn Keeper.place_at(k: Keeper, nr: u64) -> Option<u64> {
+    for i in 0..k.places.len_linear() { if k.places[i].nr == nr { return .Some(i) } }
+    .None
+}
+
+priv fn Keeper.task_at(k: Keeper, id: u64) -> Option<u64> { k.tasks.find_index { t => t.id == id } }
+priv fn Keeper.slot_at(k: Keeper, id: u64) -> Option<u64> { k.slots.find_index { s => s.id == id } }
+
+/// Where the server `name` of session `who` is.
+priv fn Keeper.one_at(k: Keeper, who: str, name: str) -> Option<(u64, u64)> {
+    let i = k.session_at(who)?
+    let j = k.sessions[i].all.find_index { o => o.server.name == name }
+    .Some((i, j?))
+}
+
+/// The server that a task is about.
+priv fn Keeper.server_of(k: Keeper, t: Task) -> Option<agent.Served> {
+    if t.what is .Keep(s) { return .Some(s.clone()) }
+    let (i, j) = k.one_at(t.who, t.name)?
+    .Some(k.sessions[i].all[j].server.clone())
+}
+
+priv fn Keeper.tell(k: Keeper, who: str, move news: News) { if k.session_at(who) is .Some(i) { agent.engine.say(k.sessions[i].to, agent.engine.Said.server(who, news)) } }
+
+priv fn Place.is_over(p: Place) -> bool { if p.lease is .Some(l) { l.is_over() } else { false } }
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a is .None { b } else { a }
+}
+
+/// When something is to be told, or takes too long.
+priv fn Keeper.due(k: Keeper) -> Option<u64> {
+    let at = k.stops
+    for t in k.tasks { at = sooner(at, t.slow) }
+    for l in k.later { at = sooner(at, .Some(l.at)) }
+    for i in 0..k.ends.len_linear() { at = sooner(at, .Some(k.ends[i].until)) }
+    at
+}
+
+priv fn Keeper.look_at_times(mut k: Keeper) needs { rt.World } {
+    if k.tasks.is_empty() && k.later.is_empty() { return }
+    let now = std.sys.Clock.now()
+    for i in 0..k.tasks.len() {
+        if k.tasks[i].slow is .None || (k.tasks[i].slow ?? 0) > now { continue }
+        k.tasks[i].slow = .None
+        k.tasks[i].said = true
+        k.waits(k.tasks[i], "${k.tasks[i].name} is starting")
+    }
+    while k.later.find_index({ l => l.at <= now }) is .Some(i) {
+        let l = k.later.remove(i) catch { _ => return }
+        // One that is still starting makes no call any more.
+        if k.is_at(l.who, l.call) && k.session_at(l.who) is .Some(s) { agent.engine.say(k.sessions[s].to, agent.engine.Said.serves(l.who, l.call)) }
+    }
+}
+
+/// Whether a server is still at this call.
+priv fn Keeper.is_at(k: Keeper, who: str, call: str) -> bool {
+    for i in 0..k.places.len_linear() { if k.places[i].callers.any({ c => c.who == who && c.call == call }) { return true } }
+    false
+}
+
+/// Says what the call of a task waits for.
+priv fn Keeper.waits(k: Keeper, t: Task, what: str) {
+    let call = match t.what { .Tell { call, .. } => call.clone(), .Call { call, .. } => call.clone(), _ => return }
+    k.tell(t.who, .Waits { call, text: what.clone() })
+}
+
+/// Closes the places that nobody has any more, and says so to whoever waits for that.
+priv fn Keeper.settle(mut k: Keeper) needs { rt.World } {
+    let used: Set<u64> = Set.new()
+    for i in 0..k.sessions.len_linear() { for o in k.sessions[i].all { used.insert(o.slot) } }
+    k.slots.retain { s => used.contains(s.id) }
+    let i: u64 = 0
+    while i < k.places.len_linear() {
+        if k.is_held(k.places[i]) || !k.closes(i) { i += 1 }
+    }
+    if k.ends.len_linear() == 0 { return }
+    let closing = false
+    for i in 0..k.places.len_linear() { if k.places[i].stage == .Closing { closing = true } }
+    let now = std.sys.Clock.now()
+    let ends = std.mem.replace(mut k.ends, Vec.new_linear<Ending>())
+    Vec.drain_with(move ends) { move e => if closing && e.until > now { k.ends.push_linear(move e) } else { Ending.end(move e) } }
+}
+
+priv fn Keeper.is_held(k: Keeper, p: Place) -> bool {
+    if p.stage == .Closing { return true }
+    for s in k.slots { if s.place == .Some(p.nr) || p.slots.contains(s.id) { return true } }
+    for t in k.tasks { if t.place == .Some(p.nr) || p.only == t.id { return true } }
+    // It is stopped, which the runtime is to hear.
+    for o in p.ops { if o is .Stop { .. } { return true } }
+    for a in k.pending { if a.place == p.nr && a.then is .Stopped { .. } { return true } }
+    false
+}
+
+/// Closes one. True where it is gone at once.
+priv fn Keeper.closes(mut k: Keeper, i: u64) -> bool needs { rt.World } {
+    let p = k.places[i].nr
+    if k.places[i].opened is .None || k.places[i].theirs is .Some(_) || k.places[i].is_over() { k.gone(i); return true }
+    for a in std.mem.replace(mut k.places[i].early, []) { k.dismiss(i, a.1) }
+    for a in std.mem.replace(mut k.places[i].asked, []) { if a.ask is .Some(ask) { k.dismiss(i, ask) } }
+    // One that is only being opened is deleted once it is there.
+    let opening = k.places[i].stage == .Opening
+    k.places[i].stage = .Closing
+    if !opening { k.ask(p, "session.delete", copilot.of_session(k.places[i].session), .Gone) }
+    false
+}
+
+priv fn Keeper.gone(mut k: Keeper, i: u64) {
+    let .Ok(p) = try k.places.swap_remove(i) else { return }
+    let nr = p.nr
+    k.pending.retain { a => a.place != nr }
+    Place.leave(move p)
+}
+
+priv fn Keeper.dismiss(k: Keeper, i: u64, ask: copilot.Ask) needs { std.sys.Fs } { if k.places[i].lease is .Some(l) { agent.dismiss(l.client, ask) } }
+
+// ── Asking a runtime ───────────────────────────────────────────────────────────────────────
+
+/// Asks the runtime of a place, and goes on with `then` when it answers.
+priv fn Keeper.ask(mut k: Keeper, place: u64, method: str, params: std.json.Value, move then: Then) {
+    let key = k.next()
+    let .Some(i) = k.place_at(place) else { return }
+    let port = k.places[i].port
+    let (nr, id): (u64, u64) = if k.places[i].lease is .Some(l) { (l.client.nr(), l.client.ask(port, method, params)) }
+        else if k.places[i].theirs is .Some(c) { (c.nr(), c.ask(port, method, params)) }
+        else { (0, 0) }
+    k.pending.push(Pending { key, nr, id, place, then })
+    if id == 0 { k.lost.push(key) }
+}
+
+/// The same for the session of the place.
+priv fn Keeper.ask_in(mut k: Keeper, place: u64, what: str, params: std.json.Value, move then: Then) {
+    let v = params.clone()
+    if k.place_at(place) is .Some(i) { serde.put_key(mut v, "sessionId", serde.string(k.places[i].session)) }
+    k.ask(place, "session.$what", v, then)
+}
+
+priv fn named(server: str) -> std.json.Value { serde.obj([("serverName", serde.string(server))]) }
+
+/// Something came from a runtime.
+fn Keeper.hears(mut k: Keeper, move h: copilot.Heard) needs { rt.World } {
+    match h {
+        .Answer { nr, id, result } => if k.pending.find_index({ p => p.nr == nr && p.id == id }) is .Some(i) { k.came(i, result) }
+        .Event { who, event } => if k.place_of(who) is .Some(i) { k.happened(i, event) }
+        .Permit { who, id, ask } | .Form { who, id, ask } => if k.place_of(who) is .Some(i) { k.places[i].early.push((id, ask)) }
+        .Tool { who, ask, .. } => if k.place_of(who) is .Some(i) { k.dismiss(i, ask) }
+        // None of these will be answered.
+        .Over { nr } => while k.pending.find_index({ p => p.nr == nr }) is .Some(i) { k.came(i, .Err(copilot.cut_off())) }
+    }
+}
+
+priv fn Keeper.place_of(k: Keeper, session: str) -> Option<u64> {
+    for i in 0..k.places.len_linear() { if k.places[i].session == session { return .Some(i) } }
+    .None
+}
+
+/// What came of a call to a runtime.
+priv fn Keeper.came(mut k: Keeper, at: u64, move r: Result<std.json.Value, copilot.Error>) needs { rt.World } {
+    let a = k.pending.remove(at) catch { _ => return }
+    let .Some(i) = k.place_at(a.place) else { return }
+    let r: Result<std.json.Value, str> = match r {
+        .Ok(v) => .Ok(v)
+        .Err(e) => {
+            let why = agent.plain(e)
+            .Err(if !(a.then is .Opened) && text.split_once(why, " failed with message: ") is .Some((_, own)) { own.to_owned() } else { why.clone() })
+        }
+    }
+    let p = a.place
+    match a.then {
+        .Opened => match r {
+            // A server that is killed can't delete it, and the next one goes by that.
+            .Ok(_) => k.ask(p, "session.name.set", serde.obj([("sessionId", serde.string(k.places[i].session)), ("name", serde.string(agent.name_of_copy()))]), .Named)
+            .Err(why) => k.cant_open(p, why)
+        }
+        .Named => k.is_open(p)
+        .Started => match r {
+            .Ok(_) => k.started(p)
+            .Err(why) => {
+                let known = if k.places[i].run is .Some(run) { signs_in_to(run.server) } else { "" }
+                k.ran(p, .Err(if why.contains("requires authentication") { known } else { unreached(why) }))
+            }
+        }
+        .Tools => match r { .Ok(_) => k.ask_in(p, "tools.getCurrentMetadata", serde.none(), .Listed), .Err(why) => k.ran(p, .Err(why)) }
+        .Listed => match r { .Ok(v) => k.has_tools(p, v), .Err(why) => k.ran(p, .Err(why)) }
+        .InOrder => k.in_order(p, r.ok() ?? .Null)
+        .Status => k.has_none(p, r.ok() ?? .Null)
+        .Stopped { who, name, n } => {
+            k.places[i].on = .No(n)
+            k.places[i].busy = false
+            k.tell(who, .Is(stopped(name)))
+            k.go_on(p)
+        }
+        .Called { id, task } => k.called(p, id, task, r)
+        .Login(task) => k.logged_in(p, task, r)
+        .Nothing => {}
+        .Gone => k.gone(i)
+    }
+}
+
+priv fn stopped(name: str) -> std.json.Value { serde.obj([("serverName", serde.string(name)), ("status", serde.string("stopped"))]) }
+
+// ── Places ─────────────────────────────────────────────────────────────────────────────────
+
+priv linear struct Placing { runtimes: agent.Runtimes<agent.engine.Said>, place: u64, id: str, on: agent.Needs, to: std.sync.Sink<agent.engine.Said> }
+
+priv fn find_place(move p: Placing) needs { rt.World } {
+    let Placing { runtimes, place, id, on, to } = move p
+    let lease = try runtimes.place(id, on)
+    agent.Runtimes.release(move runtimes)
+    agent.engine.tell(move to, agent.engine.Said.housed(place, move lease))
+}
+
+/// A new session for servers, which is open some time later.
+priv fn Keeper.open(mut k: Keeper, h: Home, move same: Option<Same>) -> u64 needs { rt.World } {
+    let (nr, session) = (k.next(), agent.new_id())
+    let on = agent.Needs { whole: false, ..h.on.clone() }
+    k.places.push_linear(Place { nr, session: session.clone(), same, env: h.on.env.clone(), setup: .Some(agent.SessionSetup { id: session.clone(), ..h.setup.clone() }) })
+    let p = Placing { runtimes: k.runtimes.share(), place: nr, id: session, on, to: k.mail.sink() }
+    match std.sys.Thread.spawn(move p, rt.named("place"), { move p => find_place(move p) }) {
+        .Ok(t) => k.crew.keep(move t)
+        .Err(e) => find_place(rt.arg_of(move e))
+    }
+    nr
+}
+
+/// It has a place on a runtime, or can't have one.
+fn Keeper.housed(mut k: Keeper, place: u64, move r: Result<agent.Lease<agent.engine.Said>, agent.Why>) needs { rt.World } {
+    let i = k.place_at(place)
+    match move r {
+        .Err(why) => if i is .Some(_) { k.cant_open(place, why.text) }
+        .Ok(l) => {
+            let .Some(i) = i else {
+                // Nobody waited for it so long.
+                let _ = agent.Lease.release(move l)
+                return
+            }
+            let port = l.client.join(k.mail.sink())
+            let nr = l.client.nr()
+            let setup = std.mem.replace(mut k.places[i].setup, .None) ?? agent.SessionSetup { id: "", cwd: "", system: "" }
+            let opened = try l.client.open(port, setup.options(), false, setup.named)
+            k.places[i].port = port
+            let none = std.mem.replace(mut k.places[i].lease, .Some(move l))
+            if move none is .Some(x) { let _ = agent.Lease.release(move x) }
+            match opened {
+                .Ok(o) => {
+                    k.places[i].opened = .Some(o.0.clone())
+                    let key = k.next()
+                    k.pending.push(Pending { key, nr, id: o.1, place, then: .Opened })
+                    if o.1 == 0 { k.lost.push(key) }
+                }
+                .Err(e) => k.cant_open(place, setup.cant(e).text())
+            }
+        }
+    }
+}
+
+priv fn Keeper.is_open(mut k: Keeper, place: u64) needs { rt.World } {
+    let .Some(i) = k.place_at(place) else { return }
+    if k.places[i].stage == .Closing { return k.ask(place, "session.delete", copilot.of_session(k.places[i].session), .Gone) }
+    k.places[i].stage = .Ready
+    let only = std.mem.replace(mut k.places[i].only, 0)
+    if k.task_at(only) is .Some(t) {
+        k.tasks[t].place = .Some(place)
+        k.do_to(place, .Start(only))
+    }
+    for id in std.mem.replace(mut k.places[i].slots, []) {
+        let .Some(s) = k.slot_at(id) else { continue }
+        k.slots[s].place = .Some(place)
+        k.slots[s].opening = false
+        k.go_on_in(id)
+    }
+}
+
+/// There is no session for servers. Whoever was first hears why, and the next one tries it again.
+priv fn Keeper.cant_open(mut k: Keeper, place: u64, why: str) needs { rt.World } {
+    let .Some(i) = k.place_at(place) else { return }
+    let (slots, only) = (std.mem.replace(mut k.places[i].slots, []), k.places[i].only)
+    // It ends with its place.
+    k.tasks.retain { t => t.id != only }
+    k.gone(i)
+    let first = true
+    for id in slots {
+        let .Some(s) = k.slot_at(id) else { continue }
+        k.slots[s].opening = false
+        if first && k.slots[s].waits.find_index({ w => w is .Start(_) }) is .Some(at) {
+            first = false
+            let w = k.slots[s].waits.remove(at) catch { _ => continue }
+            if w is .Start(task) { k.not_started(task, why) }
+        }
+    }
+    for id in slots { k.go_on_in(id) }
+}
+
+/// Goes on with what waited for a slot to have a place.
+priv fn Keeper.go_on_in(mut k: Keeper, slot: u64) needs { rt.World } {
+    while true {
+        let .Some(s) = k.slot_at(slot) else { return }
+        if k.slots[s].opening || k.slots[s].waits.is_empty() { return }
+        let w = k.slots[s].waits.remove(0) catch { _ => return }
+        match w {
+            .Start(task) => k.find(task)
+            .Login(task) => k.login(task)
+            .Off { who, name } => k.off_now(who, name, slot)
+        }
+    }
+}
+
+// ── A server that starts ───────────────────────────────────────────────────────────────────
+
+/// Has the server run for a call, and tells of it where that takes a while.
+priv fn Keeper.start_for_call(mut k: Keeper, task: u64) needs { rt.World } {
+    if k.task_at(task) is .Some(t) { k.tasks[t].slow = .Some(std.sys.Clock.now() + SLOW) }
+    k.start(task)
+}
+
+/// Has the server run, and goes on with the task then. What it offers is known from then on.
+priv fn Keeper.start(mut k: Keeper, task: u64) needs { rt.World } {
+    if k.task_at(task) is .Some(t) { k.tasks[t].second = false }
+    k.find(task)
+}
+
+/// Finds where a server runs, or is to run.
+priv fn Keeper.find(mut k: Keeper, task: u64) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    let .Some((i, j)) = k.one_at(k.tasks[t].who, k.tasks[t].name) else { return }
+    let slot = k.sessions[i].all[j].slot
+    let .Some(s) = k.slot_at(slot) else { return }
+    if k.slots[s].opening { return k.slots[s].waits.push(.Start(task)) }
+    if k.slots[s].place is .Some(nr) && k.place_at(nr) is .Some(p) && !k.places[p].is_over() { return k.is_there(task, nr) }
+    // Its runtime may have ended.
+    let server = k.sessions[i].all[j].server.clone()
+    let home = k.sessions[i].home.clone()
+    let same: Option<Same> = if server.is_shared() { .Some(Same.of(home, server)) } else { .None }
+    if same is .Some(_) {
+        for p in 0..k.places.len_linear() {
+            if k.places[p].stage == .Closing || k.places[p].same != same || k.places[p].is_over() { continue }
+            let nr = k.places[p].nr
+            if k.places[p].stage == .Ready {
+                k.slots[s].place = .Some(nr)
+                return k.is_there(task, nr)
+            }
+            k.places[p].slots.push(slot)
+            k.slots[s].opening = true
+            return k.slots[s].waits.push(.Start(task))
+        }
+    }
+    k.slots[s].opening = true
+    k.slots[s].place = .None
+    k.slots[s].waits.push(.Start(task))
+    let nr = k.open(home, same)
+    if k.place_at(nr) is .Some(p) { k.places[p].slots.push(slot) }
+}
+
+priv fn Keeper.is_there(mut k: Keeper, task: u64, place: u64) needs { rt.World } {
+    let (.Some(t), .Some(p)) = (k.task_at(task), k.place_at(place)) else { return }
+    k.tasks[t].place = .Some(place)
+    let runs = k.places[p].on is .Yes { .. } && !k.places[p].busy && k.places[p].ops.is_empty()
+    if !k.tasks[t].second && !runs { k.tell(k.tasks[t].who, .Is(serde.obj([("serverName", serde.string(k.tasks[t].name)), ("status", serde.string("pending"))]))) }
+    k.do_to(place, .Start(task))
+}
+
+/// Does something to a server once what comes before that is done.
+priv fn Keeper.do_to(mut k: Keeper, place: u64, move o: Op) needs { rt.World } {
+    if k.place_at(place) is .Some(i) { k.places[i].ops.push(o) }
+    k.go_on(place)
+}
+
+priv fn Keeper.go_on(mut k: Keeper, place: u64) needs { rt.World } {
+    while true {
+        let .Some(i) = k.place_at(place) else { return }
+        if k.places[i].busy || k.places[i].ops.is_empty() { return }
+        let o = k.places[i].ops.remove(0) catch { _ => return }
+        match o {
+            .Start(task) => k.has_it_run(i, task)
+            .Look(task) => if k.places[i].on is .Yes { .. } || k.places[i].on is .Changed(_) { k.login_in(task, place) } else { k.start(task) }
+            .Stop { who, name } => {
+                let n = match k.places[i].on { .Yes { n, .. } => n, .Fell(n) => n, .Changed(n) => n, _ => { k.tell(who, .Is(stopped(name))); continue } }
+                k.places[i].busy = true
+                k.ask_in(place, "mcp.stopServer", named(name), .Stopped { who, name, n })
+            }
+            .Fell(n) => if k.places[i].on is .Yes { n: now, .. } && now == n { k.places[i].on = .Fell(n) }
+            .Changed(n) => if k.places[i].on is .Yes { n: now, .. } && now == n { k.places[i].on = .Changed(n) }
+            .Anew { who, name } => {
+                let n: Option<u64> = match k.places[i].on { .Yes { n, .. } => .Some(n), .Never => .Some(1), .No(n) => .Some(n + 1), _ => .None }
+                if n is .Some(n) { k.places[i].on = .Changed(n) }
+                let is = connected(name)
+                serde.put_key(mut is, "signedIn", serde.flag(true))
+                k.tell(who, .Is(is))
+            }
+        }
+    }
+}
+
+/// Has it run for this task, in as many steps as that takes.
+priv fn Keeper.has_it_run(mut k: Keeper, i: u64, task: u64) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    let place = k.places[i].nr
+    if k.places[i].on is .Yes { n, .. } { return k.knows(task, place, .Ok(n)) }
+    let .Some(server) = k.server_of(k.tasks[t]) else { return }
+    let name = named(server.name)
+    let method = ""
+    let last: u64 = 0
+    match k.places[i].on {
+        .Fell(n) => { method = "mcp.restartServer"; last = n }
+        .No(n) => { method = "mcp.startServer"; last = n }
+        .Changed(n) => last = n.saturating_sub(1)
+        // The runtime brings this one itself.
+        .Never | .Yes { .. } => if !server.setup.is_null() {
+            method = "mcp.startServer"
+            serde.put_key(mut name, "config", server.setup.clone())
+        }
+    }
+    k.places[i].busy = true
+    k.places[i].run = .Some(Run { task, server, last })
+    if method == "" { return k.started(place) }
+    k.ask_in(place, method, name, .Started)
+}
+
+/// The runtime has started it.
+priv fn Keeper.started(mut k: Keeper, place: u64) {
+    let .Some(i) = k.place_at(place) else { return }
+    // From now on the runtime knows it.
+    if !(k.places[i].on is .Changed(_)) && k.places[i].run is .Some(run) { k.places[i].on = .No(run.last) }
+    k.ask_in(place, "tools.initializeAndValidate", serde.none(), .Tools)
+}
+
+priv fn copy_of(v: std.json.Value, key: str) -> std.json.Value { serde.string(v.text(key).to_owned()) }
+
+/// These are the tools of the session, and so of the server.
+priv fn Keeper.has_tools(mut k: Keeper, place: u64, all: std.json.Value) {
+    let .Some(i) = k.place_at(place) else { return }
+    let .Some(run) = std.mem.replace(mut k.places[i].run, .None) else { return }
+    let name = run.server.name.clone()
+    for t in all.list("tools") {
+        if t.text("mcpServerName") != name { continue }
+        run.tools.push(serde.obj([
+            ("name", copy_of(t, "mcpToolName")), ("description", copy_of(t, "description")), ("inputSchema", t.under("input_schema")), ("call", copy_of(t, "name")),
+        ]))
+    }
+    k.places[i].run = .Some(run)
+    // In the order that the server has them in, which most often tells what it is for first.
+    k.ask_in(place, "mcp.listTools", named(name), .InOrder)
+}
+
+priv fn Keeper.in_order(mut k: Keeper, place: u64, theirs: std.json.Value) needs { rt.World } {
+    let .Some(i) = k.place_at(place) else { return }
+    let .Some(run) = std.mem.replace(mut k.places[i].run, .None) else { return }
+    let left = std.mem.replace(mut run.tools, [])
+    let order: Vec<str> = []
+    for t in theirs.list("tools") { order.push(t.text("name").to_owned()) }
+    // One that isn't among them comes first, as nothing is before a place.
+    for t in left { if !order.contains(t.text("name")) { run.tools.push(t.clone()) } }
+    for n in order { for t in left { if t.text("name") == n && !run.tools.contains(t) { run.tools.push(t.clone()) } } }
+    let empty = run.tools.is_empty()
+    k.places[i].run = .Some(run)
+    if empty { return k.ask_in(place, "mcp.list", serde.none(), .Status) }
+    k.runs(place)
+}
+
+/// It offers nothing, and that may be since nobody is signed in to it.
+priv fn Keeper.has_none(mut k: Keeper, place: u64, all: std.json.Value) needs { rt.World } {
+    let .Some(i) = k.place_at(place) else { return }
+    let server = if k.places[i].run is .Some(run) { run.server.clone() } else { return }
+    for s in all.list("servers") { if s.text("name") == server.name && s.text("status") == "needs-auth" { return k.ran(place, .Err(signs_in_to(server))) } }
+    if k.places[i].on is .Changed(_) {
+        k.places[i].on = .Never
+        return k.ran(place, .Err("it lost its connection, and starts again with the next call."))
+    }
+    k.runs(place)
+}
+
+priv fn Keeper.runs(mut k: Keeper, place: u64) needs { rt.World } {
+    let .Some(i) = k.place_at(place) else { return }
+    let (n, tools) = if k.places[i].run is .Some(run) { (run.last + 1, run.tools.clone()) } else { return }
+    k.places[i].on = .Yes { n, tools }
+    k.ran(place, .Ok(n))
+}
+
+/// The start is over.
+priv fn Keeper.ran(mut k: Keeper, place: u64, move r: Result<u64, str>) needs { rt.World } {
+    let .Some(i) = k.place_at(place) else { return }
+    k.places[i].busy = false
+    let run = std.mem.replace(mut k.places[i].run, .None)
+    if run is .Some(run) { k.knows(run.task, place, r) }
+    k.go_on(place)
+}
+
+/// What a server has is known from now on, or why it doesn't run.
+priv fn Keeper.knows(mut k: Keeper, task: u64, place: u64, move r: Result<u64, str>) needs { rt.World } {
+    let (.Some(t), .Some(i)) = (k.task_at(task), k.place_at(place)) else { return }
+    let tools: Vec<std.json.Value> = if k.places[i].on is .Yes { tools, .. } { tools.clone() } else { [] }
+    if k.tasks[t].what is .Keep(s) {
+        if r is .Ok(_) { let _ = s.with(tools) }
+        return k.is_done(task)
+    }
+    let looks = k.tasks[t].what is .Look
+    if r is .Err(why) && k.places[i].is_over() {
+        // Its runtime ended just now.
+        if looks { return k.is_done(task) }
+        if k.tasks[t].second { return k.not_started(task, why) }
+        k.tasks[t].second = true
+        return k.find(task)
+    }
+    let who = k.tasks[t].who.clone()
+    let .Some((a, b)) = k.one_at(who, k.tasks[t].name) else { return k.is_done(task) }
+    let server = k.sessions[a].all[b].server.clone()
+    let is = match r { .Ok(_) => connected(server.name), .Err(why) => is_not(server.name, why) }
+    k.looked.insert(server.file(), if r is .Err(_) { is.clone() } else { .Null })
+    if !looks || r is .Err(_) { k.tell(who, .Is(is)) }
+    // Another session may have started it.
+    if r is .Ok(_) && !server.has(tools) {
+        let now = server.with(tools)
+        k.sessions[a].all[b].server = now.clone()
+        k.tell(who, .Has(now))
+    }
+    if looks { return k.is_done(task) }
+    match r {
+        .Ok(n) => k.is_started(task, n)
+        .Err(why) => k.not_started(task, why)
+    }
+}
+
+priv fn Keeper.is_done(mut k: Keeper, task: u64) { k.tasks.retain { t => t.id != task } }
+
+/// Its call needn't wait for the server any more.
+priv fn Keeper.waits_no_more(mut k: Keeper, t: u64) {
+    k.tasks[t].slow = .None
+    if std.mem.replace(mut k.tasks[t].said, false) { k.waits(k.tasks[t], "running") }
+}
+
+/// The server runs that a task needs.
+priv fn Keeper.is_started(mut k: Keeper, task: u64, n: u64) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    k.waits_no_more(t)
+    k.tasks[t].n = n
+    match k.tasks[t].what {
+        .Tell { .. } => k.tells(task)
+        .Call { .. } => k.makes(task)
+        .Login(_) => k.login_now(task)
+        .Begin | .Look | .Keep(_) => k.is_done(task)
+    }
+}
+
+priv fn Keeper.not_started(mut k: Keeper, task: u64, why: str) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    k.waits_no_more(t)
+    match k.tasks[t].what {
+        .Tell { .. } | .Call { .. } => k.gives(task, Given.failed(why))
+        .Login(_) => if why == SIGN_IN { k.login_now(task) } else { k.logs_in(task, .Err(why.clone())) }
+        .Begin | .Look | .Keep(_) => k.is_done(task)
+    }
+}
+
+// ── What the sessions want ─────────────────────────────────────────────────────────────────
+
+fn Keeper.order(mut k: Keeper, move o: Order) needs { rt.World } {
+    match move o {
+        .Want(w) => k.wants(w)
+        .Has { who, servers, home, to } => {
+            let all: Vec<One> = []
+            for s in servers { all.push(One { server: s.clone(), slot: k.new_slot() }) }
+            k.sessions.push_linear(Serving { who: who.clone(), root: who, all, home, to: move to })
+        }
+        .Below { who, above, servers, to } => k.has_below(who, above, servers, move to)
+        .Keep { client, who, server } => {
+            let nr = k.next()
+            let port = client.join(k.mail.sink())
+            let id = k.new_task(who, server.name, .Keep(server.clone()))
+            if k.task_at(id) is .Some(t) { k.tasks[t].place = .Some(nr) }
+            k.places.push_linear(Place { nr, session: who, stage: .Ready, theirs: .Some(move client), port, env: Map.new() })
+            k.do_to(nr, .Start(id))
+        }
+        .End { all, done } => {
+            for who in all { k.end(who) }
+            if move done is .Some(d) { k.ends.push_linear(Ending { until: std.sys.Clock.now() + GOODBYE, done: move d }) }
+        }
+        .Stop => {
+            while k.sessions.len_linear() > 0 { k.end(k.sessions[0].who.clone()) }
+            k.tasks = []
+            k.stops = .Some(std.sys.Clock.now() + GOODBYE)
+        }
+    }
+}
+
+priv fn Keeper.wants(mut k: Keeper, move w: Want) needs { rt.World } {
+    match w {
+        .Begin { who, name } => {
+            let id = k.new_task(who, name, .Begin)
+            if k.one_at(who, name) is .Some(_) { k.start(id) } else { k.is_done(id) }
+        }
+        .Look { who, off } => k.look(who, off)
+        .Login { who, name, ask } => {
+            let id = k.new_task(who, name, .Login(ask))
+            if k.one_at(who, name) is .Some(_) { k.login(id) } else { k.logs_in(id, .Err(k.none_such(who, name))) }
+        }
+        .Make { who, call, wish } => k.make(who, call, wish)
+        .Answer { ask, reply } => k.answers(ask, reply)
+        .Off { who, off } => k.turn_off(who, off)
+        .CallOff { who, calls } => {
+            let .Some(i) = k.session_at(who) else { return }
+            k.sessions[i].stops += 1
+            let at = std.sys.Clock.now() + LATE
+            for call in calls { k.later.push(Later { at, who: who.clone(), call: call.clone() }) }
+            for p in 0..k.places.len_linear() { k.call_off_in(p, { c => c.who == who }) }
+        }
+    }
+}
+
+/// A session says what it does with a question of a runtime's.
+priv fn Keeper.answers(mut k: Keeper, ask: copilot.Ask, reply: Reply) needs { rt.World } {
+    let .Some(i) = k.place_of(ask.session()) else { return }
+    for q in mut k.places[i].asked { if q.ask is .Some(a) && a.request() == ask.request() { q.ask = .None } }
+    let .Some(l) = k.places[i].lease else { return }
+    match reply {
+        .Permit(r) => l.client.answer_permit(ask, r)
+        .Form(r) => l.client.answer_form(ask, r)
+        .Dismiss => agent.dismiss(l.client, ask)
+    }
+}
+
+priv fn Keeper.new_slot(mut k: Keeper) -> u64 {
+    let id = k.next()
+    k.slots.push(Slot { id })
+    id
+}
+
+priv fn Keeper.new_task(mut k: Keeper, who: str, name: str, move what: What) -> u64 {
+    let id = k.next()
+    let stops: u64 = if k.session_at(who) is .Some(i) { k.sessions[i].stops } else { 0 }
+    k.tasks.push(Task { id, who: who.clone(), name: name.clone(), what, stops })
+    id
+}
+
+priv fn Keeper.none_such(k: Keeper, who: str, name: str) -> str {
+    let all: Vec<agent.Served> = []
+    if k.session_at(who) is .Some(i) { for o in k.sessions[i].all { all.push(o.server.clone()) } }
+    no_such(all, name)
+}
+
+/// Those of `servers` for a sub-agent, which run where the session above has them.
+priv fn Keeper.has_below(mut k: Keeper, who: str, above: str, servers: Vec<agent.Served>, move to: std.sync.Sink<agent.engine.Said>) {
+    let .Some(i) = k.session_at(above) else { std.sync.Sink.release(move to); return }
+    let all: Vec<One> = []
+    for s in servers {
+        let there = k.sessions[i].all.find_index { o => o.server.name == s.name }
+        all.push(One { server: s.clone(), slot: if there is .Some(j) { k.sessions[i].all[j].slot } else { k.new_slot() } })
+    }
+    let (root, home) = (k.sessions[i].root.clone(), k.sessions[i].home.clone())
+    k.sessions.push_linear(Serving { who: who.clone(), root, all, home, to: move to })
+}
+
+/// Sees what those have that never ran, by starting each once. One session does that for all, and the
+/// others hear from it how one is that didn't start.
+priv fn Keeper.look(mut k: Keeper, who: str, off: agent.ServersOff) needs { rt.World } {
+    let .Some(i) = k.session_at(who) else { return }
+    let home = k.sessions[i].home.clone()
+    let new: Vec<str> = []
+    for o in k.sessions[i].all {
+        let s = o.server
+        if s.is_known() || s.setup.is_null() || s.runs == .Session || off.has(s.name) { continue }
+        if k.looked.lookup(s.file()) is .Some(before) {
+            if !before.is_null() {
+                let is = before.clone()
+                serde.put_key(mut is, "serverName", serde.string(s.name))
+                serde.put_key(mut is, "before", serde.flag(true))
+                k.tell(who, .Is(is))
+            }
+            continue
+        }
+        new.push(s.name.clone())
+        k.looked.insert(s.file(), .Null)
+    }
+    for name in new {
+        let id = k.new_task(who, name, .Look)
+        let nr = k.open(home, .None)
+        if k.place_at(nr) is .Some(p) { k.places[p].only = id }
+    }
+}
+
+priv fn Keeper.turn_off(mut k: Keeper, who: str, off: agent.ServersOff) needs { rt.World } {
+    let .Some(i) = k.session_at(who) else { return }
+    let all: Vec<(str, u64)> = []
+    for o in k.sessions[i].all { if off.has(o.server.name) { all.push((o.server.name.clone(), o.slot)) } }
+    for (name, slot) in all {
+        let .Some(s) = k.slot_at(slot) else { continue }
+        if k.slots[s].opening { k.slots[s].waits.push(.Off { who: who.clone(), name: name.clone() }) } else { k.off_now(who, name, slot) }
+    }
+}
+
+priv fn Keeper.off_now(mut k: Keeper, who: str, name: str, slot: u64) needs { rt.World } {
+    let (.Some((a, b)), .Some(s)) = (k.one_at(who, name), k.slot_at(slot)) else { return }
+    let place = std.mem.replace(mut k.slots[s].place, .None)
+    if place is .Some(nr) && k.place_at(nr) is .Some(p) {
+        if !k.sessions[a].all[b].server.is_shared() { return k.do_to(nr, .Stop { who: who.clone(), name: name.clone() }) }
+        // It ends with the last that has it, which a call would keep it from.
+        let root = k.sessions[a].root.clone()
+        k.call_off_in(p, { c => c.root == root })
+    }
+    k.tell(who, .Is(stopped(name)))
+}
+
+/// Calls off the calls of these sessions. That takes all there are, so it waits until nobody waits for
+/// any other.
+priv fn Keeper.call_off_in(mut k: Keeper, i: u64, theirs: Caller -> bool) {
+    let some = false
+    for c in mut k.places[i].callers { if theirs(c) { c.left = true; some = true } }
+    if !some || k.places[i].callers.any({ c => !c.left }) { return }
+    k.ask_in(k.places[i].nr, "abort", serde.none(), .Nothing)
+}
+
+/// A session is closed: nobody hears of what is under way for it.
+priv fn Keeper.end(mut k: Keeper, who: str) needs { rt.World } {
+    let .Some(i) = k.session_at(who) else { return }
+    if (try k.sessions.swap_remove(i)) is .Ok(s) { Serving.close(move s) }
+    k.tasks.retain { t => t.who != who || t.what is .Keep(_) }
+    k.later.retain { l => l.who != who }
+    for p in 0..k.places.len_linear() {
+        k.places[p].logins.retain { l => l.who != who }
+        for q in k.places[p].asked.clone() { if q.who == who && q.ask is .Some(ask) { k.dismiss(p, ask) } }
+        k.places[p].asked.retain { q => q.who != who }
+        k.call_off_in(p, { c => c.who == who })
+    }
+}
+
+// ── Calls ──────────────────────────────────────────────────────────────────────────────────
+
+priv fn Keeper.make(mut k: Keeper, who: str, call: str, wish: agent.Wish) needs { rt.World } {
+    let what: What = if wish.args is .Some(args) { .Call { call: call.clone(), tool: wish.tool.clone(), args: args.clone() } } else { .Tell { call: call.clone(), tool: wish.tool.clone() } }
+    let id = k.new_task(who, wish.server, what)
+    let .Some((i, j)) = k.one_at(who, wish.server) else { return k.gives(id, Given.failed(k.none_such(who, wish.server))) }
+    // What one takes is known without that it runs.
+    if wish.args is .None && k.sessions[i].all[j].server.is_known() { return k.tells(id) }
+    k.start_for_call(id)
+}
+
+/// What came of a call, for whoever made it.
+priv fn Keeper.gives(mut k: Keeper, task: u64, move g: Given) {
+    let .Some(t) = k.task_at(task) else { return }
+    let who = k.tasks[t].who.clone()
+    let (call, tool) = match k.tasks[t].what { .Tell { call, .. } => (call.clone(), ""), .Call { call, tool, .. } => (call.clone(), tool.clone()), _ => return }
+    // Where that went wrong the model hears what the tool takes, if it hasn't yet.
+    if g.how == "failure" && tool != "" && k.one_at(who, k.tasks[t].name) is .Some((i, j)) && !k.sessions[i].all[j].seen.contains(tool) {
+        let takes: Option<str> = if k.sessions[i].all[j].server.tool(tool) is .Some(x) { .Some(agent.served.describe(x)) } else { .None }
+        if takes is .Some(all) {
+            k.sessions[i].all[j].seen.push(tool)
+            g.text.push("\n\nWhat it takes: $all")
+        }
+    }
+    k.is_done(task)
+    if k.session_at(who) is .Some(i) { agent.engine.say(k.sessions[i].to, agent.engine.Said.served(who, call, g)) }
+}
+
+/// What one server, or one of its tools, takes.
+priv fn Keeper.tells(mut k: Keeper, task: u64) {
+    let .Some(t) = k.task_at(task) else { return }
+    let .Some((i, j)) = k.one_at(k.tasks[t].who, k.tasks[t].name) else { return }
+    let tool = if k.tasks[t].what is .Tell { tool, .. } { tool.clone() } else { "" }
+    let s = k.sessions[i].all[j].server.clone()
+    if tool == "" { return k.gives(task, Given.told(s.told())) }
+    let .Some(x) = s.tool(tool) else { return k.gives(task, Given.failed(no_tool(s, tool))) }
+    if !k.sessions[i].all[j].seen.contains(tool) { k.sessions[i].all[j].seen.push(tool) }
+    k.gives(task, Given.told(agent.served.describe(x)))
+}
+
+/// Makes the call, now that the server runs.
+priv fn Keeper.makes(mut k: Keeper, task: u64) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    let .Some((i, j)) = k.one_at(k.tasks[t].who, k.tasks[t].name) else { return }
+    let .Some(place) = k.tasks[t].place else { return }
+    let .Call { call, tool, args } = k.tasks[t].what.clone() else { return }
+    let s = k.sessions[i].all[j].server.clone()
+    let .Some(x) = s.tool(tool) else {
+        // It may have got new ones since it started.
+        if !std.mem.replace(mut k.tasks[t].again, false) { return k.gives(task, Given.failed(no_tool(s, tool))) }
+        k.do_to(place, .Changed(k.tasks[t].n))
+        return k.start_for_call(task)
+    }
+    // It may have been stopped while the server started.
+    if k.sessions[i].stops != k.tasks[t].stops { return k.gives(task, Given.failed("not run: the user stopped it.")) }
+    let id = agent.new_id()
+    if k.place_at(place) is .Some(p) { k.places[p].callers.push(Caller { id: id.clone(), call, who: k.sessions[i].who.clone(), root: k.sessions[i].root.clone() }) }
+    let params = serde.obj([("name", copy_of(x, "call")), ("arguments", args), ("toolCallId", serde.string(id))])
+    k.ask_in(place, "tools.execute", params, .Called { id, task })
+}
+
+/// What the runtime says of a call. It may have to be made again.
+priv fn Keeper.called(mut k: Keeper, place: u64, id: str, task: u64, move r: Result<std.json.Value, str>) needs { rt.World } {
+    let .Some(p) = k.place_at(place) else { return }
+    k.places[p].callers.retain { c => c.id != id }
+    // The list of Copilot CLI has nothing to do with it.
+    agent.keep_out(k.places[p].env, k.places[p].session)
+    let .Some(t) = k.task_at(task) else { return }
+    let v = match r {
+        .Ok(v) => v
+        .Err(why) => return k.gives(task, Given.failed(if k.places[p].is_over() { broke_off(why) } else { why.clone() }))
+    }
+    let given = Given { how: v.text("resultType").to_owned(), text: v.text("textResultForLlm").to_owned() }
+    for x in v.list("binaryResultsForLlm") { given.pictures.push(x.to_owned()) }
+    if given.how != "failure" { return k.gives(task, given) }
+    let low = text.lower(given.text)
+    let n = k.tasks[t].n
+    // Its token ran out, for example, and it has a new one. Nothing was called.
+    if low.contains("tool catalog changed before") {
+        k.do_to(place, .Changed(n))
+        if std.mem.replace(mut k.tasks[t].again, false) { return k.start_for_call(task) }
+    }
+    if low.contains("re-authentication required for mcp server") || low.contains("oauth challenge required") {
+        let .Some(s) = k.server_of(k.tasks[t]) else { return }
+        let why = signs_in_to(s)
+        k.tell(k.tasks[t].who, .Is(is_not(s.name, why)))
+        return k.gives(task, Given.failed(why))
+    }
+    if !low.contains("transport closed") { return k.gives(task, given) }
+    k.do_to(place, .Fell(n))
+    // It had ended before, and heard nothing of the call.
+    let unheard = !low.contains("before the tool")
+    if !std.mem.replace(mut k.tasks[t].again, false) || !unheard { return k.gives(task, Given.failed(broke_off(given.text))) }
+    k.start_for_call(task)
+}
+
+/// Passes on what is asked about a call, to the session whose call it is. What a server asks the user
+/// names none, and goes to the one that called last.
+priv fn Keeper.happened(mut k: Keeper, i: u64, move e: copilot.SessionEvent) needs { rt.World } {
+    let id = e.data.text("requestId").to_owned()
+    match e.event_type {
+        "permission.requested" | "elicitation.requested" => {
+            let early = k.places[i].early.find_index { a => a.0 == id }
+            let ask: Option<copilot.Ask> = .None
+            if early is .Some(at) && (try k.places[i].early.remove(at)) is .Ok(a) { ask = .Some(a.1.clone()) }
+            let request = e.data.under("permissionRequest")
+            let n = k.places[i].callers.len()
+            let at = k.places[i].callers.find_index { c => c.id == request.text("toolCallId") }
+            if at is .None && n > 0 { at = .Some(n - 1) }
+            let .Some(at) = at else {
+                // It is about none that is still waited for.
+                if ask is .Some(a) { k.dismiss(i, a) }
+                return
+            }
+            let c = k.places[i].callers[at]
+            let who = c.who.clone()
+            if request.get_view("toolCallId") is .Some(_) {
+                serde.put_key(mut request, "toolCallId", serde.string(c.call))
+                serde.put_key(mut e.data, "permissionRequest", request)
+            }
+            let kind = e.event_type.clone()
+            k.places[i].asked.push(Asked { id: id.clone(), who: who.clone(), ask: ask.clone() })
+            k.tell(who, .Event(e))
+            let .Some(ask) = ask else { return }
+            let .Some(s) = k.session_at(who) else { return k.dismiss(i, ask) }
+            agent.engine.say(k.sessions[s].to, agent.engine.Said.heard(if kind == "permission.requested" { .Permit { who, id, ask } } else { .Form { who, id, ask } }))
+        }
+        "permission.completed" | "elicitation.completed" => {
+            let .Some(at) = k.places[i].asked.find_index({ a => a.id == id }) else { return }
+            let a = k.places[i].asked.remove(at) catch { _ => return }
+            k.tell(a.who, .Event(e))
+        }
+        "session.mcp_server_status_changed" if e.data.text("status") == "connected" => {
+            let name = e.data.text("serverName").to_owned()
+            for l in mut k.places[i].logins { if l.name == name { l.done = true } }
+            k.signed_in(k.places[i].nr)
+        }
+        _ => {}
+    }
+}
+
+// ── Signing in ─────────────────────────────────────────────────────────────────────────────
+
+/// Has the user sign in. What is known of a server that runs was true before its token ran out, so
+/// that one isn't started.
+priv fn Keeper.login(mut k: Keeper, task: u64) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    let .Some((i, j)) = k.one_at(k.tasks[t].who, k.tasks[t].name) else { return }
+    let .Some(s) = k.slot_at(k.sessions[i].all[j].slot) else { return }
+    if k.slots[s].opening { return k.slots[s].waits.push(.Login(task)) }
+    if k.slots[s].place is .Some(nr) && k.place_at(nr) is .Some(p) && !k.places[p].is_over() {
+        k.tasks[t].place = .Some(nr)
+        return k.do_to(nr, .Look(task))
+    }
+    k.start(task)
+}
+
+priv fn Keeper.login_now(mut k: Keeper, task: u64) needs { rt.World } {
+    let .Some(t) = k.task_at(task) else { return }
+    let at: Option<u64> = if k.one_at(k.tasks[t].who, k.tasks[t].name) is .Some((i, j)) && k.slot_at(k.sessions[i].all[j].slot) is .Some(s) { k.slots[s].place } else { .None }
+    if at is .Some(nr) { k.login_in(task, nr) } else { k.logs_in(task, .Err("It doesn't run.")) }
+}
+
+priv fn Keeper.login_in(mut k: Keeper, task: u64, place: u64) {
+    let (.Some(t), .Some(p)) = (k.task_at(task), k.place_at(place)) else { return }
+    let name = k.tasks[t].name.clone()
+    k.tasks[t].place = .Some(place)
+    k.places[p].logins.push(SignsIn { task, who: k.tasks[t].who.clone(), name: name.clone() })
+    k.ask_in(place, "mcp.oauth.login", serde.obj([("serverName", serde.string(name)), ("clientName", serde.string("cheaphand"))]), .Login(task))
+}
+
+/// The runtime says where the user signs in.
+priv fn Keeper.logged_in(mut k: Keeper, place: u64, task: u64, move r: Result<std.json.Value, str>) needs { rt.World } {
+    let .Some(p) = k.place_at(place) else { return }
+    // Otherwise there is nothing to be done in the browser.
+    let goes_on = r is .Ok(v) && v.text("authorizationUrl") != ""
+    if goes_on { for l in mut k.places[p].logins { if l.task == task { l.told = true } } } else { k.places[p].logins.retain { l => l.task != task } }
+    k.logs_in(task, r)
+    k.signed_in(place)
+}
+
+priv fn Keeper.logs_in(mut k: Keeper, task: u64, move r: Result<std.json.Value, str>) {
+    let .Some(t) = k.task_at(task) else { return }
+    let who = k.tasks[t].who.clone()
+    if k.tasks[t].what is .Login(ask) && k.session_at(who) is .Some(i) { agent.engine.say(k.sessions[i].to, agent.engine.Said.replied(who, ask, r)) }
+    k.is_done(task)
+}
+
+/// Goes on with the sign-ins that are done and were told of.
+priv fn Keeper.signed_in(mut k: Keeper, place: u64) needs { rt.World } {
+    while k.place_at(place) is .Some(p) && k.places[p].logins.find_index({ l => l.told && l.done }) is .Some(i) {
+        let l = k.places[p].logins.remove(i) catch { _ => return }
+        k.do_to(place, .Anew { who: l.who, name: l.name })
+    }
+}

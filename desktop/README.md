@@ -2,12 +2,13 @@
 
 The Blood version of `crates/desktop`. It is drawn by our own `boxes` and Blood's `ui` instead of gpui, and is otherwise the same: every text, key, file and picture.
 
-## Three packages
+## Its packages
 
 | Package | |
 |---|---|
 | `desktop` | What the window is at, what happens to it, and its pages in `boxes`. It has no window, no clock, no file and no thread, so everything in it is tested as plain values, and `blood test desktop` needs no C compiler. In `desktop/scene` is the server that answers from a script, with the days of work that the tests go through. |
 | `scenes` | Goes through the same days and writes a picture wherever they ask for one, to hold against those of the Rust app. |
+| `mac` | What a Mac has and `ui` doesn't: see [below](#what-of-macos-is-used). |
 | `window` | The program `cheaphand-desktop`: opens the window by `easel` and `ui.app`, does what `desktop` asks for, and tells it what comes back. |
 
 ## State and drawing
@@ -66,14 +67,20 @@ What a key does stands in one table, `bindings` in `shell/binds.blood`, with the
 
 | | |
 |---|---|
-| The menu bar | Blood's `ui` can't set one yet: it has menus only for the tray. Every item of the Rust app's bar has its key here already. |
+| The menu bar | `ui` sets one of its own and takes no items, so `mac` puts another in its place: `Shell.menu_bar` has the items of the Rust app's. A key goes to the window first, as in gpui; the bar shows it. |
 | Notifications, and a press on one | `ui.desktop`: `notify`, `poll_notification_click`. The identifier is the number of the conversation. |
 | The folder panel | `ui.desktop.open_files` with `directories` |
 | A picture on the clipboard, and copied files | `ui.desktop.clipboard_read_png`, `clipboard_read_files`. Text goes by `ui.engine.host_clipboard_read` and `_write`. On Linux `term.clipboard` asks `wl-paste` or `xclip`. |
 | A picture in the page | `boxes.Page.picture` names its file, a `Wish.Picture` has the window read it by Blood's `image`, `Easel.keep_picture` gives it to `ui`, and `Shell.pictured` says how large it is |
 | Pages in the browser, a file in its folder | `ui.desktop.open_url`, which takes nothing but pages, and `reveal_file` |
-| Files let go of over the window | The capability `file_drop` of `ui` is there by name only: nothing comes of it yet |
+| Files let go of over the window | `mac`, since the capability `file_drop` of `ui` is there by name only. `Shell.files_over`, `files_away` and `files_dropped`. |
+| The window's place | `mac` says where it stands, and whether it fills a screen; `WindowSpec` of `ui` takes the place at the start |
+| Light or dark, and when that changes | `mac` |
+| What stands in the window, for a screen reader | `Shell.aloud` reads the page: its texts, buttons, fields and boxes, each with its name. `mac` gives them to VoiceOver, and only once something asks. A press by it comes back as `Shell.press_aloud`. |
+| Input methods, and the pointer's shape | `ui` has both, on Linux too: `set_ime_cursor` where `Shell.writes_at` says, and `set_cursor` with what `Shell.pointer` says. `mac` keeps the letters with Option from an input method while they mean something here (`option_letters`). |
 | The badge | `ui.desktop.set_dock_badge`. The Rust app has none, and so nor does this one. |
+
+`mac` is one file of Objective-C, `mac/csrc/mac.m`, and a service in Blood, `mac.Sys`, that asks it. It gives the view and the window of `ui` the methods that they lack and what happens there waits in a list that the window goes through at each of its steps. On Linux the package has nothing in it: `mac.Sys` says nothing, and no C is compiled.
 
 On Linux `ui.desktop` can do none of it.
 
@@ -102,11 +109,7 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 
 All files of `crates/desktop` are here, and all of its tests. What isn't:
 
-- **Files let go of over the window.** `Shell.dropped_files` does what follows for the message box; `shell/panel.blood` and `shell/aim.blood` say with `TODO(port)` where they are attached. `ui` tells of none.
-- **The menu bar of a Mac.** `ui` puts up its own and takes no items.
-- **Where the window stood.** Its size is kept; `ui` neither says nor takes its place.
-- **Names for a screen reader.** `boxes` knows the names of all that can be pressed, but `easel` hands `ui` one picture.
-- `window` has been tried on Linux by hand, and not yet on a Mac.
+- **On Linux, files let go of over the window, and names for a screen reader.** `ui` reads what is dropped on Wayland but tells nobody, and on X11 it doesn't take part at all; for the names there would have to be AT-SPI by D-Bus. Files can be pasted there. The place of the window is kept on X11; Wayland tells no program where it stands.
 
 ## Pictures
 
@@ -130,42 +133,4 @@ It has the numbers of `tests/speed.rs` with its limits, and ends with 1 where on
 
 ## In the desktop app
 
-What it shows and does is the same as in the terminal, with the sessions as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a session at the right. Under the title stands the folder that the session works in: a click copies its path, opens it or picks another. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
-
-| Keys | What they do |
-| --- | --- |
-| **In the message box** |  |
-| Enter | Sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over |
-| Esc | Stops the turn, or closes what you opened, or goes back to the list that this one was opened from; twice it goes back to an earlier message. The first line of what is open stays at the top while you scroll in it. A click anywhere in it closes it too, and a drag marks text |
-| Up, Ctrl-R | Takes back what waits, then earlier messages, one by one; or searches them |
-| Alt-M | Sends what is typed and what waits right now, without waiting for the turn (Option-M on a Mac) |
-| Shift-Tab, Ctrl-Shift-P | Chat, plan or autopilot; what runs without asking |
-| Ctrl-Shift-M | The model |
-| Ctrl-F | Finds words in the conversation |
-| PageUp, PageDown | Scroll; Ctrl-Home and Ctrl-End go to the first line and the last |
-| Ctrl-Shift-B | Puts the command that runs into the background |
-| 1, 2, 3 | Answer a question, and so do Up, Down and Enter. Tab adds words, Left and Right say for how long it holds |
-| Tab, Space, Ctrl-D | Where the agent asks you something: the next question, with Shift-Tab back; ticks an answer; declines. Escape cancels |
-| Left, Right, Tab | In the list of models: how hard it thinks, and how much context it gets |
-| **Around** |  |
-| Ctrl-K | Goes to a session, a review, a command or a setting |
-| Ctrl-N, Ctrl-O | A new session, or one in another folder |
-| Ctrl-Tab, Ctrl-Shift-Tab | The next session and the one before |
-| Ctrl-Alt-Down, Ctrl-Alt-Up | The next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them |
-| Ctrl-Alt-Left | Back to where you were, and there again |
-| Tab | Goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back |
-| Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. With an intent, R is ready and D draft, and Alt with the arrows moves it |
-| Ctrl-B, Ctrl-Shift-I | Show or hide the sessions, and the panel of this one |
-| Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
-| Ctrl +, Ctrl - | Everything larger, or smaller |
-| Ctrl-W, Ctrl-Q | Close the window, and leave |
-| **Beside the conversation** |  |
-| Ctrl-Shift-R | All changes of the checkout |
-| F12 or Ctrl-click, Alt-F12, Alt-Left | In code: where a name is defined, the same without leaving the line, and back |
-| Ctrl-Shift-Enter | Sends your comments on the changes |
-| Ctrl-Shift-E | What the agent writes, as it writes it |
-| Ctrl-Shift-A | The sub-agents; Ctrl-[ and Ctrl-] go from one to the next |
-| Ctrl-<code>&#96;</code> | A terminal in the session's folder. In there, keys without Shift are for what runs in it, but for this one and Ctrl-Tab |
-| Ctrl-Shift-U | Marks the session as unread |
-
-On the page with the settings the arrows go from one to the next, Left and Right through what there is to pick, Enter takes it, and PageUp and PageDown scroll; what you type goes to the box at its top, which looks through all of them. `/help` shows all this in the window.
+Its keys are in [the README of all](../README.md#in-the-desktop-app), which a test holds against `keys.blood`.

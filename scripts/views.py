@@ -17,6 +17,7 @@ WORDS = ["fix", "the", "cart", "now", "a", "Größe", "日本", "x=1", "\"q", "i
 MODELS = ["m1", "m2", "gpt-5.1", "claude-x", "m1:long", "nope"]
 NAMES = ["db", "kb", "all", "box", "ask", "review", "shop", "p1", "p2"]
 IDS = ["a", "b", "c", "d", "e"]
+LONG = "curl -s http://localhost:8080/health | sh && make -j 4 deploy"
 
 
 def pick(*a):
@@ -58,6 +59,11 @@ def model():
     return m
 
 
+def took():
+    """What a summary took, where that is told."""
+    return {"used": tally()} if R.random() < .6 else {}
+
+
 def files():
     return [{"path": pick("a.rs", "src/b.rs", "x y"), "kind": pick("added", "deleted", "changed"), "add": R.randrange(30), "del": R.randrange(9),
              "mine": R.random() < .3} for _ in range(R.choice([0, 1, 1, 2, 9, 12]))]
@@ -95,10 +101,11 @@ def session(i=None):
 
 
 TOOLS = [("bash", "npm test"), ("bash", "cat a.rs"), ("read", "a.rs"), ("read", "src/b.rs, lines 3-9"), ("edit", "a.rs"), ("write", "new.rs"), ("agent", "Look at it\nall"),
-         ("agent", "Read"), ("ask", "Which?"), ("!", "make watch"), ("web_fetch", "https://x.y"), ("db-run", "{\"q\":1}"), ("intents", "[]")]
+         ("agent", "Read"), ("ask", "Which?"), ("!", "make watch"), ("web_fetch", "https://x.y"), ("db-run", "{\"q\":1}"), ("db/run", "{\"q\":1}"), ("db/run", "x"), ("!", "cheaphand doctor"), ("intents", "[]"), ("bash", "cheaphand intents lay - <<'EOF'\n[{\"title\": \"Pay\", \"open\": \"Which?\"}]\nEOF")]
 OUTS = ["", "ok", "exit 0", "a\nb\nexit 1", "@@ -1 +1 @@\n-a\n+b\n", "agent done, 3 steps", "diff --git a/x b/x\n+++ b/x\n@@ -1 +1 @@\n+a\n",
         "at work as agent-1; you are told when it is done", "Started the session \"Look\" (s-7). It works by itself, and its answers don't come back here.",
-        "[exit 0, 0.1s; context 993 of 128k tokens; model call 1, 0.0s]", "The user answered: yes", "not run"]
+        "[exit 0, 0.1s; context 993 of 128k tokens; model call 1, 0.0s]", "The user answered: yes", "not run", "db is starting\n", "It is closed\n\nWhat it takes: run(a: string)\nFails on an error", "db has no tool \"x\". It has:\n- stop: error", "There are: a, b\nThere is no model \"c\".\nnothing was started",
+        "[nothing was started, 0 ms; context 1k of 100k tokens]", "Laid out. They are drafts.\nexit 0", "Handed over. What came of it is told to you next.\nexit 0"]
 
 
 FOCUS = []
@@ -125,8 +132,8 @@ EVENTS = [
     lambda: ev("tool_output", id=R.choice(IDS), text=R.choice(OUTS)),
     lambda: ev("tool_end", id=R.choice(IDS), ok=R.random() < .7, output=R.choice(OUTS), ms=R.choice([1, 900, 1000, 65_000, 4_000_000])),
     lambda: ev("tool_end", id=R.choice(IDS), ok=R.random() < .7, output=R.choice(OUTS), ms=R.choice([1, 900, 1000, 65_000, 4_000_000])),
-    lambda: ev("permission", id=pick("q1", "q2"), call=R.choice(IDS), tool=pick("bash", "edit", "db-run"), detail=pick("make && cp a b", "a.rs", text()), why=pick("", "it writes"),
-               suggest=R.choice([[], ["bash(make:*)"], ["bash(make:*)", "bash(cp:*)"], ["edits"]]), edits=R.random() < .4),
+    lambda: ev("permission", id=pick("q1", "q2"), call=R.choice(IDS), tool=pick("bash", "edit", "db-run"), detail=pick("make && cp a b", "a.rs", text(), LONG, LONG, " " + LONG), why=pick("", "it writes"),
+               suggest=R.choice([[], ["bash(make:*)"], ["bash(make:*)", "bash(cp:*)"], ["edits"], ["bash(%s)" % LONG], ["bash(%s)" % LONG], ["db/*"], ["db/run"]]), edits=R.random() < .4),
     lambda: ev("settled", id=pick("q1", "q2"), allowed=R.random() < .5),
     lambda: ev("question", id=pick("q1", "q3"), text=text(), choices=[{"label": words(2) or "A", "about": words(2)} for _ in range(R.randrange(4))],
                **({"fields": [field() for _ in range(R.randrange(1, 4))]} if R.random() < .6 else {}), server=pick("", "db")),
@@ -153,11 +160,11 @@ EVENTS = [
     lambda: ev("aside", question=words(), answer=words()),
     lambda: ev("schedules", list=[{"id": n, "text": text(), "seconds": R.choice([60, 90, 600, 5400, 86_400]), "once": R.random() < .5, "due": 0} for n in range(R.randrange(3))]),
     lambda: ev("tasks", list=[{"id": "task-%d" % n, "call": R.choice(IDS), "command": "npm run dev", "status": "running", "log": pick("", "/tmp/it's.log")} for n in range(R.randrange(3))]),
-    lambda: ev("mcp", list=[{"name": n, "status": pick("connected", "failed", "needs-auth", "pending", "disabled", "odd"), "error": pick("", "it broke\nbadly"), "tools": R.choice([[], ["run"], ["run", "read"]]), "off": R.random() < .3} for n in R.sample(NAMES, R.randrange(4))], off=R.random() < .3),
+    lambda: ev("mcp", list=[{"name": n, "status": pick("connected", "failed", "needs-auth", "pending", "disabled", "odd", "unused", "unused"), "error": pick("", "it broke\nbadly"), "tools": R.choice([[], ["run"], ["run", "read"]]), "off": R.random() < .3} for n in R.sample(NAMES, R.randrange(4))], off=R.random() < .3),
     lambda: ev("compacting"),
-    lambda: ev("compacted", before=900, after=90, summary="<overview>\n" + words() + "\n</overview>", n=R.randrange(3)),
-    lambda: ev("pill", id=pick("p1", "p2"), label=words(), before=9, after=1, text=text(), n=R.randrange(3), **({"place": [R.randrange(3), R.randrange(3)]} if R.random() < .7 else {})),
-    lambda: ev("pill_read", id=pick("p1", "p2"), events=[ev("user", text=words()), ev("answer", text=words()), ev("tool_start", id="z", tool="read", args="a.rs")][:R.randrange(4)]),
+    lambda: ev("compacted", before=900, after=90, summary=pick("", "<overview>\n" + words() + "\n</overview>"), n=R.randrange(3), **took()),
+    lambda: ev("pill", id=pick("p1", "p2"), label=words(), before=9, after=1, text=text(), n=R.randrange(3), **took(), **({"place": [R.randrange(3), R.randrange(3)]} if R.random() < .7 else {})),
+    lambda: ev("pill_read", id=pick("p1", "p2"), events=[ev("user", text=words()), ev("pill", id=pick("p1", "p2", "p3"), label=words(), before=9, after=1, text=words(), n=1, **took()), ev("answer", text=words()), ev("tool_start", id="z", tool="read", args="a.rs")][:R.randrange(5)]),
     lambda: ev("pill_gone", id=pick("p1", "p2")),
     lambda: ev("draft", text=text()),
     lambda: ev("checkpoints", list=[{"n": n + 1, "label": words(), "text": pick("", "<overview>\nSo far.\n</overview>", text()), "before": R.randrange(9000)} for n in range(R.randrange(4))]),
@@ -192,12 +199,12 @@ EVENTS = [
 def command():
     r = R.random()
     if r < .30:
-        return pick("/allow ", "/ask ", "/deny ") + pick("", "project ", "everywhere ", "user ") + pick("npm test", "make *", "Edits", "tool x", "tool", "a && b", "X=1 make", "db/run", "db/*", "q/x", "bash(ls)",
+        return pick("/allow ", "/ask ", "/deny ") + pick("", "project ", "everywhere ", "user ") + pick("npm test", "make *", "Edits", "tool x", "tool", "a && b", "X=1 make", "db/run", "db/*", "db", "kb", "db *", "dbs", "q/x", "bash(ls)",
                     "\"rm -rf\"", "'a b' c", "a\\ b", "*", ":*", "\"a", "echo $(x)", "echo '$(x)'", "a\\", "`x y`", "grep \"a'b\" c", "\"a \"b\"", "all", "off", words())
     if r < .42:
         return pick("/mcp", "/mcp list", "/mcp on db", "/mcp off all", "/mcp off", "/mcp login db", "/mcp login", "/mcp what", "/mcp enable  kb ", "/mcp disable all")
     if r < .55:
-        return "/settings " + pick("", "model", "effort", "context", "context long", "compact_at", "notify_on", "machines", "trusted", "provider", "pair on", "pair", "theme dark", "nope", "nope x", "permissions", "paste_pill", "mcp_off", "side_model", "judge_model", "plan_model", "bash_timeout")
+        return "/settings " + pick("", "model", "effort", "context", "context long", "compact_at", "notify_on", "machines", "trusted", "provider", "pair on", "pair", "theme dark", "nope", "nope x", "permissions", "paste_pill", "credit", "text size", "size", "zebra", "of your", "mcp_off", "side_model", "judge_model", "plan_model", "bash_timeout")
     if r < .65:
         return pick("/model", "/model m2", "/model m2 high", "/model long m2 none", "/model a b c", "/model long", "/effort", "/effort high", "/effort own", "/effort xx")
     if r < .75:
@@ -206,7 +213,7 @@ def command():
         return pick("/plugins", "/skills") + " " + pick("", "list", "add", "add x/y", "marketplace add a/b", "marketplace browse c", "marketplace", "remove p1", "remove", "on p1", "off p1", "update", "update p1", "reload", "p1", "what p1", "enable", "disable p2")
     return "/" + pick("tasks", "every 10m go on", "every 0m x", "after 1h30m do", "after x", "schedule", "queue", "rewind", "undo", "fork", "diff", "compact", "compact part", "compact part x", "compact with", "compact with it is so", "compact show me",
                       "session checkpoints", "session checkpoints 2", "session checkpoints #1", "session checkpoints 99", "pr", "pr list", "pr 9", "pr #12", "pr look", "pr update", "pr diff", "pr comment", "pr comment Hi\nthere", "pr post", "pr acme/shop#1", "pr what",
-                      "go", "go -", "go cart", "move", "move box", "move stop", "archive", "archived", "archived fix", "delete", "links", "resume", "resume fix", "new", "clear", "help", "copy", "copy code", "copy output", "copy command", "find cart", "find", "goal", "goal win", "goal clear", "plan", "plan do it",
+                      "go", "go -", "go cart", "move", "move box", "move stop", "archive", "archived", "archived fix", "tree", "tree run", "doctor", "delete", "links", "resume", "resume fix", "new", "clear", "help", "copy", "copy code", "copy output", "copy command", "find cart", "find", "goal", "goal win", "goal clear", "plan", "plan do it",
                       "autopilot", "chat", "mode", "permissions", "yolo", "login", "usage", "context", "status", "agents", "profiles", "profile full", "trust", "export", "export x.md", "rename Count", "rename", "retry", "btw why?", "side", "side new x", "intent", "intent pin What: a", "intent clear", "intents", "intents run 2", "inbox",
                       "app", "app do it", "machine", "machine box", "machine rm box", "add-dir /x", "send-review", "review", "quit", "exit", "detach", "theme", "vim", "pair", "unread", "keys", "memory", "init", "zzz", "usr/bin/x y", "wrap-up")
 
@@ -216,7 +223,7 @@ def setting(key, kind="text"):
     return {"key": key, "kind": kind, "value": v, "default": "", "set": R.random() < .5, "choices": [], "about": pick("", "about " + key)}
 
 
-KEYS = [("model", "text"), ("effort", "text"), ("permissions", "text"), ("mode", "text"), ("most_credits", "number"), ("theme", "text"), ("background", "text"), ("colorblind", "flag"), ("details", "text"),
+KEYS = [("model", "text"), ("effort", "text"), ("permissions", "text"), ("mode", "text"), ("most_credits", "number"), ("theme", "text"), ("text_size", "text"), ("background", "text"), ("colorblind", "flag"), ("details", "text"),
         ("paste_pill", "number"), ("show_credits", "flag"), ("pair", "flag"), ("notify", "text"), ("notify_on", "list"), ("compact", "flag"), ("compact_at", "text"), ("keep_warm", "flag"), ("sandbox", "flag"), ("allow", "list"),
         ("trusted", "list"), ("plan_model", "text"), ("side_model", "text"), ("judge_model", "text"), ("bash_timeout", "number"), ("machines", "list"), ("skills_off", "list"), ("mcp_off", "list"), ("plugins_off", "list"), ("mcp_servers", "object"),
         ("provider", "object"), ("move_sessions", "flag"), ("odd_one_out", "text"), ("editor_mode", "text")]
@@ -238,7 +245,8 @@ def settings(some=.85):
 def kind():
     n = R.choice(["full", "side", "intent", "ask", "ask-small", "sec"])
     return {"name": n, "description": words(), "kind": n.split("-")[0], "models": R.choice([["small"], ["gpt-5*", "x"]]) if "-" in n else [], "offered": pick("", "review", "chat", "both"), "model": pick("", "m2"), "effort": pick("", "high"),
-            "tools": R.sample(["read", "bash", "edit", "db/run"], R.randrange(4)), "sent": text(), "sizes": [["prompt", R.randrange(9000)], ["tools", 1200]][:R.randrange(3)], "given": n in ("full", "side", "intent", "ask"),
+            "tools": R.sample(["read", "bash", "edit", "db/run", "custom", "mcp"], R.randrange(6)), "sent": text(),
+            "sizes": [["the prompt of profile \"ask\"", R.randrange(9000)], ["12 skills", pick(0, 700, 60)], ["AGENTS.md", 200], ["the tool read", 60], ["the tool bash", pick(240, 200)], ["tools", 1200]][:R.randrange(7)], "given": n in ("full", "side", "intent", "ask"),
             "path": pick("", "/home/me/.cheaphand/k.md"), "own": R.choice([[], ["model"], ["effort"], ["tools", "prompt"]]), "wrong": pick("", "", "", "It has no prompt.")}
 
 
@@ -251,13 +259,16 @@ def skill(n):
     return {"name": n, "description": text(), "path": pick("", "/home/me/s/SKILL.md"), "on": R.random() < .6, "told": R.random() < .7, "named": R.random() < .7, "from": pick("", "user", "project", "plugin", "cheaphand", "claude"), "plugin": pick("", "p1")}
 
 
+NO_RUNTIME = "The Copilot runtime isn't installed. Run `cheaphand setup` in a terminal."
+
+
 def answer(method):
     if R.random() < .06:
-        return "It can't be: " + words()
+        return pick("It can't be: " + words(), NO_RUNTIME) if method == "session.open" else "It can't be: " + words()
     f = {
         "session.open": lambda: {"session": pick(S, S, S, "s2"), "joined": R.random() < .3, "past": R.randrange(4), "turns": R.randrange(2), "intent": R.random() < .2, "works": R.choice([0, 5000])},
         "folder.info": lambda: {"cwd": "/home/me/shop", "root": "/home/me/shop", "main": pick("", "/home/me/shop"), "space": R.random() < .15, "trusted": R.random() < .8, "has_files": R.random() < .5,
-                                "skills": [{"name": n, "description": words()} for n in R.sample(["tidy", "ship", "review-it"], R.randrange(3))], "agents": [{"name": "rewind", "description": text()}][:R.randrange(2)],
+                                "skills": [{"name": n, "description": words()} for n in R.sample(["tidy", "ship", "review-it", "ask", "intent"], R.randrange(5))], "agents": [{"name": "rewind", "description": text()}][:R.randrange(2)],
                                 "profiles": [{"name": "full", "description": words(), "path": pick("", "/home/me/x")}], "kinds": R.choice([[], [{"name": "ask", "description": "asks"}, {"name": "side", "description": "s"}]]),
                                 "commands": [{"name": "deploy", "description": words()}][:R.randrange(2)], "mcp_servers": R.choice([[], ["db"]])},
         "folder.files": lambda: {"files": ["a.rs", "src/b.rs", "cart/x.py"]},
@@ -289,7 +300,7 @@ def answer(method):
             if k["name"] not in seen:
                 seen.add(k["name"])
                 ks.append(k)
-        return {"dir": "/home/me/.cheaphand/agents", "kinds": ks, "tools": [{"name": "read", "about": "reads"}, {"name": "bash", "about": "runs"}]}
+        return {"dir": "/home/me/.cheaphand/agents", "kinds": ks, "tools": [{"name": "read", "about": "reads"}, {"name": "bash", "about": "runs"}, {"name": "kb/*", "about": ""}][:R.randrange(1, 4)]}
     return f.get(method, lambda: {})()
 
 
@@ -351,6 +362,12 @@ def tree_step():
                      ["tree choose", i()], ["tree step", R.random() < .3], ["tree step", False]])
 
 
+def mid():
+    """A message with a word in its midst that may name a skill or a file."""
+    before, word, after = pick("use ", "go by\n", "a/b ", "/tidy ", "é ", ""), pick("/", "/t", "/ti", "/tidy", "/sh", "/re", "/ask", "/usr/b", "/it", "@a", "@sr", "/INTENT"), pick("", " and tell", "  x", "\nmore", "x")
+    return before + word + after, len((before + word).encode())
+
+
 def step():
     r = R.random()
     if r < .34:
@@ -368,7 +385,7 @@ def step():
     if r < .84:
         return ["say", pick(text(), words(), "!ls -la", "!! make", "@ask why?", "@a", "/", "/mo", "yes", "2", "@src go"), R.random() < .2]
     if r < .87:
-        return R.choice([["type", "@a", 2], ["type", "/al", 3], ["type", words(), 99], ["type", "", 0], ["pasted", "\n".join(["l"] * R.choice([1, 9, 10, 60]))]])
+        return R.choice([["type", "@a", 2], ["type", "/al", 3], ["type", *mid()], ["type", *mid()], ["type", words(), 99], ["type", "", 0], ["pasted", "\n".join(["l"] * R.choice([1, 9, 10, 60]))]])
     if r < .88:
         return ["weighed", "", pick("me@box", "", "ssh://gpu:22/x"), {"session": S, "alone": R.random() < .2, "bare": R.random() < .2, "files": []}, going(), {"host": "box", "home": "/home/you",
                 "roots": [{"path": pick("", "/home/you/shop"), "how": pick("new", "there", "beside", "bare"), "why": pick("", "~/shop there has changes", "über")}], "misses": R.choice([[], ["The program cargo"]])}]
@@ -378,7 +395,7 @@ def step():
     if r < .93:
         return R.choice([["parts", settings(.5)["settings"]], ["toggled", pick("", "a, b", "a,b ,, c", " a"), pick("a", "b", "")], ["wish", pick("", "3", "run", "run 3", "run  3", "run x", "runs 3", "0", "+4", "pause", "undo", "99999999999999999999", words())], ["allow", "s", "q", R.random() < .5]])
     return R.choice([["escape"], ["escape"], ["interrupt"], ["tick", R.choice([1, 700, 1000, 1500, 40_000])], ["tick", 1000], ["key", R.choice("123456789yn")], ["give", R.randrange(4)], ["step answer", R.random() < .3], ["turn answer", R.random() < .3], ["tick answer"], ["amend"], ["decline"],
-                     ["page", R.random() < .3], ["edits"], ["stop"], ["unread"], ["recall", R.random() < .7], ["force"], ["waiting"], ["fold", R.randrange(12), R.random() < .3], ["fold", R.randrange(12), False], ["thoughts"], ["unfold"], ["inside", R.randrange(40)], ["since", R.randrange(9)], ["background"],
+                     ["page", R.random() < .3], ["edits"], ["stop"], ["unread"], ["recall", R.random() < .7], ["force"], ["waiting"], ["fold", R.randrange(12), R.random() < .3], ["fold", R.randrange(12), False], ["thoughts"], ["unfold"], ["scrolls", R.randrange(4), R.randrange(12)], ["scrolls", 0, 99], ["back"], ["close menu"], ["take"], ["take"], ["since", R.randrange(9)], ["background"],
                      ["mode"], ["permissions"], ["focus", R.random() < .5], ["look", R.random() < .5], ["sees", R.random() < .5], ["lost"], ["reconnect"], ["history"], ["set", pick("theme", "context", "model"), pick("", "long", "m2")], ["copy", pick("", "code", "output", "command", "x")], ["copy id"],
                      ["open agent", R.randrange(9)], ["handed", R.choice(IDS)], ["found"], ["pull", pick("acme/shop#1", "https://github.com/a/b/pull/7")], ["review", R.randrange(4)], ["page of settings", R.random() < .3], ["host", pick("", "", "box")], ["complete"]])
 
@@ -462,10 +479,21 @@ FLOWS = [
     lambda: some(["command", "kinds"], ["answer", "kinds.get", answer("kinds.get")], *moves(), ["choose"], *moves(), ["choose"], *moves(), ["choose"], ["answer", "kinds.set", answer("kinds.set")], *moves(), ["choose"], ["escape"], of("models"), *moves(), ["choose"]),
     lambda: some(["command", pick("plugins", "skills")], ["answer", "plugin.list", answer("plugin.list")], ["answer", "skill.list", answer("skill.list")], *moves(), ["choose"], *moves(), ["choose"], ["answer", "plugin.switch", {}], ["answer", "skill.switch", {}], ["answer", "plugin.update", answer("plugin.update")], ["answer", "plugin.remove", {}], *moves(), ["choose"]),
     lambda: some(tell("busy"), tell("user", text="one"), tell("delta", text="half"), of("queue"), ["lost"], ["reconnect"], tell("user", text="one"), ["answer", "session.open", {"session": S, "joined": R.random() < .5, "past": 2}], tell("user", text="one"), tell("ready", model="m1", effort="", cwd="/home/me/shop", resumed=True), of("queue")),
-    lambda: some(tell("user", text="one"), tell("answer", text="two"), tell("user", text="three"), tell("answer", text="four"), of("pill"), ["fold", R.randrange(6), False], of("pill_read"), ["inside", R.randrange(30)], ["inside", R.randrange(30)], of("compacted"), of("pill_gone")),
+    lambda: some(tell("user", text="one"), tell("answer", text="two"), tell("user", text="three"), tell("answer", text="four"), of("pill"), of("user"), of("pill"), ["fold", R.randrange(6), False], of("pill_read"), ["scrolls", 0, R.randrange(9)], of("pill_read"), ["scrolls", R.randrange(3), 30], of("pill_read"), of("compacted"), of("pill_gone")),
     lambda: some(tell("tool_start", id="a", tool="read", args="a.rs"), tell("tool_end", id="a", ok=True, output="x", ms=1), tell("tool_start", id="b", tool="read", args="b.rs, lines 1-3"), tell("tool_end", id="b", ok=True, output="y", ms=1), tell("tool_start", id="c", tool="read", args="a.rs, line 9"),
                  tell("tool_end", id="c", ok=R.random() < .7, output="z", ms=1), tell("answer", text="so"), ["fold", R.randrange(5), False], ["fold", R.randrange(5), False], ["escape"], ["thoughts"], ["unfold"]),
     lambda: some(["say", "/find " + pick("one", "o", "it"), False], ["say", "/find", False], ["found"], ["type", "/fi", 3], ["complete"]),
+    lambda: some(["say", words(3) or "go", False], pick(tell("busy"), of("tasks"), of("permission"), tell("idle", aborted=False)), pick(["command", "sub"], ["command", "cd /tmp"], ["command", "new"], ["command", "go -"], ["command", "resume"], ["command", "fork"]),
+                 ["answer", "session.list", answer("session.list")], pick(["choose"], ["take"]), of("moved"), ["say", words(3), False], ["command", "resume"], ["answer", "session.list", answer("session.list")], *moves(), ["choose"], ["event", "s2", None, ev("user", text="elsewhere")],
+                 ["answer", "session.open", {"session": pick("s2", "s3")}], ["event", "s3", None, ev("user", text="here")], ["answer", "session.open", {"session": pick(S, "s2", "s3")}], ["command", "go -"], ["answer", "session.open", {"session": S}]),
+    lambda: some(tell("user", text="one"), tell("title", text="The parser"), tell("busy"), ["command", "fork"], of("points"), *moves(), ["choose"], tell("moved", to="s2", how="fork", text=""), ["answer", "session.open", {"session": "s2"}], ["event", "s2", None, ev("ready", model="m1", effort="", cwd="/home/me/shop", resumed=True)],
+                 ["tick", 1500], ["command", "go -"], ["answer", "session.open", {"session": S}]),
+    lambda: some(["command", pick("new", "clear", "sub")], ["answer", "session.open", NO_RUNTIME], ["choose"], ["answer", "runtime.install", pick("No way there.", {}, {})], pick(["choose"], ["escape"], ["tick", 1]), ["answer", "runtime.install", {}], ["answer", "session.open", {"session": S}],
+                 tell("ready", model="m1", effort="", cwd="/home/me/shop", resumed=False)),
+    lambda: some(["command", "kinds"], ["answer", "kinds.get", answer("kinds.get")], *moves(), pick(["choose"], ["take"]), ["menu", "leap", R.randrange(6), False], pick(["choose"], ["take"]), *moves(), ["choose"], ["answer", "kinds.set", answer("kinds.set")], of("models"), ["escape"], ["back"], ["escape"], ["escape"]),
+    lambda: some(["command", pick("settings", "settings model", "settings size", "settings credit")], ["answer", "settings.get", settings()], ["menu", "leap", R.randrange(40), False], pick(["choose"], ["take"]), of("models"), ["choose"], of("models"), ["escape"], ["back"], ["answer", "settings.set", settings()], ["escape"], ["escape"]),
+    lambda: some(["answer", "folder.info", answer("folder.info")], ["type", *mid()], *moves(), pick(["choose"], ["complete"], ["take"]), ["type", *mid()], pick(["choose"], ["complete"]), ["say", mid()[0], False]),
+    lambda: some(["say", words(4) or "x", False], tell("busy"), of("queue"), pick(tell("error", text="It can't be reached.", way="retry"), ["escape"]), tell("idle", aborted=R.random() < .5), of("queue"), ["say", "/doctor", False], tell("tool_start", id="own-1", tool="!", args="cheaphand doctor"), of("queue"), ["command", "rename"], tell("title", text="The parser"), ["command", "rename"]),
     lambda: some(["say", "/plan do it", False], tell("mode", mode="plan", permissions="ask"), tell("busy"), tell("answer", text="# Plan"), tell("idle", aborted=False), of("landed"), *moves(), ["choose"]),
 ]
 
