@@ -12,7 +12,7 @@ windows talk to. In place of build/window it can be the whole program (`blood bu
 build/cheaphand`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
 With KEEP=1 a scene goes on after a difference, and with SHOW=1 it prints what each step shows.
 """
-import json, os, random, re, subprocess, sys, tempfile, time
+import json, os, random, re, shutil, subprocess, sys, tempfile, time
 
 SOCKET = f"windows-{os.getpid()}"
 ESC = "\x1b"
@@ -203,6 +203,26 @@ CLOCK = re.compile(r"\b\d\d:\d\d(:\d\d)?\b")
 SECONDS = re.compile(r"\b\d+(\.\d)?(?= ?(s|ms|min)\b)")
 
 
+# The folder that is made for a session has a name by chance, which is longer or shorter.
+SPACE = re.compile(r"(?<=/spaces/)[a-z]+-[a-z]+")
+
+
+def without_space(text, styles):
+    """The row as if that name had always the same length."""
+    m = SPACE.search(text)
+    if not m:
+        return text, styles
+    more = len(m[0]) - 12
+    a, b = text[: m.start()] + "a-made-space", text[m.end() :]
+    x, y = styles[: m.start()] + [styles[m.start()]] * 12, styles[m.end() : len(text)]
+    # What stands at the right of the row stays there.
+    gap = b.find("   ")
+    if gap >= 0:
+        cut = max(-more, 0)
+        b, y = b[:gap] + " " * max(more, 0) + b[gap + cut :], y[:gap] + [y[gap]] * max(more, 0) + y[gap + cut :]
+    return a + b, x + y
+
+
 class Terminal:
     def __init__(self, name, demo, program, w, h, more):
         self.name = name
@@ -229,15 +249,21 @@ class Terminal:
         os.makedirs(bin, exist_ok=True)
         with open(os.path.join(bin, "ed-it"), "w") as f:
             f.write('#!/bin/sh\necho "and a line of the editor" >> "$1"\n')
-        # Both under one name. Our window alone takes no options, only a session.
-        with open(os.path.join(bin, "cheaphand"), "w") as f:
-            f.write(f'#!/bin/sh\n[ "$1" = -r ] && set -- "$(ls "$CHEAPHAND_HOME/sessions" | grep "^$2")"\nexec {program} "$@"\n' if " " in program else f'#!/bin/sh\nexec {program} "$@"\n')
+        # Both under one name and path. Our window alone takes no options, only a session.
+        named = os.path.join(bin, "cheaphand")
+        if " " in program:
+            with open(named, "w") as f:
+                f.write(f'#!/bin/sh\n[ "$1" = -r ] && set -- "$(ls "$CHEAPHAND_HOME/sessions" | grep "^$2")"\nexec {program} "$@"\n')
+        else:
+            shutil.copy(program, named)
         for n in ("ed-it", "cheaphand"):
             os.chmod(os.path.join(bin, n), 0o755)
         e["PATH"] = bin + ":" + e["PATH"]
         self.all = e | {"TERM": "xterm-256color", "COLORTERM": "truecolor"} | more
         self.tmux("-f", "/dev/null", "new-session", "-d", "-s", name, "-x", str(w), "-y", str(h), "-c", self.cwd, "env", "-i",
                   *[f"{k}={v}" for k, v in self.all.items()], "bash", "--norc", "--noprofile", "-i")
+        self.raw = os.path.join(self.env["HOME"], "raw")
+        self.tmux("pipe-pane", "-t", name, f"cat >> {self.raw}")
         self.tmux("set-option", "-t", name, "escape-time", "0")
         self.tmux("set-option", "-t", name, "status", "off")
         self.tmux("resize-window", "-t", name, "-x", str(w), "-y", str(h))
@@ -247,6 +273,21 @@ class Terminal:
         if r.returncode:
             raise SystemExit(f"tmux {args}: {r.stderr}")
         return r.stdout
+
+    def heard(self):
+        """The notices and copied texts that it gave the terminal, and what programs beside it were told."""
+        with open(self.raw, encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        out = [m[0] for m in re.finditer(r"\x1b(?:Ptmux;\x1b)*\]+(?:9|52|99|777);[^\x07\x1b]*", raw)]
+        try:
+            with open(os.path.join(self.env["HOME"], "heard")) as f:
+                out += f.read().split("\n")
+        except FileNotFoundError:
+            pass
+        out = [t.replace(self.world_name, ".tmp......") for t in out]
+        for p in OWN:
+            out = [p.sub("0", t) for t in out]
+        return out
 
     def start(self, args=""):
         self.keys(f"clear; {self.all['HOME']}/bin/cheaphand {args}{ENTER}")
@@ -265,6 +306,7 @@ class Terminal:
                 text = text[:-1]
             for a, b in ((self.world_name, ".tmp......"),):
                 text = text.replace(a, b)
+            text, styles = without_space(text, styles)
             if m := SESSION.search(text):
                 self.last = m[0]
             for p in (*OWN, SESSION, CLOCK, SECONDS):
@@ -400,8 +442,8 @@ SKILL = "---\nname: %s\ndescription: %s\n---\nDo it.\n"
 SCENES |= {
     "way back": [READY, "/settings", ENTER, QUIET, "side_model", ENTER, QUIET, ESC, QUIET, ESC, "/settings credit", ENTER, DOWN, ENTER, ESC, ESC, ESC, "/settings zebra", ENTER, "/settings compact", ENTER, ESC, ESC, "/kinds", ENTER, QUIET, DOWN, DOWN, ENTER, "Tools", UP, ESC, QUIET, ESC, QUIET, DOWN, ENTER, DOWN, ENTER, QUIET, DOWN, " ", ENTER, QUIET, ESC, QUIET, ESC, QUIET,
                  ESC, QUIET, "/kinds ask", ENTER, QUIET, ENTER, QUIET, ESC, QUIET, "x", ctrl("u"), "/permissions", ENTER, END, UP, ENTER, QUIET, ESC, ESC, ESC, "/model", ENTER, "zzz", BACK, BACK, BACK, BACK, QUIET, "/skills", ENTER, QUIET, ENTER, QUIET, ESC, ESC, "/machine", ENTER, ESC],
-    "around the box": [READY, *DONE, press_on("Asks first", 1, 2, True), press_on("Asks first", 1, 3, True), WAIT, press_on("scripted", 2, 2, True), gone("Sent to the terminal", 15), QUIET, press_on("work", 1, 1, True), ESC, "one two three four five six seven", press_on("three", 2, 2, True), press_on("three", 2, 3, True), QUIET, drag("two", "five", 0, 2), mouse("up", 20, 28), QUIET, "x", ctrl("u"),
-                       "/", QUIET, press_on("/clear", 1, 2, True), QUIET, ESC, ctrl("u"), "word " * 80, press_on("word word", 1, 2, True), UP, UP, UP, press_on("word", 1, 1, True), ctrl("u"), "/model", ENTER, QUIET, press_on("closes", 1, 2, True), QUIET, ESC, ESC, gone("Sent to the terminal", 15), END, QUIET],
+    "around the box": [READY, *DONE, press_on("Asks first", 1, 2, True), press_on("Asks first", 1, 3, True), WAIT, press_on("scripted", 2, 2, True), gone("Sent to the terminal", 15), QUIET, press_on("work", 1, 1, True), ESC, "one two three four five six seven", press_on("three", 2, 2, True), press_on("three", 2, 3, True), QUIET, drag("two", "five", 0, 2), mouse("up", 20, 28), QUIET, "x", ctrl("c"),
+                       "/", QUIET, press_on("/help", 1, 2, True), QUIET, ESC, ctrl("u"), "word " * 80, press_on("word word", 1, 2, True), UP, UP, UP, press_on("word", 1, 1, True), ctrl("c"), "/model", ENTER, QUIET, press_on("closes", 1, 2, True), QUIET, ESC, ESC, gone("Sent to the terminal", 15), END, QUIET],
     "marked while it works": [READY, *TASK, press_on("Read src/cart.rs", 1, 1), press_on("Enter answers", 1, 2, True), QUIET, press_on("Yes", 1, 2, True), QUIET, ESC, QUIET],
     "scrolling past": [READY, *DONE, "/compact", ENTER, until("Compaction completed", 60), QUIET, *[mouse("wheel up", 5, 5)] * 12, QUIET, PGUP, PGUP, QUIET, END, press_on("Compaction completed"), press_on("Compaction completed"), QUIET, "/context", ENTER, QUIET, "/usage", ENTER, QUIET, ctrl("d"), until("To go on with"), Do("again", again), until("scripted"), QUIET,
                        *[mouse("wheel up", 5, 5)] * 3, QUIET, *[mouse("wheel up", 5, 5)] * 9, QUIET, PGUP, PGUP, QUIET, "/uncompact", ENTER, QUIET, "/session checkpoints", ENTER, QUIET, ESC],
@@ -414,13 +456,91 @@ SCENES |= {
     # Only of the whole programs, as the window by itself doesn't ask before it opens.
     "no runtime": [until("[Y/n]"), "n", ENTER, until("isn't here yet"), QUIET, ESC, "hello", ENTER, until("isn't here yet"), DOWN, "x", ctrl("u"), "again", ENTER, until("isn't here yet"), QUIET, ENTER, QUIET, WAIT, QUIET],
 }
+KIT = [file("src/kit/plugin.json", '{"name": "kit", "version": "1.2", "description": "Tools of the shop"}'), file("src/kit/skills/count/SKILL.md", SKILL % ("count", "Counts the stock")), file("src/kit/commands/deploy.md", "---\ndescription: Sends it out\n---\nDeploy $1 to $2: $ARGUMENTS.\n"),
+       file("src/kit/agents/clerk.md", "---\nname: clerk\ndescription: Knows the stock\n---\nSay what is there.\n")]
+# Every slash command with what can stand behind it, against the real server.
+SCENES |= {
+    "going there": [READY, "/plan plan the change", ENTER, until("The plan is ready"), QUIET, UP, DOWN, DOWN, DOWN, ENTER, QUIET, "/plan", ENTER, QUIET, "/autopilot", ENTER, QUIET, "/mode chat", ENTER, "/goal", ENTER, QUIET, "/goal the tests pass", ENTER, until("goal paused"), QUIET, "/goal", ENTER, QUIET, "/goal resume", ENTER, QUIET, ESC, QUIET, "/goal off", ENTER, QUIET, "/retry", ENTER, QUIET, ESC, QUIET, ESC, ESC, ctrl("u"),
+                    "/btw Why did it do that?", ENTER, QUIET, WAIT, QUIET, ESC, QUIET, "@side Which places use it?", ENTER, QUIET, WAIT, QUIET, ESC, QUIET, "@ask Is it so?", ENTER, QUIET, WAIT, QUIET, ESC, QUIET, "@nobody hm", QUIET, ctrl("u")],
+    "prompts": [READY, "/init", ENTER, until("Enter answers"), WAIT, ESC, QUIET, ctrl("u"), "/review the cart", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/send-review", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/lay-out", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/search-sessions coupon", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/app", ENTER, QUIET, "/app look", ENTER, QUIET, ESC],
+    "compacting": [READY, *DONE, "look around", ENTER, until("Only src/cart.rs."), gone("Esc stops"), QUIET, "/compact with It is so.", ENTER, QUIET, "/uncompact", ENTER, QUIET, "/compact show", ENTER, QUIET, WAIT, QUIET, ctrl("u"), "/compact part", ENTER, QUIET, ENTER, QUIET, ENTER, QUIET, WAIT, QUIET, ESC, ESC, "/session checkpoints", ENTER, QUIET, ENTER, QUIET, "/session checkpoints 1", ENTER, QUIET, "/session checkpoints 9", ENTER, QUIET,
+                   "/uncompact", ENTER, QUIET, "/uncompact", ENTER, QUIET, "/context", ENTER, QUIET, "/usage", ENTER, QUIET],
+    "copying": [READY, *DONE, "/copy", ENTER, QUIET, "/copy code", ENTER, QUIET, "/copy output", ENTER, QUIET, "/copy command", ENTER, QUIET, "/copy id", ENTER, QUIET, "/copy 2", ENTER, QUIET, "/copy 9", ENTER, QUIET, "/copy what", ENTER, QUIET, "/export", ENTER, QUIET, "/export out.md", ENTER, QUIET, "/export /none/x.md", ENTER, QUIET, "/diff", ENTER, QUIET, "/undo", ENTER, QUIET, ENTER, QUIET, "/undo", ENTER, QUIET, ESC,
+                "/rewind", ENTER, QUIET, ENTER, QUIET, DOWN, ENTER, QUIET, ctrl("u"), "/rewind", ENTER, QUIET, ESC, ESC],
+    "pull request": [READY, "/pr", ENTER, QUIET, ESC, "/pr look", ENTER, QUIET, "/pr nothing", ENTER, QUIET, "/pr acme/shop#142", ENTER, QUIET, WAIT, QUIET, "/pr", ENTER, QUIET, ESC, QUIET, "/pr look", ENTER, QUIET, "/pr update", ENTER, QUIET, "/pr diff", ENTER, QUIET, ESC, QUIET, "is this change safe", ENTER, until("a coupon worth more than the cart makes it 0."), QUIET, "/pr comment It is safe", ENTER, QUIET, "/pr post", ENTER, QUIET, ESC, ESC, "/pull", ENTER, QUIET, ESC, ESC, "/new", ENTER, QUIET],
+    "plugins": [READY, "/plugins", ENTER, QUIET, "/plugins add ~/src/kit", ENTER, QUIET, WAIT, QUIET, "/plugins", ENTER, QUIET, ENTER, QUIET, DOWN, ESC, QUIET, ESC, "/plugins off kit", ENTER, QUIET, "/plugins on kit", ENTER, QUIET, "/plugins reload", ENTER, QUIET, "/kit", QUIET, ESC, ctrl("u"), "/kit:count now", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/kit:deploy shop box", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("u"), "/reload-plugins", ENTER, QUIET, "/reload-skills", ENTER, QUIET,
+                "/skills", ENTER, QUIET, "count", ENTER, QUIET, ESC, QUIET, ESC, ESC, "/skills off kit:count", ENTER, QUIET, "/skills on kit:count", ENTER, QUIET, "/skills add ~/src/kit/skills/count", ENTER, QUIET, "/skills update", ENTER, QUIET, "/plugins update", ENTER, QUIET, "/plugins update kit", ENTER, QUIET, "/plugins remove kit", ENTER, QUIET, "/plugins", ENTER, QUIET, ESC, ESC, "/agents", ENTER, QUIET, "/agents tester", ENTER, QUIET, "/agents nobody", ENTER, QUIET],
+    "kinds": [READY, "/kinds", ENTER, QUIET, *[DOWN] * 4, ENTER, QUIET, ESC, ESC, "/kinds add clerk of ask", ENTER, QUIET, DOWN, ENTER, QUIET, "read", ESC, QUIET, ESC, ESC, "/kinds clerk model scripted", ENTER, QUIET, ESC, ESC, "/kinds clerk effort high", ENTER, QUIET, ESC, ESC, "/kinds clerk tools read, bash", ENTER, QUIET, ESC, ESC, "/kinds clerk offered both", ENTER, QUIET, ESC, ESC, "/kinds clerk for gpt-5*", ENTER, QUIET, ESC, ESC, "/kinds", ENTER, QUIET, ESC, ESC,
+              "/kinds clerk model default", ENTER, QUIET, "See all", ESC, ESC, ESC, "/kinds clerk what x", ENTER, QUIET, ESC, ESC, "@clerk", QUIET, ctrl("u"), "@clerk why?", ENTER, QUIET, WAIT, QUIET, ESC, QUIET, "/kinds remove clerk", ENTER, QUIET, ESC, ESC, "/kinds remove ask", ENTER, QUIET, ESC, ESC, "/kinds nobody", ENTER, QUIET, "/kinds clerk prompt", ENTER, QUIET, ESC, ESC],
+    "rules": [READY, "/allow project npm test", ENTER, QUIET, "/allow everywhere make", ENTER, QUIET, "/allow tool db", ENTER, QUIET, "/allow project edits", ENTER, QUIET, "/deny rm -rf", ENTER, QUIET, "/ask git push", ENTER, QUIET, "/allow a && b", ENTER, QUIET, "/permissions", ENTER, QUIET, END, ENTER, QUIET, ENTER, QUIET, DOWN, ENTER, QUIET, ESC, QUIET, ESC, ESC, "/allow edits", ENTER, QUIET, "/allow auto", ENTER, QUIET, "/allow all", ENTER, QUIET, "/allow off", ENTER, QUIET, "/permissions nev", QUIET, ENTER, QUIET, "/permissions ask", ENTER, QUIET,
+              "/mode ", QUIET, "pl", ENTER, QUIET, "/mode chat", ENTER, "/effort ", QUIET, ESC, ctrl("u"), "/effort high", ENTER, QUIET, "/model quick", ENTER, QUIET, "/model scripted", ENTER, QUIET, "/model nope", ENTER, QUIET, ESC, ESC],
+    "tree by words": [READY, "/intents Codes", ENTER, QUIET, ESC, WAIT, ESC, QUIET, "/intents edit What: Codes for all", ENTER, QUIET, "/intents instructions Be brief", ENTER, QUIET, "/intents ready", ENTER, QUIET, "/intents draft", ENTER, QUIET, "/intents pause", ENTER, QUIET, "/intents run", ENTER, QUIET, "/intents 2", ENTER, QUIET, "/intents undo", ENTER, QUIET, "/intents stop", ENTER, QUIET, "/intents done", ENTER, QUIET, "/intents archive", ENTER, QUIET, "/intents run 1", ENTER, QUIET, "/intents", ENTER, QUIET, ESC, ESC],
+    "later": [READY, "/every 10m look", ENTER, QUIET, "/after 1h look", ENTER, QUIET, "/after 2s which database", ENTER, until("Postgres", 40), WAIT, ENTER, until("Good, I'll use that."), QUIET, "/schedules", ENTER, QUIET, ENTER, QUIET, ENTER, QUIET, "/schedules", ENTER, QUIET, ESC, ESC, "/every 0m x", ENTER, QUIET, "/every", ENTER, QUIET, ctrl("u"), *TASK, "/compact", ENTER, "and then this", ctrl("q"), "/model quick", ENTER, QUIET, "/queue", ENTER, QUIET, DOWN, ENTER, QUIET, "/tasks", ENTER, QUIET, ESC, ESC, UP, QUIET, ctrl("u"), ctrl("c"), QUIET],
+    "put away": [READY, "which database", ENTER, until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, "/unread", ENTER, QUIET, "/links", ENTER, QUIET, "/add-dir /tmp", ENTER, QUIET, "/add-dir /none", ENTER, QUIET, "/trust", ENTER, QUIET, "/archive", ENTER, QUIET, WAIT, "/archived", ENTER, QUIET, ENTER, QUIET, "/resume database", ENTER, QUIET, ESC, ESC, "/delete", ENTER, QUIET, DOWN, ENTER, QUIET, "/resume", ENTER, QUIET, ESC, ESC, "/move", ENTER, QUIET, ESC, "/settings move_sessions true", ENTER, QUIET, "/move", ENTER, QUIET, ESC, "/move nowhere", ENTER, QUIET, ESC, "/move here", ENTER, QUIET, ESC, "/move stop", ENTER, QUIET,
+                 "/machine", ENTER, QUIET, ESC, ESC, "/machine rm nobody", ENTER, QUIET, ESC, ESC, "/profile", ENTER, QUIET, "/profile small", ENTER, QUIET, "/profile nobody", ENTER, QUIET],
+    "leaving it": [READY, *TASK, "/detach", ENTER, until("To go on with"), Do("again", again), ASKS, WAIT, ENTER, until("sed -i"), WAIT, ESC, QUIET, "/bg", ENTER, until("To go on with"), Do("again", again), READY, QUIET, "/quit", ENTER, until("To go on with"), Do("again", again), READY, QUIET, "/q", ENTER, until("To go on with")],
+    "other names": [READY, *[k for l in ("/reset", "/continue", "/sessions", "/history", "/unarchive", "/child", "/config", "/models", "/cost", "/stats", "/credits", "/tokens", "/search the", "/bashes", "/jobs", "/agent", "/profiles", "/kind", "/output-style", "/cwd", "/machines", "/remote", "/plugin", "/subagents", "/schedule", "/version", "/env", "/tree", "/todo", "/todos",
+                                         "/reasoning", "/approvals", "/allowed-tools", "/memory", "/instructions", "/name X", "/title Y", "/keys", "/shortcuts", "/keybindings", "/commands", "/theme", "/sandbox", "/autocompact", "/statusline", "/footer", "/notifications", "/vim", "/branch", "/checkpoint", "/compress", "/share", "/pull", "/pr-comments", "/loop", "/diagnose", "/allow-all", "/yolo off") for k in command(l, QUIET)]],
+}
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cf50000003010100c9fe92ef0000000049454e44ae426082")
+ASKS_WORDS = """#!/bin/sh
+echo "$*" | tr ' ' '\\n' | grep box >> "$HOME/heard"
+said=$("$SSH_ASKPASS" "me@box's password: ") || { echo "me@box: Permission denied (password)." >&2; exit 255; }
+echo "[$said]" >> "$HOME/heard"
+echo "Permission denied, please try again." >&2
+exit 255
+"""
+
+
+def script(name, text):
+    """A program of this name that stands before all others."""
+
+    def f(t):
+        path = os.path.join(t.env["HOME"], "bin", name)
+        with open(path, "w") as out:
+            out.write(text)
+        os.chmod(path, 0o755)
+
+    return Do(f"program {name}", f)
+
+
+def picture(path):
+    def f(t):
+        with open(os.path.join(t.env["HOME"], path), "wb") as out:
+            out.write(PNG)
+
+    return Do(f"picture {path}", f)
+
+
+AWAY, BACK_AGAIN = f"{ESC}[O", f"{ESC}[I"
+TOLD = [READY, "/settings notify_on done, question, error", ENTER, QUIET, AWAY, "which database", ENTER, until("Postgres"), QUIET, WAIT, BACK_AGAIN, ENTER, until("Good, I'll use that."), gone("Esc stops"), QUIET, "/settings notify always", ENTER, QUIET, "which database", ENTER, QUIET, WAIT, AWAY, ESC, QUIET, "/settings notify off", ENTER, "which database", ENTER, QUIET, BACK_AGAIN]
+SCENES |= {
+    "told": TOLD, "told by kitty": TOLD, "told by ghostty": TOLD, "told by cmux": TOLD, "told by tmux": TOLD,
+    "told by a command": [READY, "/settings notify_command echo \"$CHEAPHAND_EVENT|$CHEAPHAND_TITLE|$CHEAPHAND_BODY\" >> ~/heard", ENTER, QUIET, *TOLD[1:]],
+    "pictures": [READY, ctrl("v"), QUIET, " what is it", QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, ctrl("c"), "look at @pi", TAB, "please", QUIET, ENTER, QUIET, WAIT, ESC, QUIET, ctrl("c"), '@"a b', QUIET, ctrl("c"), "see @a", QUIET, TAB, "too", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("c")],
+    "no pictures": [READY, ctrl("v"), QUIET, ESC],
+    "an open paste": [READY, paste("".join(f"line {i} of a log\n" for i in range(90))), QUIET, TAB, DOWN, DOWN, UP, PGDN, PGDN, PGUP, END, HOME, QUIET, DEL, QUIET, paste("".join(f"line {i} of a log\n" for i in range(30))), TAB, QUIET, ENTER, QUIET, UP, ctrl("c"), paste("".join(f"line {i} of a log\n" for i in range(30))), press_on("Pasted 30 lines"), QUIET, press_on("Pasted 30 lines"), QUIET, " and", TAB, ESC, QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, press_on("Pasted 30 lines"), QUIET, ctrl("c")],
+    "a Mac": [READY, "?", "?", "word", "\u03c0", QUIET, ESC, "\u00b5", QUIET, ctrl("c"), *TASK, "more", "\u00b5", QUIET, ESC, QUIET, ctrl("c"), "/help", ENTER, QUIET, ESC, ESC, "/queue", ENTER, QUIET],
+    "going by keys": [READY, "send me a review", ENTER, until("Enter answers"), WAIT, ENTER, QUIET, WAIT, ENTER, until("a test for it", 60), gone("Esc stops"), QUIET, "/new", ENTER, QUIET, ctrl("x") + "g", QUIET, ENTER, QUIET, ESC, QUIET, ctrl("x") + "l", QUIET, ctrl("x") + "l", QUIET, "/go review", ENTER, QUIET, ESC, ESC],
+    "pairing": [READY, size(140, 36), "/pair", ENTER, QUIET, *DONE, ctrl("x") + "p", QUIET, ctrl("x") + "p", QUIET, ctrl("x") + "f", *[mouse("wheel up", 120, 5)] * 2, QUIET, ctrl("x") + "f", QUIET, size(100, 32), QUIET],
+    "tree and back": [READY, "/intents Codes", ENTER, QUIET, "lay out", ENTER, until("everybody, or only"), gone("Ctrl-C stops"), "only customers", ENTER, until("Is that it?"), gone("Ctrl-C stops"), "yes", ENTER, until("Should I make these drafts?", 60), gone("Ctrl-C stops"), "yes", ENTER, until("is next. Can a code", 60), gone("Ctrl-C stops"), QUIET, ESC, WAIT, QUIET, "u", QUIET, "u", QUIET, ctrl("l"), QUIET, ctrl("z"), until("Stopped"), "fg" + ENTER, QUIET, HOME, END, ESC, ESC],
+    "what waits": [READY, "/intents Say when a code ran out", ENTER, QUIET, ESC, WAIT, "e", "What: Codes that end", "\n", "Done when: an old one takes nothing off", ENTER, "r", WAIT, "p", until("How long should", 40), QUIET, "i", WAIT, "c", QUIET, WAIT, ESC, WAIT, QUIET, ctrl("l"), QUIET, "n", QUIET, ESC, ESC],
+    "ssh asks": [READY, "/machine me@box", ENTER, until("password"), QUIET, "secret", BACK, "t", QUIET, ctrl("u"), "again", ENTER, QUIET, WAIT, QUIET, ESC, QUIET, "/machine", ENTER, QUIET, ENTER, QUIET, ENTER, QUIET, WAIT, ESC, QUIET, ESC, ESC, "/machine rm me@box", ENTER, QUIET, "/machine", ENTER, QUIET, ESC],
+}
+ENV_MORE = {"told by kitty": {"TERM": "xterm-kitty"}, "told by ghostty": {"TERM_PROGRAM": "ghostty"}, "told by cmux": {"CMUX_SURFACE_ID": "1"}, "told by tmux": {"TMUX": "/none,1,0"}, "pictures": {"WAYLAND_DISPLAY": "w"}, "a Mac": {"TERM_PROGRAM": "iTerm.app"}}
 # What is done before the window opens.
-BEFORE = {"no runtime": [config(runtime="")]}
+BEFORE = {
+    "plugins": KIT,
+    "no runtime": [config(runtime="")],
+    "told by cmux": [script("cmux", '#!/bin/sh\nfor a in "$@"; do echo "$a" >> "$HOME/heard"; done\n')],
+    "pictures": [picture("work/pic.png"), file("work/a b.txt", "a\n"), picture("clip.png"), script("wl-paste", '#!/bin/sh\ncase "$*" in *image/png*) cat "$HOME/clip.png";; *) exit 1;; esac\n')],
+    "ssh asks": [script("ssh", ASKS_WORDS)],
+}
 
 LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN, *OFF, "/model", ENTER, ESC, "/intents", ENTER, ESC, "!ls", ctrl("u"), BTAB, BTAB, drag("The coupon", "twice"), mouse("up", 30, 12), "/side", ENTER, size(140, 40), ESC]
 SCENES |= {"no colors": LOOK, "few colors": LOOK, "light": LOOK}
 # What of its environment a scene has otherwise.
-ENV = {"no colors": {"NO_COLOR": "1"}, "few colors": {"COLORTERM": ""}, "light": {"COLORTERM": "", "COLORFGBG": "0;15"}}
+ENV = {"no colors": {"NO_COLOR": "1"}, "few colors": {"COLORTERM": ""}, "light": {"COLORTERM": "", "COLORFGBG": "0;15"}} | ENV_MORE
 
 
 def by_chance(seed, n=200):
@@ -483,6 +603,13 @@ def run(name, demo, rust, ours):
                 print(f"{name}, step {i}, {label}:\n" + "\n".join(d[:12]), flush=True)
                 if not keep:
                     break
+        x, y = a.heard(), b.heard()
+        if x != y:
+            bad += 1
+            n = next((n for n, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+            print(f"{name}: told {len(x)} and {len(y)} things, the first that differs is {n}\n  {x[n:n + 2]!r}\n  ours: {y[n:n + 2]!r}", flush=True)
+        elif show:
+            print("\n".join(map(repr, y)))
     except Missing as e:
         bad += 1
         print(f"{name}, step {i}: {e}", flush=True)
