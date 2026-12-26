@@ -1,0 +1,618 @@
+/// What the page with a review is told: the files that the session changed, with what was said about
+/// them, and where names in the code are defined. In Rust this answers as `rb web` would, by HTTP
+/// in memory; here each [[review.Request]] has a [[review.Action]] for its answer.
+namespace desktop
+
+/// The one review that a [[Feed]] knows.
+const NAME: str = "session"
+
+/// What was done on the page, for the window to take on.
+@derive(Eq, Show)
+enum Post {
+    Comment { at: protocol.Spot, text: str }
+    Reply { id: u64, text: str }
+    Resolve { id: u64, on: bool }
+    /// The agent is to get what waits.
+    Send
+    /// What waits is to go on GitHub.
+    Finish
+}
+
+/// Both sides of a file, as far as its diff tells.
+@derive(Eq, Show, Default)
+struct Sides {
+    name: str = ""
+    from: Option<str> = .None
+    status: review.Status = .Modified
+    /// It isn't changed any more, and is only here for its comments.
+    was: bool = false
+    add: u64 = 0
+    del: u64 = 0
+    old: str = ""
+    new: str = ""
+    /// The lines that show: those of the new version, and those that are gone, with their text.
+    here: Vec<u32> = []
+    gone: Vec<(u32, str)> = []
+    /// Lines are left out, and nobody looked for them yet.
+    partly: bool = false
+    /// It isn't the file of the checkout any more.
+    odd: bool = false
+    /// Tells one state of its changes from another.
+    changes: u64 = 0
+}
+
+/// What stands for a line that the diff leaves out.
+priv fn stand_in(n: u32) -> str { "· line $n" }
+/// Which line a line stands for, if it does.
+priv fn stands_for(l: view str) -> Option<u64> {
+    let .Some(n) = text.strip_prefix(l, "· line ") else { return .None }
+    try std.num.parse_u64(n)
+}
+
+/// A file's text, as the lines of the diff are written.
+priv fn as_told(words: str) -> str { view.clean(words).replace("\t", "    ") }
+
+/// Fills in what the diff leaves out, from the file as it is now. It stays as it is if that isn't
+/// the file of the diff any more.
+fn Sides.fill(mut s: Sides, now: str) {
+    s.partly = false
+    s.odd = true
+    let whole = as_told(now)
+    let lines = text.lines(whole)
+    let new = ""
+    let last: u64 = 0
+    let known = text.lines(s.new)
+    for i in 0..known.len() {
+        if i >= lines.len() { return }
+        if known[i] != lines[i] && known[i] != stand_in((i + 1).to_u32()) { return }
+        last = i + 1
+        new.push(lines[i])
+        new.push("\n")
+    }
+    // The lines between the parts are alike in both.
+    let old = ""
+    for l in text.lines(s.old) {
+        let n = stands_for(l) ?? 0
+        old.push(if n > 0 && n <= lines.len() { lines[n - 1] } else { l })
+        old.push("\n")
+    }
+    for i in last..lines.len() {
+        for side in [0u8, 1] { if side == 0 { old.push(lines[i]); old.push("\n") } else { new.push(lines[i]); new.push("\n") } }
+    }
+    let here: Vec<u32> = []
+    for i in 0..lines.len() { here.push((i + 1).to_u32()) }
+    s.here = here
+    s.old = old
+    s.new = new
+    s.odd = false
+}
+
+/// Another one whenever its changes are.
+priv fn Sides.hash(s: Sides) -> str { "${s.changes}" }
+priv fn Sides.side(s: Sides, base: bool) -> str { if base { s.old.clone() } else { s.new.clone() } }
+
+/// The two versions of each file. Lines that the diff leaves out are stand-ins, alike on both sides
+/// and unlike each other, so that comparing the two finds the same changes again.
+fn sides(c: desktop.changes.Changes) -> Vec<Sides> {
+    let out: Vec<Sides> = []
+    // How far each side is.
+    let at: Vec<(u32, u32)> = []
+    for f in c.files {
+        out.push(Sides { name: f.name.clone(), add: f.add, del: f.del, partly: true })
+        at.push((0, 0))
+    }
+    for l in c.lines {
+        if l.file >= out.len() { continue }
+        let f = l.file
+        match l.kind {
+            .Said => {
+                if l.text.starts_with("new file") { out[f].status = .Added; out[f].partly = false }
+                else if l.text.starts_with("deleted file") { out[f].status = .Deleted; out[f].partly = false }
+                else if text.strip_prefix(l.text, "rename from ") is .Some(from) { out[f].from = .Some(from.to_owned()); out[f].status = .Renamed }
+            }
+            .File | .Place => {}
+            .Same | .Added | .Removed => {
+                let (old, new) = at[f]
+                let skipped: u32 = 0
+                if l.old is .Some(n) { skipped = n.saturating_sub(old + 1) } else if l.new is .Some(n) { skipped = n.saturating_sub(new + 1) }
+                for _ in 0..skipped {
+                    old += 1
+                    new += 1
+                    let it = stand_in(new)
+                    out[f].old.push(it)
+                    out[f].old.push("\n")
+                    out[f].new.push(it)
+                    out[f].new.push("\n")
+                }
+                if l.kind != .Added {
+                    old += 1
+                    out[f].old.push(l.text)
+                    out[f].old.push("\n")
+                }
+                if l.kind == .Removed { out[f].gone.push((old, l.text.clone())) } else {
+                    new += 1
+                    out[f].here.push(new)
+                    out[f].new.push(l.text)
+                    out[f].new.push("\n")
+                }
+                at[f] = (old, new)
+            }
+        }
+    }
+    for f in mut out { f.changes = sum_of("${f.status}\n${f.old.len()}\n${f.old}", f.new) }
+    out
+}
+
+/// A time that is none: it is after all others, and isn't shown.
+const LATER: u64 = 1 << 62
+
+/// Which of these is nearest to a line.
+priv fn nearest_line(all: Vec<u32>, want: u32) -> Option<u32> {
+    let best: Option<u32> = .None
+    let away: u32 = 0
+    for n in all {
+        let d = if n > want { n - want } else { want - n }
+        if best is .None || d < away { best = .Some(n); away = d }
+    }
+    best
+}
+
+/// Where a comment is drawn, and whether that isn't its own line.
+fn drawn_at(f: Sides, t: protocol.Thread) -> (review.Side, u32, bool) {
+    let want = t.at.line
+    if t.at.side == .Old {
+        let same: Vec<u32> = []
+        for g in f.gone { if g.1 == t.code { same.push(g.0) } }
+        if nearest_line(same, want) is .Some(n) { return (.Base, n, false) }
+    }
+    if nearest_line(f.here, want) is .Some(n) { return (.Head, n, t.gone || t.at.side == .Old || n != want) }
+    let gone: Vec<u32> = []
+    for g in f.gone { gone.push(g.0) }
+    (.Base, nearest_line(gone, want) ?? 1, true)
+}
+
+/// The most text of files that goes along with a question, as they are other than on the disk.
+priv const MOST_OVER: u64 = 8 << 20
+
+/// What a page says besides its diff.
+@derive(Eq, Show, Default)
+struct Around {
+    /// How many comments wait to be sent.
+    waits: u64 = 0
+    /// They can go on GitHub, since the session is about this pull request.
+    posts: bool = false
+    /// Where the code is, as it is shown.
+    folder: str = ""
+}
+
+/// What there is to do so that the page gets its answers.
+enum Need {
+    /// This is an answer.
+    Say(review.Action)
+    /// A file of the checkout as it is now, for [[Feed.has_read]].
+    Read(str)
+    /// What the server knows of the names in the code of the checkout, for [[Feed.has_named]].
+    Names { id: u64, ask: std.json.Value }
+}
+
+/// A question that waits for something, and which reading of the changes it is about.
+@derive(Eq, Show)
+priv struct Later { ask: review.Request, of: u64 }
+
+/// Answers what the page asks for, from memory and from the checkout that its changes are in.
+struct Feed {
+    files: Vec<Sides> = []
+    threads: Vec<protocol.Thread> = []
+    /// The files that were looked at, each with what it held then.
+    seen: Map<str, str> = Map.new()
+    /// What is said of the review itself, its commits and its description.
+    row: review.ReviewRow = review.ReviewRow {}
+    commits: Vec<review.Commit> = []
+    context: Vec<review.ContextItem> = []
+    /// The other files of the checkout.
+    tree: Vec<str> = []
+    /// There is a checkout, which has what the diff leaves out.
+    whole: bool
+    /// What the page may ask about names. It asks as soon as it shows, and nothing is read for that
+    /// before somebody goes to a definition: which reading of the changes this is about, whether it
+    /// is wanted for the lines there are now and for those that are gone, and the same for all
+    /// definitions by name, for where that doesn't tell.
+    of: u64 = 0
+    names: (bool, bool)
+    symbols: (bool, bool)
+    /// The file with the name that they are wanted for.
+    about: str = ""
+    waits: Vec<Later> = []
+    /// The files that are being read, and what the server was asked.
+    reads: Vec<str> = []
+    asked: Vec<(u64, review.Request)> = []
+    next: u64 = 0
+    /// A file has other lines now, and its comments may have other places.
+    moved: bool = false
+}
+
+/// `whole` where there is a checkout to read from.
+fn Feed.new(c: desktop.changes.Changes, whole: bool) -> Feed {
+    Feed { files: sides(c), row: review.ReviewRow { name: NAME, status: "open" }, whole, names: (false, false), symbols: (false, false) }
+}
+
+/// Takes on what is said of the review. Whether that is something new.
+fn Feed.say(mut f: Feed, p: Page, of: Around) -> bool {
+    let (row, commits, context) = told_of(p, of)
+    let new = f.row != row || f.commits != commits || f.context != context
+    f.row = row
+    f.commits = commits
+    f.context = context
+    new
+}
+
+/// The line of a file, as far as it was read.
+fn Feed.code(f: Feed, at: protocol.Spot) -> str {
+    let .Some(i) = f.files.find_index({ x => x.name == at.file }) else { return "" }
+    let lines = text.lines(if at.side == .Old { f.files[i].old } else { f.files[i].new })
+    if at.line == 0 || at.line.to_u64() > lines.len() { return "" }
+    lines[at.line.to_u64() - 1].to_owned()
+}
+
+/// Takes on another reading of the same changes.
+fn Feed.renew(mut f: Feed, c: desktop.changes.Changes) {
+    // What was asked about the last reading is of no use any more.
+    f.of += 1
+    f.names = (false, false)
+    f.symbols = (false, false)
+    f.about = ""
+    let old = std.mem.replace(mut f.files, sides(c))
+    for x in mut f.files {
+        // What was filled in of one that is as it was stays.
+        let name = x.name.clone()
+        let changes = x.changes
+        if old.find_index({ o => o.name == name && o.changes == changes }) is .Some(i) { x = old[i].clone() }
+    }
+}
+
+/// Somebody is about to go to a definition, or waits for one. Whether that is new.
+fn Feed.want(mut f: Feed, base: bool) -> bool {
+    let had = if base { f.names.1 } else { f.names.0 }
+    if base { f.names.1 = true } else { f.names.0 = true }
+    !had
+}
+
+/// The names that are known don't tell of one in this file.
+fn Feed.want_all(mut f: Feed, base: bool, file: str) -> bool {
+    let had = if base { f.symbols.1 } else { f.symbols.0 }
+    // What was there before is told with what is there now.
+    f.symbols = (true, f.symbols.1 || base)
+    if !had { f.about = file.clone() }
+    !had
+}
+
+/// Takes on the comments as they are now.
+fn Feed.tell(mut f: Feed, threads: Vec<protocol.Thread>) {
+    // A file that is as it was again has only its comments to show.
+    f.files.retain({ x => !x.was })
+    for t in threads {
+        if t.at.file.is_empty() || f.files.any({ x => x.name == t.at.file }) { continue }
+        f.files.push(Sides { name: t.at.file.clone(), was: true, new: "${t.code}\n", here: [1] })
+    }
+    f.threads = threads.clone()
+}
+
+/// The comments as they are told, each where its line is now.
+fn Feed.comments(f: Feed) -> Vec<review.Comment> {
+    let out: Vec<review.Comment> = []
+    for t in f.threads {
+        // One on the whole change stands on no line.
+        let i = f.files.find_index({ x => x.name == t.at.file })
+        if i is .None && !t.at.file.is_empty() { continue }
+        if t.said.is_empty() { continue }
+        let side: review.Side = .Head
+        let line: u32 = 0
+        let away = false
+        let was = false
+        if i is .Some(n) {
+            let at = drawn_at(f.files[n], t)
+            side = at.0
+            line = at.1
+            away = at.2
+            was = f.files[n].was
+        }
+        let first = t.said[0].clone()
+        let body = first.text.clone()
+        if away {
+            let ticks = if t.code.contains("`") { "``" } else { "`" }
+            body = "Line ${t.at.line}: $ticks ${text.trim(t.code).to_owned()} $ticks\n\n${first.text}"
+        }
+        let replies: Vec<review.Answer> = []
+        for k in 1..t.said.len() {
+            let s = t.said[k].clone()
+            let changed: Option<review.Changed> = .None
+            if s.changed is .Some(c) { changed = .Some(review.Changed { path: c.file.clone(), line: c.line }) }
+            replies.push(review.Answer { author: said_by(s), body: s.text.clone(), at: s.at / 1000, changed })
+        }
+        if t.stands == .Open {
+            replies.push(review.Answer { author: if t.with.is_empty() { "cheaphand" } else { t.with.clone() }, body: "_No answer to this one. Reply to ask again._" })
+        }
+        out.push(review.Comment {
+            id: t.id, path: t.at.file.clone(), line, side, author: said_by(first), body
+            // It comes after what is dated.
+            at: if first.at == 0 { LATER + t.id } else { first.at / 1000 }
+            resolved: t.stands == .Resolved, replies, outdated: t.gone || was, draft: t.stands == .Unsent, awaits: t.stands == .Sent
+        })
+    }
+    out
+}
+
+priv fn said_by(s: protocol.Said) -> str { if !s.agent { "You" } else if s.by.is_empty() { "cheaphand" } else { s.by.clone() } }
+
+priv fn Feed.detail(f: Feed) -> review.Detail {
+    let files: Vec<review.Change> = []
+    for x in f.files {
+        let hash = x.hash()
+        files.push(review.Change {
+            path: x.name.clone(), status: if x.was { .Added } else { x.status }, from: x.from.clone(), seen: f.seen.lookup(x.name) == .Some(hash.clone()), hash, added: .Some(x.add), removed: .Some(x.del)
+        })
+    }
+    review.Detail { review: f.row.clone(), files, tree: f.tree.clone(), comments: f.comments(), context: f.context.clone(), commits: f.commits.clone() }
+}
+
+/// The text of a file on one side, or what stands in the way: `Err` with nothing is that it has to
+/// be read first.
+priv fn Feed.file(f: Feed, name: str, base: bool) -> Result<str, str> {
+    let i = f.files.find_index({ x => x.name == name })
+    if i is .Some(n) && (!f.whole || !f.files[n].partly) { return .Ok(f.files[n].side(base)) }
+    if f.whole { .Err("") } else { .Err("There is no such file in the diff.") }
+}
+
+/// The page asks for something. What it writes is given back, for the window.
+fn Feed.ask(mut f: Feed, r: review.Request) -> Option<Post> {
+    if r is .Write { write, .. } {
+        match write {
+            .Comment { path, line, side, body, .. } => return .Some(.Comment { at: protocol.Spot { file: path.clone(), side: if side == .Base { .Old } else { .New }, line }, text: body.clone() })
+            .Remark { body } => return .Some(.Comment { at: protocol.Spot {}, text: body.clone() })
+            .Give => return .Some(.Send)
+            .Finish => return .Some(.Finish)
+            .Reply { id, body } => return .Some(.Reply { id, text: body.clone() })
+            .Resolve { id, resolved } => return .Some(.Resolve { id, on: resolved })
+            .Clear { paths, undo } => {
+                // None named is all.
+                for x in f.files {
+                    if !paths.is_empty() && !paths.contains(x.name) { continue }
+                    if undo { let _ = f.seen.remove(x.name) } else { f.seen.insert(x.name.clone(), x.hash()) }
+                }
+            }
+        }
+    }
+    f.waits.push(Later { ask: r.clone(), of: f.of })
+    .None
+}
+
+/// What there is to do for what the page asked, as far as it can be done by now.
+fn Feed.needs(mut f: Feed) -> Vec<Need> {
+    let out: Vec<Need> = []
+    let still: Vec<Later> = []
+    for w in std.mem.take(mut f.waits) {
+        match w.ask {
+            .Reviews => out.push(.Say(.Loaded(.Ok([f.row.clone()]))))
+            .Review { review } => out.push(.Say(.DetailLoaded { review: review.clone(), detail: .Ok(f.detail()) }))
+            .File { review, path, at, side, hash } => match f.file(at, side == .Base) {
+                .Ok(t) => out.push(.Say(.TextLoaded { review: review.clone(), path: path.clone(), side, hash: hash.clone(), text: .Ok(t) }))
+                .Err(why) => if why.is_empty() { f.reading(at, mut out); still.push(w.clone()) } else {
+                    out.push(.Say(.TextLoaded { review: review.clone(), path: path.clone(), side, hash: hash.clone(), text: .Err(why) }))
+                }
+            }
+            .PeekFile { path, side, .. } => match f.file(path, side == .Base) {
+                .Ok(t) => out.push(.Say(.DefPeekText { path: path.clone(), side, text: .Ok(t) }))
+                .Err(why) => if why.is_empty() { f.reading(path, mut out); still.push(w.clone()) } else { out.push(.Say(.DefPeekText { path: path.clone(), side, text: .Err(why) })) }
+            }
+            .Names { slot, .. } => {
+                let base = slot.side == .Base
+                let on = if base { f.names.1 } else { f.names.0 }
+                // There is no code to look names up in, or it is about changes that aren't there any more.
+                if !f.whole || w.of != f.of { if name_answer(w.ask, .Ok(serde.none())) is .Some(a) { out.push(.Say(a)) } }
+                else if !on || (base && f.fill_all(mut out)) { still.push(w.clone()) }
+                else { f.asks(w.ask, mut out) }
+            }
+            .Symbols { side, .. } => {
+                let base = side == .Base
+                let on = if base { f.symbols.1 } else { f.symbols.0 }
+                if !f.whole { if name_answer(w.ask, .Err("That isn't kept here.")) is .Some(a) { out.push(.Say(a)) } }
+                else if w.of != f.of { if name_answer(w.ask, .Ok(serde.none())) is .Some(a) { out.push(.Say(a)) } }
+                else if !on || (base && f.fill_all(mut out)) { still.push(w.clone()) }
+                else { f.asks(w.ask, mut out) }
+            }
+            .Uses { word, .. } => {
+                if !f.whole { if name_answer(w.ask, .Err("That isn't kept here.")) is .Some(a) { out.push(.Say(a)) } }
+                else if word.side == .Base && f.fill_all(mut out) { still.push(w.clone()) }
+                else { f.asks(w.ask, mut out) }
+            }
+            .Write { .. } => out.push(.Say(.Written(.None)))
+            // The window itself has the clipboard.
+            .Copy { notice, .. } => out.push(.Say(.Copied(notice.clone())))
+        }
+    }
+    f.waits = still
+    out
+}
+
+/// Has a file read, unless it is on its way.
+priv fn Feed.reading(mut f: Feed, name: str, mut out: Vec<Need>) {
+    if f.reads.contains(name) { return }
+    f.reads.push(name.clone())
+    out.push(.Read(name.clone()))
+}
+
+/// What stood there before can only be told from what is there: has all files read that aren't yet.
+/// Whether there is one.
+priv fn Feed.fill_all(mut f: Feed, mut out: Vec<Need>) -> bool {
+    let some = false
+    for name in [x.name.clone() for x in f.files if x.partly] { some = true; f.reading(name, mut out) }
+    some
+}
+
+/// Asks the server about names. The files that aren't on its disk as they are in the changes go
+/// along.
+priv fn Feed.asks(mut f: Feed, r: review.Request, mut out: Vec<Need>) {
+    let ask = serde.none()
+    let base = false
+    match r {
+        .Names { slot, .. } => {
+            base = slot.side == .Base
+            let paths: Vec<str> = if slot.path is .Some(p) { [p.clone()] } else { [x.name.clone() for x in f.files] }
+            ask = serde.obj([("get", serde.string("names")), ("paths", serde.texts(paths))])
+        }
+        .Uses { word, col, .. } => {
+            base = word.side == .Base
+            ask = serde.obj([("get", serde.string("uses")), ("path", serde.string(word.path)), ("line", serde.num(word.line.to_u64())), ("col", serde.num(col.to_u64()))])
+        }
+        .Symbols { side, uh, .. } => {
+            base = side == .Base
+            ask = serde.obj([("get", serde.string("symbols")), ("uh", serde.flag(uh ?? true)), ("about", serde.string(f.about))])
+        }
+        _ => return
+    }
+    let over = serde.none()
+    let size: u64 = 0
+    for x in f.files {
+        if x.was { continue }
+        let gone: review.Status = if base { .Added } else { .Deleted }
+        let whole: Option<str> = .None
+        if x.status != gone {
+            if x.status == .Deleted { whole = .Some(x.old.clone()) }
+            else if x.status == .Added { whole = .Some(x.new.clone()) }
+            else if base { whole = .Some(x.old.clone()) }
+            else if x.odd { whole = .Some(x.new.clone()) }
+            else { continue }
+        }
+        if whole is .Some(t) { size += t.len() }
+        if size > MOST_OVER { break }
+        serde.put_key(mut over, x.name.clone(), if whole is .Some(t) { serde.string(t) } else { std.json.Value.Null })
+    }
+    serde.put_key(mut ask, "over", over)
+    f.next += 1
+    f.asked.push((f.next, r.clone()))
+    out.push(.Names { id: f.next, ask })
+}
+
+/// A file of the checkout was read. What waits for it and isn't changed gets its text right away.
+fn Feed.has_read(mut f: Feed, name: str, answer: Result<str, str>) -> Vec<review.Action> {
+    let out: Vec<review.Action> = []
+    f.reads.retain({ x => x != name })
+    if f.files.find_index({ x => x.name == name }) is .Some(i) {
+        if f.files[i].partly {
+            f.files[i].fill(match answer { .Ok(t) => t.clone(), .Err(_) => "" })
+            // Now they can stand on their own lines.
+            if f.threads.any({ t => t.at.file == name }) { f.moved = true }
+        }
+        return out
+    }
+    // It is the same on both sides.
+    let still: Vec<Later> = []
+    for w in std.mem.take(mut f.waits) {
+        match w.ask {
+            .File { review, path, at, side, hash } => if at == name { out.push(.TextLoaded { review: review.clone(), path: path.clone(), side, hash: hash.clone(), text: got(answer) }); continue }
+            .PeekFile { path, side, .. } => if path == name { out.push(.DefPeekText { path: path.clone(), side, text: got(answer) }); continue }
+            _ => {}
+        }
+        still.push(w.clone())
+    }
+    f.waits = still
+    out
+}
+
+priv fn got(answer: Result<str, str>) -> review.Got<str> { match answer { .Ok(t) => .Ok(as_told(t)), .Err(why) => .Err(why.clone()) } }
+
+/// The server told of names.
+fn Feed.has_named(mut f: Feed, id: u64, answer: Result<std.json.Value, str>) -> Option<review.Action> {
+    let i = f.asked.find_index({ x => x.0 == id }) ?? return .None
+    let r = f.asked[i].1.clone()
+    let _ = f.asked.try_remove(i)
+    name_answer(r, answer)
+}
+
+// ------------------------------------------------------------ what the server tells of names
+
+priv fn text_in(v: std.json.Value, key: str) -> str { let x = v.get(key) ?? .Null; if x is .Str(s) { s.clone() } else { "" } }
+priv fn number_of(v: std.json.Value) -> u64 { if v is .Number(n) { let got: Option<u64> = try std.num.parse_u64(n.text); got ?? 0 } else { 0 } }
+priv fn list_in(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List(all) { for i in 0..all.len() { out.push(all[i].clone()) } }
+    out
+}
+priv fn nth(v: Vec<std.json.Value>, i: u64) -> std.json.Value { if i < v.len() { v[i].clone() } else { .Null } }
+priv fn str_of(v: std.json.Value) -> str { if v is .Str(s) { s.clone() } else { "" } }
+
+/// The answer to one of these questions.
+fn name_answer(r: review.Request, answer: Result<std.json.Value, str>) -> Option<review.Action> {
+    match r {
+        .Names { review, slot, version } => .Some(.NamesLoaded { slot: slot.clone(), review: review.clone(), version, names: match answer { .Ok(v) => .Ok(names_of_json(v)), .Err(why) => .Err(why.clone()) } })
+        .Uses { word, .. } => .Some(.UsesLoaded { word: word.clone(), uses: match answer { .Ok(v) => .Ok(uses_of_json(v)), .Err(why) => .Err(why.clone()) } })
+        .Symbols { review, side, version, .. } => {
+            let symbols: review.Got<review.Symbols> = match answer { .Ok(v) => .Ok(symbols_of_json(v)), .Err(why) => .Err(why.clone()) }
+            .Some(if side == .Base { .BaseSymbolsLoaded { review: review.clone(), version, symbols } } else { .SymbolsLoaded { review: review.clone(), version, symbols } })
+        }
+        _ => .None
+    }
+}
+
+fn names_of_json(v: std.json.Value) -> review.Names {
+    let out = review.Names { failed: text_in(v, "failed") }
+    for p in list_in(v.get("places") ?? .Null) {
+        let x = list_in(p)
+        out.places.push(review.At { path: str_of(nth(x, 0)), line: number_of(nth(x, 1)).to_u32(), col: number_of(nth(x, 2)).to_u32(), kind: str_of(nth(x, 3)), name: str_of(nth(x, 4)) })
+    }
+    let files = v.get("files") ?? .Null
+    if files is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let rows: Vec<review.Name> = []
+            for n in list_in(values[i]) {
+                let x = list_in(n)
+                let how: review.How = match number_of(nth(x, 3)) { 1 => .Guess, 2 => .Outside, _ => .Read }
+                rows.push(review.Name { line: number_of(nth(x, 0)).to_u32(), col: number_of(nth(x, 1)).to_u32(), len: number_of(nth(x, 2)).to_u32(), how, to: [number_of(t) for t in list_in(nth(x, 4))] })
+            }
+            out.files.insert(keys[i].clone(), rows)
+        }
+    }
+    out
+}
+
+fn uses_of_json(v: std.json.Value) -> review.Uses {
+    let out = review.Uses { count: number_of(v.get("count") ?? .Null) }
+    for u in list_in(v.get("uses") ?? .Null) {
+        out.uses.push(review.Use { path: text_in(u, "path"), line: number_of(u.get("line") ?? .Null).to_u32(), col: number_of(u.get("col") ?? .Null).to_u32(), len: number_of(u.get("len") ?? .Null).to_u32(), text: text_in(u, "text") })
+    }
+    out
+}
+
+fn symbols_of_json(v: std.json.Value) -> review.Symbols {
+    let all: Vec<review.Symbol> = []
+    for s in list_in(v.get("symbols") ?? .Null) {
+        all.push(review.Symbol { name: text_in(s, "name"), qualified: text_in(s, "qualified"), kind: text_in(s, "kind"), file: text_in(s, "file"), line: number_of(s.get("line") ?? .Null).to_u32(), end: number_of(s.get("end") ?? .Null).to_u32() })
+    }
+    let refs: Vec<review.Ref> = []
+    for r in list_in(v.get("refs") ?? .Null) {
+        refs.push(review.Ref { file: text_in(r, "file"), line: number_of(r.get("line") ?? .Null).to_u32(), name: text_in(r, "name"), to: [number_of(t) for t in list_in(r.get("to") ?? .Null)] })
+    }
+    let out = review.Symbols.new(text_in(v, "source"), all, refs)
+    let uh = v.get("uh") ?? .Null
+    out.uh = uh is .Bool(true)
+    out.failed = text_in(v, "failed")
+    out
+}
+
+/// What is said of the review itself, its commits and its description.
+priv fn told_of(p: Page, of: Around) -> (review.ReviewRow, Vec<review.Commit>, Vec<review.ContextItem>) {
+    let h = p.head.clone()
+    let pull = protocol.pull_of(h.pull)
+    let repo: Option<str> = .None
+    let pr: Option<u64> = .None
+    if pull is .Some((r, n)) { repo = .Some(r.clone()); pr = .Some(n) }
+    let row = review.ReviewRow {
+        name: NAME, number: h.number, title: .Some(p.title.clone()), status: h.status.clone(), opened_by: .Some(h.by.clone()), opened_at: h.at / 1000, path: of.folder.clone(), repo, pr, local: pr is .None
+        kind: if of.posts { "external" } else { "self" }, branch: if h.branch.is_empty() { Option<str>.None } else { .Some(h.branch.clone()) }, base: h.base.clone(), pending: of.waits, link: if p.url.is_empty() { Option<str>.None } else { .Some(p.url.clone()) }
+    }
+    let commits: Vec<review.Commit> = []
+    for c in h.commits { commits.push(review.Commit { sha: c.sha.clone(), author: c.by.clone(), at: c.at / 1000, subject: c.subject.clone() }) }
+    let context: Vec<review.ContextItem> = []
+    if !text.is_blank(h.body) { context.push(review.ContextItem { id: 0, kind: "description", body: .Some(view.clean(h.body)), author: h.by.clone(), at: h.at / 1000 }) }
+    (row, commits, context)
+}
