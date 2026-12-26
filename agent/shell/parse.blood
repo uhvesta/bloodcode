@@ -1,0 +1,573 @@
+/// A reader of the part of bash that commands are usually written in.
+namespace agent.shell
+
+/// Where something stands, from `start` up to `end`.
+@derive(Copy, Eq, Show)
+pub struct Span { start: u64, end: u64 }
+
+/// One word as the shell would see it.
+@derive(Eq, Show)
+pub struct Word {
+    /// Its text without quotes; what is only known when it runs stands as it was written.
+    text: str = ""
+    /// It holds a variable, a substitution or braces.
+    dynamic: bool = false
+    /// It holds an unquoted `*`, `?` or `[`.
+    glob: bool = false
+    /// The variables in it, `$NAME` or `${NAME}`.
+    vars: Vec<Var> = []
+    /// Some of it is only known when it runs, and is not one of `vars`: `$(…)`, `<(…)` or `$1`.
+    runs: bool = false
+    /// It holds `{a,b}` or `{1..3}`.
+    braces: bool = false
+    /// Some of it is in quotes.
+    quoted: bool = false
+    /// It says what a search leaves out, so what it names isn't read.
+    spares: bool = false
+    /// The commands whose output stands in it, by where they are in the script: `$(…)`.
+    from: Vec<Span> = []
+}
+
+/// A variable in the text of a word.
+@derive(Eq, Show)
+pub struct Var {
+    name: str
+    /// Where it stands in the word's text.
+    at: Span
+    /// It is in double quotes, so that it stays one word.
+    quoted: bool
+}
+
+/// Text that the shell has no part in.
+pub fn Word.literal(text: str) -> Word { Word { text: text[0..].clone() } }
+
+/// It means what it says.
+pub fn Word.plain(w: Word) -> bool { !w.dynamic && !w.glob }
+
+@derive(Eq, Show)
+pub struct Redirect {
+    /// The file is written to.
+    writes: bool
+    target: Word
+}
+
+/// `NAME=value`.
+@derive(Eq, Show)
+pub struct Assign { name: str, value: Word }
+
+/// A single command: what a rule is about.
+@derive(Eq, Show)
+pub struct Simple {
+    /// `NAME=value` in front of it, or alone.
+    assigns: Vec<Assign> = []
+    words: Vec<Word> = []
+    redirects: Vec<Redirect> = []
+    /// The commands whose output it is given by a pipe, by where they are in the script.
+    input: Option<Span> = .None
+    /// It is given a text that stands in the script, or something else in place of a file or a pipe.
+    given: bool = false
+    /// What it says went wrong goes where its output goes.
+    errors: bool = false
+}
+
+/// The command in one line, as a rule is compared with it.
+pub fn Simple.line(c: Simple) -> str { line_of(c.words) }
+
+/// Words in one line.
+pub fn line_of(words: [Word]) -> str {
+    let out = ""
+    for i in 0..words.len() {
+        if i > 0 { out.push(" ") }
+        out.push(words[i].text)
+    }
+    out
+}
+
+priv fn Simple.empty(c: Simple) -> bool {
+    c.assigns.is_empty() && c.words.is_empty() && c.redirects.is_empty()
+}
+
+/// All its redirections write, and none reads.
+pub fn Simple.only_writes(c: Simple) -> bool { c.redirects.all { r => r.writes } }
+
+/// A variable that `for` sets, and to what.
+@derive(Eq, Show)
+pub struct Loop { name: str, words: Vec<Word> }
+
+@derive(Eq, Show)
+pub struct Script {
+    /// Every command in it, those in substitutions included.
+    commands: Vec<Simple> = []
+    loops: Vec<Loop> = []
+    /// There is something in it that wasn't understood.
+    opaque: bool = false
+    /// It may go on without an end, or in the background, or prints what isn't looked at here.
+    loose: bool = false
+    /// It begins with `cd` and `&&`, so all that comes after runs there.
+    goes_first: bool = false
+}
+
+pub fn parse(text: str) -> Script {
+    let s: Vec<u32> = Vec.with_capacity(text.len())
+    for c in text.chars() { let n: u32 = c; s.push(n) }
+    let p = Parser { s, at: 0, out: Script {}, heredocs: [], depth: 0 }
+    p.list(false)
+    p.out.goes_first = p.out.goes_first && trimmed_start(text).starts_with("cd ")
+    for c in mut p.out.commands { spare(mut c.words) }
+    let Parser { out, .. } = move p
+    out
+}
+
+/// Marks what tells a search to leave something out. Only words that can't be taken for the name of
+/// a file with that text count: `--exclude .env` with a blank isn't one of them.
+priv fn spare(mut words: Vec<Word>) {
+    if words.is_empty() { return }
+    let name = words[0].text.clone()
+    let before = ""
+    for w in mut words {
+        let spares = !w.dynamic && spared(name, before, w.text)
+        w.spares = spares
+        before = w.text.clone()
+    }
+}
+
+priv fn spared(name: str, before: str, t: str) -> bool {
+    match name {
+        "grep" | "egrep" | "fgrep" | "diff" => begins_any(t, ["--exclude=", "--exclude-dir="])
+        "rg" => {
+            let glob = before == "-g" || before == "--glob" || before == "--iglob"
+            (glob && t.starts_with("!")) || begins_any(t, ["-g!", "--glob=!", "--iglob=!"])
+        }
+        "git" => begins_any(t, [":!", ":^", ":(exclude)", ":(top,exclude)"])
+        "find" => before == "-name" || before == "-iname" || before == "-path"
+        "fd" => before == "-E" || before == "--exclude" || t.starts_with("--exclude=")
+        "ls" => before == "-I" || t.starts_with("--ignore=")
+        _ => false
+    }
+}
+
+/// Whether `t` begins with one of `all`.
+pub fn begins_any(t: str, all: [str]) -> bool {
+    for a in all { if t.starts_with(a) { return true } }
+    false
+}
+
+/// Nesting beyond this isn't written by hand.
+const MOST_DEPTH: u64 = 40
+
+struct Heredoc {
+    end: str
+    quoted: bool
+    tabs: bool
+}
+
+struct Parser {
+    s: Vec<u32>
+    at: u64
+    out: Script
+    heredocs: Vec<Heredoc>
+    depth: u64
+}
+
+/// The letter there, or 0 behind the end. A 0 in the text itself is `NUL`, which no shell takes; it
+/// is read as any other letter by who asks whether the text has ended.
+priv fn Parser.after(p: Parser, n: u64) -> u32 {
+    let at = p.at + n
+    if at < p.s.len() { p.s[at] } else { 0 }
+}
+
+priv fn Parser.peek(p: Parser) -> u32 { p.after(0) }
+
+priv fn Parser.ended(p: Parser) -> bool { p.at >= p.s.len() }
+
+priv fn Parser.eat(mut p: Parser, c: u32) -> bool {
+    let there = !p.ended() && p.peek() == c
+    if there { p.at += 1 }
+    there
+}
+
+priv fn Parser.give_up(mut p: Parser) {
+    p.out.opaque = true
+    p.at = p.s.len()
+}
+
+/// Whether the line goes on right here, which joins what is on both sides of it. It is only
+/// understood between words.
+priv fn Parser.joined(p: Parser) -> bool { p.peek() == '\\' && p.after(1) == '\n' }
+
+priv fn Parser.blanks(mut p: Parser) {
+    while true {
+        if p.peek() == ' ' || p.peek() == '\t' {
+            p.at += 1
+        } else if p.joined() {
+            p.at += 2
+        } else {
+            return
+        }
+    }
+}
+
+/// Reads commands up to a `)`, if it is `inner`, or to the end of the text.
+priv fn Parser.list(mut p: Parser, inner: bool) {
+    p.depth += 1
+    if p.depth > MOST_DEPTH { p.give_up() }
+    let c = Simple {}
+    // Where the pipeline that is being read begins.
+    let start = p.out.commands.len()
+    while true {
+        p.blanks()
+        if p.ended() {
+            p.out.opaque = p.out.opaque || inner
+            break
+        }
+        let ch = p.peek()
+        if ch == '\n' {
+            p.at += 1
+            p.finish(mut c)
+            p.skip_heredocs()
+            start = p.out.commands.len()
+        } else if ch == '&' && p.after(1) == '>' {
+            p.at += 1
+            p.redirect(mut c, true)
+        } else if ch == ';' && p.after(1) == ';' {
+            p.give_up()
+        } else if ch == ';' || ch == '&' || ch == '|' {
+            p.at += 1
+            // The other half of `&&`, `||` or `|&`.
+            let twice = ch != ';' && p.eat(ch)
+            let pipe = ch == '|' && !twice
+            if pipe && p.eat('&') { c.errors = true }
+            if ch == '&' && !twice { p.out.loose = true }
+            if ch == '&' && twice && p.depth == 1 && p.out.commands.is_empty() && c.redirects.is_empty() {
+                p.out.goes_first = true
+            }
+            // After `done` or `}` it could be any of what came before.
+            if c.words.is_empty() { start = 0 }
+            p.finish(mut c)
+            let now = p.out.commands.len()
+            if pipe { c.input = .Some(Span { start, end: now }) } else { start = now }
+        } else if ch == ')' && inner {
+            p.at += 1
+            // The text of a heredoc would come after what it belongs to.
+            if !p.heredocs.is_empty() { p.give_up() }
+            break
+        } else if ch == '(' && c.empty() && p.after(1) != '(' {
+            p.at += 1
+            p.list(true)
+        } else if ch == '(' || ch == ')' {
+            p.give_up()
+        } else if ch == '#' {
+            while !p.ended() && p.peek() != '\n' { p.at += 1 }
+        } else if (ch == '<' || ch == '>') && p.after(1) != '(' {
+            p.redirect(mut c, false)
+        } else {
+            p.word_of(mut c)
+        }
+    }
+    p.finish(mut c)
+    p.depth -= 1
+}
+
+/// The commands of a substitution. A heredoc that waits for the end of the line goes on after
+/// it, however many lines there are within.
+priv fn Parser.within(mut p: Parser) {
+    if !p.heredocs.is_empty() { p.give_up() }
+    p.list(true)
+}
+
+priv fn Parser.finish(mut p: Parser, mut c: Simple) {
+    let done = std.mem.replace(mut c, Simple {})
+    if !done.empty() { p.out.commands.push(move done) }
+}
+
+/// How many letters from here on `fine` lets through.
+priv fn Parser.run(p: Parser, fine: u32 -> bool) -> u64 {
+    let n: u64 = 0
+    while p.at + n < p.s.len() && fine(p.s[p.at + n]) { n += 1 }
+    n
+}
+
+/// Reads one word into the command `c`.
+priv fn Parser.word_of(mut p: Parser, mut c: Simple) {
+    // `2>` and the like.
+    let digits = p.run(is_digit)
+    if digits > 0 && (p.after(digits) == '<' || p.after(digits) == '>') && p.after(digits + 1) != '(' {
+        p.at += digits
+        p.redirect(mut c, false)
+        return
+    }
+    let from = p.at
+    let w = p.word()
+    if p.at == from { p.give_up(); return }
+    if c.words.is_empty() {
+        if !w.quoted && w.plain() {
+            match w.text {
+                // What follows is a command again.
+                "if" | "then" | "else" | "elif" | "fi" | "do" | "done" | "!" | "{" | "}" => return
+                "while" | "until" => { p.out.loose = true; return }
+                "for" => { p.for_words(); return }
+                "case" | "select" | "function" | "coproc" | "[[" | "esac" => { p.give_up(); return }
+                _ => ()
+            }
+        }
+        if assignment(w) is .Some(a) { c.assigns.push(a); return }
+    }
+    c.words.push(move w)
+}
+
+/// `NAME in WORDS` up to where `do` may come.
+priv fn Parser.for_words(mut p: Parser) {
+    let words: Vec<Word> = []
+    while true {
+        p.blanks()
+        if p.ended() { p.give_up(); return }
+        let ch = p.peek()
+        // What a heredoc holds would come here.
+        if ch == '\n' && !p.heredocs.is_empty() { p.give_up(); return }
+        if ch == ';' || ch == '\n' { p.at += 1; break }
+        if has_char("&|()<>#", ch) { p.give_up(); return }
+        let from = p.at
+        let w = p.word()
+        if p.at == from { p.give_up(); return }
+        words.push(move w)
+    }
+    if words.len() < 2 || !words[0].plain() || !words[1].plain() || words[1].text != "in" {
+        p.give_up()
+        return
+    }
+    let name = words[0].text.clone()
+    p.out.loops.push(Loop { name, words: words.slice(2, words.len()) })
+}
+
+priv fn Parser.redirect(mut p: Parser, mut c: Simple, both: bool) {
+    let reads = p.peek() == '<'
+    p.at += 1
+    let operator = p.run { x => has_char("<>&|-", x) }
+    if p.after(operator) == '\\' && p.after(operator + 1) == '\n' { p.out.opaque = true }
+    if reads && p.eat('<') {
+        c.given = true
+        if p.eat('<') {
+            p.blanks()
+            if p.word().dynamic { p.out.loose = true }
+            return
+        }
+        let tabs = p.eat('-')
+        p.blanks()
+        let end = p.word()
+        if end.text.is_empty() { p.give_up(); return }
+        p.heredocs.push(Heredoc { end: end.text.clone(), quoted: end.quoted, tabs })
+        return
+    }
+    let writes = !reads || p.eat('>')
+    if !reads && !p.eat('>') { let _ = p.eat('|') }
+    let copies = !both && p.eat('&')
+    p.blanks()
+    let target = p.word()
+    if target == (Word {}) { p.give_up(); return }
+    // `2>&1` and `>&-` name no file.
+    if copies && target.plain() && (target.text == "-" || is_digits(trim_right(target.text, "-"))) {
+        if target.text != "-" { c.errors = true }
+        // It is given nothing, or what nobody looks for here.
+        if reads { c.given = true }
+        return
+    }
+    c.redirects.push(Redirect { writes, target })
+}
+
+priv fn Parser.skip_heredocs(mut p: Parser) {
+    let waiting = std.mem.replace(mut p.heredocs, [])
+    for h in waiting {
+        while true {
+            if p.ended() { p.out.opaque = true; break }
+            let line = ""
+            while !p.ended() && p.peek() != '\n' { line.push_scalar(p.peek()); p.at += 1 }
+            p.at += 1
+            let bare = trim_left(line, if h.tabs { "\t" } else { "" })
+            if bare == h.end { break }
+            if h.quoted { continue }
+            // The shell runs or works out what stands in one like this, and joins its lines.
+            if line.contains("$$(") || line.contains("$${") || line.contains("$$[") || line.contains("`") || line.ends_with("\\") {
+                p.out.opaque = true
+            }
+            if line.contains("$$") { p.out.loose = true }
+        }
+    }
+    if p.at > p.s.len() { p.at = p.s.len() }
+}
+
+priv fn Parser.word(mut p: Parser) -> Word {
+    let w = Word {}
+    let (open_brace, splits) = (false, false)
+    while !p.ended() {
+        let c = p.peek()
+        if has_char(" \t\n;&|()", c) { break }
+        if c == '<' || c == '>' {
+            if p.after(1) != '(' {
+                // `{NAME}>FILE` sets a variable.
+                if w.text.starts_with("{") && w.text.ends_with("}") { p.out.opaque = true }
+                break
+            }
+            p.at += 2
+            w.dynamic = true
+            w.runs = true
+            w.text.push("<(…)")
+            p.within()
+        } else if c == '\'' {
+            w.quoted = true
+            p.at += 1
+            p.until_quote(mut w)
+        } else if c == '"' {
+            w.quoted = true
+            p.at += 1
+            p.in_double_quotes(mut w)
+        } else if c == '\\' {
+            p.at += 1
+            if p.ended() || p.peek() == '\n' {
+                p.out.opaque = true
+            } else {
+                w.quoted = true
+                w.text.push_scalar(p.peek())
+            }
+            p.at += 1
+        } else if c == '$' {
+            p.dollar(mut w, false)
+        } else if c == '`' {
+            p.give_up()
+        } else {
+            if c == '*' || c == '?' || c == '[' { w.glob = true }
+            if c == '{' { open_brace = true }
+            if open_brace && (c == ',' || (c == '.' && p.after(1) == '.')) { splits = true }
+            w.text.push_scalar(c)
+            p.at += 1
+        }
+    }
+    // Alone they are the names of tests.
+    if w.text == "[" || w.text == "[[" { w.glob = false }
+    // `{a,b}` is two words.
+    if splits { w.dynamic = true }
+    w.braces = splits
+    w
+}
+
+priv fn Parser.until_quote(mut p: Parser, mut w: Word) {
+    while true {
+        if p.ended() { p.give_up(); return }
+        let c = p.peek()
+        // Whether a heredoc begins here isn't worth knowing.
+        if c == '\n' && !p.heredocs.is_empty() { p.give_up(); return }
+        p.at += 1
+        if c == '\'' { return }
+        w.text.push_scalar(c)
+    }
+}
+
+priv fn Parser.in_double_quotes(mut p: Parser, mut w: Word) {
+    while true {
+        if p.ended() { p.give_up(); return }
+        let c = p.peek()
+        if c == '"' { p.at += 1; return }
+        if c == '\\' {
+            p.at += 1
+            if !p.ended() && p.peek() != '\n' {
+                let e = p.peek()
+                if !has_char("$$`\"\\", e) { w.text.push("\\") }
+                w.text.push_scalar(e)
+            }
+            p.at += 1
+        } else if c == '$' {
+            p.dollar(mut w, true)
+        } else if (c == '\n' && !p.heredocs.is_empty()) || c == '`' {
+            p.give_up()
+            return
+        } else {
+            w.text.push_scalar(c)
+            p.at += 1
+        }
+    }
+}
+
+/// A `$` and what belongs to it.
+priv fn Parser.dollar(mut p: Parser, mut w: Word, quoted: bool) {
+    p.at += 1
+    if p.joined() { p.out.opaque = true }
+    if p.ended() { w.text.push("$$"); return }
+    let c = p.peek()
+    if c == '(' {
+        // `$((…))` may hold substitutions of its own.
+        if p.after(1) == '(' { p.give_up(); return }
+        p.at += 1
+        w.dynamic = true
+        w.runs = true
+        w.text.push("$$(…)")
+        let from = p.out.commands.len()
+        p.within()
+        w.from.push(Span { start: from, end: p.out.commands.len() })
+    } else if c == '{' {
+        // Anything but `${NAME}` may work something out, and that can run commands.
+        let name = p.name(1)
+        if name.is_empty() || p.after(1 + name.len()) != '}' { p.give_up(); return }
+        p.at += name.len() + 2
+        p.variable(mut w, name, quoted, true)
+    } else if c == '[' {
+        // An older way to write `$((…))`.
+        p.give_up()
+    } else if (c == '\'' || c == '"') && !quoted {
+        // `$'\x41'` has escapes of its own, which could spell anything.
+        p.give_up()
+    } else if is_letter(c) || c == '_' {
+        let name = p.name(0)
+        p.at += name.len()
+        p.variable(mut w, name, quoted, false)
+    } else if is_digit(c) || has_char("@*#?$$!-", c) {
+        w.dynamic = true
+        w.runs = true
+        w.text.push("$$")
+        w.text.push_scalar(c)
+        p.at += 1
+    } else {
+        w.text.push("$$")
+    }
+}
+
+/// The name of a variable that begins `skip` letters from here.
+priv fn Parser.name(p: Parser, skip: u64) -> str {
+    let out = ""
+    let at = p.at + skip
+    if at < p.s.len() && is_digit(p.s[at]) { return out }
+    while at < p.s.len() && (is_letter(p.s[at]) || is_digit(p.s[at]) || p.s[at] == '_') {
+        out.push_scalar(p.s[at])
+        at += 1
+    }
+    out
+}
+
+priv fn Parser.variable(mut p: Parser, mut w: Word, name: str, quoted: bool, braced: bool) {
+    if p.joined() { p.out.opaque = true }
+    w.dynamic = true
+    let start = w.text.len()
+    w.text.push(if braced { "$${" } else { "$$" })
+    w.text.push(name)
+    if braced { w.text.push("}") }
+    w.vars.push(Var { name: name.clone(), at: Span { start, end: w.text.len() }, quoted })
+}
+
+/// `NAME=value` as its parts.
+priv fn assignment(w: Word) -> Option<Assign> {
+    let .Some((left, value)) = cut(w.text, "=") else { return .None }
+    let name = upto(left, "+") ?? left
+    if !is_name(name) { return .None }
+    let before = left.len() + 1
+    let v = w.clone()
+    v.text = value.to_owned()
+    for x in mut v.vars { x.at = Span { start: x.at.start - before, end: x.at.end - before } }
+    // What it is added to isn't known here.
+    if name.len() != left.len() { v.runs = true; v.dynamic = true }
+    .Some(Assign { name: name.to_owned(), value: v })
+}
+
+/// Whether it can be the name of a variable.
+priv fn is_name(s: str) -> bool {
+    if s.is_empty() || std.text.is_ascii_digit(s.byte(0)) { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_alnum(s.byte(i)) && s.byte(i) != '_' { return false } }
+    true
+}
