@@ -1,0 +1,150 @@
+/// The window in a terminal of its own.
+namespace cli.pty
+
+pub const ROWS: u16 = 30
+pub const COLS: u16 = 90
+priv const PATIENCE: u64 = 20 * rt.SECOND
+
+pub linear struct Window {
+    priv end: std.os.Fd
+    pub pid: i32
+    /// How it ended.
+    priv ended: Option<std.sys.Exit> = .None
+    priv over: bool = false
+    pub screen: vt.Terminal
+    /// All that was written to the terminal.
+    pub raw: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Window.open(w: testkit.World, args: Vec<str>) -> Window needs { rt.World } {
+    let env = w.env()
+    // What is copied then goes to the terminal, and not to the clipboard of this machine.
+    env.insert("SSH_CONNECTION", "there")
+    Window.of(args, w.path("work"), env)
+}
+
+/// Runs the program in a new terminal.
+pub fn Window.of(args: Vec<str>, dir: str, env: Map<str, str>) -> Window needs { rt.World } {
+    let program = cli.kit.program()
+    let all: Vec<str> = [program.clone()]
+    for a in args { all.push(a.clone()) }
+    let env = env.clone()
+    // The colors tell nothing here, but for a test that is about them.
+    if env.lookup("NO_COLOR") is .None { env.insert("NO_COLOR", "1") }
+    env.insert("TERM", "xterm-256color")
+    let made = try rt.Terminals.open(program, all, dir, cli.kit.envs(env), COLS, ROWS)
+    match move made {
+        .Ok(got) => {
+            let (end, pid) = move got
+            Window { end: move end, pid, screen: vt.Terminal.new(ROWS.to_u64(), COLS.to_u64()) }
+        }
+        .Err(e) => testkit.stop("$program: ${rt.io_text(e)}")
+    }
+}
+
+/// Ends it, whatever it is at.
+pub fn Window.close(move t: Window) needs { rt.World } {
+    let Window { end, pid, ended, over: _, screen: _, raw: _ } = move t
+    if ended is .None {
+        rt.Groups.kill(pid)
+        while rt.Groups.ended(pid) is .None { cli.kit.wait(2) }
+    }
+    std.sys.Fs.close_quiet(move end)
+}
+
+pub fn Window.press(mut t: Window, keys: str) needs { rt.World } {
+    let left = std.bytes.Bytes.new()
+    left.push_str(keys)
+    let at: u64 = 0
+    while at < left.len() {
+        match try rt.Terminals.write(t.end, left.view_of()[at..]) {
+            .Ok(n) => at += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return }
+                let _ = t.listen(5)
+            }
+        }
+    }
+}
+
+/// What the terminal shows, without what is empty at its end.
+pub fn Window.text(t: Window) -> str {
+    let all = ""
+    for r in 0..t.screen.rows() {
+        all.push(t.screen.row_text(r))
+        if !t.screen.row_wrapped(r) { all.push("\n") }
+    }
+    std.text.trim_end(all)
+}
+
+/// Takes in what is written within `most` milliseconds, and says whether anything was.
+pub fn Window.listen(mut t: Window, most: u64) -> bool needs { rt.World } {
+    if t.over { cli.kit.wait(most); return false }
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + most * rt.MILLI
+    while true {
+        match try std.sys.Fs.read_some(t.end, mut got) {
+            .Ok(0) => t.over = true
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if std.sys.Clock.now() < until { cli.kit.wait(1); continue }
+                } else {
+                    // On Linux a terminal that nobody has any more fails.
+                    t.over = true
+                }
+            }
+        }
+        break
+    }
+    if got.is_empty() { return false }
+    t.screen.feed(got.view_of())
+    t.raw.push_bytes(got.view_of())
+    true
+}
+
+/// Waits until the window looks as `fits` wants it.
+pub fn Window.until(mut t: Window, what: str, fits: str -> bool) needs { rt.World } {
+    let from = std.sys.Clock.now()
+    while !fits(t.text()) {
+        if std.sys.Clock.now() > from + PATIENCE { testkit.stop<()>("$what never came:\n${t.text()}") }
+        let _ = t.listen(50)
+    }
+}
+
+pub fn Window.sees(mut t: Window, text: str) needs { rt.World } { t.until(text, { s => s.contains(text) }) }
+
+/// Waits until the program is over, and tells how it ended, or -1 where a signal did it.
+pub fn Window.wait(mut t: Window) -> i32 needs { rt.World } {
+    let from = std.sys.Clock.now()
+    while t.ended is .None {
+        // What it still writes has to go somewhere.
+        let _ = t.listen(10)
+        t.ended = rt.Groups.ended(t.pid)
+        if std.sys.Clock.now() > from + 2 * PATIENCE { testkit.stop<()>("it never ended:\n${t.text()}") }
+    }
+    while t.listen(20) {}
+    if t.ended is .Some(e) { cli.kit.code_of(e) } else { -1 }
+}
+
+pub fn Window.said(t: Window) -> str { std.text.from_utf8_lossy(t.raw.view_of()) }
+
+/// The row that begins with this, counted from 1 as terminals do.
+pub fn Window.row(t: Window, begin: str) -> u64 needs { rt.World } {
+    let n: u64 = 0
+    for l in t.text().split("\n") {
+        n += 1
+        if l.starts_with(begin) { return n }
+    }
+    testkit.stop("no row begins with $begin:\n${t.text()}")
+}
+
+pub fn Window.click(mut t: Window, row: u64) needs { rt.World } { t.press("\x1b[<0;5;${row}M\x1b[<0;5;${row}m") }
+
+/// The background of a cell, or nothing where it is the terminal's own.
+pub fn Window.ground(t: Window, row: u64, col: u64) -> Option<(u8, u8, u8)> {
+    match t.screen.style_at(row, col).bg.to_color() {
+        .Rgb { r, g, b } => .Some((r, g, b))
+        _ => .None
+    }
+}

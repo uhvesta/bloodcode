@@ -107,6 +107,65 @@ priv fn Settings.new(env: Map<str, str>) -> Settings needs { rt.World } fails { 
     }
 }
 
+/// Holds signals back from all threads that are started from now on, as the window wants it, and ends
+/// the program with one until the window is there.
+priv linear struct Guard { watcher: std.sys.SignalWatcher, stop: std.sync.Sink<bool>, thread: std.sys.Thread<()> }
+
+priv linear struct Watch { fd: i32, ch: std.sync.Channel<bool> }
+
+/// Nothing but the first thread can tell which signal it was. Of those that a person sends here all
+/// but a few are Ctrl-C.
+priv fn watch(move w: Watch) needs { std.sys.Process, std.sys.Poll } {
+    let Watch { fd, ch } = move w
+    let slot = std.sync.IoSlot.new()
+    let over = ch.with_receiver { rx => slot.chan(rx) }
+    let signals = std.os.from_raw(fd)
+    let ends = slot.io(signals.borrow(), std.sys.Interest.of(.Readable)) ?? std.sync.WaitSource.none()
+    while ends.is_valid() {
+        if slot.chan_recv(over) is .Ok(_) { break }
+        let came = std.sync.wait_any(mut slot, [over.source(), ends], .None) catch { _ => break }
+        if came == .Some(1u32) { std.sys.Process.exit(130) }
+    }
+    if ends.is_valid() { let _ = try slot.remove(ends) }
+    let _ = std.os.into_raw(move signals)
+    let _ = slot.remove_chan(move over)
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sync.Channel.close_drain(move ch) { move _x => {} }
+}
+
+/// `None` where signals do what they always do.
+priv fn Guard.new() -> Option<Guard> needs { cli.Front } {
+    let watcher = match try std.sys.Signals.open([.Hup, .Term, .Int, .Quit]) { .Ok(w) => move w, .Err(_) => return .None }
+    let fd = if std.sys.Signals.poll_fd(watcher) is .Some(f) { f.raw_fd() } else { -1i32 }
+    let ch: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    let stop = ch.sink()
+    match std.sys.Thread.spawn(Watch { fd, ch: move ch }, rt.named("signals"), { move w => watch(move w) }) {
+        .Ok(t) => .Some(Guard { watcher: move watcher, stop: move stop, thread: move t })
+        .Err(e) => {
+            let Watch { fd: _, ch } = rt.arg_of(move e)
+            std.sync.Sink.release(move stop)
+            std.sync.Channel.close_drain(move ch) { move _x => {} }
+            let_go(move watcher)
+            .None
+        }
+    }
+}
+
+/// From now on nobody but the window hears of signals. They are held back until what this gives is
+/// closed.
+priv fn Guard.rest(move g: Guard) -> std.sys.SignalWatcher {
+    let Guard { watcher, stop, thread } = move g
+    let _ = stop.send(true)
+    std.sync.Sink.release(move stop)
+    std.sys.Thread.join(move thread)
+    move watcher
+}
+
+priv fn let_go(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
+
+/// What the window is to begin with, once the other machine is there.
+priv linear struct Ready { link: client.Client, st: term.Start }
+
 pub fn run(env: Map<str, str>, t: cli.args.Task) -> u8 needs { cli.Front } fails { cli.Stop } {
     let (place, named) = place_of(env, t)?
     if t.print is .Some(_) {
@@ -116,12 +175,34 @@ pub fn run(env: Map<str, str>, t: cli.args.Task) -> u8 needs { cli.Front } fails
     cli.window.need_terminal()?
     let config = agent.Config.load(env) catch { e => fail cli.fell(e.text()) }
     agent.make_home(config.home)
-    let own = Settings.new(env)?
+    let guard = Guard.new()
+    let own = match try Settings.new(env) {
+        .Ok(o) => move o
+        .Err(e) => {
+            if move guard is .Some(g) { let_go(Guard.rest(move g)) }
+            fail e
+        }
+    }
     defer Settings.end(move own)
+    let got = try ready(config, place, named, own.own, t)
+    let held: Option<std.sys.SignalWatcher> = if move guard is .Some(g) { .Some(Guard.rest(move g)) } else { .None }
+    defer { if move held is .Some(w) { let_go(move w) } }
+    let begins: Ready = match move got { .Ok(r) => move r, .Err(e) => fail e }
+    let Ready { link, st } = move begins
+    let shown = cli.window.show(config, st, .Some(move link), .Some(own.own.share()))?
+    if shown is .Some(l) {
+        let to = if t.connect is .Some(at) { "--connect $at" } else if place is .Host(h) { "--host ${h.text()}" } else { "" }
+        cli.say("To go on with this session: cheaphand $to -r ${cli.window.short(l.session)}")
+    }
+    0
+}
+
+/// Connects, and finds the folder and the session there.
+priv fn ready(config: agent.Config, place: client.Place, named: str, own: client.Own, t: cli.args.Task) -> Ready needs { cli.Front } fails { cli.Stop } {
     if place is .Host(h) { cli.say("Connecting to ${h.text()}…") }
     // The first time ssh may ask for a password, so this is before the window takes the terminal.
-    let c = connect(place, own.own)?
-    defer client.Client.end(move c)
+    let c = connect(place, own)?
+    errdefer client.Client.end(move c)
     let .Some(far) = c.far() else { fail cli.misused("That server is on this machine") }
     let (resume, cwd) = session_of(c, far, named, t)?
     if t.trust { let _ = c.trust(cwd) catch { e => fail cli.fell(e.text()) } }
@@ -132,6 +213,8 @@ pub fn run(env: Map<str, str>, t: cli.args.Task) -> u8 needs { cli.Front } fails
         cli.say("${if known { "Back in" } else { "Made" }} the worktree $cwd on the branch $branch of ${far.name}.")
     }
     let opening = protocol.OpenSession { dirs: t.dirs.map { d => std.path.join(cwd, d) }, ..cli.window.opening_of(t) }
-    // TODO(port): the window itself, `term.run`, which the package `term` is to have.
-    fail cli.fell("not yet: the window in $cwd with ${opening.dirs.len()} more folders and session $resume")
+    Ready {
+        link: move c
+        st: term.Start { home: config.home.clone(), user_home: far.made.home.clone(), place: place.clone(), cwd, opening, resume, lists: t.lists(), message: cli.window.first_message(t) }
+    }
 }

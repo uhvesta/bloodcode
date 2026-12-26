@@ -1,0 +1,243 @@
+/// The window in a terminal of its own, with the real server and runtime and a scripted model.
+namespace cli.window.tests
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+priv fn says(s: str) -> testkit.Say { testkit.says(s) }
+
+/// What a model says could set the clipboard or the title.
+@timeout(ms: 900000)
+test "an answer does nothing to the terminal" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("a\x1b]52;c;ZXZpbA==\x07b\x1b]0;title\x07c.")]))? else { return }
+        defer testkit.World.end(move w)
+        let t = cli.pty.Window.open(w, ["-p", "go"])
+        defer cli.pty.Window.close(move t)
+        t.sees("abc.")
+        check(!t.said().contains("\x1b"), t.said())
+    }
+}
+
+@timeout(ms: 900000)
+test "a task in the window" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("seq 40 > n.txt && cat n.txt"), says("There are **40** numbers."), says("Here again.")]))? else { return }
+        defer testkit.World.end(move w)
+        w.set("permissions", serde.string("ask"))
+        let t = cli.pty.Window.open(w, ["count", "to", "forty"])
+        defer cli.pty.Window.close(move t)
+        // Whether it is taken for a change of files hangs on where the tests run.
+        t.sees("this command?")
+        // A key that comes with the question isn't an answer to it.
+        cli.kit.wait(700)
+        t.press("1")
+        t.sees("There are 40 numbers.")
+        t.sees("n.txt (new)")
+        t.sees("$$ seq 40")
+        t.sees("40 lines")
+        // A click opens the output, and another one closes it.
+        t.click(t.row("$$ seq 40"))
+        t.until("all of the output", { s => !s.contains("40 lines") })
+        t.press("\x1b[F")
+        t.press("\x0f")
+        t.press("\x0f")
+        t.sees("40 lines")
+        // Copying goes to the terminal, where no program can take it.
+        t.press("\x19")
+        t.sees("Sent to the terminal")
+        assert t.said().contains("\x1b]52;c;VGhlcmUgYXJlICoqNDAqKiBudW1iZXJzLg==")
+        // Without its server it goes on in a new one.
+        assert cli.kit.cheaphand(w, ["stop"]).code == 0
+        t.sees("was started again")
+        t.press("again\r")
+        t.sees("Here again.")
+        t.press("\x04")
+        t.sees("To go on with this session: cheaphand -r")
+        assert t.wait() == 0
+        for left in ["\x1b[?1049l", "\x1b[?1006l", "\x1b[?2004l"] { check(t.said().contains(left), left) }
+    }
+}
+
+/// What the window's ground is, and all it wrote.
+priv fn shows(w: testkit.World) -> (Option<(u8, u8, u8)>, str) needs { rt.World } {
+    let env = w.env()
+    env.insert("NO_COLOR", "")
+    env.insert("COLORTERM", "truecolor")
+    let t = cli.pty.Window.of([], w.path("work"), env)
+    defer cli.pty.Window.close(move t)
+    t.sees("? keys")
+    let ground = t.ground(12, 40)
+    t.press("\x04")
+    check(t.wait() == 0, t.text())
+    while t.listen(200) {}
+    (ground, t.said())
+}
+
+/// The window has a background of its own, and the terminal has its colors back after it.
+@timeout(ms: 900000)
+test "the background is there for as long as the window" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        w.set("theme", serde.string("dark"))
+        let given = "\x1b]11;#0d1117\x1b\\"
+        let back = "\x1b]111\x1b\\"
+        let (ground, raw) = shows(w)
+        assert ground == .Some((0x0d, 0x11, 0x17))
+        check((raw.find(given) ?? 1 << 30) < (raw.rfind(back) ?? 0), raw)
+        w.set("background", serde.string("terminal"))
+        let (ground, raw) = shows(w)
+        assert ground is .None
+        assert !raw.contains(given) && !raw.contains(back)
+    }
+}
+
+/// The list comes first, and as much of an id as cheaphand tells opens a session right away.
+@timeout(ms: 900000)
+test "a session is picked as the window opens" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("The first answer."), says("Another answer.")]))? else { return }
+        defer testkit.World.end(move w)
+        for (task, answer) in [("one", "The first answer."), ("two", "Another answer.")] {
+            let t = cli.pty.Window.open(w, [task.clone()])
+            defer cli.pty.Window.close(move t)
+            t.sees(answer)
+            t.press("\x04")
+            assert t.wait() == 0
+        }
+        let t = cli.pty.Window.open(w, ["--resume"])
+        defer cli.pty.Window.close(move t)
+        t.sees("2 sessions")
+        t.sees("  ID ")
+        t.press("one")
+        t.sees("1 session")
+        let all = t.text()
+        let rest = all[(all.find("  ID ") ?? 0) + 5..].clone()
+        let id = text.trim(rest).to_owned()
+        id = id[0..(id.find("\n") ?? id.len())].clone()
+        id = id[0..(id.find(" ") ?? id.len())].clone()
+        check(id.len() == 36, id)
+        t.press("\r")
+        t.sees("The first answer.")
+        t.press("/new\r")
+        t.until("a fresh one", { s => !s.contains("The first answer.") })
+        t.sees("scripted")
+        t.press("/resume ${id[0..8]}\r")
+        t.sees("The first answer.")
+    }
+}
+
+@timeout(ms: 900000)
+test "a window stays with its draft when the server keeps ending" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let t = cli.pty.Window.open(w, [])
+        defer cli.pty.Window.close(move t)
+        t.sees("scripted")
+        t.press("half a thought")
+        t.sees("half a thought")
+        let home = w.path("home")
+        let last: Option<i32> = .None
+        let from = std.sys.Clock.now()
+        while !t.text().contains("The server keeps ending") {
+            check(std.sys.Clock.now() < from + 40 * rt.SECOND, t.text())
+            let _ = t.listen(200)
+            // Each one is given the time to be connected to.
+            let pid = client.server_pid(home)
+            if pid is .Some(p) && pid != last {
+                let _ = t.listen(500)
+                std.sys.Process.kill(p.to_u64(), 9)?
+                last = pid
+            }
+        }
+        t.until("another server", { s => !s.contains("The server keeps ending") })
+        check(t.text().contains("half a thought"), t.text())
+    }
+}
+
+@timeout(ms: 900000)
+test "a window needs a terminal" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, [])
+        check(o.code == 2 && o.err.contains("use cheaphand -p"), o.err)
+    }
+}
+
+/// Kills the runtime of this session, and not those of the tests beside it.
+priv const KILL: str = r#"for p in $(pgrep -P $PPID copilot); do ps eww $p | grep -q "CHEAPHAND_HOME=$CHEAPHAND_HOME " && kill -9 $p; done; sleep 20"#
+
+@timeout(ms: 900000)
+test "errors and the way on" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([
+            testkit.Say.fails_with(402, "Nothing left"), says("The first is done."), testkit.bash(KILL), testkit.bash(KILL), testkit.bash(KILL), says("The second is done."),
+        ]))? else { return }
+        defer testkit.World.end(move w)
+        let t = cli.pty.Window.open(w, ["do the first"])
+        defer cli.pty.Window.close(move t)
+        t.sees("wants more credits: Nothing left")
+        // What is being typed stays, and the error with it.
+        t.press("/retry")
+        t.sees("go on from where the model failed")
+        t.press("\r")
+        t.sees("The first is done.")
+        t.press("do the second\r")
+        // Twice the turn goes on by itself.
+        t.sees("The turn goes on.")
+        t.sees("The Copilot runtime stopped by itself. What was said is kept.")
+        t.press("half a thought")
+        t.sees("half a thought")
+        t.press("\x03")
+        t.press("/retry\r")
+        t.sees("The second is done.")
+    }
+}
+
+@timeout(ms: 900000)
+test "an editor that is broken off takes nothing along" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let env = w.env()
+        // What Ctrl-C does: all that the terminal shows gets the signal.
+        env.insert("VISUAL", "kill -INT $$PPID; printf ' and more' >>")
+        let t = cli.pty.Window.of([], w.path("work"), env)
+        defer cli.pty.Window.close(move t)
+        t.sees("? keys")
+        t.press("half a thought\x07")
+        t.sees("half a thought and more")
+        t.press("\x15\x04")
+        assert t.wait() == 0
+    }
+}
+
+@timeout(ms: 900000)
+test "much that is typed at once is there at once" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let t = cli.pty.Window.open(w, [])
+        defer cli.pty.Window.close(move t)
+        t.sees("? keys")
+        // No terminal marks it as a paste.
+        t.press("${"word ".repeat(600)} the end")
+        t.sees("word  the end")
+    }
+}
+
+@timeout(ms: 900000)
+test "ctrl-d installs nothing" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let env = w.env()
+        env.insert("CHEAPHAND_HOME", w.path("empty"))
+        let t = cli.pty.Window.of([], w.path("work"), env)
+        defer cli.pty.Window.close(move t)
+        t.sees("[Y/n]")
+        t.press("\x04")
+        t.sees("Then install it with cheaphand setup")
+    }
+}
