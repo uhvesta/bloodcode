@@ -12,7 +12,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 FILES = re.compile(r'\.(json|jsonl|md|lock|log|sock|txt|toml)$')
 METHOD = re.compile(r'"((?:server|file|folder|settings|kinds|shell|plugin|skill|intents|link|move|session|about|pull|review|code|notes)\.[a-z_]+)"')
-VARIABLE = re.compile(r'CHEAPHAND_[A-Z_]*[A-Z]')
+# Those for tests alone aren't in the list one by one.
+VARIABLE = re.compile(r'CHEAPHAND_(?!TEST_)[A-Z_]*[A-Z]')
 
 
 def snake(name):

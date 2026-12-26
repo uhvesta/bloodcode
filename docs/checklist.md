@@ -105,7 +105,7 @@ Each line has three marks:
 | `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | ~ | ~ |  |
 | `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | ~ |  |  |
 | `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime |  |  |  |
-| `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB` · for tests | x |  |  |
+| `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests | x |  |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | ~ | ~ |  |
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | ~ |
 | `NO_COLOR`, `COLORTERM`, `TERM` · what colors there are | ~ | ~ |  |
