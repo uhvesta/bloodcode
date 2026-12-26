@@ -1,0 +1,210 @@
+/// `cheaphand-desktop`: the window, on the server of this machine or of another one.
+namespace window
+
+priv const NAME: str = "cheaphand"
+
+@derive(Copy, Eq, Show)
+enum Win { Main }
+
+/// What the window's loop hears of.
+@derive(Eq, Show)
+enum Msg {
+    Did(boxes.Heard)
+    /// How large the window is now, and whether it is in front of the others.
+    Is(f32, f32, f32, bool)
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, rt.Real } { begin() } }
+
+priv bundle Needs = { std.sys.Env, ui.WindowHost, ui.desktop.Host, rt.World, rt.Own, std.sys.Stdio }
+
+priv fn begin() -> u8 needs { Needs } {
+    let asked = match desktop.start.read_args(std.os.args()) {
+        .Ok(a) => a.clone()
+        .Err(why) => {
+            std.sys.Stdio.eprintln("cheaphand-desktop: $why.")
+            std.sys.Stdio.eprintln("usage: cheaphand-desktop [--host MACHINE] [FOLDER]")
+            return 2
+        }
+    }
+    if asked.version { let _ = try std.sys.Stdio.write_out("cheaphand-desktop ${protocol.VERSION}\n"); return 0 }
+    match run(asked) {
+        .None => 0
+        .Some(why) => { std.sys.Stdio.eprintln("cheaphand-desktop: $why."); 1 }
+    }
+}
+
+/// The folder with the letters: in the program's bundle, beside it, or in the source.
+priv fn fonts_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Process.self_path()) is .Ok(own) {
+        let real = rt.canonical(own) ?? own.clone()
+        for name in ["../Resources/fonts", "../share/cheaphand/fonts", "fonts"] { let d = desktop.start.beside_of(real, name); if rt.is_dir(d) { return d } }
+    }
+    "boxes/fonts"
+}
+
+/// Whether the system's colors are dark. `ui` doesn't tell, so the system is asked.
+priv fn system_is_dark() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let ask: Vec<str> = if std.os.macos() { ["defaults", "read", "-g", "AppleInterfaceStyle"] } else { ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"] }
+    let .Ok(ran) = try rt.Program { args: ask, limit: rt.SECOND }.run() else { return false }
+    text.lower(ran.out).contains("dark")
+}
+
+/// How far the time here is ahead of UTC, in milliseconds.
+priv fn ahead() -> i64 needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(ran) = try rt.Program { args: ["date", "+%z"], limit: rt.SECOND }.run() else { return 0 }
+    let z = text.trim(ran.out).to_owned()
+    if z.len() != 5 { return 0 }
+    let n = rt.whole(z[1..]) ?? 0
+    let ms = ((n / 100 * 60 + n % 100) * 60_000).to_i64()
+    if z.starts_with("-") { 0 - ms } else { ms }
+}
+
+/// Shows the window until it is closed. Says why there is none.
+priv fn run(asked: desktop.start.Asked) -> Option<str> needs { Needs } {
+    let env = desktop.start.environment()
+    let home = desktop.start.home_dir(env)
+    if (try rt.make_dirs(home, 0o700)) is .Err(e) { return .Some("$home: ${rt.io_text(e)}") }
+    let program = desktop.start.find_program(env)
+    let runs = program.clone() ?? ""
+    let cwd = asked.cwd.clone()
+    let place: client.Place = .Here { home: home.clone(), program: runs.clone() }
+    if asked.host.is_empty() {
+        if program is .None { return .Some("The cheaphand program isn't here. Put it on the PATH, or beside this one") }
+        match desktop.start.first_folder(asked.cwd, env) { .Ok(d) => cwd = d.clone(), .Err(why) => return .Some(why.clone()) }
+    } else {
+        match (try client.Host.parse(asked.host)) {
+            .Ok(h) => { if cwd.is_empty() { cwd = h.folder.clone() }; place = .Host(h.clone()) }
+            .Err(e) => return .Some(e.text())
+        }
+    }
+    let folder = fonts_dir()
+    let fonts = match (try boxes.Fonts.open(folder)) { .Ok(f) => move f, .Err(e) => return .Some(e.text()) }
+    let opening = protocol.OpenSession {}
+    // Another machine has an environment of its own.
+    if asked.host.is_empty() { for k in env.keys_view() { if env.get_view(k) is .Some(v) { opening.env.insert(k.clone(), v.to_owned()) } } }
+    let mail = rt.Mail.new<client.Heard>()
+    let _ = try rt.make_dirs(std.path.join(home, "logs"), 0o700)
+    let fleet = client.Fleet.new(home, runs, .None, desktop.start.log_path(home), mail.sink())
+    let drafts = load_drafts(home)
+    let live = Live { home: home.clone(), user_home: desktop.start.user_home(env), place, fleet: move fleet, mail: move mail, kept: drafts.clone() }
+    let metrics = easel.Easel.new(fonts, 1.0)
+    let w = desktop.Shell.new(desktop.Desk.new(cwd, desktop.start.user_home(env), opening), move fonts, drafts, std.os.macos())
+    let why = show(mut w, mut live, mut metrics, folder)
+    // What was typed a moment ago isn't written down yet, and an intent is with the server, which
+    // hears of what was asked for before the end.
+    if w.store.state.unkept() is .Some(d) { live.keep(d.to_owned()) }
+    w.send(.Intents(.Save))
+    let chores: Vec<Chore> = []
+    while w.asks() is .Some(r) { live.does(mut w, r, mut chores) }
+    live.end()
+    why
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn show(mut w: desktop.Shell, mut live: Live, mut metrics: easel.Easel, folder: str) -> Option<str> needs { Needs } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    let from = now()
+    let ahead = ahead()
+    let spot = desktop.start.Spot.load(live.home)
+    let size: (f32, f32) = if spot is .Some(s) { (s.width, s.height) } else { (1280.0, 820.0) }
+    let title = NAME
+    let front = false
+    let dressed = false
+    let inbox: Vec<Msg> = []
+    let chores: Vec<Chore> = []
+    let ticked = from
+    let active = from
+    w.darkens(system_is_dark())
+    loop {
+        // The first moment isn't 0, which stands for "never" here and there.
+        w.clock((now() - from) / rt.MILLI + 10_000)
+        w.wall(view.Wall { now: (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64(), ahead })
+        let pace = w.store.state.pace()
+        if w.store.state.moves() && now() - ticked >= pace * rt.MILLI { ticked = now(); w.tick() }
+        while w.asks() is .Some(q) { live.does(mut w, q, mut chores) }
+        if live.listen(mut w, mut chores) { active = now() }
+        let handle = r.window_handle(.Main)
+        for c in std.mem.take(mut chores) {
+            match c {
+                .Copy(words) => { let _ = ui.engine.host_clipboard_write(handle, words) }
+                .Notify(talk, n) => { let _ = try ui.desktop.notify(ui.desktop.Notification { title: n.title.clone(), body: n.body.clone(), identifier: .Some("$talk") }) }
+            }
+        }
+        let quits = false
+        for x in std.mem.take(mut w.wishes) {
+            match x {
+                .Copy(words) => { let _ = ui.engine.host_clipboard_write(handle, words) }
+                .Paste => if ui.engine.host_clipboard_read(handle) is .Some(words) { w.pasted(words) }
+                .Page(url) => { let _ = try ui.desktop.open_url(url) }
+                .Show(path) => { let _ = try ui.desktop.reveal_file(path) }
+                .Open(path) => open_there(path)
+                .PickFolder => pick_folder(mut w)
+                .Title(t) => title = t.clone()
+                .Close | .Quit => quits = true
+            }
+        }
+        let clicked = (try ui.desktop.poll_notification_click()).ok() ?? .None
+        if clicked is .Some(id) {
+            let talk: Option<u64> = try std.num.parse_u64(id)
+            if talk is .Some(n) { w.send(.Front(n)) }
+        }
+        if quits { return .None }
+        if w.stale { w.draw(size.0, size.1); r.invalidate(.Main) }
+        // Servers answer quickly after input, and rarely otherwise.
+        r.set_idle_wait_ms(if w.store.pending() > 0 || now() - active < 2 * rt.SECOND { 8 } else { 50 })
+        let theme: ui.tokens.Theme = if w.sight.look.dark { .Dark } else { .Light }
+        let open = r.next(mut inbox,
+            { _, mut sh =>
+                sh.window_with(.Main, title, ui.app.WindowSpec {
+                    kind: .Standard { initial_size: ui.app.Size { w: size.0, h: size.1 }, min: .Some(ui.app.Size { w: 560.0, h: 400.0 }), toolbar: .Unified {} }, theme, capacity: 4096,
+                })
+                sh.on_change { info => .Is(info.w, info.h, info.scale, info.focused) }
+            },
+            { _, _, mut v => if dressed { metrics.part(mut v, "page", w.frame, size.0, size.1, { move h => Msg.Did(h) }) } },
+            { mut all, move msg, mut _cmds => all.push(move msg) },
+        )
+        if !dressed { dressed = r.with_window(.Main) { mut sh => let _ = easel.dress(mut sh, folder) }; r.invalidate(.Main) }
+        w.clock((now() - from) / rt.MILLI + 10_000)
+        for msg in std.mem.take(mut inbox) {
+            active = now()
+            match msg {
+                .Did(h) => w.hear(h.clone())
+                .Is(width, height, scale, on) => {
+                    if (width, height) != size { size = (width, height); w.stale = true }
+                    metrics.scale = scale
+                    if on != front {
+                        front = on
+                        if on { w.darkens(system_is_dark()) }
+                        w.fronts(on)
+                    }
+                }
+            }
+        }
+        if !open {
+            // `ui` doesn't say where the window stands, so what is known of that stays.
+            let at: (f32, f32) = if spot is .Some(s) { (s.x, s.y) } else { (0.0, 0.0) }
+            // That it stands elsewhere next time is no reason to stay open.
+            let _ = try desktop.start.Spot { x: at.0, y: at.1, width: size.0, height: size.1, large: false }.save(live.home)
+            return .None
+        }
+    }
+}
+
+/// Opens one of the program's own files in the program that the system has for those.
+priv fn open_there(path: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try rt.Program { args: [if std.os.macos() { "open" } else { "xdg-open" }, path.clone()], limit: 5 * rt.SECOND }.run()
+}
+
+/// The system's own dialog for a folder. Where there is none, the box for a path is what is left.
+priv fn pick_folder(mut w: desktop.Shell) needs { ui.desktop.Host } {
+    match (try ui.desktop.open_files(ui.desktop.OpenFileOptions { prompt: .Some("Work here"), can_choose_files: false, can_choose_directories: true })) {
+        .Ok(.Some(all)) => if !all.is_empty() { w.send(.InFolder(.Some(all[0].clone()))) }
+        .Ok(.None) => {}
+        .Err(_) => w.send(.Palette(.Some(.Folder)))
+    }
+}
+
+// TODO(port): the menu bar of a Mac (`menus` of main.rs), which `ui` has no way to set yet.

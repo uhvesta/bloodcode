@@ -58,12 +58,12 @@ What a key does stands in one table, `bindings` in `shell/binds.blood`, with the
 
 | | |
 |---|---|
-| The menu bar | `ui`'s `Menu`, set by `ui.app`. Each item is a `Command`, as a key is. |
+| The menu bar | Blood's `ui` can't set one yet: it has menus only for the tray. Every item of the Rust app's bar has its key here already. |
 | Notifications, and a press on one | `ui.desktop`: `notify`, `poll_notification_click`. The identifier is the number of the conversation. |
 | The folder panel | `ui.desktop.open_files` with `directories` |
 | A picture on the clipboard, and copied files | `ui.desktop.clipboard_read_png`, `clipboard_read_files`. Text goes by `ui.engine.host_clipboard_read` and `_write`. |
 | Pages in the browser, a file in its folder | `ui.desktop.open_url`, which takes nothing but pages, and `reveal_file` |
-| Files let go of over the window | The capability `file_drop` of `ui` is there by name; what comes of it is looked at in `window/main.blood` |
+| Files let go of over the window | The capability `file_drop` of `ui` is there by name only: nothing comes of it yet |
 | The badge | `ui.desktop.set_dock_badge`. The Rust app has none, and so nor does this one. |
 
 On Linux `ui.desktop` can do none of it, and `window` says so once, where somebody asks for it.
@@ -75,7 +75,8 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 | Rust | Here | |
 |---|---|---|
 | `world.rs` | `world.blood` | `Request` and `Then` in place of the two traits |
-| `main.rs`, `live.rs`, `start.rs` | `window/` | |
+| `main.rs`, `live.rs` | `window/main.blood`, `window/live.blood` | |
+| `start.rs` | `start/start.blood` | in `desktop`, so that its tests need no C compiler |
 | `look.rs` | `look.blood`, and `boxes/fonts` | |
 | `parts.rs`, `shell/parts.rs` | `parts.blood`, `shell/parts.blood` | |
 | `marks.rs`, `shell/copying.rs` | `marks.blood` | `boxes` has most of it |

@@ -1,0 +1,148 @@
+/// The servers of this computer and of others, and the files beside them: does what the window asks
+/// for and tells it what comes of it.
+namespace window
+
+/// A request that a server has, and what its answer is for.
+priv struct Sent { id: u64, then: desktop.Then }
+
+/// What of the outside is live.
+linear struct Live {
+    home: str
+    user_home: str
+    place: client.Place
+    fleet: client.Fleet<client.Heard>
+    mail: rt.Mail<client.Heard>
+    sent: Vec<Sent> = []
+    /// The talks that asked what would go with a session, by the number of that.
+    weighs: Vec<(u64, u64)> = []
+    /// The session that is on its way to another machine: its number, whose it is, and what goes.
+    carries: Option<(u64, u64, protocol.Haul)> = .None
+    /// The drafts as this window wrote or found them last.
+    kept: desktop.Drafts
+    /// Told once.
+    warned: bool = false
+}
+
+/// What the window has to do itself.
+@derive(Eq, Show)
+enum Chore { Copy(str), Notify(u64, view.Notice) }
+
+fn drafts_file(home: str) -> str { std.path.join(home, "drafts.json") }
+
+/// What wasn't sent the last time.
+fn load_drafts(home: str) -> desktop.Drafts needs { std.sys.Fs } { desktop.Drafts.read((try std.sys.Fs.read_text(drafts_file(home))).ok() ?? "") }
+
+/// Has the window do what comes of an answer.
+priv fn Live.after(mut l: Live, mut w: desktop.Shell, move a: desktop.After, mut chores: Vec<Chore>) needs { rt.World } {
+    match move a {
+        .Nothing => {}
+        .Act(it) => w.send(it)
+        .Ask(r) => l.does(mut w, r, mut chores)
+    }
+}
+
+/// Does one of the things that the window asked for.
+fn Live.does(mut l: Live, mut w: desktop.Shell, move r: desktop.Request, mut chores: Vec<Chore>) needs { rt.World } {
+    match move r {
+        .Link => {
+            l.fleet.join("", l.place, .None, false)
+            w.send(.Places { last: l.fleet.last(), names: client.ssh_names(l.user_home) })
+        }
+        .Call { machine, method, params, then } => {
+            let id = l.fleet.ask(machine, method, params)
+            l.sent.push(Sent { id, then })
+        }
+        .Machines { all, new } => {
+            for name in l.fleet.names() { if !name.is_empty() && !all.contains(name) { l.fleet.part(name, true) } }
+            for name in all {
+                if l.fleet.has(name) { continue }
+                if (try client.Host.parse(name)) is .Ok(h) { l.fleet.join(name, .Host(h.clone()), .None, new == .Some(name.clone())) }
+            }
+        }
+        .Reach { machine, mend } => if mend { l.fleet.mend(machine) } else { l.fleet.again(machine) }
+        .Answer { id, says } => l.fleet.answer(id, says)
+        .Weigh { talk, from, to, take } => l.weighs.push((l.fleet.weigh(from, to, take), talk))
+        .Carry { talk, haul } => {
+            let id = l.fleet.carry(haul.clone())
+            l.carries = .Some((id, talk, haul))
+        }
+        .StopCarry => if l.carries is .Some((id, _, _)) { l.fleet.stop(id) }
+        .Copy(words) => chores.push(.Copy(words))
+        .Notify { talk, notice } => chores.push(.Notify(talk, notice))
+        .OpenApp { talk, link, says, note } => {
+            let why: Option<str> = .None
+            if (try client.open_app(link)) is .Err(e) { why = .Some(e.why.clone()) }
+            w.send(.AppOpened { talk, says, note, why })
+        }
+        .SaidBefore { talk, cwd } => w.send(.SaidBefore { talk, said: client.Said.open(l.home, cwd).1 })
+        // A history that can't be written is no reason to stop.
+        .Say { cwd, text: words } => { let _ = try client.Said.open(l.home, cwd).0.add(words) }
+        .Keep(drafts) => l.keep(drafts)
+        .Now(a) => w.send(a)
+    }
+}
+
+/// Writes down what isn't sent yet, without what another window has written there since.
+fn Live.keep(mut l: Live, drafts: desktop.Drafts) needs { std.sys.Fs, std.sys.Process } {
+    let all = drafts.after(l.kept, load_drafts(l.home))
+    l.kept = drafts.clone()
+    match all.written() {
+        .Some(words) => { let _ = try client.known.write(drafts_file(l.home), words) }
+        .None => { let _ = try std.sys.Fs.remove(drafts_file(l.home)) }
+    }
+}
+
+/// Takes in what the servers told. Says whether there was something.
+fn Live.listen(mut l: Live, mut w: desktop.Shell, mut chores: Vec<Chore>) -> bool needs { rt.World } {
+    let any = false
+    // Not all at once, so that the window is drawn between them.
+    for _ in 0..400 {
+        let .Some(h) = l.mail.ready() else { break }
+        any = true
+        match h {
+            .Told { machine, news } => told(mut w, machine, news)
+            .Answer { id, machine, result } => if l.sent.find_index({ s => s.id == id }) is .Some(i) {
+                let then = l.sent[i].then.clone()
+                let _ = l.sent.try_remove(i)
+                let got: Result<std.json.Value, str> = match result { .Ok(v) => .Ok(v.clone()), .Err(e) => .Err(e.message.clone()) }
+                l.after(mut w, then.said(machine, got), mut chores)
+            }
+            .Weighed { id, result } => if l.weighs.find_index({ x => x.0 == id }) is .Some(i) {
+                let talk = l.weighs[i].1
+                let _ = l.weighs.try_remove(i)
+                w.send(.Carry(.Weighed(talk, match result { .Ok(haul) => .Ok(haul.clone()), .Err(e) => .Err(e.message.clone()) })))
+            }
+            .Leg { id, leg } => if l.carries is .Some((own, talk, _)) && own == id { w.send(.Carry(.Leg(talk, leg.clone()))) }
+            .Carried { id, result } => {
+                let was = l.carries.clone()
+                if was is .Some((own, talk, haul)) && own == id {
+                    l.carries = .None
+                    w.send(.Carry(.Done(talk, haul, result.clone())))
+                }
+            }
+        }
+    }
+    any
+}
+
+/// What a server tells, as the window takes it.
+priv fn told(mut w: desktop.Shell, machine: str, news: client.News) {
+    if !machine.is_empty() { return w.send(.Far(machine.clone(), news.clone())) }
+    match news {
+        .Up(_) => { w.send(.Link(.Cut(.None))); w.send(.Link(.Up)) }
+        .Happened(session, h) => w.send(.Link(.Happened(session.clone(), h.clone())))
+        .Says(what) => w.send(.Link(.Says(what.clone())))
+        .Cut(why, _) => w.send(.Link(.Cut(why.clone())))
+        .Lost => w.send(.Link(.Lost))
+        .Away(why) => w.send(.Link(.Unreachable(why.clone())))
+        .Stuck(_, why) => w.send(.Link(.Unreachable(why.clone())))
+        .Known(_) | .Joining | .Doing(_) | .Asks(_) => {}
+    }
+}
+
+/// Leaves the servers once everything that was asked for is said.
+fn Live.end(move l: Live) needs { rt.World } {
+    let Live { fleet, mail, home: _, user_home: _, place: _, sent: _, weighs: _, carries: _, kept: _, warned: _ } = move l
+    client.Fleet.end(move fleet)
+    let _ = rt.Mail.close(move mail)
+}
