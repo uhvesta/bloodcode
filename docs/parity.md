@@ -45,3 +45,19 @@ In 1,600 sessions with 439,000 steps there was no difference but the one that di
 `scripts/asks.py` does the same for what a session asks its user and lets run. Its runtime wants commands, edits, web pages, MCP tools and tools of the app, several at once; its user answers in any order, once, for good or with a refusal in words, adds and takes away rules, and changes what runs unasked while questions wait. In between, a second model judges, files change under a question, servers send forms with fields of every kind and get answers that fit and that don't, the session signs in, servers go on and off, intents are drafted and pinned, chats beside a session take over its bounds, and texts of 5,000 lines are pasted. The two then also have to have the same rules, the same questions open and the same answer for each tool.
 
 In 550 sessions with 205,166 steps, which came to 13,530 answers about a tool, 6,584 questions about one and 5,277 forms and questions, there was no difference.
+
+## What the server says
+
+`scripts/wire.py` starts the server of the Rust app and ours in fresh homes, each with the real Copilot runtime and a scripted model, has clients say the same things to both over the socket, and compares every line that comes back, with its members in their order. Ids, times, numbers of processes and tokens, and the folder that all is in are masked first. A parcel of a session on its way is packed by another compressor, so its length and its sum are masked too.
+
+Its 27 scenes ask for every method that the docs of the Rust app name, with parameters that are missing, of the wrong kind or about things that aren't there, and as they are meant: files, folders, settings and kinds, sessions with turns, questions, rules and answers, two clients on one session, chats beside one, what waits and what is done with it, failures of the model, summaries and pills, rewinds, sub-agents, intents, comments, reviews, pull requests with a stand-in for `gh`, plugins, shells, a session that goes to a second server and comes back, connections that outlive their wire, the port with its token, and stopping. In 2,764 lines there was no difference at `afe19a6`, twice in a row.
+
+What isn't compared: how the runtime cuts an answer into pieces and a command's output on its way (`tool_output`), how often it is told that a list changed, and signing in. What goes on at the same time in two sessions may come in another order, as may an answer and an event; the script names where. Within one session that happened only with `title` and the first `usage`, which race in both.
+
+At rest, both take no time that can be measured in 30 seconds. Ours is woken two to four times a second, since `wait_any` looks once a second for each thread that waits for a socket, and the Rust app once. Memory (all, and what is the program's own), release builds on Linux:
+
+| | Rust app | here |
+|---|---|---|
+| one client, no session | 12.4 MB, 1.2 MB | 10.5 MB, 0.6 MB |
+| five open sessions, three turns each | 22.6 MB, 3.7 MB | 16.9 MB, 4.4 MB |
+| those closed again | 22.6 MB, 3.7 MB | 15.2 MB, 2.8 MB |

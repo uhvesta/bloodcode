@@ -181,6 +181,10 @@ class Side:
         self.clients.append(c)
         return c
 
+    def moment(self):
+        """Two sessions of the same millisecond stand in the list by their ids, which are random."""
+        time.sleep(0.005)
+
     def watcher(self):
         """One that looks again and again until something is so. What it gets isn't compared."""
         return Client(self, "watcher")
@@ -679,12 +683,13 @@ def questions(s):
     c.event("tool_start", a)
     c.say(a, "first of two")
     d.say(a, "second of two", queue=True)
-    q = d.event("queue", a)
-    d.ask("session.unqueue", session=a, id=q["list"][-1]["id"])
+    v = d.wait(lambda v: v.get("method") == "event" and v["params"]["event"] == "queue" and v["params"]["list"][-1:] and v["params"]["list"][-1]["text"] == "second of two", "both wait")
+    d.ask("session.unqueue", session=a, id=v["params"]["list"][-1]["id"])
     c.idle(a)
-    c.idle(a)
+    c.quiet()
     c.say(a, steps({"bash": "sleep 30"}, "Slept."))
     c.event("tool_start", a)
+    c.quiet()
     c.ask("session.leave", session=a)
     d.ask("session.abort", session=a)
     d.idle(a)
@@ -752,9 +757,13 @@ def intents(s):
     c = s.client()
     c.ask("intents.get")
     a = c.ask("intents.add", title="Build it", text="", open="What color?")["result"]["session"]
+    s.moment()
     b = c.ask("intents.add", title="", text="What: The door\nDone when: It opens", open="", parent=a)["result"]["session"]
+    s.moment()
     d = c.ask("intents.add", title="Paint it", text="Done when: It is red", open="", parent=a)["result"]["session"]
+    s.moment()
     c.ask("intents.add", title="", text="", open="")
+    s.moment()
     c.ask("intents.add", title="x", parent="none")
     c.ask("intents.get")
     for x, change in [(a, {"do": "title", "text": "Build the house"}), (a, {"do": "ready"}), (a, {"do": "text", "text": "What: A house\nDone when: It stands"}), (d, {"do": "move", "parent": a, "before": b}),
@@ -984,11 +993,13 @@ def from_one_to_another(s):
     c.ask("session.archive", session=a, on=False)
     d.ask("session.open", resume=a)
     d.event("ready", a)
+    d.quiet()
     d.turn(a, {"bash": "echo three >> a.txt; cat a.txt"}, "There.")
     d.ask("session.close", session=a)
     move(d, c, "home")
     c.ask("session.open", resume=a)
     c.event("ready", a)
+    c.quiet()
     c.turn(a, {"bash": "cat a.txt"}, "Back.")
     d.ask("move.back", session=a)
     d.ask("session.list")
@@ -1199,6 +1210,36 @@ def asked_by_the_model(s):
 
 
 @scene
+def what_is_wanted(s):
+    """An intent that is pinned, autopilot, a session that is told something, and files that are written."""
+    s.run("rm -rf .git; git init -q -b main; git commit -q --allow-empty -m first")
+    c = s.client()
+    a = c.new()
+    c.ask("session.pair", session=a, on=True)
+    c.ask("session.intent", session=a, to="draft", text="What: a page")
+    c.event("intent", a)
+    c.ask("session.intent", session=a, to="pin", text="What: a shop\nDone when: it sells")
+    c.event("intent", a)
+    c.turn(a, {"bash": "echo x > made.txt"}, "Made.")
+    c.quiet()
+    for to in ("unpin", "clear", "back"):
+        c.ask("session.intent", session=a, to=to)
+        c.event("intent", a)
+    c.ask("session.intent", session=a, to="nothing")
+    b = c.new()
+    c.turn(b, "Another.")
+    c.ask("session.rename", session=b, title="The docs")
+    c.event("title", b, text="The docs")
+    c.say(a, steps({"tool": "agent", "args": {"task": "Use v2.", "session": "the docs"}}, "Told it."))
+    c.event("told", b)
+    c.quiet(1)
+    c.ask("session.mode", session=a, mode="autopilot")
+    c.event("mode", a)
+    c.say(a, "go on by yourself")
+    c.quiet(2)
+
+
+@scene
 def plugins(s):
     s.write("market/marketplace.json", '{"plugins": [{"name": "kit", "description": "For work", "source": "./kit"}, {"name": "two", "source": "./two"}]}')
     s.write("market/kit/plugin.json", '{"name": "kit", "version": "1"}')
@@ -1291,9 +1332,15 @@ def pulls(s):
     s.write("forge/work/README.md", "The shop.\n")
     s.run("mkdir -p acme && git init -q --bare -b main acme/shop.git && cd work && git init -q -b main && git remote add origin ../acme/shop.git && git add . && git commit -qm Begin && git push -q origin main"
           " && git checkout -qb fix && echo x > cart.rs && git add . && git commit -qm 'Take it off' && git push -q origin +HEAD:refs/pull/142/head", s.dir + "/forge")
-    env = {**s.env, "PATH": s.dir + "/bin:" + s.env["PATH"]}
+    env = s.env = {**s.env, "PATH": s.dir + "/bin:" + s.env["PATH"]}
+    # The server has to find it too, for what is asked without a session.
+    s.process.send_signal(signal.SIGTERM)
+    s.process.wait(20)
+    s.start()
     c = s.client()
-    # The lists and what stands on its own are asked with what the server has.
+    c.ask("pull.list")
+    for url in ("acme/shop#142", "https://github.com/acme/shop/pull/142", "acme/shop#7", "acme/shop"):
+        c.ask("pull.read", url=url)
     a = c.open(pull="acme/shop#142", env=env)
     c.event("ready", a)
     c.ask("session.list")
@@ -1377,6 +1424,7 @@ def stopping(s):
     a = c.new()
     c.say(a, steps({"bash": "sleep 30"}, "Never."))
     c.event("tool_start", a)
+    c.quiet()
     d.ask("server.stop")
     d.ask("server.stop", force=False)
     d.ask("server.stop", force=True)
