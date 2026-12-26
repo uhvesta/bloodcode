@@ -54,7 +54,7 @@ Each line has three marks:
 | A message that begins like a command · `cheaphand stop the timer when …` is a message | x | x | x |
 | What is piped in · read to its end, with a word after 3 seconds of silence | x | x | x |
 | Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x | x | x |
-| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x |  |
+| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x | ~ |
 
 ## Command line: commands
 
@@ -102,7 +102,7 @@ Each line has three marks:
 | `CHEAPHAND_TOKEN` · for `--connect` to a port | x | x |  |
 | `CHEAPHAND_SSH` · another `ssh`, or options for it | x | x |  |
 | `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x |  |  |
-| `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | ~ |  |
+| `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | ~ | ~ |
 | `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | ~ |  |
 | `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x |  |
 | `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x |  |
@@ -111,9 +111,9 @@ Each line has three marks:
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | ~ |
 | `NO_COLOR`, `COLORTERM`, `TERM` · what colors there are | x | x | x |
 | `VISUAL`, `EDITOR` · for Ctrl-G | x | x |  |
-| `HTTPS_PROXY`, `ALL_PROXY` · for what the runtime and curl fetch | ~ |  |  |
+| `HTTPS_PROXY`, `ALL_PROXY` · for what the runtime and curl fetch | x | ~ |  |
 | `config.json` · settings | x | x | x |
-| `cache.toml` · times for keeping the cache warm | x | ~ |  |
+| `cache.toml` · times for keeping the cache warm | x | ~ | ~ |
 | `token`, `server.sock`, `server.lock` · how the server is reached | x | x | x |
 | `logs/` · `server.log`, `runtime.log` | x |  |  |
 | `sessions/ID/session.json`, `about.json`, `usage.json`, `notes.md`, `turns.json`, `conversation.md` | x | x | ~ |
@@ -124,7 +124,7 @@ Each line has three marks:
 | `moves/` · sessions under way to another machine | x | x | x |
 | `spaces/` · folders that were made for sessions | x | x |  |
 | `pulls/`, `received/` · checkouts of pull requests, files of another machine | x | ~ |  |
-| `profiles/`, `tools/`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `AGENTS.md` · one's own | x | x |  |
+| `profiles/`, `tools/`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `AGENTS.md` · one's own | x | x | ~ |
 | `bin/`, `runtime/` · what a session finds in its `PATH`, the installed runtime | x | ~ |  |
 
 ## Settings
@@ -922,7 +922,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | MCP servers of sub-agents · those of their session, by its rules; only those that an agent's file names | x | x | x |
 | The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
 | The tool `progress` · steps, a link, later, done: in a session with an intent | x | x |  |
-| Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ |  |
+| Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ | ~ |
 | Built-in tools of the runtime · such as `web_fetch`, `grep` | x | ~ | ~ |
 | Pictures · sent with a message, named in output as `image:PATH`, made smaller | x | x | ~ |
 | The prompt · built from the profile, the folder, skills, instructions, tools; what differs from session to session last | x | x | x |

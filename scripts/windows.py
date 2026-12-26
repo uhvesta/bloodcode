@@ -12,7 +12,7 @@ windows talk to. In place of build/window it can be the whole program (`blood bu
 build/cheaphand`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
 With KEEP=1 a scene goes on after a difference, and with SHOW=1 it prints what each step shows.
 """
-import base64, json, os, random, re, shutil, subprocess, sys, tempfile, time
+import base64, glob, json, os, random, re, shutil, subprocess, sys, tempfile, time
 
 SOCKET = f"windows-{os.getpid()}"
 ESC = "\x1b"
@@ -572,6 +572,36 @@ LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN
 SCENES |= {"no colors": LOOK, "few colors": LOOK, "light": LOOK}
 # What of its environment a scene has otherwise.
 ENV = {"no colors": {"NO_COLOR": "1"}, "few colors": {"COLORTERM": ""}, "light": {"COLORTERM": "", "COLORFGBG": "0;15"}} | ENV_MORE
+
+
+# What goes wrong around a window: programs that are killed, folders and settings that go away.
+def procs(t, word):
+    """The programs of a window, by a word of their command lines."""
+    for p in glob.glob("/proc/[0-9]*/environ"):
+        try:
+            if ("CHEAPHAND_HOME=" + t.env["CHEAPHAND_HOME"]).encode() in open(p, "rb").read() and word in open(p.replace("environ", "cmdline"), "rb").read().replace(b"\0", b" "): yield int(p.split("/")[2])
+        except OSError: pass
+def kill(word, sig=9): return Do("kill " + word.decode(), lambda t: [os.kill(p, sig) for p in procs(t, word)])
+def sh(cmd): return Do(cmd, lambda t: subprocess.run(cmd, shell=True, env=t.all, cwd=t.cwd, capture_output=True))
+SCENES |= {
+ "trust": [READY, QUIET, "/trust", ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC],
+ "trust, no": [READY, QUIET, ESC, QUIET, "/mcp", ENTER, QUIET, ESC, ESC, "/status", ENTER, QUIET],
+ "server killed": [READY, *DONE, kill(b" serve"), QUIET, "still there?", ENTER, QUIET, WAIT, QUIET, "/status", ENTER, QUIET, "/usage", ENTER, QUIET],
+ "server killed at work": [READY, "look around", ENTER, kill(b" serve"), QUIET, WAIT, QUIET, "/retry", ENTER, QUIET, WAIT, QUIET],
+ "server stopped": [READY, *DONE, told("stop"), QUIET, "still there?", ENTER, QUIET, WAIT, QUIET],
+ "runtime killed": [READY, *DONE, kill(b"copilot-runtime"), QUIET, "still there?", ENTER, QUIET, WAIT, QUIET],
+ "runtime killed at work": [READY, "look around", ENTER, until("Only"), kill(b"copilot-runtime"), QUIET, "more", ENTER, QUIET, WAIT, QUIET],
+ "folder gone": [READY, sh("rm -rf \"$HOME/work\""), "!ls", ENTER, QUIET, "look around", ENTER, QUIET, WAIT, QUIET, "@a", QUIET, ctrl("u"), "/diff", ENTER, QUIET, "/new", ENTER, QUIET, "hello", ENTER, QUIET, WAIT, QUIET],
+ "home gone": [READY, *DONE, sh("rm -rf \"$CHEAPHAND_HOME/sessions\""), "more", ENTER, QUIET, WAIT, QUIET, "/resume", ENTER, QUIET, ESC, ESC, "/settings paste_pill 5", ENTER, QUIET, "/usage", ENTER, QUIET],
+ "config breaks": [READY, sh("echo '{' > \"$CHEAPHAND_HOME/config.json\""), QUIET, "/settings", ENTER, QUIET, ESC, ESC, "/settings paste_pill 5", ENTER, QUIET, "/new", ENTER, QUIET, "/model", ENTER, QUIET, ESC, ESC],
+ "long lines": [READY, "!head -c 300000 /dev/zero | tr '\\0' x", ENTER, QUIET, TAB, ENTER, QUIET, *[mouse("wheel up", 5, 5)] * 5, QUIET, ESC, ESC, "!seq 1 50000", ENTER, QUIET, TAB, ENTER, QUIET, PGUP, PGUP, QUIET, ESC, ESC, "!printf 'a\\tb\\r\\nc\\rd\\033[31mred\\033[0m\\007\\b\\302\\205\\342\\200\\256x\\n\\377\\376\\n'", ENTER, QUIET, TAB, ENTER, QUIET, ESC, ESC, "!yes '日本語 ' | head -500 | tr -d '\\n'", ENTER, QUIET, TAB, ENTER, QUIET],
+ "many lines typed": [READY, "word " * 700, QUIET, UP, UP, HOME, END, ctrl("a"), ctrl("k"), QUIET, ctrl("y"), QUIET, ENTER, QUIET, WAIT, QUIET, UP, QUIET, ctrl("c")],
+ "clock": [READY, *DONE, "/status", ENTER, QUIET, "/resume", ENTER, QUIET, ESC, ESC],
+ "a deep folder": [READY, "/cd " + "d/" * 60, ENTER, QUIET, "/cd ..", ENTER, QUIET, "/cd /nowhere/x", ENTER, QUIET, "/cd ~", ENTER, QUIET, "/cd \"a b\"", ENTER, QUIET],
+ "two windows": [READY, *DONE, told("sessions", "remove", "--older", "0"), QUIET, "more", ENTER, QUIET, WAIT, QUIET, told("sessions", "remove", "x"), sh("$HOME/bin/cheaphand -p other -c < /dev/null"), QUIET, "/go", ENTER, QUIET, ESC, ESC],
+}
+BRINGS = [file("work/AGENTS.md", "Be kind.\n"), file("work/.mcp.json", '{"mcpServers": {"m": {"command": "true"}}}'), file("work/.cheaphand/skills/s/SKILL.md", "---\nname: s\ndescription: Does\n---\nx\n"), sh("rm -f \"$CHEAPHAND_HOME/trust.json\"; git add -A; git -c user.name=a -c user.email=a@a commit -qm x")]
+BEFORE |= {"trust": BRINGS, "trust, no": BRINGS}
 
 
 def by_chance(seed, n=200):
