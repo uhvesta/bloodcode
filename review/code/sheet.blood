@@ -1,0 +1,599 @@
+/// A file as the review left it, in a pane of the editor: the whole file, with added lines green,
+/// removed ones red and still there to read, syntax coloured. Drag down the line numbers and press
+/// + to comment on lines; each thread shows under its last line, as a chat.
+namespace review.code
+
+/// What a pane shows of its file, and where it is in it.
+pub struct Sheet {
+    path: str = ""
+    /// What the diff was made of, and what the rows were.
+    key: str = ""
+    diff: Option<review.FileDiff> = .None
+    /// The file is as it was: one column of numbers.
+    single: bool = false
+    /// By line, the words that changed within it.
+    runs: Map<u32, Vec<(u64, u64)>> = Map.new()
+    /// What there is to say of how lines end.
+    endings: Map<u32, str> = Map.new()
+    /// The width of the longest line, and the digits of the highest number.
+    broad: f32 = 0.0
+    digits: u64 = 1
+    pub list: review.pull.List = review.pull.List {}
+    across: f32 = 0.0
+    /// Folds that were opened: pairs from one up to another.
+    opened: Vec<(u64, u64)> = []
+    /// The last go to definition and the last match that it scrolled for.
+    went: u64 = 0
+    found: str = ""
+    step: i32 = 0
+}
+
+const HIGH: f32 = 21.0
+const SIZE: f32 = 13.0
+/// Lines around each change when the editor shows changes only, as GitHub's.
+const AROUND: u64 = 3
+/// Fewer lines than this aren't worth folding away.
+const FEWEST: u64 = 2
+/// The lines shown above one a go to definition went to.
+const OVER: u32 = 6
+
+priv fn text_of(t: Option<review.Got<str>>) -> Option<str> { match t { .Some(.Ok(words)) => .Some(words.clone()), _ => .None } }
+
+/// Why a file can't be shown.
+fn failed(s: review.State, path: str) -> Option<str> {
+    let .Some(t) = s.texts.get_view(path) else { return .None }
+    if t.head is .Some(.Err(e)) { return .Some(e.clone()) }
+    if t.base is .Some(.Err(e)) { return .Some(e.clone()) }
+    .None
+}
+
+/// Makes the diff when the file has been read, and again when it changes. A file that is made anew
+/// stays where it was scrolled.
+fn Sheet.ready(mut h: Sheet, s: review.State, mut fonts: boxes.Fonts, path: str) -> bool {
+    if h.path != path { h = Sheet { path: path[0..].clone() } }
+    let .Some(t) = s.texts.get_view(path) else { return h.diff is .Some(_) }
+    let head = text_of(t.head) ?? return h.diff is .Some(_)
+    let changed = s.change(path) is .Some(_)
+    let base = if changed { text_of(t.base) ?? return h.diff is .Some(_) } else { head.clone() }
+    let key = "${s.diff.hide_whitespace}:${t.hash}:${head.len()}:${base.len()}:$changed"
+    if h.key == key { return true }
+    h.key = key.clone()
+    let lines = review.whole(base, head, s.diff.hide_whitespace)
+    h.single = lines.all { l => l.kind == .Same }
+    let longest: u64 = 0
+    let most: u32 = 1
+    let which: u64 = 0
+    for i in 0..lines.len() {
+        if lines[i].text.len() > longest { longest = lines[i].text.len(); which = i }
+        most = std.num.max(most, std.num.max(lines[i].old ?? 0, lines[i].new ?? 0))
+    }
+    h.broad = if lines.is_empty() { 0.0 } else { fonts.width(lines[which].text, boxes.MONO, SIZE) }
+    h.digits = "$most".len()
+    h.endings = Map.new()
+    let old = text.similar.lines_of(base)
+    let new = text.similar.lines_of(head)
+    for p in review.pairs(lines) {
+        for right in [false, true] {
+            let i = (if right { p.right } else { p.left }) ?? continue
+            let own = end_of(lines[i.to_u64()], right, old, new)
+            if own.is_empty() { h.endings.insert(i, "No newline at end of file"); continue }
+            let other = (if right { p.left } else { p.right }) ?? continue
+            if other == i || lines[i.to_u64()].text != lines[other.to_u64()].text { continue }
+            // Nothing but the ending changed.
+            if end_of(lines[other.to_u64()], !right, old, new) != own { h.endings.insert(i, if own == "\r\n" { "\\ CRLF" } else { "\\ LF" }) }
+        }
+    }
+    let diff = review.FileDiff.new(key, path, base, head, move lines)
+    h.runs = Map.new()
+    for p in diff.pairs {
+        let .Some(a) = p.left else { continue }
+        let .Some(b) = p.right else { continue }
+        if a == b { continue }
+        let old: view str = diff.lines[a.to_u64()].text
+        let new: view str = diff.lines[b.to_u64()].text
+        if old.len() > 1000 || new.len() > 1000 { continue }
+        let (gone, came) = review.inline.changed_runs(old, new)
+        h.runs.insert(a, gone)
+        h.runs.insert(b, came)
+    }
+    h.diff = .Some(diff)
+    h.list.stale = true
+    true
+}
+
+/// What ends a line in its file: a line feed, one after a return, or nothing.
+priv fn end_of(l: review.DiffLine, right: bool, old: Vec<view str>, new: Vec<view str>) -> str {
+    let n = (if right { l.new } else { l.old }) ?? return ""
+    let whole = if right { new[n.to_u64() - 1] } else { old[n.to_u64() - 1] }
+    whole[l.text.len()..].clone()
+}
+
+/// Whether a pair has a change.
+priv fn alters(p: review.Pair) -> bool { p.left != p.right }
+
+/// Which pairs show as code: changes with their context, folds that were opened, and what isn't
+/// worth folding.
+priv fn seen(d: review.FileDiff, around: Option<u64>, opened: Vec<(u64, u64)>) -> Vec<bool> {
+    let n = d.pairs.len()
+    let k = around ?? return Vec.filled(n, true)
+    let out: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n { if alters(d.pairs[i]) { for j in i.saturating_sub(k)..std.num.min(i + k + 1, n) { out[j] = true } } }
+    for (from, to) in opened { for j in from..std.num.min(to, n) { out[j] = true } }
+    let i: u64 = 0
+    while i < n {
+        if out[i] { i += 1; continue }
+        let from = i
+        while i < n && !out[i] { i += 1 }
+        if i - from < FEWEST { for j in from..i { out[j] = true } }
+    }
+    out
+}
+
+/// What stands under a line of one side: a list of places, a definition, its threads, and the
+/// comment being written on it.
+priv fn cards(mut rows: Vec<review.pull.Row>, s: review.State, path: str, side: review.Side, n: u32) {
+    if s.peek is .Some(k) && side == .Head && k.path == path && k.line == n { rows.push(.Places { sig: review.pull.mark("$k") }) }
+    if s.def_peek is .Some(k) && k.word.path == path && k.word.side == side && k.word.line == n { rows.push(.Definition { sig: review.pull.mark("$k") }) }
+    if s.read() is .Some(d) {
+        // A resolved thread stays where it is, marked, with Unresolve.
+        for c in d.comments { if c.line == n && c.side == side && c.path == path { rows.push(.Card { id: c.id, sig: review.pull.signature(c, s.composer) }) } }
+    }
+    if s.composer is .Some(c) && c.reply_to is .None && c.path == path && c.side == side && c.line == n { rows.push(.Write { sig: review.pull.mark("${c.from} ${c.line} ${c.sending} ${c.text}") }) }
+}
+
+/// What stands under one side of a pair.
+priv fn Sheet.half(h: Sheet, s: review.State, p: review.Pair, right: bool) -> Vec<review.pull.Row> {
+    let rows: Vec<review.pull.Row> = []
+    let .Some(d) = h.diff else { return rows }
+    let i = (if right { p.right } else { p.left }) ?? return rows
+    if h.endings.contains(i) { rows.push(.Ending { at: i }) }
+    let l = d.lines[i.to_u64()]
+    if (if right { l.new } else { l.old }) is .Some(n) { cards(mut rows, s, h.path, if right { .Head } else { .Base }, n) }
+    rows
+}
+
+priv fn Sheet.rows(h: Sheet, s: review.State) -> Vec<review.pull.Row> {
+    let rows: Vec<review.pull.Row> = []
+    let .Some(d) = h.diff else { return rows }
+    let split = s.diff.split && !h.single
+    let shows = seen(d, if s.diff.changes_only && !h.single { .Some(AROUND) } else { .None }, h.opened)
+    let n = d.pairs.len()
+    let i: u64 = 0
+    while i < n {
+        if !shows[i] {
+            let from = i
+            while i < n && !shows[i] { i += 1 }
+            rows.push(.Fold { from: from.to_u32(), to: i.to_u32() })
+            continue
+        }
+        let p = d.pairs[i]
+        if split {
+            rows.push(.Code { at: i.to_u32(), split: true })
+            let left = h.half(s, p, false)
+            let right = h.half(s, p, true)
+            if !left.is_empty() || !right.is_empty() { rows.push(.Beside { at: i.to_u32(), sig: review.pull.mark("$left $right") }) }
+            i += 1
+            continue
+        }
+        if !alters(p) {
+            let at = p.left ?? 0
+            rows.push(.Code { at, split: false })
+            if h.endings.contains(at) { rows.push(.Ending { at }) }
+            if d.lines[at.to_u64()].new is .Some(line) { cards(mut rows, s, h.path, .Head, line) }
+            if d.lines[at.to_u64()].old is .Some(line) { cards(mut rows, s, h.path, .Base, line) }
+            i += 1
+            continue
+        }
+        // All that went, then all that came.
+        let from = i
+        while i < n && alters(d.pairs[i]) { i += 1 }
+        for j in from..i { if d.pairs[j].left is .Some(a) {
+            rows.push(.Code { at: a, split: false })
+            if h.endings.contains(a) { rows.push(.Ending { at: a }) }
+            if d.lines[a.to_u64()].old is .Some(line) { cards(mut rows, s, h.path, .Base, line) }
+        } }
+        for j in from..i { if d.pairs[j].right is .Some(b) {
+            rows.push(.Code { at: b, split: false })
+            if h.endings.contains(b) { rows.push(.Ending { at: b }) }
+            if d.lines[b.to_u64()].new is .Some(line) { cards(mut rows, s, h.path, .Head, line) }
+        } }
+    }
+    rows
+}
+
+/// The row that shows a line.
+priv fn Sheet.row_of(h: Sheet, side: review.Side, line: u32) -> Option<u64> {
+    let .Some(d) = h.diff else { return .None }
+    for i in 0..h.list.rows.len() {
+        let .Code { at, split } = h.list.rows[i] else { continue }
+        let which: Option<u32> = if !split { .Some(at) } else if side == .Base { d.pairs[at.to_u64()].left } else { d.pairs[at.to_u64()].right }
+        let k = which ?? continue
+        let l = d.lines[k.to_u64()]
+        if (if side == .Base { l.old } else { l.new }) == .Some(line) { return .Some(i) }
+    }
+    .None
+}
+
+/// Opens the fold that a line is in, if it is in one.
+priv fn Sheet.unfold(mut h: Sheet, side: review.Side, line: u32) -> bool {
+    let .Some(d) = h.diff else { return false }
+    for r in h.list.rows {
+        let .Fold { from, to } = r else { continue }
+        for i in from..to {
+            let at = (if side == .Base { d.pairs[i.to_u64()].left } else { d.pairs[i.to_u64()].right }) ?? continue
+            let l = d.lines[at.to_u64()]
+            if (if side == .Base { l.old } else { l.new }) == .Some(line) { h.opened.push((from.to_u64(), to.to_u64())); return true }
+        }
+    }
+    false
+}
+
+/// Puts a line at the top, opening the fold that it is in.
+priv fn Sheet.show(mut h: Sheet, s: review.State, side: review.Side, line: u32) {
+    if h.unfold(side, line) { h.list.take_rows(h.rows(s)) }
+    if h.row_of(side, line) is .Some(i) { h.list.top = i; h.list.off = 0.0 }
+}
+
+/// The rows at which a change begins.
+priv fn Sheet.changes(h: Sheet) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(d) = h.diff else { return out }
+    let before = false
+    for i in 0..h.list.rows.len() {
+        let .Code { at, split } = h.list.rows[i] else { if h.list.rows[i] is .Fold { .. } { before = false }; continue }
+        let now = if split { alters(d.pairs[at.to_u64()]) } else { d.lines[at.to_u64()].kind != .Same }
+        if now && !before { out.push(i) }
+        before = now
+    }
+    out
+}
+
+/// To the next change after the top, or the one before it; from the last on it begins again.
+priv fn Sheet.move_change(mut h: Sheet, next: bool, at_end: bool) {
+    let groups = h.changes()
+    if groups.is_empty() { return }
+    let top = h.list.top
+    let to = if next { groups[0] } else { groups[groups.len() - 1] }
+    if next { if !at_end { for g in groups { if g > top { to = g; break } } } }
+    else { let i = groups.len(); while i > 0 { i -= 1; if groups[i] < top { to = groups[i]; break } } }
+    h.list.top = to
+    h.list.off = 0.0
+}
+
+/// GPUI rounds the widths that it is told to whole pixels.
+priv fn Sheet.gutter(h: Sheet) -> f32 { (SIZE * 0.7 * h.digits.to_f32() + 16.0).round() }
+
+/// What a pane says of its size, and of what in it is found or picked.
+@derive(Copy)
+priv struct Room { w: f32, h: f32, pane: u64, broad: f32, split: bool }
+
+/// Draws the code of a pane into the box last begun, which is `w` by `h`.
+fn code(mut p: boxes.Page<review.Act>, s: review.State, mut v: review.Sight, mut h: Sheet, pane: u64, w: f32, tall: f32) {
+    if h.list.stale { h.list.take_rows(h.rows(s)); h.list.stale = false }
+    let split = s.diff.split && !h.single
+    let gutters = h.gutter() * (if h.single { 1.0 } else { 2.0 })
+    let broad = if split { (h.broad + h.gutter() + 32.0) * 2.0 } else { h.broad + gutters + 32.0 }
+    let room = Room { w, h: tall, pane, broad: if split || broad < w { w } else { broad }, split }
+    h.across = std.f32.clamp(h.across, 0.0, if split { std.f32.max(0.0, broad / 2.0 - w / 2.0) } else { std.f32.max(0.0, broad - w) })
+    h.list.resized(w + (if split { 0.5 } else { 0.0 }))
+    let side: review.Side = if s.at_base { .Base } else { .Head }
+    if s.goto is .Some(g) && pane == s.focused && g.jump != h.went && g.path == h.path {
+        h.went = g.jump
+        let _ = h.unfold(side, g.line)
+        // With what's above it in sight, as an editor shows it.
+        h.show(s, side, std.num.max(g.line.saturating_sub(OVER), 1))
+    }
+    let matches: Vec<review.Match> = []
+    if pane == s.focused && s.find is .Some(f) && h.diff is .Some(d) {
+        matches = review.find(d.lines, f.query)
+        let want = "${f.at} ${f.query}"
+        if h.found != want {
+            h.found = want
+            if !matches.is_empty() {
+                let l = d.lines[matches[review.current(f.at, matches.len())].line].clone()
+                if l.new is .Some(n) { h.show(s, .Head, n) } else if l.old is .Some(n) { h.show(s, .Base, n) }
+            }
+        }
+    } else { h.found = "" }
+    if h.step != 0 {
+        let next = h.step > 0
+        h.step = 0
+        let last = settle(mut p, s, mut v, mut h, room)
+        h.move_change(next, last == h.list.rows.len())
+    }
+    let last = settle(mut p, s, mut v, mut h, room)
+    let on = if s.find is .Some(f) && !matches.is_empty() { review.current(f.at, matches.len()) } else { 0 }
+    p.col(.{ abs: true, top: 0.0 - h.list.off, left: 0.0, w: .Pt(w) }) { mut p =>
+        for i in h.list.top..last {
+            p.order = (1 << 40) + (pane << 36) + i * 4096
+            p.col(.{ none: true, h: .Pt(h.list.highs[i]) }) { mut p =>
+                match h.list.rows[i] {
+                    .Code { at, split: true } => half_rows(mut p, s, v, h, room, at.to_u64(), matches, on)
+                    .Code { at, .. } => line_row(mut p, s, v, h, room, at.to_u64(), matches, on)
+                    r => other_row(mut p, s, mut v, h, room, r)
+                }
+            }
+        }
+    }
+}
+
+/// Moves the page by as much as it was pushed, and says up to which row it shows.
+priv fn settle(mut p: boxes.Page<review.Act>, s: review.State, mut v: review.Sight, mut h: Sheet, room: Room) -> u64 {
+    let list = move h.list
+    h.list = review.pull.List {}
+    if list.pushed != 0.0 {
+        let down = list.pushed
+        list.pushed = 0.0
+        list.by(down, { r => high_of(mut p, s, mut v, h, room, r) })
+    }
+    let last = list.settle(room.h, { r => high_of(mut p, s, mut v, h, room, r) })
+    h.list = move list
+    last
+}
+
+priv fn high_of(mut p: boxes.Page<review.Act>, s: review.State, mut v: review.Sight, h: Sheet, room: Room, r: review.pull.Row) -> f32 {
+    match r {
+        .Code { .. } => HIGH
+        .Fold { .. } | .Ending { .. } => 24.0
+        _ => p.measure(room.w, LOOK, { mut p => other_row(mut p, s, mut v, h, room, r) })
+    }
+}
+
+/// How the editor's text looks unless it says otherwise.
+const LOOK: boxes.St = boxes.St { fg: .Some(boxes.Ink { rgb: 0xCCCCCC }), size: 13.0, leads: 1.4, face: boxes.SANS }
+
+/// A card under a line, or a fold.
+priv fn other_row(mut p: boxes.Page<review.Act>, s: review.State, mut v: review.Sight, h: Sheet, room: Room, r: review.pull.Row) {
+    match r {
+        .Fold { from, to } => p.row(.{ h: .Pt(24.0), px: 8.0, gap: 4.0, align: .Center, bg: tint(FILL, 0.35), size: 12.0, fg: ink(FAINT) }) { mut p =>
+            let n = to - from
+            // One that is long opens a part at a time.
+            if n > STEP && from > 0 { fold_button(mut p, "expand-down-$from", "plain/arrow-down", "", .Unfold { pane: room.pane, from: from.to_u64(), to: (from + STEP).to_u64() }) }
+            if n > STEP { fold_button(mut p, "expand-up-$from", "codicon/arrow-up", "", .Unfold { pane: room.pane, from: (to - STEP).to_u64(), to: to.to_u64() }) }
+            fold_button(mut p, "expand-$from", if n > STEP { "codicon/unfold" } else { "codicon/chevron-down" }, "$n unchanged lines", .Unfold { pane: room.pane, from: from.to_u64(), to: to.to_u64() })
+        }
+        .Beside { at, .. } => beside(mut p, s, mut v, h, room, at.to_u64())
+        _ => card_row(mut p, s, mut v, h, r)
+    }
+}
+
+/// What stands under a row side by side, each under its half.
+priv fn beside(mut p: boxes.Page<review.Act>, s: review.State, mut v: review.Sight, h: Sheet, room: Room, at: u64) {
+    let .Some(d) = h.diff else { return }
+    let pair = d.pairs[at]
+    p.start(.Row, .{})
+    for right in [false, true] {
+        let none = (if right { pair.right } else { pair.left }) is .None
+        p.start(.Col, .{ none: true, w: .Pt(room.w / 2.0), line_r: if right { 0.0 } else { 1.0 }, border: boxes.ink(BORDER), bg: if none { tint(FILL, 0.3) } else { .None } })
+        for r in h.half(s, pair, right) { card_row(mut p, s, mut v, h, r) }
+        p.stop()
+    }
+    p.stop()
+}
+
+priv fn card_row(mut p: boxes.Page<review.Act>, s: review.State, mut v: review.Sight, h: Sheet, r: review.pull.Row) {
+    match r {
+        .Ending { at } => p.text(.{ h: .Pt(24.0), px: 12.0, size: 12.0, fg: ink(FAINT) }, h.endings.get(at) ?? "")
+        .Card { id, .. } => under(mut p) { mut p => if s.read() is .Some(d) { for c in d.comments { if c.id == id { thread_card(mut p, s, v, c) } } } }
+        .Write { .. } => under(mut p) { mut p => writing_card(mut p, s, v) }
+        .Definition { .. } => under(mut p) { mut p => p.col(.{ px: 8.0, py: 4.0, leads: 1.5 }) { mut p => review.pull.peek_box(mut p, s) } }
+        .Places { .. } => under(mut p) { mut p => places_card(mut p, s) }
+        _ => {}
+    }
+}
+
+/// How many lines a fold gives at a time.
+const STEP: u32 = 20
+
+priv fn fold_button(mut p: boxes.Page<review.Act>, id: str, icon: str, words: str, move act: review.Act) {
+    p.start(.Row, .{ h: .Pt(20.0), px: 4.0, gap: 4.0, align: .Center, round: 6.0, cursor: .Some(.Hand), hover: .{ bg: ink(ROW_HOVER) } })
+    p.name(id)
+    p.on_click(act)
+    p.icon(icon, 12.0, .None)
+    if !words.is_empty() { p.words(words) }
+    p.stop()
+}
+
+/// The strip that a card stands in.
+priv fn under(mut p: boxes.Page<review.Act>, body: |mut boxes.Page<review.Act>| -> ()) {
+    p.col(.{ px: 12.0, py: 12.0, line_t: 1.0, line_b: 1.0, border: boxes.ink(BORDER), bg: tint(FILL, 0.18) }, body)
+}
+
+/// The colour of a line that came or went.
+priv fn status(kind: review.LineKind) -> u32 { if kind == .Removed { WENT } else { CAME } }
+
+/// Whether a line is among those that are picked by their numbers.
+priv fn is_picked(v: review.Sight, path: str, l: review.DiffLine, side: review.Side) -> bool {
+    let .Some(k) = v.picked else { return false }
+    if k.path != path || k.side != side { return false }
+    let n = (if side == .Base { l.old } else { l.new }) ?? return false
+    n >= k.from() && n <= k.to()
+}
+
+/// What a line has behind it for a comment on it, for one being written, or since a go to
+/// definition landed there.
+priv fn behind(s: review.State, path: str, l: review.DiffLine, side: review.Side) -> Option<boxes.Ink> {
+    let n = (if side == .Base { l.old } else { l.new }) ?? return .None
+    if s.landed is .Some(at) && at.path == path && at.side == side && at.line == n { return tint(MODIFIED, 0.16) }
+    if s.composer is .Some(c) && c.reply_to is .None && c.path == path && c.side == side && n >= c.from && n <= c.line { return tint(ACCENT, 0.18) }
+    if s.read() is .Some(d) { for c in d.comments { if c.path == path && c.side == side && n >= c.first() && n <= c.line { return tint(MODIFIED, 0.10) } } }
+    .None
+}
+
+/// The text of a line in its colours, with what changed in it, what is looked for, and the name
+/// that was clicked.
+priv fn spans_of(s: review.State, v: review.Sight, h: Sheet, d: review.FileDiff, i: u64, side: review.Side, picked: bool, matches: Vec<review.Match>, on: u64) -> Vec<boxes.Span> {
+    let l = d.lines[i]
+    let out: Vec<review.Patch> = []
+    for r in d.runs(i) { out.push(review.Patch { from: r.from, to: r.to, paint: paint(r.token) }) }
+    if l.kind != .Same && h.runs.get_view(i.to_u32()) is .Some(runs) { for i in 0..runs.len() { out = review.overlay(out, runs[i].0, runs[i].1, review.Paint { bg: tint(status(l.kind), 0.3) }) } }
+    if picked { out = review.overlay(out, 0, l.text.len(), review.Paint { bg: tint(LINK, 0.4) }) }
+    for k in 0..matches.len() { if matches[k].line == i { out = review.overlay(out, matches[k].from, matches[k].to, review.Paint { bg: if k == on { tint(0x9E6A03, 0.85) } else { tint(0xEA5C00, 0.33) } }) } }
+    if s.highlight is .Some(w) {
+        for m in review.occurrences([l.clone()], w.word) {
+            let here = w.path == h.path && side == .Head && l.new == .Some(w.line)
+            out = review.overlay(out, m.from, m.to, review.Paint { bg: if here { tint(0x004972, 0.9) } else { tint(0x575757, 0.72) } })
+        }
+    }
+    if v.link is .Some(k) && k.on && k.word.path == h.path && k.word.side == side && (if side == .Base { l.old } else { l.new }) == .Some(k.word.line) && k.word.col is .Some(col) {
+        out = review.overlay(out, col.to_u64(), k.to.to_u64(), review.Paint { ink: ink(LINK), under: true })
+    }
+    review.pieces(l.text, out)
+}
+
+/// A line's number, which picks the line.
+priv fn number(mut p: boxes.Page<review.Act>, h: Sheet, side: review.Side, n: Option<u32>) {
+    p.row(.{ none: true, w: .Pt(h.gutter()), h: .Pt(HIGH), pr: 4.0, hover: .{ bg: ink(ROW_HOVER) } }) { mut p =>
+        if n is .Some(n) {
+            p.row(.{ flex: 1.0, px: 4.0, align: .Center, justify: .End, size: SIZE, fg: ink(FAINT), hover: .{ fg: ink(TEXT) } }) { mut p =>
+                p.name("number-${h.path}-${review.pull.side_name(side)}-$n")
+                p.on_press(.Number { path: h.path.clone(), side, line: n })
+                p.words("$n")
+            }
+        }
+    }
+}
+
+/// The + beside a line: on the line under the pointer, and at the end of the lines picked.
+priv fn add_button(mut p: boxes.Page<review.Act>, v: review.Sight, h: Sheet, l: review.DiffLine, side: review.Side, left: f32) {
+    let n = (if side == .Base { l.old } else { l.new }) ?? return
+    let from = n
+    let to = n
+    let last = false
+    if v.picked is .Some(k) && is_picked(v, h.path, l, side) { from = k.from(); to = k.to(); last = n == to }
+    p.row(.{ abs: true, top: 0.0, left, w: .Pt(HIGH), h: .Pt(HIGH), align: .Center, justify: .Center, round: 6.0, bg: ink(PLUS), cursor: .Some(.Hand), opacity: if last { 1.0 } else { 0.0 }, on_group: .{ opacity: .Some(1.0) } }) { mut p =>
+        p.name("add-annotation-${review.pull.side_name(side)}-$n")
+        p.on_click(.AddLines { path: h.path.clone(), side, from, line: to })
+        p.icon("plain/plus", 12.0, ink(PLUS_SIGN))
+    }
+}
+
+/// The bar beside a line that changed.
+priv fn bar(mut p: boxes.Page<review.Act>, l: review.DiffLine) {
+    p.row(.{ none: true, w: .Pt(16.0), h: .Pt(HIGH) }) { mut p => if l.kind != .Same { p.bar(.{ w: .Pt(3.0), bg: ink(status(l.kind)) }) } }
+}
+
+priv fn row_look(l: review.DiffLine, w: f32, picked: bool) -> boxes.St {
+    boxes.St { none: true, w: .Pt(w), h: .Pt(HIGH), px: 8.0, face: boxes.MONO, size: SIZE, lead: HIGH, nowrap: .Some(true), group: true, clip: true, bg: if picked { tint(LINK, 0.4) } else if l.kind != .Same { tint(status(l.kind), 0.12) } else { .None } }
+}
+
+priv fn source(mut p: boxes.Page<review.Act>, h: Sheet, l: review.DiffLine, side: review.Side, move spans: Vec<boxes.Span>, after: u64) {
+    p.spans(.{ none: true }, move spans)
+    p.reads(after)
+    if (if side == .Base { l.old } else { l.new }) is .Some(n) { p.on_press(.Code { path: h.path.clone(), side, line: n }) }
+}
+
+/// A line in one column, with its number on both sides.
+priv fn line_row(mut p: boxes.Page<review.Act>, s: review.State, v: review.Sight, h: Sheet, room: Room, i: u64, matches: Vec<review.Match>, on: u64) {
+    let .Some(d) = h.diff else { return }
+    let l = d.lines[i]
+    let side: review.Side = if l.kind == .Removed { .Base } else { .Head }
+    let picked = is_picked(v, h.path, l, side) || (l.kind == .Same && is_picked(v, h.path, l, .Base))
+    p.row(.{ w: .Pt(room.w), h: .Pt(HIGH) }) { mut p =>
+        p.start(.Row, boxes.St { ml: 0.0 - h.across, ..row_look(l, room.broad, picked) })
+        p.name("source-${review.pull.side_name(side)}-${(if side == .Base { l.old } else { l.new }) ?? 0}")
+        if !picked { if behind(s, h.path, l, side) is .Some(c) { p.bar(.{ abs: true, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0, bg: .Some(c) }) } }
+        if !h.single { number(mut p, h, .Base, if l.kind == .Added { .None } else { l.old }) }
+        number(mut p, h, .Head, if l.kind == .Removed { .None } else { l.new })
+        bar(mut p, l)
+        source(mut p, h, l, side, spans_of(s, v, h, d, i, side, picked, matches, on), 0)
+        add_button(mut p, v, h, l, side, h.gutter() * (if h.single { 1.0 } else { 2.0 }) + 8.0)
+        p.stop()
+    }
+}
+
+/// The old line and the new one side by side.
+priv fn half_rows(mut p: boxes.Page<review.Act>, s: review.State, v: review.Sight, h: Sheet, room: Room, at: u64, matches: Vec<review.Match>, on: u64) {
+    let .Some(d) = h.diff else { return }
+    let pair = d.pairs[at]
+    p.row(.{ w: .Pt(room.w), h: .Pt(HIGH) }) { mut p =>
+        for right in [false, true] {
+            let side: review.Side = if right { .Head } else { .Base }
+            let line = if right { 0.0 } else { 1.0 }
+            let i = (if right { pair.right } else { pair.left }) ?? {
+                p.bar(.{ none: true, w: .Pt(room.w / 2.0), h: .Pt(HIGH), bg: tint(FILL, 0.3), line_r: line, border: boxes.ink(BORDER) })
+                continue
+            }
+            let l = d.lines[i.to_u64()]
+            let picked = is_picked(v, h.path, l, side)
+            p.start(.Row, boxes.St { line_r: line, border: boxes.ink(BORDER), ..row_look(l, room.w / 2.0, picked) })
+            p.name("source-${review.pull.side_name(side)}-${(if right { l.new } else { l.old }) ?? 0}")
+            if !picked { if behind(s, h.path, l, side) is .Some(c) { p.bar(.{ abs: true, top: 0.0, bottom: 0.0, left: 0.0, right: 0.0, bg: .Some(c) }) } }
+            number(mut p, h, side, if right { l.new } else { l.old })
+            bar(mut p, l)
+            p.start(.Row, .{ flex: 1.0, min_w: .Pt(0.0), clip: true })
+            p.start(.Row, .{ none: true, ml: 0.0 - h.across })
+            source(mut p, h, l, side, spans_of(s, v, h, d, i.to_u64(), side, picked, matches, on), if right { 1 << 35 } else { 0 })
+            p.stop()
+            p.stop()
+            add_button(mut p, v, h, l, side, h.gutter() + 8.0)
+            p.stop()
+        }
+    }
+}
+
+/// Which row of which pane a mark in a text is in.
+const SHEETS: u64 = 1 << 40
+
+pub fn pane_of(pick: u64) -> u64 { (pick >> 36) & 15 }
+
+/// What the editor says from one of its texts to another, also where it's out of view. `drawn` is
+/// what shows, for the cards between the lines.
+pub fn said_between(sheets: Vec<Sheet>, drawn: Vec<(u64, str)>, from: u64, to: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let pane = pane_of(from)
+    if from < SHEETS || pane != pane_of(to) || pane >= sheets.len() {
+        for (pick, words) in drawn { out.push((pick, words.clone())) }
+        return out
+    }
+    let h = sheets[pane]
+    let .Some(d) = h.diff else { return out }
+    let right = from & (1 << 35)
+    for i in 0..h.list.rows.len() {
+        let at = SHEETS + (pane << 36) + i * 4096
+        if at + right + 4095 < from || at + right > to { continue }
+        if h.list.rows[i] is .Code { at: k, split } {
+            let line: Option<u32> = if !split { .Some(k) } else if right > 0 { d.pairs[k.to_u64()].right } else { d.pairs[k.to_u64()].left }
+            if line is .Some(l) { out.push((at + right + 1, d.lines[l.to_u64()].text.clone())) }
+        } else {
+            for (pick, words) in drawn { if pick >= at && pick < at + 4096 { out.push((pick, words.clone())) } }
+        }
+    }
+    out
+}
+
+/// The lines of a side that are picked by their numbers, as they're copied.
+pub fn Sheet.lines_between(h: Sheet, side: review.Side, from: u32, to: u32) -> str {
+    let out: Vec<str> = []
+    let .Some(d) = h.diff else { return "" }
+    for l in d.lines { if (if side == .Base { l.old } else { l.new }) is .Some(n) && n >= from && n <= to { out.push(l.text.clone()) } }
+    std.text.join(out, "\n")
+}
+
+/// How many lines a side has.
+pub fn Sheet.count(h: Sheet, side: review.Side) -> u32 {
+    let n: u32 = 0
+    if h.diff is .Some(d) { for l in d.lines { n = std.num.max(n, (if side == .Base { l.old } else { l.new }) ?? 0) } }
+    n
+}
+
+/// Moves by hand, by the wheel or a key.
+pub fn Sheet.wheel(mut h: Sheet, right: f32, down: f32) {
+    h.list.pushed += down
+    h.across += right
+}
+
+pub fn Sheet.to_change(mut h: Sheet, next: bool) { h.step = if next { 1 } else { -1 } }
+pub fn Sheet.open_fold(mut h: Sheet, from: u64, to: u64) {
+    h.opened.push((from, to))
+    h.list.stale = true
+}
+
+/// Moves as little as it takes to have a line in sight.
+pub fn Sheet.reveal(mut h: Sheet, side: review.Side, line: u32, tall: f32) {
+    let i = h.row_of(side, line) ?? return
+    if i <= h.list.top { h.list.top = i; h.list.off = 0.0; return }
+    let y = 0.0 - h.list.off
+    for k in h.list.top..=i { y += std.f32.max(h.list.highs[k], 0.0) }
+    if y > tall { h.list.pushed += y - tall }
+}

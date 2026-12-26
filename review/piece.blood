@@ -23,6 +23,8 @@ priv enum Drag {
     Text(boxes.Spot)
     /// Marking in a field.
     Field(Seat)
+    /// Picking lines of the editor by their numbers.
+    Lines
 }
 
 pub struct Piece {
@@ -47,7 +49,13 @@ pub struct Piece {
     priv writing: Option<str> = .None
     priv overlay: u8 = 0
     priv finding: bool = false
+    /// Counts the names that the pointer came to in the editor. The card of one shows once the
+    /// pointer has rested on it for REST: whoever has a clock says so by `Piece.rested`.
+    pub hovers: u64 = 0
 }
+
+/// How long the pointer rests on a name until its card shows, in milliseconds.
+pub const REST: u64 = 450
 
 pub fn Piece.new(move fonts: boxes.Fonts, name: str, view: View, mac: bool) -> Piece {
     let p = Piece { store: tca.Store.new(State.new(name, view, mac), reduce), page: boxes.Page.new(move fonts) }
@@ -82,6 +90,7 @@ priv fn written(s: State) -> Option<str> {
 priv fn Piece.sync(mut p: Piece) {
     p.stale = true
     p.sight.list.stale = true
+    for h in mut p.sight.sheets { h.list.stale = true }
     let overlay: u8 = match p.store.state.overlay { .Some(.Commands { .. }) => 1, .Some(.Files { .. }) => 2, .Some(.Editors { .. }) => 3, .None => 0 }
     if overlay != p.overlay {
         p.overlay = overlay
@@ -120,7 +129,10 @@ pub fn Piece.draw(mut p: Piece, w: f32, h: f32, now: Now) {
     p.sight.now = now
     p.page.begin(w, h, if p.store.state.view == .Editor { review.code.SHELL } else { review.pull.BG })
     if p.marks() is .Some(m) { p.page.marked.push(m) }
+    p.page.start(.Col, .{ w: .Pt(w), h: .Pt(h) })
     if p.store.state.view == .Editor { review.code.page(mut p.page, p.store.state, mut p.sight) } else { review.pull.page(mut p.page, p.store.state, mut p.sight) }
+    review.code.quick_input(mut p.page, p.store.state, p.sight)
+    p.page.stop()
     p.frame = p.page.finish()
     p.stale = false
 }
@@ -136,8 +148,12 @@ priv fn Piece.marks(p: Piece) -> Option<boxes.Marked> {
 
 /// What is marked, as it's copied.
 pub fn Piece.copied(mut p: Piece) -> str {
+    let editor = p.store.state.view == .Editor
+    if editor && p.sight.picked is .Some(k) { for h in p.sight.sheets { if h.path == k.path { return h.lines_between(k.side, k.from(), k.to()) } } }
     let m = p.marks() ?? return ""
-    let texts = if p.store.state.view == .Files { review.pull.said_between(mut p.page, p.store.state, mut p.sight, m.from.pick, m.to.pick, p.all) } else { p.page.said() }
+    let texts = if p.store.state.view == .Files { review.pull.said_between(mut p.page, p.store.state, mut p.sight, m.from.pick, m.to.pick, p.all) }
+        else if editor { review.code.said_between(p.sight.sheets, p.page.said(), m.from.pick, m.to.pick) }
+        else { p.page.said() }
     let out: Vec<str> = []
     for (pick, words) in texts {
         if pick < m.from.pick || pick > m.to.pick || pick >= COMPOSER { continue }
@@ -150,9 +166,10 @@ pub fn Piece.copied(mut p: Piece) -> str {
 
 /// Takes back that all is marked. Says whether it was.
 pub fn Piece.deselect(mut p: Piece) -> bool {
-    let had = p.all || p.marked is .Some(_)
+    let had = p.all || p.marked is .Some(_) || p.sight.picked is .Some(_)
     p.all = false
     p.marked = .None
+    p.sight.picked = .None
     if had { p.stale = true }
     had
 }
@@ -210,19 +227,50 @@ priv fn Piece.word_under(mut p: Piece, x: f32, y: f32) -> Option<(Option<Word>, 
     .Some((.Some(Word { path: path.clone(), line, word: found.word.clone(), side, col: .Some(found.from.to_u32()) }), found.to.to_u32()))
 }
 
-/// The name under the pointer becomes a link while a key for that is down.
+/// The name under the pointer becomes a link while a key for that is down, and in the editor it has
+/// a card once the pointer rests.
 priv fn Piece.look_for_link(mut p: Piece) {
     let link: Option<Link> = .None
     let mac = p.store.state.mac
-    if (p.held.alt || (if mac { p.held.cmd } else { p.held.ctrl })) && p.store.state.uh_extras && p.page.pointer is .Some((x, y)) {
-        if p.word_under(x, y) is .Some((.Some(word), to)) && p.store.state.leads(word) != .Some(false) { link = .Some(Link { word: word.clone(), to, x, y }) }
+    let editor = p.store.state.view == .Editor
+    let on = p.held.alt || (if mac { p.held.cmd } else { p.held.ctrl })
+    let at: Option<(f32, f32)> = if (editor || (on && p.store.state.uh_extras)) && p.drag is .None { p.page.pointer } else { .None }
+    if at is .Some((x, y)) {
+        if p.word_under(x, y) is .Some((.Some(word), to)) && p.leads(word, editor) {
+            let pane = if p.page.spot_at(p.frame, x, y, false, 0) is .Some(s) { review.code.pane_of(s.pick) } else { 0 }
+            link = .Some(Link { word: word.clone(), to, x, y, on, pane })
+        }
     }
     let same = match (p.sight.link, link) {
-        (.Some(a), .Some(b)) => a.word == b.word
+        (.Some(a), .Some(b)) => a.word == b.word && a.pane == b.pane
         (.None, .None) => true
         _ => false
     }
-    if !same { p.sight.link = move link }
+    if same {
+        if p.sight.link is .Some(k) { p.sight.link = .Some(Link { on, ..k.clone() }) }
+        return
+    }
+    if link is .Some(_) { p.hovers += 1 }
+    p.sight.link = move link
+}
+
+/// Whether a name leads somewhere, as far as that's known. In the editor what isn't known does if
+/// something has that name.
+priv fn Piece.leads(p: Piece, word: Word, editor: bool) -> bool {
+    let s = p.store.state
+    if s.leads(word) is .Some(known) { return known }
+    if !editor { return true }
+    if s.symbols is .Some(k) { return !k.named_at(word.word, word.path).is_empty() }
+    false
+}
+
+/// The pointer has rested where it is, so the card of the name there shows.
+pub fn Piece.rested(mut p: Piece) {
+    if p.store.state.view != .Editor { return }
+    if p.sight.link is .Some(k) {
+        p.sight.link = .Some(Link { card: true, ..k.clone() })
+        p.stale = true
+    }
 }
 
 /// The pointer is here now, or nowhere on the page.
@@ -234,23 +282,54 @@ pub fn Piece.moved(mut p: Piece, at: Option<(f32, f32)>, held: Held) {
         match p.drag {
             .Some(.Text(from)) => if p.page.spot_at(p.frame, x, y, true, 0) is .Some(to) && to.pick < COMPOSER { p.marked = .Some((from, to)) }
             .Some(.Field(seat)) => if p.page.spot_at(p.frame, x, y, true, pick_of(seat)) is .Some(to) { p.sight.set_caret(seat, to.at.to_u64(), true) }
+            .Some(.Lines) => if p.frame.press_at(x, y) is .Some(i) && p.frame.acts[i.to_u64()] is .Number { path, side, line } && p.sight.picked is .Some(k) {
+                if k.path == path && k.side == side { p.sight.picked = .Some(Picked { path: path.clone(), side, anchor: k.anchor, line }) }
+            }
             .None => {}
         }
     }
     p.look_for_link()
 }
 
+/// The button went down in the editor: the pane there is the one that is used now, and a line's
+/// number picks it, or with Shift all lines to it. Says whether there is more to the press.
+priv fn Piece.focus_pane(mut p: Piece, x: f32, y: f32, was: Option<Picked>, more: bool) -> bool {
+    let act = p.frame.press_at(x, y)
+    if act is .Some(i) {
+        match p.frame.acts[i.to_u64()] {
+            .Stop => return false
+            .Seat(_) => return true
+            .Number { path, side, line } => {
+                let anchor = line
+                if more && was is .Some(k) && k.path == path && k.side == side { anchor = k.anchor }
+                p.sight.picked = .Some(Picked { path: path.clone(), side, anchor, line })
+                p.drag = .Some(.Lines)
+            }
+            _ => {}
+        }
+    }
+    for i in 0..p.store.state.panes.len() {
+        if i != p.store.state.focused && p.frame.place_of("pane-$i") is .Some(a) && a.has(x, y) { p.send(.FocusPane(i)); break }
+    }
+    p.drag is .None
+}
+
 /// The button went down here; `count` says that this is the second or third click in a row.
 pub fn Piece.pressed(mut p: Piece, x: f32, y: f32, held: Held, count: u32) {
     p.moved(.Some((x, y)), held)
-    let _ = p.deselect()
+    if p.frame.press_at(x, y) is .Some(i) && p.frame.acts[i.to_u64()] is .Shut { p.down = .None; p.send(.Dismiss); return }
+    let picked = p.sight.picked.clone()
     p.down = p.frame.click_at(x, y)
+    // The + belongs to the lines that are picked.
+    let adds = if p.down is .Some(i) { p.frame.acts[i.to_u64()] is .AddLines { .. } } else { false }
+    if !adds { let _ = p.deselect() }
     p.shut = .None
+    if p.store.state.view == .Editor && !p.focus_pane(x, y, picked, held.shift) { return }
     if p.store.state.menu is .Some(menu) {
         let inside = if p.frame.place_of("files-menu") is .Some(a) { a.has(x, y) } else { false }
         if !inside { p.shut = .Some(menu); p.send(.ShowMenu(.None)) }
     }
-    if p.word_under(x, y) is .Some((.Some(word), _)) && p.store.state.uh_extras {
+    if p.word_under(x, y) is .Some((.Some(word), _)) && (p.store.state.uh_extras || p.store.state.view == .Editor) {
         let link = if p.store.state.mac { held.cmd } else { held.ctrl }
         if held.alt || link {
             p.sight.link = .None
@@ -312,7 +391,13 @@ pub fn Piece.released(mut p: Piece, x: f32, y: f32, held: Held) {
             if held.shift && p.store.state.composer is .Some(c) && c.reply_to is .None && c.path == path && c.side == side { from = c.from }
             action = .Some(.StartComment { path: path.clone(), side, from, line })
         }
-        .Code { .. } | .Seat(_) | .Stop => {}
+        .AddLines { path, side, from, line } => {
+            p.sight.picked = .None
+            action = .Some(.StartComment { path: path.clone(), side, from, line })
+        }
+        .Step { pane, next } => if pane < p.sight.sheets.len() { p.sight.sheets[pane].to_change(next); p.stale = true }
+        .Unfold { pane, from, to } => if pane < p.sight.sheets.len() { p.sight.sheets[pane].open_fold(from, to); p.stale = true }
+        .Code { .. } | .Number { .. } | .Seat(_) | .Shut | .Stop => {}
     }
     if action is .Some(a) { p.send(a.clone()) }
 }
@@ -332,6 +417,9 @@ pub fn Piece.wheeled(mut p: Piece, x: f32, y: f32, right: f32, down: f32) {
         }
     }
     if p.store.state.view == .Files { p.sight.list.scroll(down) }
+    if p.store.state.view == .Editor && p.store.state.overlay is .None {
+        for i in 0..p.sight.sheets.len() { if p.frame.place_of("sheet-$i") is .Some(a) && a.has(x, y) { p.sight.sheets[i].wheel(right, down) } }
+    }
 }
 
 /// Takes text that was typed or pasted. Says whether there is a field for it.
@@ -414,7 +502,7 @@ pub fn Piece.key(mut p: Piece, k: boxes.Stroke) -> bool {
                 p.wishes.push(.Copy(words))
                 return true
             }
-            ("a", false) => return p.select_all()
+            ("a", false) => return p.select_all() || (p.store.state.view == .Editor && p.pick_all())
             ("f", false) => {
                 let was = p.finding
                 p.send(.ShowFind)
@@ -428,5 +516,61 @@ pub fn Piece.key(mut p: Piece, k: boxes.Stroke) -> bool {
         }
     }
     if k.key == "f5" && k.alt { p.send(.NextChange); return true }
+    if p.store.state.view == .Editor && bare { return p.code_key(k.key, k.shift) }
+    false
+}
+
+/// What the keys do in the code of the editor that is used now.
+priv fn Piece.code_key(mut p: Piece, key: str, shift: bool) -> bool {
+    let i = p.store.state.focused
+    if i >= p.sight.sheets.len() || p.store.state.shown_path() is .None { return false }
+    let room = if p.frame.place_of("sheet-$i") is .Some(a) { a.h } else { return false }
+    match (key, shift) {
+        ("up", false) => p.sight.sheets[i].wheel(0.0, -24.0)
+        ("down", false) => p.sight.sheets[i].wheel(0.0, 24.0)
+        ("left", false) => p.sight.sheets[i].wheel(-48.0, 0.0)
+        ("right", false) => p.sight.sheets[i].wheel(48.0, 0.0)
+        ("pageup", false) => p.sight.sheets[i].wheel(0.0, 0.0 - room * 0.9)
+        ("pagedown", false) => p.sight.sheets[i].wheel(0.0, room * 0.9)
+        ("home", false) => p.sight.sheets[i].wheel(0.0, -1.0e9)
+        ("end", false) => p.sight.sheets[i].wheel(0.0, 1.0e9)
+        ("up", true) | ("down", true) => {
+            let was = p.sight.picked.clone() ?? return false
+            let most = p.sight.sheets[i].count(was.side)
+            let line = if key == "up" { std.num.max(was.line, 2) - 1 } else { std.num.min(was.line + 1, most) }
+            p.sight.picked = .Some(Picked { path: was.path, side: was.side, anchor: was.anchor, line })
+            p.sight.sheets[i].reveal(was.side, line, room - 2.0)
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Picks all lines of the file in the pane that is used now.
+priv fn Piece.pick_all(mut p: Piece) -> bool {
+    let i = p.store.state.focused
+    if i >= p.sight.sheets.len() { return false }
+    let path = p.store.state.shown_path() ?? return false
+    let side: Side = if p.sight.picked is .Some(k) { k.side } else { .Head }
+    p.sight.picked = .Some(Picked { path, side, anchor: 1, line: p.sight.sheets[i].count(side) })
+    true
+}
+
+/// Goes to the definition of the name that was pressed last, or shows it under its line.
+pub fn Piece.define(mut p: Piece, peek: bool) {
+    let s = p.store.state
+    // What shows under a line is gone to next, unless another name was pressed since.
+    let shows = false
+    if s.def_peek is .Some(d) { shows = !d.places.is_empty() && (if s.highlight is .Some(w) { w == d.word } else { true }) }
+    let go: Action = if shows && !peek { .DefPeekGo }
+        else if s.highlight is .Some(w) { if peek { .PeekDefinition(w.clone()) } else { .GoToDefinition(w.clone()) } }
+        else { .Notice("Press a name first, then F12.") }
+    p.send(move go)
+}
+
+/// Closes what shows a definition under a line. Says whether there was one.
+pub fn Piece.close_peek(mut p: Piece) -> bool {
+    if p.store.state.def_peek is .Some(_) { p.send(.CloseDefPeek); return true }
+    if p.store.state.peek is .Some(_) { p.send(.ClosePeek); return true }
     false
 }
