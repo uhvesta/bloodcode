@@ -20,6 +20,12 @@ priv fn started(w: World) -> Vec<u64> needs { rt.World } {
     out
 }
 
+/// The process that ran last of a server that `noting` writes down.
+priv fn started_of(w: World) -> str needs { rt.World } {
+    let all = text.trim(w.read("ran")).to_owned().split("\n")
+    all[all.len() - 1].clone()
+}
+
 /// The runtimes that are at work.
 priv fn at_work(w: World) -> Vec<u64> needs { rt.World } {
     let out: Vec<u64> = []
@@ -130,24 +136,27 @@ test "whatever comes first after a rest works" {
     }
 }
 
-/// An MCP server ends with the session on the runtime, and may have something in its memory once it
-/// was used.
+/// An MCP server may have something in its memory once it was used. It runs on while the session that
+/// used it rests, and isn't started again when that goes on.
 @timeout(ms: 180000)
-test "a server that was used keeps its session awake" {
+test "a server that was used stays while its session rests" {
     provide { rt.Real } {
-        for used in [false, true] {
-            let .Some(w) = noted_world(Script.new([sum(), says("Five.")])) else { return }
-            with_sums(mut w, [])
-            let s = w.open_with(agent.Start { rests: .Some(SOON / 5), ..w.begin() })
-            if used {
-                s.turn("add them")
-                check(w.model.last("tool").contains("5"), s.told())
-            }
-            wait(1500)
-            assert at_work(w).len() == (if used { 1 } else { 0 })
-            fine(s)
-            finish(move w, move s)
-        }
+        let .Some(w) = noted_world(Script.new([sum(), says("Five."), sum(), says("Five.")])) else { return }
+        w.set("mcp_servers", serde.obj([("sums", noting(w, "ran", ""))]))
+        let s = w.open_with(agent.Start { rests: .Some(SOON / 5), ..w.begin() })
+        s.turn("add them")
+        // Looking at what it has may have started it once before.
+        let used = started_of(w)
+        wait(1500)
+        check(at_work(w).len() == 1, "that is the server's")
+        s.turn("add them again")
+        check(w.model.last("tool").contains("sum=5"), s.told())
+        check(started_of(w) == used, "it is the same one")
+        fine(s)
+        let _ = Session.close(move s)
+        wait(300)
+        assert at_work(w).is_empty()
+        World.end(move w)
     }
 }
 
@@ -164,8 +173,10 @@ test "servers that are turned off elsewhere wake nobody" {
         s.word(.Servers)
         wait(300)
         assert started(w).len() == 1
+        let before = serde.encode(at_path(asked(w), "tools"))
         s.turn("are you there?")
-        assert !serde.encode(at_path(asked(w), "tools")).contains("sums")
+        // What was said is not read anew.
+        same(serde.encode(at_path(asked(w), "tools")), before)
         finish(move w, move s)
     }
 }
@@ -240,8 +251,7 @@ test "a runtime that is killed hurts nobody" {
         busy.say("the stuck one")
         for own in [1u64, 3] {
             let _ = busy.until { e => e is .ToolStart { .. } }
-            // The runtime writes down what was said a moment after it told of the call.
-            wait(100)
+            // Often it isn't written down by then, and is sent again.
             let _ = signal(started(w)[own], 9)
         }
         let _ = busy.until { e => e is .Stopped }
@@ -261,12 +271,37 @@ test "a runtime that is killed hurts nobody" {
     }
 }
 
+/// What it asked for is asked for again if the model still wants it, so nobody is to answer the old
+/// question, and the session rests as any other.
+@timeout(ms: 180000)
+test "a question goes with the runtime that asked" {
+    provide { rt.Real } {
+        let ask = call("ask", json(r#"{"question": "Which one?"}"#))
+        let script = (Script {}).when("cut off by an error", [says("Never mind.")]).when("ask me", [ask, says("Never mind.")]).when("run it", [bash("touch ran"), says("Never mind.")])
+        let .Some(w) = noted_world(script) else { return }
+        for what in ["ask me", "run it"] {
+            let s = w.open_with(agent.Start { permissions: .Some(.Ask), ..resting(w) })
+            s.say(what)
+            let e = s.until { e => e is .Question { .. } || is_permission(e) }
+            let asked = if e is .Question { id, .. } | .Permission { id, .. } { id.clone() } else { "" }
+            let all = started(w)
+            let _ = signal(all[all.len() - 1], 9)
+            let _ = s.until { e => (e is .Answered { id, .. } && id == asked) || (e is .Settled { id, .. } && id == asked) }
+            let _ = s.until { e => e is .Answer { text: t } && t == "Never mind." }
+            rested(w)
+            let _ = Session.close(move s)
+        }
+        assert !rt.exists(w.path("work/ran"))
+        World.end(move w)
+    }
+}
+
 /// The runtime tells of a message a moment before it writes it down.
 @timeout(ms: 180000)
 test "a message that the runtime had no time to write down is sent again" {
     provide { rt.Real } {
-        let late = says("Late.").after(20 * rt.SECOND)
-        let .Some(w) = noted_world((Script {}).when("first word", [says("Noted.")]).when("plum", [late.clone(), says("Plum.")]).when("pear", [late, says("Pear.")])) else { return }
+        let late = says("Late.").after(20_000)
+        let .Some(w) = noted_world((Script {}).when("plum", [late.clone(), says("Plum.")]).when("first word", [says("Noted.")]).when("pear", [late, says("Pear.")])) else { return }
         for (early, then) in [("first word", "plum"), ("", "pear")] {
             let s = w.open()
             if early != "" { s.turn(early) }
@@ -275,16 +310,43 @@ test "a message that the runtime had no time to write down is sent again" {
             eventually("the model was asked", { => w.model.asked().len() > before })
             let all = started(w)
             let _ = signal(all[all.len() - 1], 9)
+            let kept = w.read("copilot/session-state/${s.id}/events.jsonl")
             s.idle()
             let said = asked_text(w)
             check(count_in(said, then) == 1, said)
-            // On a Mac the runtime may have written it down by then, and is told to go on.
-            check(std.os.target() is .MacOs || !said.contains("cut off by an error"), said)
+            // On a slow machine it had the time, and then it is told to go on.
+            check(!said.contains("cut off by an error") || kept.contains(then), said)
             assert users(s) == (if early == "" { 1 } else { 2 })
             fine(s)
             let _ = Session.close(move s)
         }
         World.end(move w)
+    }
+}
+
+/// The same where the session ends with the last of its runtimes.
+@timeout(ms: 180000)
+test "a message that no runtime had time to write down is kept for the next time" {
+    provide { rt.Real } {
+        let late = says("Late.").after(20_000)
+        let .Some(w) = noted_world((Script {}).when("plum", [late.clone(), late.clone(), late, says("Plum.")]).when("first word", [says("Noted.")])) else { return }
+        let s = w.open()
+        s.turn("first word")
+        let before = w.model.asked().len()
+        s.say("plum")
+        for n in 1..4 {
+            eventually("the model was asked", { => w.model.asked().len() == before + n })
+            let all = started(w)
+            let _ = signal(all[all.len() - 1], 9)
+        }
+        let _ = s.until { e => e is .Stopped }
+        let again = w.open_with(resume(w, s.id))
+        again.tell(.Retry)
+        let _ = again.until { e => e is .Answer { text: t } && t == "Plum." }
+        let said = asked_text(w)
+        check(count_in(said, "plum") == 1, said)
+        let _ = Session.close(move again)
+        finish(move w, move s)
     }
 }
 

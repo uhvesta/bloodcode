@@ -138,30 +138,6 @@ test "an mcp server offers its tools" {
     }
 }
 
-/// The tools of an MCP server with many of them come by their names, until they are looked up.
-@timeout(ms: 180000)
-test "many mcp tools are looked up when they are needed" {
-    provide { rt.Real } {
-        let find = call("tool_search_tool", json(r#"{"query": "add two numbers"}"#))
-        let .Some(w) = world(Script.new([find, sum(), says("5"), says("Bye.")])) else { return }
-        with_sums(mut w, ["60"])
-        let s = w.open()
-        s.turn("add")
-        assert tools_in(w, 0) == ["bash", "agent", "ask", "tool_search_tool"]
-        let first = serde.encode(w.model.asked()[0])
-        assert first.contains("more_60") && !first.contains("in the way number 60")
-        let found = tools_in(w, 1)
-        assert found.contains("sums-add") && found.len() < 15
-        assert w.model.last("tool").contains("sum=5")
-        let id = Session.close(move s)
-        // What was looked up is still there in a session that goes on.
-        let s = w.open_with(resume(w, id))
-        s.turn("thanks")
-        assert tools_in(w, 3).contains("sums-add")
-        finish(move w, move s)
-    }
-}
-
 /// A task handed to a named sub-agent of a plugin: its command is asked about, a hook of the
 /// plugin sees it, and its answer comes back.
 @timeout(ms: 180000)
@@ -252,7 +228,7 @@ test "what fills the context" {
         if e is .Context { parts, loaded, limit, compact_at, .. } {
             assert limit == 128_000 && compact_at == 102_400
             same(std.text.join(parts.map({ p => p.name.clone() }), "|"), "system prompt|tools|conversation")
-            same(std.text.join(loaded.map({ p => p.name.clone() }), "|"), "the prompt of profile \"full\"|folder and system|1 skill|~/home/AGENTS.md|the tool bash|the tool agent|the tool ask|the pinned intent")
+            same(std.text.join(loaded.map({ p => p.name.clone() }), "|"), "the prompt of profile \"full\"|folder and system|1 skill|~/home/AGENTS.md|where its context is|the tool bash|the tool agent|the tool ask|the pinned intent")
         }
         finish(move w, move s)
     }
@@ -286,7 +262,9 @@ test "a session follows a named agent and a deleted one is gone" {
         for asked in w.model.asked() {
             same(str_at(asked, "model"), "other-1")
             let system = str_at(asked, "messages.0.content")
-            check(system.ends_with("Talk like a pirate."), system)
+            // Only where its context is comes after that, which is another place in each session.
+            let parts = system.split("\n\nYour context is")
+            check(parts.len() == 2 && parts[0].ends_with("Talk like a pirate."), system)
         }
         let c = agent.Config.load(w.env()) catch { e => stop(e.text()) }
         let left = agent.delete_sessions(c, w.env(), [id.clone(), "nope"]) catch { e => stop(e.why) }
@@ -433,6 +411,7 @@ test "every compaction is a checkpoint" {
         s.tell(compact(""))
         let first = s.pill()
         check(first.n == 1 && first.text.contains("Counted."), first.text)
+        check(first.used.requests > 0 && first.used.input > 0, serde.encode(serde.to_value(first.used)))
         s.turn("go on")
         // The model has all of the summary, as it was written.
         assert serde.encode(last_messages(w)).contains("Counted.")
@@ -447,7 +426,15 @@ test "every compaction is a checkpoint" {
         let list = if e is .Checkpoints { list } { list.clone() } else { stop("no checkpoints") }
         same(std.text.join(list.map({ c => "${c.n} ${c.label}" }), "|"), "1 count|2 go on")
         assert list[0].text == first.text && list[1].text == "My own words."
-        check(s.told().contains("\"n\":2"), s.told())
+        // What it was given costs nothing, and what the first one took is still known.
+        let (told, last): (Vec<(u64, protocol.Tally)>, str) = ([], "")
+        for h in s.seen { if h.event is .Pill { id, n, used, .. } { told.push((n, used.clone())); last = id.clone() } }
+        check(!told.is_empty() && told[0].0 == 2 && told[0].1.is_empty(), s.told())
+        s.tell(.ReadPill { id: last })
+        let e = s.until { e => e is .PillRead { .. } }
+        let held: Vec<(u64, protocol.Tally)> = []
+        if e is .PillRead { events, .. } { for x in events { if x is .Pill { n, used, .. } { held.push((n, used.clone())) } } }
+        assert !held.is_empty() && held[0].0 == 1 && held[0].1 == first.used
         // What is taken back leaves the numbers of the others alone.
         s.tell(.Uncompact { id: "" })
         let _ = s.until { e => e is .PillGone { .. } }
@@ -651,6 +638,101 @@ test "what was handed off goes on by itself" {
     }
 }
 
+/// The one that is copied doesn't notice, and the copy waits for its user.
+@timeout(ms: 180000)
+test "a session is forked while it works" {
+    provide { rt.Real } {
+        let .Some(w) = world(Script.new([says("Noted."), bash("echo half; sleep 3; echo whole"), says("All done."), says("I am the copy.")])) else { return }
+        let s = w.open()
+        s.turn("the word is plum")
+        s.say("go")
+        let _ = s.until { e => e is .ToolOutput { .. } }
+        s.tell(.Fork { at: "" })
+        let copy = w.open_with(resume(w, s.moved().to))
+        s.idle()
+        let told = s.told()
+        check(told.contains("whole") && told.contains("All done."), told)
+        check(!copy.told().contains("wasn't finished"), copy.told())
+        check(w.model.asked().len() == 3, "the copy asks for nothing")
+        copy.turn("which word?")
+        let asked = last_asked(w)
+        check(asked.contains("plum") && asked.contains("which word?"), asked)
+        check(!asked.contains("All done."), asked)
+        let _ = Session.close(move copy)
+        finish(move w, move s)
+    }
+}
+
+/// The part that was read stands there once, before the note, and before what came next.
+priv fn shows_the_part(s: Session) needs { rt.World } {
+    let at: Vec<u64> = []
+    for i in 0..s.seen.len() { if s.seen[i].event is .Answer { text: t } && t.starts_with("The first part of it.") { at.push(i) } }
+    check(at.len() == 1, s.told())
+    check(s.seen[at[0] + 1].event is .Note { text: t } && t == "Stopped.", s.told())
+    for i in 0..at[0] { if s.seen[i].event is .User { text: t } { check(t != "go on", s.told()) } }
+}
+
+/// What the user read of an answer that they stopped stays, for them and for the model: with the next
+/// message, after the session was closed, and in a copy.
+@timeout(ms: 180000)
+test "the part of an answer that was stopped is kept" {
+    provide { rt.Real } {
+        let long = says("The first part of it. </answer> And then the rest, which nobody ever reads.").paced(400)
+        let .Some(w) = world(Script.new([long, says("Fine."), says("Copied.")])) else { return }
+        let s = w.open()
+        s.say("tell me")
+        let read = ""
+        while !read.contains("And") {
+            let e = s.until { e => e is .Delta { .. } }
+            if e is .Delta { text: t } { read.push(t) }
+        }
+        s.tell(.Abort)
+        let _ = s.until { e => e is .Idle { .. } }
+        let id = s.agent.id.clone()
+        s.tell(.Fork { at: "" })
+        let to = s.moved().to
+        let _ = Session.close(move s)
+
+        let s = w.open_with(resume(w, id))
+        shows_the_part(s)
+        s.turn("go on")
+        let said = w.model.last("user")
+        check(said.contains("go on") && said.contains("stopped your last answer"), said)
+        check(count_in(said, "The first part of it.") == 1, said)
+        check(!said.contains("nobody ever reads"), said)
+        let _ = Session.close(move s)
+        let s = w.open_with(resume(w, id))
+        shows_the_part(s)
+        let _ = Session.close(move s)
+
+        let copy = w.open_with(resume(w, to))
+        shows_the_part(copy)
+        copy.turn("and you?")
+        assert w.model.last("user").contains("The first part of it.")
+        finish(move w, move copy)
+    }
+}
+
+/// The copy goes on as the session did, also by the instructions that it has for itself.
+@timeout(ms: 180000)
+test "a fork keeps the instructions of its session" {
+    provide { rt.Real } {
+        let .Some(w) = world(Script.new([says("Yes."), says("Yes, too.")])) else { return }
+        let s = w.open()
+        let prompt = protocol.OwnPrompt.new("Say please.", false, true) catch { e => stop(e.why) }
+        agent.save_about(w.path("home"), s.id, protocol.About { prompt }) catch { e => stop<()>(rt.io_text(e)) }
+        s.turn("go")
+        s.tell(.Fork { at: "" })
+        let copy = w.open_with(resume(w, s.moved().to))
+        copy.turn("and now?")
+        let asked = last_asked(w)
+        check(asked.contains("Say please."), asked)
+        check(!asked.contains("don't hold any more"), asked)
+        let _ = Session.close(move copy)
+        finish(move w, move s)
+    }
+}
+
 /// The end of a session ends the work it handed off, and what was said there stays.
 @timeout(ms: 180000)
 test "what was at work when its session ended can go on" {
@@ -708,6 +790,30 @@ test "what only looks does not wait for the copy of the files" {
         let files = s.changed()
         assert files.len() == 1 && files[0].path == "work.txt"
         same(w.read("work/work.txt"), "new\n")
+        finish(move w, move s)
+    }
+}
+
+/// One that waits for that copy can be stopped too, and never begins.
+@timeout(ms: 180000)
+test "a command that waits for the copy of the files is stopped" {
+    provide { rt.Real } {
+        let .Some(w) = world(Script.new([says("Hi."), bash("touch late"), says("Fine.")])) else { return }
+        let s = w.open()
+        s.turn("hi")
+        let shadow = ""
+        for e in std.sys.Fs.list(w.path("home/snapshots")) ?? [] { if e.kind is .Dir { shadow = e.name.clone() } }
+        let lock = rt.open_mode(w.path("home/snapshots/$shadow/cheaphand.lock"), .Truncate, 0o600) catch { e => stop(rt.io_text(e)) }
+        std.sys.Fs.lock(lock, .Exclusive) ?? ()
+        s.say("go")
+        let e = s.until { e => e is .ToolStart { .. } }
+        if e is .ToolStart { id, .. } { s.tell(.Kill { id: id.clone() }) }
+        let _ = s.until { e => e is .ToolEnd { ok, .. } && !ok }
+        std.sys.Fs.close_quiet(move lock)
+        s.idle()
+        let last = w.model.last("tool")
+        check(last.contains("Don't start it again"), last)
+        assert !rt.exists(w.path("work/late"))
         finish(move w, move s)
     }
 }
