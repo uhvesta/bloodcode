@@ -87,13 +87,12 @@ What isn't compared: how the runtime cuts an answer into pieces and a command's 
 
 On a machine with four times as much to do as it has cores, one to five lines differed in other runs. That isn't ours: held against itself in four of the scenes, the Rust app differs about as often, as when a command is stopped before or after it began.
 
-At rest, both take no time that can be measured in 30 seconds. Ours is woken two to four times a second, since `wait_any` looks once a second for each thread that waits for a socket, and the Rust app once. Memory (all, and what is the program's own), release builds on Linux:
+At rest, both take next to no time. Our server with 100 sessions that rest is woken 0.2 times a second and the Rust one once. Memory (all, and what is the program's own), release builds on Linux:
 
 | | Rust app | here |
 |---|---|---|
-| one client, no session | 12.4 MB, 1.2 MB | 10.5 MB, 0.6 MB |
-| five open sessions, three turns each | 22.6 MB, 3.7 MB | 16.9 MB, 4.4 MB |
-| those closed again | 22.6 MB, 3.7 MB | 15.2 MB, 2.8 MB |
+| one client, no session | 12.8 MB, 1.1 MB | 11.6 MB, 0.6 MB |
+| five open sessions that had some turns | 22.7 MB, 3.4 MB | 16.3 MB, 2.2 MB |
 
 ## The command line
 
@@ -105,20 +104,20 @@ At `95e387d` all of the 795 but two were the same, and so were 4,300 lines at ra
 
 Not compared are `login` and `setup`, which need the network, and `bridge` and `names`, which are for programs.
 
-All 45 tests in `cli/tests` of the Rust app are in `cli`, and run the built program with the real runtime: in a pseudo-terminal, over a real `ssh` and `sshd` with a wire that is slow or cut, with 100 sessions at once, and against limits for time and memory. The tests take any program (`CHEAPHAND_TEST_PROGRAM`), and pass with the Rust one too, so both were measured by them, on the same machine with much else to do:
+All 45 tests in `cli/tests` of the Rust app are in `cli`, and run the built program with the real runtime: in a pseudo-terminal, over a real `ssh` and `sshd` with a wire that is slow or cut, with 100 sessions at once, and against limits for time and memory. The tests take any program (`CHEAPHAND_TEST_PROGRAM`), and pass with the Rust one too, so both were measured by them.
+
+`scripts/measure.py` holds both against each other in time and memory; [performance.md](performance.md) has its method and a run. From it, with 100 sessions unless it says otherwise, on a machine that was shared with other work:
 
 | | Rust app | here |
 |---|---|---|
-| 100 sessions opened at once, each | 18.7 ms | 8.4 ms |
-| 100 at work at once, until the last is done | 11.8 s | 6.1 s |
-| memory at most then, with 7 runtimes | 525 MB | 540 MB |
-| the server's own memory with 100 that rest | 19.0 MB | 23.9 MB |
-| 100 opened again after the server was killed | 3.7 s | 5.9 s |
-| 20 sessions, 12 rounds of work: the server's own memory | 13.2 MB | 24.2 MB |
-| a session of 3,000 turns, until its end shows | 0.57 to 1.0 s | 0.64 to 0.96 s |
-| the server's memory after that | 24 MB | 44 to 60 MB |
-
-The last two are where ours takes more: the C library and the threads keep room that long conversations went through.
+| all opened at once | 650 ms | 597 ms |
+| all at work at once, until the last is done | 5.0 s | 4.5 s |
+| memory at most then, with 7 runtimes | 465 MB | 467 MB |
+| the server's own memory while they rest | 18.1 MB | 16.1 MB |
+| opened again after the server was killed | 928 ms | 1,239 ms |
+| 20 sessions, 12 rounds of work: the server's own memory | 12.7 MB | 7.3 MB |
+| a session of 3,000 turns, until its end shows | 532 ms | 553 ms |
+| the server's own memory after that | 7.4 MB | 4.4 MB |
 
 ## Where names lead
 

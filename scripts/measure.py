@@ -206,7 +206,10 @@ class Place:
                 if self.server.poll() is not None:
                     raise SystemExit("The server ended: " + text_of(self.dir + "/errors"))
                 time.sleep(0.0005)
-        c.ask("server.info")
+        try:
+            c.ask("server.info")
+        except ConnectionError:
+            raise SystemExit("The server hung up: " + text_of(self.dir + "/errors"))
         return c, time.perf_counter() - from_
 
     def run(self, *args, cwd=None, stdin=None):
