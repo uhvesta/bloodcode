@@ -1,0 +1,132 @@
+/// Nothing of a session stays behind in the program that ran it, with the real Copilot runtime and a
+/// scripted model. A server has them come and go for weeks.
+namespace testkit
+
+/// What this program has of the machine: threads, open files, and programs that it started.
+@derive(Eq, Show)
+priv struct Holds { threads: u64, files: u64, children: Vec<str> }
+
+priv fn holds() -> Holds needs { std.sys.Fs } {
+    let me = (std.sys.Fs.read_link("/proc/self") ?? "").clone()
+    let children: Vec<str> = []
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let stat = agent.text_of_file("/proc/${e.name}/stat") ?? ""
+        // The name of the program stands in parentheses, and its parent is the second thing after that.
+        let parts = stat.split(") ")
+        if parts.len() < 2 { continue }
+        let rest = parts[parts.len() - 1].split(" ")
+        if rest.len() > 1 && rest[1] == me { children.push("${e.name} ${parts[0]})") }
+    }
+    Holds { threads: (std.sys.Fs.list("/proc/self/task") ?? []).len(), files: (std.sys.Fs.list("/proc/self/fd") ?? []).len(), children }
+}
+
+priv fn names_in(at: str) -> str needs { std.sys.Fs } { std.text.join((std.sys.Fs.list(at) ?? []).map({ e => e.name.clone() }), " ") }
+
+/// Whatever is locked under there by this program or one that it started.
+priv fn locked(at: str) -> Vec<str> needs { rt.World } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(at) ?? [] {
+        let path = std.path.join(at, e.name)
+        if e.kind is .Dir { for l in locked(path) { out.push(l.clone()) } }
+        if !e.name.ends_with(".lock") { continue }
+        let f = std.sys.Fs.open(path, .Read) catch { _ => continue }
+        if (try std.sys.Fs.lock(f, .ExclusiveNonBlocking)).is_err() { out.push(path) }
+        std.sys.Fs.close_quiet(move f)
+    }
+    out
+}
+
+@timeout(ms: 180000)
+test "a hundred sessions leave nothing behind" {
+    provide { rt.Real } {
+        if !std.os.linux() { return }
+        let .Some(w) = world((Script {}).when("make one", [bash("echo one > one"), says("Made.")]).when("", [says("Hello.")])) else { return }
+        w.write("tmp/mine", "")
+        let start = more_env(w.begin(), "TMPDIR", w.path("tmp"))
+        let before = holds()
+        let common = agent.Common.staying(60 * rt.SECOND)
+        let within: Option<Holds> = .None
+        for i in 0..100 {
+            // Most of them share a runtime, as those of a server do.
+            let s = if i % 20 == 0 { w.open_with(start) } else { w.open_in(start, common) }
+            match i % 5 {
+                1 => s.turn(if i == 1 { "make one" } else { "hello" })
+                // One that is at work when it ends.
+                2 => {
+                    s.say("wait")
+                    s.tell(shell("sleep 30", false))
+                }
+                3 => {
+                    s.tell(.Mcp)
+                    s.tell(.Context)
+                }
+                _ => {}
+            }
+            let _ = Session.close(move s)
+            // From here on there is one runtime, whatever comes and goes.
+            if i == 4 { within = .Some(holds()) }
+        }
+        let after = holds()
+        check(within == .Some(after.clone()), "after five there was $within, and after a hundred $after")
+        agent.Common.end(move common)
+        let after = holds()
+        check(after == before, "before there was $before, and after it $after")
+        same(names_in(w.path("tmp")), "mine")
+        assert locked(w.path("home")).is_empty()
+        World.end(move w)
+    }
+}
+
+/// All of them on the same runtimes, until they leave those. `docs/performance.md` says what the
+/// program may take with them, and this is its part of that.
+@timeout(ms: 180000)
+test "a hundred sessions at rest take little" {
+    provide { rt.Real } {
+        if !std.os.linux() { return }
+        let some: Vec<Say> = []
+        for _ in 0..10 { some.push(bash("seq 1 300")) }
+        some.push(says("Made."))
+        let .Some(w) = world((Script {}).when("make one", some).when("", [says("Hello.")])) else { return }
+        let common = agent.Common.staying(200 * rt.MILLI)
+        let mail: rt.Mail<agent.Report> = rt.Mail.new()
+        let all: Vec<agent.Agent> = Vec.new_linear()
+        let before = std.perf.rss_bytes() ?? 0
+        let from = now_ns()
+        for i in 0..100 {
+            match try agent.start(agent.Start { rests: .Some(500 * rt.MILLI), ..w.begin() }, common, mail.sink()) {
+                .Ok(a) => {
+                    let _ = a.command(.Prompt { text: if i % 10 == 0 { "make one" } else { "hello" }, queue: false })
+                    all.push_linear(move a)
+                }
+                .Err(e) => stop<()>(e.why)
+            }
+        }
+        let idle: u64 = 0
+        while idle < 100 {
+            match mail.next(.Some(from + 60 * rt.SECOND)) {
+                .Some(.Happened { h, .. }) => if h.event is .Idle { .. } { idle += 1 }
+                .Some(_) => {}
+                .None => stop<()>("only $idle of them answered")
+            }
+        }
+        let answered = since(from)
+        eventually("a rest", { => holds().children.is_empty() })
+        // They stay ready for a second after that.
+        wait(1500)
+        let took = ((std.perf.rss_bytes() ?? 0) - before) / 1024
+        let now = holds()
+        // One that slept is back at once.
+        let from = now_ns()
+        let _ = all[7].command(.Prompt { text: "hello", queue: false })
+        while !(mail.next(.Some(from + 10 * rt.SECOND)) is .Some(.Happened { h, .. }) && h.event is .Answer { .. }) {}
+        let back = since(from)
+        if rt.Own.env().lookup("SHOW") is .Some(at) { let _ = try rt.write_into(at, "all answered after $answered ms, $took kB, ${now.threads} threads, back in $back ms\n") }
+        check(took < 45_000, "a hundred sessions take $took kB")
+        check(now.threads <= 110, "they have ${now.threads} threads")
+        check(back < 1500, "back after $back ms")
+        Vec.drain_with(move all) { move a => agent.Agent.close(move a) }
+        agent.Common.end(move common)
+        let _ = rt.Mail.close(move mail)
+        World.end(move w)
+    }
+}

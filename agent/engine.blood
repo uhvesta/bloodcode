@@ -618,6 +618,11 @@ linear struct Engine {
     ended: bool = false
     /// Commands that came too late.
     unheard: Vec<protocol.Command> = []
+    /// It had its first place on a runtime.
+    begun: bool = false
+    /// Until when it sleeps, and what woke it.
+    sleeps: Option<u64> = .None
+    came: Option<Said> = .None
 }
 
 fn Engine.new(move b: Begun, move common: agent.Common, move mail: rt.Mail<Said>, move out: std.sync.Sink<agent.Report>) -> Engine needs { rt.World } {
@@ -630,7 +635,8 @@ fn Engine.new(move b: Begun, move common: agent.Common, move mail: rt.Mail<Said>
 
 /// It never began.
 fn Engine.give_up(move e: Engine) {
-    let Engine { common, runtime, mail, out, crew, helpers, jobs, .. } = move e
+    let Engine { common, runtime, mail, out, crew, helpers, jobs, came, .. } = move e
+    if move came is .Some(m) { Said.drop(move m) }
     if move runtime is .Some(l) { let _ = agent.Lease.release(move l) }
     agent.Common.release(move common)
     for m in move rt.Mail.close(move mail) { Said.drop(move m) }
@@ -642,13 +648,55 @@ fn Engine.give_up(move e: Engine) {
 
 /// The session's own thread, until it is over.
 fn Engine.live(move e: Engine) needs { rt.World } {
-    for n in move std.mem.replace(mut e.notes, []) { e.tell(.Note { text: n }) }
-    let begun = e.first_place()
-    if begun { e.run() }
-    let id = e.core.session.clone()
+    // Apart from the stack: it is big, and each function that it goes through would hold it.
+    let here: Vec<Engine> = Vec.new_linear()
+    here.push_linear(move e)
+    loop {
+        here = in_a_thread(move here)
+        if here.is_empty() { return Vec.drain_with(move here) { move e => Engine.close(move e) } }
+        let _ = std.mem.trim_heap()
+        let got = here[0].mail.next(here[0].sleeps)
+        if move std.mem.replace(mut here[0].came, move got) is .Some(m) { Said.drop(move m) }
+    }
+}
+
+/// Goes on until the session is over, or has slept for a while. A thread that did much keeps a lot
+/// for itself, and there may be hundreds of sessions that nobody looks at. So it does that in a
+/// thread that ends then, and the one that waits never did anything.
+priv fn in_a_thread(move here: Vec<Engine>) -> Vec<Engine> needs { rt.World } {
+    match std.sys.Thread.spawn(move here, rt.named("session"), { move here => live_on(move here) }) {
+        .Ok(t) => t.join()
+        .Err(err) => live_on(rt.arg_of(move err))
+    }
+}
+
+priv fn live_on(move here: Vec<Engine>) -> Vec<Engine> needs { rt.World } {
+    if here[0].lives() { return move here }
+    Vec.drain_with(move here) { move e => Engine.close(move e) }
+    Vec.new_linear()
+}
+
+/// Does all that there is to do. False once it is over.
+priv fn Engine.lives(mut e: Engine) -> bool needs { rt.World } {
+    if !e.begun {
+        for n in move std.mem.replace(mut e.notes, []) { e.tell(.Note { text: n }) }
+        e.begun = e.first_place()
+        if !e.begun { return false }
+        e.begin()
+    }
+    e.run()
+    if !e.ended && !e.left { return true }
+    e.wind_up()
+    false
+}
+
+/// The end of it, which has everybody hear that.
+priv fn Engine.close(move e: Engine) needs { rt.World } {
+    let (id, begun) = (e.core.session.clone(), e.begun)
     let out = e.out.share()
     // What the helpers still say nobody hears.
-    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, .. } = move e
+    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, came, .. } = move e
+    if move came is .Some(m) { Said.drop(move m) }
     Vec.drain_with(move jobs) { move j => let_go_of_job(move j) }
     let late = unheard
     for m in move rt.Mail.close(move mail) { if m is .Command(c) { late.push(c.clone()) }; Said.drop(move m) }
@@ -712,12 +760,27 @@ priv fn Engine.overdue(e: Engine) -> Option<u64> {
     at
 }
 
-priv fn Engine.run(mut e: Engine) needs { rt.World } {
+/// How long it stays ready for more once it is on no runtime and does nothing.
+priv const STAYS_READY: u64 = rt.SECOND
+
+/// Nothing is at work here, not even on a runtime.
+priv fn Engine.is_asleep(e: Engine) -> bool { e.runtime is .None && !e.rests.placing && e.jobs.is_empty() && !e.file_at_work && e.rests.calls.is_empty() }
+
+priv fn Engine.begin(mut e: Engine) needs { rt.World } {
     for t in e.owed.said.clone() { e.know_images(t) }
     for t in e.owed.waits.clone() { e.know_images(t) }
     e.with_core { mut c, _, mut fx => c.start(mut fx) }
     if e.core.hears != "" { e.save() }
     e.begin_files()
+}
+
+/// Does what comes, until it is to end or sleeps.
+priv fn Engine.run(mut e: Engine) needs { rt.World } {
+    let was = std.mem.replace(mut e.came, .None)
+    if move was is .Some(m) {
+        e.take(move m)
+        e.rests.moved(false)
+    }
     while !e.ended && !e.left {
         let pieces = e.writes.due
         let due: Option<u64> = if e.core.next_due() is .Some(ms) { .Some(e.from + ms * rt.MILLI) } else { .None }
@@ -727,7 +790,8 @@ priv fn Engine.run(mut e: Engine) needs { rt.World } {
         let rests = e.rests_at()
         let first: Option<u64> = .None
         for at in [pieces, due, late, over, warms, rests] { first = sooner(first, at) }
-        let got = e.mail.next(first)
+        let quiet: Option<u64> = if e.is_asleep() { .Some(std.sys.Clock.now() + STAYS_READY) } else { .None }
+        let got = e.mail.next(sooner(first, quiet))
         let rested = false
         match move got {
             .Some(m) => e.take(move m)
@@ -745,10 +809,18 @@ priv fn Engine.run(mut e: Engine) needs { rt.World } {
                     e.rest_if_idle()
                     rested = true
                 }
+                else if passed(quiet, now) {
+                    e.sleeps = first
+                    return
+                }
             }
         }
         e.rests.moved(rested)
     }
+}
+
+/// Brings everything to its end that is under way.
+priv fn Engine.wind_up(mut e: Engine) needs { rt.World } {
     e.ended = true
     e.end_turns()
     e.stop_jobs("ended with the session") { _ => true }
