@@ -1047,7 +1047,7 @@ class Mask:
         # The meter of a command, which has how long it took and how big the conversation is by then.
         t = re.sub(r"\b\d+(\.\d+)?k? of \d+k? tokens", "SIZE", t)
         t = re.sub(r", after \d+(\.\d+)?( ?ms|s| ?min)\b", ", after TOOK", t)
-        return re.sub(r"(exit \d+|killed[^;\]]*|calls?(?: \d+)?|commands?|steps?|\.txt), \d+(\.\d+)?( ?ms|s| ?min)\b", r"\1, TOOK", t)
+        return re.sub(r"(agent done|exit \d+|killed[^;\]]*|calls?(?: \d+)?|commands?|steps?|\.txt), \d+(\.\d+)?( ?ms|s| ?min)\b", r"\1, TOOK", t)
 
     def all(self, v, key=""):
         if isinstance(v, dict): return {k: self.all(x, k) for k, x in v.items()}
