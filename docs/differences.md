@@ -44,3 +44,12 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The variables that an MCP server gets from the terminal are in the order of their names. In the Rust app they are in any order.
 - `$/cancelRequest` goes out for a call that isn't waited for any more under the same methods as with the SDK. One that opens a session is given up at once, also where it was only at the settings that come after.
 - Running a command: the Rust app hears at once when it ends. This one looks, every millisecond at first and every 20 later, so a command may seem to take that much longer.
+
+## Copies of files, checkouts and moves
+
+- All sessions that copy a project at the same time share one copy by a value, `agent.turns.Takers`, which whoever runs them holds. In the Rust app that is a variable of the whole program.
+- While something is laid out, taken up or taken away of a move, its folder `moves` is locked, so another program waits too. The Rust app only keeps its own threads apart. Of the folders in a project one is locked after the other, and not all until the end.
+- Names that aren't UTF-8 are left out where a folder is listed: such a file isn't among those of a project, and stays when it lies in a folder that was picked for a move. Git's own lists have them, with a mark in place of what can't be read, as in the Rust app.
+- Folders are gone through by the names in them, and not as the disk happens to list them. That shows where several losses are told in one line.
+- A program whose output is longer than 128 MB counts as one that failed. The Rust app takes all of it.
+- (From the Rust app) A large file that came with a move and was laid out in a checkout that was there stays when that move is dropped. It is in none of the copies, so nothing knows of it.
