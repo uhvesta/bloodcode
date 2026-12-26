@@ -88,6 +88,8 @@ gpui puts every box on a whole dot of the screen, and `boxes` does the same, by 
 
 On Linux `ui.desktop` can do none of it.
 
+The workflow `app` builds CheapHand.app on a runner by `scripts/mac-app.sh`, goes through its window by `scripts/mac/try.sh` (keys, the menus, files let go of, the pointer, a terminal, a review, its place, as the Finder opens it), and keeps the app and the pictures.
+
 ## Which file is which
 
 A file of `src/` has the same name here, and so has one of `src/shell/`. Tests at the end of a Rust file are in `NAME_tests.blood` beside it. Those in `tests/` are in `desktop/scene`: `tests/flow.rs` is `scene/flow.blood`, a function that goes through the day, checks what it finds and asks for pictures, and `scene/flow_tests.blood`, which runs it.
