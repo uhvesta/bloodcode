@@ -843,7 +843,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 
 | Part | P | T | C |
 |---|---|---|---|
-| The window · its size and place kept, the title, close and leave, one window for a second start | ~ | ~ |  |
+| The window · its size and place kept, the title, close and leave, one window for a second start | x | ~ |  |
 | Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
 | A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
 | Dragging a session · under another, onto a machine, an intent before another | x | x | ~ |
