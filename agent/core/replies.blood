@@ -20,7 +20,7 @@ fn agent.Core.cant_open(c: agent.Core, why: str, mut fx: agent.Fx) needs { rt.Di
 pub fn agent.Core.opened(mut c: agent.Core, cant: Option<agent.CantOpen>, mut fx: agent.Fx) needs { rt.Disk } {
     let why = match cant {
         .None => return fx.call("session.model.getCurrent", c.of(serde.none()), .ModelNow)
-        .Some(.Runtime(why)) => why.clone()
+        .Some(.Runtime(why) | .Lost(why)) => why.clone()
         .Some(.Setup(why)) => {
             fx.error(why)
             fx.events.push(.Stopped)
@@ -56,7 +56,6 @@ pub fn agent.Core.with_tier(c: agent.Core, move model: str, data: std.json.Value
 
 fn agent.Core.open_done(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
     c.ready = true
-    c.settle_servers(mut fx)
     // It is open again with another profile, and only the runtime has to hear of it all.
     if std.mem.replace(mut c.greeted, true) { return c.opened_again(now, mut fx) }
     c.show_own("", mut fx)
@@ -77,7 +76,6 @@ fn agent.Core.open_done(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { r
     if c.goal is .Some(_) { c.push_goal(mut fx) }
     c.mind_intent()
     if c.has_intent() { c.push_intent(mut fx) }
-    if !c.opts.child { fx.call("session.mcp.list", c.of(serde.none()), .Mcp { show: false }) }
     // It may be past the limit already; what was typed waits until that is known.
     if c.resuming && !c.items.is_empty() { return c.ask_room(false, mut fx) }
     c.flush_waiting(now, mut fx)
@@ -182,10 +180,6 @@ fn agent.Core.told(mut c: agent.Core, move ask: agent.Ask, r: std.json.Value, no
         .Caught => c.caught_up(r, now, mut fx)
         .GoalCheck => c.goal_checked(.Ok(r.text("answer").to_owned()), now, mut fx)
         .Aside { question } => fx.events.push(.Aside { question, answer: r.text("answer").to_owned() })
-        .Mcp { show } => {
-            if show { return c.told_servers(r, mut fx) }
-            for s in agent.items_of(r.under("servers")) { c.mcp_note(s, mut fx) }
-        }
         .McpLogin { name } => {
             let url = r.text("authorizationUrl").to_owned()
             if url == "" { fx.note("The MCP server $name is signed in.") } else { fx.events.push(.Device { url, code: "" }) }
@@ -194,7 +188,6 @@ fn agent.Core.told(mut c: agent.Core, move ask: agent.Ask, r: std.json.Value, no
         // What comes of these is told by events.
         .Send => c.was_sent(mut fx)
         .Compact | .SwapAbort | .SwapCompact | .SwapGo | .Other => {}
-        .McpSwitch { name, .. } => c.server_switched(name, mut fx)
     }
 }
 
@@ -211,6 +204,7 @@ fn agent.Core.history(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: ag
     for e in all { c.replay(e, mut fx) }
     for p in c.all_points() { c.heard(p.text) }
     c.owes_less()
+    c.show_parts_owed(mut fx)
     if start is .Some(m) { c.begin_with(m.clone(), r, mut fx) }
     c.open_done(now, mut fx)
 }
@@ -312,11 +306,6 @@ fn agent.Core.fault(mut c: agent.Core, move ask: agent.Ask, why: str, now: u64, 
         }
         .Models => fx.events.push(.Models { list: [], failed: friendly(why) })
         .Quota | .Branch { .. } | .BranchIn { .. } | .PillDraft | .LoginBegin | .Aside { .. } | .McpLogin { .. } => fx.error(friendly(why))
-        .Mcp { show } => if show { fx.error(why) }
-        .McpSwitch { name, told } => {
-            if told { fx.error(friendly(why)) }
-            c.server_switched(name, mut fx)
-        }
         .Stopped(_) | .GiveUp | .Other => {}
     }
 }
@@ -361,17 +350,18 @@ pub fn model_info(m: std.json.Value) -> protocol.ModelInfo {
     }
 }
 
-/// What the model holds, output included: by itself, and with long context, or 0 where that isn't
-/// more. The limit in its capabilities is that of the longest.
+/// The most tokens that a conversation has with the model: by itself, and with long context, or 0
+/// where that isn't more. What the model writes has room of its own beside that, so it isn't counted,
+/// as the runtime doesn't in what it says of a session. The limits in the capabilities are those of
+/// the longest.
 fn windows(m: std.json.Value) -> (u64, u64) {
     let limits = m.under("capabilities").under("limits")
-    let whole = limits.num("max_context_window_tokens")
-    let of = limits.num("max_output_tokens")
+    let whole = limits.num("max_prompt_tokens")
+    if whole == 0 { whole = limits.num("max_context_window_tokens") }
     let prices = m.under("billing").under("tokenPrices")
     let most = prices.num("maxPromptTokens")
-    let normal = if most == 0 { whole } else if whole > 0 { std.num.min(most.saturating_add(of), whole) } else { most.saturating_add(of) }
-    let longest = prices.under("longContext").num("maxPromptTokens")
-    let long = if longest == 0 { 0 } else { longest.saturating_add(of) }
+    let normal = if most == 0 { whole } else if whole > 0 { std.num.min(most, whole) } else { most }
+    let long = prices.under("longContext").num("maxPromptTokens")
     (normal, if long > normal && normal > 0 { long } else { 0 })
 }
 
@@ -402,4 +392,9 @@ fn is_gone(why: str) -> bool {
 /// With a full stop behind it.
 fn stopped(whole: str) -> str { if whole.ends_with(".") || whole.ends_with("!") || whole.ends_with("?") { whole.clone() } else { "$whole." } }
 
-fn friendly(why: str) -> str { if why.starts_with("Not authenticated") { "You're not signed in yet. Sign in with /login." } else { why[0..].clone() } }
+fn friendly(why: str) -> str {
+    let whole = why[0..].clone()
+    // The runtime begins with which of its requests it was, which says nothing to a person.
+    if text.strip_prefix(whole, "Request ") is .Some(rest) && text.split_once(rest, " failed with message: ") is .Some((_, said)) { whole = said.to_owned() }
+    if whole.starts_with("Not authenticated") { "You're not signed in yet. Sign in with /login." } else { whole }
+}
