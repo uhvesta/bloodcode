@@ -104,6 +104,9 @@ fn stands(c: &Core) -> Value {
         "intent": c.intent,
         "servers": [c.servers.any_on(), c.servers.is_moving()],
         "own": c.own,
+        "login": [c.login.is_open(), c.login.signed_out],
+        "rules": c.rules.list(),
+        "asks": [json!(c.pending.len()), json!(c.questions.iter().map(|q| &q.id).collect::<Vec<_>>())],
         "tasks": c.tasks,
         "due_at": c.next_due(),
         "owed": [json!(o.said), json!(o.waits), json!(o.notices), json!(o.after)],
@@ -269,6 +272,27 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
             let at = c.opts.home.join(s.text("path"));
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, s.text("text")).unwrap();
+        }
+        "bound" => {
+            let rules = serde_json::from_value(s.at("rules").clone()).unwrap();
+            let permissions = serde_json::from_value(s.at("permissions").clone()).unwrap();
+            c.bound(Bounds { permissions, plan: s.flag("plan"), rules }, fx);
+        }
+        "main" => {
+            // What a sub-agent takes over from the session that it works for.
+            let mut main = Core::default();
+            main.permissions = serde_json::from_value(s.at("permissions").clone()).unwrap();
+            main.mode = serde_json::from_value(s.at("mode").clone()).unwrap();
+            main.locked = s.flag("locked");
+            main.ground = c.ground.clone();
+            let rules: Vec<Rule> = serde_json::from_value(s.at("rules").clone()).unwrap();
+            for r in rules {
+                let _ = main.rules.add(r.verdict, &r.rule, r.keep);
+            }
+            main.intent.text = of("text");
+            main.intent.state = serde_json::from_value(s.at("state").clone()).unwrap();
+            c.follow(&main, fx);
+            c.heed(&main, fx);
         }
         "gone" => {
             let at = c.opts.home.join(s.text("path"));

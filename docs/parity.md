@@ -41,3 +41,7 @@ Of 18,000 of these scripts with 4.4 million lines, all were the same but one, in
 After each step the two have to want the same done, every event, call and answer to the byte, and have to stand the same: 29 flags, 12 counts, the conversation, the messages to go back to, what is owed, held, parked and summarized. Files that one writes, only it reads, under the same path for both.
 
 In 1,600 sessions with 439,000 steps there was no difference but the one that differences.md names.
+
+`scripts/asks.py` does the same for what a session asks its user and lets run. Its runtime wants commands, edits, web pages, MCP tools and tools of the app, several at once; its user answers in any order, once, for good or with a refusal in words, adds and takes away rules, and changes what runs unasked while questions wait. In between, a second model judges, files change under a question, servers send forms with fields of every kind and get answers that fit and that don't, the session signs in, servers go on and off, intents are drafted and pinned, chats beside a session take over its bounds, and texts of 5,000 lines are pasted. The two then also have to have the same rules, the same questions open and the same answer for each tool.
+
+In 550 sessions with 205,166 steps, which came to 13,530 answers about a tool, 6,584 questions about one and 5,277 forms and questions, there was no difference.

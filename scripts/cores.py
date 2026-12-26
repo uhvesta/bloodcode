@@ -632,7 +632,7 @@ class Session:
         return self.engine()
 
 
-def main():
+def run(Session):
     rust, ours, dir = sys.argv[1:4]
     many = int(sys.argv[4]) if len(sys.argv) > 4 else 100
     first = int(sys.argv[5]) if len(sys.argv) > 5 else 1
@@ -664,4 +664,5 @@ def main():
             print(k, " ".join(f"{n}:{x}" for n, x in sorted(of.items(), key=lambda x: -x[1])))
 
 
-main()
+if __name__ == "__main__":
+    run(Session)

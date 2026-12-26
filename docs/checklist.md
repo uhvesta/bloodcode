@@ -920,7 +920,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What only reads · commands, pipes, loops, Git, gh, find, sed, searches | x | x | x |
 | What only changes files of the project | x | x | x |
 | Keys and passwords · places, files, searches that would show them | x | x | x |
-| Rules · allow, ask, deny; for a session, a project, everywhere; suggested ones | x | x | ~ |
+| Rules · allow, ask, deny; for a session, a project, everywhere; suggested ones | x | x | x |
 | Dangerous commands · asked about whatever is allowed | x | x | x |
 | Auto-approve · a second model judges | x | x | ~ |
 | The sandbox · bubblewrap and `sandbox-exec` | x | x |  |
