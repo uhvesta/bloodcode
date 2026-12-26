@@ -1,0 +1,133 @@
+/// What processes take, beside what they may take.
+namespace cli.gauge
+
+/// How many times the limit a machine may take, which `$SLOWER` says where it is slow or busy.
+pub fn slower() -> u64 needs { rt.Own } { rt.whole(rt.Own.env().lookup("SLOWER") ?? "") ?? 1 }
+
+/// A number from the environment.
+pub fn from_env(name: str) -> Option<u64> needs { rt.Own } {
+    let .Some(s) = rt.Own.env().lookup(name) else { return .None }
+    (try rt.whole(s)).ok()
+}
+
+pub struct Report { pub text: str = "", pub broken: u64 = 0 }
+
+priv fn pad(s: str, to: u64, left: bool) -> str {
+    let room = " ".repeat(if s.len() < to { to - s.len() } else { 0 })
+    if left { "$room$s" } else { "$s$room" }
+}
+
+pub fn Report.note(mut r: Report, name: str, is: str, most: str, fits: bool) {
+    if !fits { r.broken += 1 }
+    r.text.push("${pad(name, 46, false)} ${pad(is, 10, true)}   at most $most${if fits { "" } else { "   TOO MUCH" }}\n")
+}
+
+/// `is` in nanoseconds, and `most` in milliseconds.
+pub fn Report.time(mut r: Report, name: str, is: u64, most: u64) needs { rt.Own } {
+    let most = most * slower()
+    r.note(name, brief(is), "${most}ms", is <= most * rt.MILLI)
+}
+
+pub fn Report.size(mut r: Report, name: str, kb: u64, most: u64) {
+    r.note(name, "${tenths(kb * 10 / 1024)} MB", "$most MB", kb <= most * 1024)
+}
+
+pub fn tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
+
+pub fn brief(ns: u64) -> str { if ns < rt.MILLI { "${tenths(ns / 100)}µs" } else if ns < rt.SECOND { "${tenths(ns / 100_000)}ms" } else { "${tenths(ns / 100_000_000)}s" } }
+
+/// The numbers go to the file that `$CHEAPHAND_TEST_NUMBERS` names, and none may be too much.
+pub fn Report.close(r: Report) needs { rt.World } {
+    tell(r.text)
+    testkit.check(r.broken == 0, "\n${r.text}")
+}
+
+pub fn tell(line: str) needs { rt.World } {
+    let .Some(at) = rt.Own.env().lookup("CHEAPHAND_TEST_NUMBERS") else { return }
+    let .Ok(fd) = try std.sys.Fs.open(at, .Append) else { return }
+    let _ = try std.sys.Fs.write_all(fd, "$line\n")
+    std.sys.Fs.close_quiet(move fd)
+}
+
+fn ps(args: Vec<str>) -> str needs { rt.World } {
+    let all: Vec<str> = ["ps"]
+    for a in args { all.push(a.clone()) }
+    let r = (rt.Program { args: all }).run() catch { e => testkit.stop("ps: ${rt.io_text(e)}") }
+    r.out
+}
+
+/// The memory of a process in kilobytes.
+pub fn memory(pid: i32) -> u64 needs { rt.World } { rt.whole(text.trim(ps(["-o", "rss=", "-p", "$pid"]))) ?? 0 }
+
+/// How long the process has kept a processor busy so far, in nanoseconds, or nothing where it has
+/// ended.
+pub fn busy(pid: i32) -> u64 needs { rt.World } {
+    if agent.text_of_file("/proc/$pid/stat") is .Some(s) {
+        let rest = s[(s.rfind(")") ?? 0) + 1..].clone()
+        let words = [w.clone() for w in rest.split(" ") if w != ""]
+        if words.len() < 13 { return 0 }
+        return ((rt.whole(words[11]) ?? 0) + (rt.whole(words[12]) ?? 0)) * 10 * rt.MILLI
+    }
+    // On a Mac `ps` counts hundredths: minutes, seconds.
+    let all: f64 = 0.0
+    let time = text.trim(ps(["-o", "time=", "-p", "$pid"])).to_owned()
+    for p in time.split(":") { all = all * 60.0 + (std.num.parse_f64(p) ?? 0.0) }
+    (all * 1_000_000_000.0).to_u64()
+}
+
+/// What a process has for itself, in kilobytes, without the pages of its program that others like it
+/// share, or 0 where it has ended.
+pub fn own(pid: i32) -> u64 needs { rt.World } {
+    let .Some(all) = agent.text_of_file("/proc/$pid/smaps_rollup") else { return if std.os.linux() { 0 } else { memory(pid) } }
+    for l in all.split("\n") {
+        if !l.starts_with("Anonymous:") { continue }
+        let rest = l[10..].clone()
+        for w in rest.split(" ") { if w != "" { return rt.whole(w) ?? 0 } }
+    }
+    0
+}
+
+/// The processes whose program is called this and that the one with this id has started, or one that
+/// it started.
+pub fn below(pid: i32, name: str) -> Vec<i32> needs { rt.World } {
+    let of: Map<i32, Vec<(i32, bool)>> = Map.new()
+    for l in ps(["-axo", "pid=,ppid=,comm="]).split("\n") {
+        let words = [w.clone() for w in l.split(" ") if w != ""]
+        if words.len() < 2 { continue }
+        let p = (rt.whole(words[0]) ?? 0).to_i32()
+        let parent = (rt.whole(words[1]) ?? 0).to_i32()
+        // Linux tells 15 letters of it, and a Mac the whole path.
+        let is = false
+        for i in 2..words.len() {
+            let w = words[i]
+            let base = if (try w.rfind("/")) is .Ok(at) { w[at + 1..].clone() } else { w.clone() }
+            if base.starts_with(name) { is = true }
+        }
+        let kids = of.lookup(parent) ?? []
+        kids.push((p, is))
+        of.insert(parent, kids)
+    }
+    let all: Vec<i32> = []
+    let next: Vec<i32> = [pid]
+    while (try next.pop()) is .Ok(p) {
+        for (child, is) in of.lookup(p) ?? [] {
+            next.push(child)
+            if is { all.push(child) }
+        }
+        of.insert(p, [])
+    }
+    all
+}
+
+/// Ends processes as nothing else does, in the middle of what they do.
+pub fn kill(pids: Vec<i32>) needs { std.sys.Process } { for p in pids { let _ = try std.sys.Process.kill(p.to_u64(), 9) } }
+
+/// Tests that measure would count each other's work. The lock is theirs until this is closed.
+pub fn alone() -> std.os.Fd needs { rt.World } {
+    let dir = std.path.join(agent.temp_of(rt.Own.env()), "cheaphand-test-programs")
+    let _ = try rt.make_dirs(dir, 0o700)
+    match try rt.open_mode("$dir/alone.lock", .Append, 0o600) {
+        .Ok(fd) => { let _ = try std.sys.Fs.lock(fd, .Exclusive); move fd }
+        .Err(e) => testkit.stop("$dir: ${rt.io_text(e)}")
+    }
+}

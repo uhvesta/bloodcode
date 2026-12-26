@@ -1,0 +1,338 @@
+/// What the user waits for and what the program takes, with the real server and runtime. Each has a
+/// limit, which is kept with room to spare on a slow machine; `$SLOWER` says how many times as long
+/// one may take that is busy. `$CHEAPHAND_TEST_NUMBERS` names a file for the numbers.
+namespace cli.speed.tests
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+priv fn says(s: str) -> testkit.Say { testkit.says(s) }
+
+priv fn middle(all: Vec<u64>) -> u64 {
+    let all = all.clone()
+    all.sort_unstable()
+    all[all.len() / 2]
+}
+
+priv fn since(from: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - from }
+
+/// How long until the letters show, each by itself.
+priv fn keys(mut t: cli.pty.Window, n: u64) -> Vec<u64> needs { rt.World } {
+    let all: Vec<u64> = []
+    let typed = ""
+    for i in 0..n {
+        let c = "abcdefghijklmnopqrstuvwxyz"[i % 26..i % 26 + 1].clone()
+        typed.push(c)
+        let from = std.sys.Clock.now()
+        t.press(c)
+        t.until("the letter", { s => s.contains(typed) })
+        all.push(since(from))
+        // Longer than a line isn't needed.
+        if typed.len() == 40 {
+            t.press("\x03")
+            t.until("the empty box", { s => !s.contains(typed) })
+            typed = ""
+        }
+    }
+    all
+}
+
+/// The number of the server's process.
+priv fn server_of(w: testkit.World) -> i32 needs { rt.World } { client.server_pid(w.path("home")) ?? testkit.stop("no server") }
+
+/// What part of the time a process was at work, in thousandths.
+priv fn share(busy: u64, of: u64) -> u64 { if of == 0 { 0 } else { busy * 1000 / of } }
+
+@timeout(ms: 900000)
+test "it is quick and takes little" {
+    provide { rt.Real } {
+        let long = ""
+        for i in 0..700 { long.push("Paragraph $i says **something** about `it` in a few words.\n\n") }
+        let .Some(w) = testkit.World.new(testkit.Script.new([says(long).paced(1), says("The end of it.")]))? else { return }
+        defer testkit.World.end(move w)
+        let one = cli.gauge.alone()
+        defer std.sys.Fs.close_quiet(move one)
+        w.set("details", serde.string("folded"))
+        let r = cli.gauge.Report {}
+
+        // Starting, first without a server and then with one.
+        let first: Vec<u64> = []
+        let ready: Vec<u64> = []
+        for _ in 0..5 {
+            let from = std.sys.Clock.now()
+            let t = cli.pty.Window.open(w, [])
+            defer cli.pty.Window.close(move t)
+            t.sees("cheaphand 0.")
+            first.push(since(from))
+            t.sees("scripted")
+            ready.push(since(from))
+            t.press("\x04")
+            let _ = t.wait()
+        }
+        r.time("the first picture, without a server", first[0], 100)
+        r.time("the first picture", middle(first), 60)
+        r.time("until messages are taken", middle(ready), 1500)
+
+        let t = cli.pty.Window.open(w, [])
+        defer cli.pty.Window.close(move t)
+        t.sees("scripted")
+        let server = server_of(w)
+        let window = t.pid
+        let started = t.raw.len()
+        r.time("a key, until it shows", middle(keys(mut t, 60)), 16)
+
+        // A long answer is written while the user types.
+        t.press("\x03")
+        t.press("write a lot\r")
+        t.sees("Paragraph 3 ")
+        let from = std.sys.Clock.now()
+        let before = cli.gauge.busy(window)
+        let wrote = t.raw.len()
+        r.time("a key while an answer is written", middle(keys(mut t, 100)), 16)
+        t.press("\x03")
+        t.sees("Paragraph 699 ")
+        let took = since(from)
+        let works = share(cli.gauge.busy(window) - before, took)
+        let most = 20 * cli.gauge.slower()
+        r.note("the window's work while an answer is written", "${works / 10}%", "$most%", works <= most * 10)
+        let rate = (t.raw.len() - wrote) * 1_000_000 / 1024 / (took / 1000)
+        r.note("what goes to the terminal meanwhile", "$rate KB/s", "300 KB/s", rate <= 300)
+
+        // Nothing goes on.
+        while t.listen(400) {}
+        let (w0, s0, raw0) = (cli.gauge.busy(window), cli.gauge.busy(server), t.raw.len())
+        cli.kit.wait(3000)
+        let _ = t.listen(1)
+        for (name, was, now) in [("the idle window's work", w0, cli.gauge.busy(window)), ("the idle server's work", s0, cli.gauge.busy(server))] {
+            let idle = share(now - was, 3 * rt.SECOND)
+            r.note(name, "${cli.gauge.tenths(idle)}%", "1%", idle <= 10)
+        }
+        r.note("what an idle window writes", "${t.raw.len() - raw0} bytes", "0 bytes", t.raw.len() == raw0)
+        r.size("the window's memory", cli.gauge.memory(window), 50)
+        r.size("the server's memory", cli.gauge.memory(server), 50)
+        r.close()
+
+        // Each picture reaches the terminal whole, and none begins with an empty window.
+        let raw = std.text.from_utf8_lossy(t.raw.view_of()[started..])
+        check(!raw.contains("\x1b[2J"), "the window was emptied")
+        let pictures = [p.clone() for p in raw.split("\x1b[?2026h")]
+        check(pictures.len() > 61, "${pictures.len()} pictures")
+        for i in 1..pictures.len() {
+            // What goes to the terminal itself, such as a notification, may come between two.
+            let p = pictures[i]
+            let fits = false
+            if (try p.find("\x1b[?2026l")) is .Ok(at) {
+                let after = p[at + 8..].clone()
+                fits = after == "" || after.starts_with("\x1b]")
+            }
+            check(fits, "picture $i: $p")
+        }
+    }
+}
+
+/// A turn after another. What the window and the server take may not grow with each, and a second
+/// window is soon where the first one is.
+@timeout(ms: 3000000)
+test "a long run takes no more and more" {
+    provide { rt.Real } {
+        let turns = cli.gauge.from_env("TURNS") ?? 200
+        let script: Vec<testkit.Say> = []
+        for i in 0..turns {
+            let two = says("")
+            for n in [i, i + 1] { two = two.and_calls("bash", serde.obj([("command", serde.string("seq $n ${n + 40}"))])) }
+            script.push(two)
+            script.push(says("Turn $i is **over**, and `it` went well.\n\n- One\n- Two\n"))
+        }
+        let .Some(w) = testkit.World.new(testkit.Script.new(script))? else { return }
+        defer testkit.World.end(move w)
+        let one = cli.gauge.alone()
+        defer std.sys.Fs.close_quiet(move one)
+        let r = cli.gauge.Report {}
+        let t = cli.pty.Window.open(w, [])
+        defer cli.pty.Window.close(move t)
+        t.sees("scripted")
+        let server = server_of(w)
+        let window = t.pid
+        let half: (u64, u64) = (0, 0)
+        let from = std.sys.Clock.now()
+        for i in 0..turns {
+            t.press("go $i\r")
+            t.sees("Turn $i is")
+            if i == turns / 2 { half = (cli.gauge.memory(window), cli.gauge.memory(server)) }
+        }
+        cli.gauge.tell("$turns turns took ${cli.gauge.brief(since(from))}")
+        let (window_now, server_now) = (cli.gauge.memory(window), cli.gauge.memory(server))
+        r.size("the window, for 50 turns more", (if window_now > half.0 { window_now - half.0 } else { 0 }) * 100 / turns, 2)
+        r.size("the server, for 50 turns more", (if server_now > half.1 { server_now - half.1 } else { 0 }) * 100 / turns, 3)
+        r.size("the window after them", window_now, 50)
+        r.size("the server after them", server_now, 50)
+        let from = std.sys.Clock.now()
+        let second = cli.pty.Window.open(w, ["-c"])
+        defer cli.pty.Window.close(move second)
+        second.sees("Turn ${turns - 1} is")
+        r.time("a second window on it", since(from), 500)
+        r.close()
+    }
+}
+
+/// Opening a session of thousands of turns again, and what the server keeps of the megabytes that
+/// the runtime tells of it.
+@timeout(ms: 900000)
+test "a long session is soon open again" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("The end of it.")]))? else { return }
+        defer testkit.World.end(move w)
+        let one = cli.gauge.alone()
+        defer std.sys.Fs.close_quiet(move one)
+        let id = ""
+        {
+            let t = cli.pty.Window.open(w, [])
+            defer cli.pty.Window.close(move t)
+            t.sees("scripted")
+            t.press("go\r")
+            t.sees("The end of it.")
+            let c = cli.kit.connect(w.path("home"))
+            defer client.Client.end(move c)
+            id = (c.sessions("") catch { e => testkit.stop<protocol.SessionList>(e.text()) }).sessions[0].id.clone()
+            let _ = c.stop(true) catch { e => testkit.stop<bool>(e.text()) }
+        }
+        let from = std.sys.Clock.now()
+        while client.server_pid(w.path("home")) is .Some(_) {
+            check(since(from) < 9 * rt.SECOND, "the server stays")
+            cli.kit.wait(20)
+        }
+
+        // The turn again and again, each time with ids of its own.
+        let file = "copilot/session-state/$id/events.jsonl"
+        let said = w.read(file)
+        let turn: Vec<str> = []
+        let ids: Vec<str> = []
+        for l in said.split("\n") {
+            if l == "" || l.contains("session.start") || l.contains("session.shutdown") || l.contains("system.message") { continue }
+            turn.push(l.clone())
+            ids.push(cli.kit.text_at(cli.kit.json(l), "id"))
+        }
+        // What stands between the ids stays, so each line is cut up only once.
+        let pieces: Vec<(str, Option<u64>)> = []
+        for l in turn {
+            let rest = l.clone()
+            while rest != "" {
+                let first: Option<(u64, u64)> = .None
+                for i in 0..ids.len() {
+                    if (try rest.find(ids[i])) is .Ok(at) && (first is .None || at < (first ?? (0, 0)).0) { first = .Some((at, i)) }
+                }
+                let Some((at, i)) = first else { pieces.push((rest.clone(), .None)); break }
+                pieces.push((rest[0..at].clone(), .Some(i)))
+                rest = rest[at + ids[i].len()..].clone()
+            }
+            pieces.push(("\n", .None))
+        }
+        let all = std.bytes.Bytes.new()
+        all.push_str(said)
+        for n in 0..3000 {
+            for (between, i) in pieces {
+                all.push_str(between)
+                if i is .Some(i) { all.push_str("${hex(n, 8)}-0000-4000-8000-${hex(i, 12)}") }
+            }
+        }
+        cli.gauge.tell("${all.len() >> 20} MB of events")
+        rt.write_into(w.path(file), all.view_of())?
+
+        let r = cli.gauge.Report {}
+        let from = std.sys.Clock.now()
+        let t = cli.pty.Window.open(w, ["-c"])
+        defer cli.pty.Window.close(move t)
+        t.sees("The end of it.")
+        r.time("a session of 3,000 turns, until its end", since(from), 4000)
+        let server = server_of(w)
+        let from = std.sys.Clock.now()
+        // In Rust 35 MB. The threads here keep some of the room that all that was said went through.
+        let most: u64 = 75
+        while cli.gauge.memory(server) > most * 1024 && since(from) < 5 * rt.SECOND { cli.kit.wait(50) }
+        r.size("the server's memory then", cli.gauge.memory(server), most)
+        r.close()
+    }
+}
+
+/// With zeros before it.
+priv fn hex(n: u64, width: u64) -> str {
+    let s = ""
+    let n = n
+    for _ in 0..width { s = "${"0123456789abcdef"[n % 16..n % 16 + 1]}$s"; n /= 16 }
+    s
+}
+
+/// Where names are defined in a checkout of 60,000 lines: the first time, again, and once a file has
+/// changed. `CODE=FOLDER` tells of another one, and `CODE_FILE` names a file in it.
+@timeout(ms: 900000)
+test "names in a large checkout" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let one = cli.gauge.alone()
+        defer std.sys.Fs.close_quiet(move one)
+        w.write("work/Cargo.toml", "[package]\nname = \"shop\"\n")
+        let lib = ""
+        for f in 0..100 {
+            lib.push("mod part$f;\n")
+            let text = "use crate::part0::add0;\n"
+            // In Rust each part defines the name that it brings in as well, which no compiler takes, and
+            // langserve goes to the nearer one there.
+            let name = if f == 0 { "add" } else { "sum" }
+            for i in 0..100 { text.push("/// Adds.\npub fn $name$i(a: u32) -> u32 {\n    let b = a + $i;\n    add0(b)\n}\n\n") }
+            w.write("work/src/part$f.rs", text)
+        }
+        w.write("work/src/lib.rs", lib)
+        let env = rt.Own.env()
+        let given = env.lookup("CODE")
+        let of = given ?? w.path("work")
+        let file = env.lookup("CODE_FILE") ?? "src/part7.rs"
+        let server = cli.kit.beside([cli.kit.program(), "serve"], w.path("work"), w.env())
+        defer cli.kit.finish(server)
+        let c = cli.kit.connect(w.path("home"))
+        defer client.Client.end(move c)
+        let r = cli.gauge.Report {}
+        let names = serde.obj([("root", serde.string(of)), ("get", serde.string("names")), ("paths", serde.texts([file.clone()]))])
+        for (what, most) in [("names, first", 1500u64), ("names, again", 200u64)] {
+            let from = std.sys.Clock.now()
+            let v = c.call("code.names", names) catch { e => testkit.stop(e.text()) }
+            r.time(what, since(from), most)
+            let found = (v.get("files") ?? .Null).get(file) ?? .Null
+            check(found.is_array() && (found.at(0) ?? .Null).is_array(), serde.encode(v))
+            if given is .None {
+                // `add0` on the first line, which is in the first part.
+                assert cli.kit.at(found, "${found.len() - 1}.4.0").as_u64() is .Some(_)
+                let place: Option<u64> = .None
+                for i in 0..found.len() { if cli.kit.num_at(found, "$i.0") == 1 { place = .Some(cli.kit.num_at(found, "$i.4.0")) } }
+                let at = cli.kit.at(v, "places.${place ?? testkit.stop("no name on the first line")}")
+                check(cli.kit.text_at(at, "0") == "src/part0.rs" && cli.kit.num_at(at, "1") == 3, serde.encode(at))
+            }
+        }
+        if given is .None {
+            let uses = serde.obj([("root", serde.string(of)), ("get", serde.string("uses")), ("path", serde.string("src/part0.rs")), ("line", serde.num(3)), ("col", serde.num(7))])
+            let from = std.sys.Clock.now()
+            let v = c.call("code.names", uses) catch { e => testkit.stop(e.text()) }
+            r.time("10,100 uses", since(from), 1500)
+            check(cli.kit.num_at(v, "count") == 10_100, "${cli.kit.num_at(v, "count")} uses")
+            w.write("work/src/part0.rs", "\npub fn add0(a: u32) -> u32 {\n    a\n}\n")
+            let from = std.sys.Clock.now()
+            let v = c.call("code.names", names) catch { e => testkit.stop(e.text()) }
+            r.time("names, once a file is another", since(from), 1500)
+            let places = v.get("places") ?? .Null
+            let there: Vec<u64> = []
+            for i in 0..places.len() { if cli.kit.text_at(places, "$i.0") == "src/part0.rs" && cli.kit.text_at(places, "$i.4") == "add0" { there.push(cli.kit.num_at(places, "$i.1")) } }
+            check(there == [2], serde.encode(places))
+        }
+        let from = std.sys.Clock.now()
+        let _ = c.call("code.names", serde.obj([("root", serde.string(of)), ("get", serde.string("symbols"))])) catch { e => testkit.stop<std.json.Value>(e.text()) }
+        cli.gauge.tell("all by name took ${cli.gauge.brief(since(from))}")
+        // One that dies doesn't take the server along, and is started again.
+        let _ = cli.kit.run(w, ["pkill", "-9", "-P", "$server"])
+        cli.kit.wait(100)
+        let from = std.sys.Clock.now()
+        let again = c.call("code.names", names) catch { _ => c.call("code.names", names) catch { e => testkit.stop(e.text()) } }
+        r.time("names, after it was killed", since(from), 3000)
+        assert ((again.get("files") ?? .Null).get(file) ?? .Null).is_array()
+        assert (try c.call("code.names", serde.obj([("root", serde.string(w.path("gone"))), ("get", serde.string("names"))]))).is_err()
+        if given is .None { r.close() } else { cli.gauge.tell(r.text) }
+        let _ = c.stop(true) catch { e => testkit.stop<bool>(e.text()) }
+    }
+}
