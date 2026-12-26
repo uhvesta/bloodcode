@@ -94,6 +94,19 @@ int32_t ch_mac_place(float *out, size_t n) {
     return 1;
 }
 
+// Sees to it that the window has the keys, once it shows: `ui` asks for them before AppKit has taken
+// in that the program is in front. 0 until it shows.
+int32_t ch_mac_front(void) {
+    NSWindow *it = window_now();
+    if (!it || !it.isVisible) return 0;
+    if (!NSApp.isActive) [NSApp activateIgnoringOtherApps:YES];
+    if (!it.isKeyWindow) {
+        [it makeKeyAndOrderFront:nil];
+        [it makeFirstResponder:page_in(it.contentView)];
+    }
+    return 1;
+}
+
 // Puts the window there, once it shows: AppKit has a place of its own for it until then. 0 until it
 // shows.
 int32_t ch_mac_put(float x, float y, float w, float h) {

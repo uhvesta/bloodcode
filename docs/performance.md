@@ -12,7 +12,7 @@ What a user waits for, and the most it may take. The tests check these limits, w
 
 In a session of 1,000 turns a new turn is drawn in 0.1 ms and a letter in 0.14 ms. Everything is opened in 36 ms, and a file of 100,000 lines in 88 ms.
 
-On a runner with macOS 15, the server of a session at work grew by 2.8 to 3.0 MB with each 50 turns up to the 320th, where it held 24 MB, and by less the longer it went on. It isn't what a session keeps: `malloc` had under 4 MB of it all the while. The rest is what Blood's own store for small things has mapped, whose pages are 16 KB there and 4 KB here, where the same took 0.7 MB. Once the session rests, all of it goes back: 3.4 MB were left.
+On a runner with macOS 15, the server of a session at work grew by 2.8 to 3.0 MB with each 50 turns up to the 320th, where it held 24 MB, and by less the longer it went on. It isn't what a session keeps: `malloc` had under 4 MB of it all the while. The rest must be what Blood's own store for small things has mapped, whose pages are 16 KB there and 4 KB here, where the same took 0.7 MB. Once the session rests, all of it goes back: 3.4 MB were left.
 
 ## Many sessions at once
 
