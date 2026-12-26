@@ -119,9 +119,10 @@ hand key 'ctrl+`'
 # A review.
 hand click $(box)
 hand type "send me a review"; hand key enter
-for i in $(seq 12); do sleep 3; reads 'Yes' && hand type 2; reads 'ready for you to review\|there for you to review' && break; done
+for i in $(seq 12); do sleep 3; reads 'Yes' && hand key enter; reads 'for you to review' && break; done
 see 12-sent
 click_on 'Take the coupon off once'; sleep 3
+holds "the review opens" gone 'send me a review'
 see 13-review
 hand key escape
 
@@ -134,11 +135,13 @@ start
 holds "it opens where it was ($was)" [ "$was" = "$(hand window)" ]
 say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
 hand key cmd+w
-holds "Cmd-W ends it" ended
+holds "Cmd-W ends it" ended; kill "$pid" 2> /dev/null
 cat "$work/log"
 
 # As the Finder opens it: in the root, and without what a shell sets.
-open -n "$app"; sleep 8
+mkdir -p ~/.cheaphand; [ -e ~/.cheaphand/config.json ] || printf '{"runtime":"%s"}' "$CHEAPHAND_TEST_RUNTIME" > ~/.cheaphand/config.json
+open "$app"; sleep 8
+say "      in front: $(lsappinfo info -only name "$(lsappinfo front)")"
 pid=$(pgrep -nf "$app/Contents/MacOS/cheaphand-desktop")
 holds "the Finder opens it" [ -n "$pid" ]
 screencapture -x "$pictures/finder.png"

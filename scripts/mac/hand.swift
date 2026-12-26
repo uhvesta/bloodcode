@@ -171,6 +171,9 @@ case "files":
     app.run()
 case "said":
     let r = window().1
+    // The app names its things only once somebody asks.
+    for w in windows() { _ = all(w, 0) { e, _ in _ = label(e); return false } }
+    rest(400)
     for w in windows() {
         _ = all(w, 0) { e, depth in
             let a = area(e).offsetBy(dx: -r.minX, dy: -r.minY)
@@ -191,9 +194,10 @@ case "press":
 case "window": let r = window().1; print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
 case "pointer":
     guard let now = NSCursor.currentSystem else { stop("There is no pointer.") }
-    for c in [now, NSCursor.arrow, NSCursor.pointingHand, NSCursor.iBeam] { FileHandle.standardError.write("\(c.hotSpot) \(c.image.size)\n".data(using: .utf8)!) }
-    let is_ = [("arrow", NSCursor.arrow), ("hand", NSCursor.pointingHand), ("text", NSCursor.iBeam)].first { $0.1.hotSpot == now.hotSpot && $0.1.image.size == now.image.size }
-    print(is_?.0 ?? "other")
+    // A program without a window of its own gets no pictures to compare with, so they are told by where
+    // they point.
+    let known = ["arrow": NSPoint(x: 4, y: 4), "hand": NSPoint(x: 13, y: 8), "text": NSPoint(x: 4, y: 9)]
+    print(known.first { $0.value == now.hotSpot }?.key ?? "other, at \(now.hotSpot) of \(now.image.size)")
 case "shot":
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
