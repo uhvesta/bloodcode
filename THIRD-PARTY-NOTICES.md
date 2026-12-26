@@ -34,7 +34,7 @@ The whole is [CheapHand](https://github.com/uhvesta/CheapHand), written again in
 
 ## Fonts
 
-The window holds the fonts [Inter](https://github.com/rsms/inter) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the SIL Open Font License 1.1 (see [OFL.txt](boxes/fonts/OFL.txt)).
+The window holds the fonts [Inter](https://github.com/rsms/inter) and [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono), under the SIL Open Font License 1.1 (see [OFL.txt](boxes/fonts/OFL.txt)). `scripts/fonts.py` took the joined letters (`calt`, `liga`, `clig`) out of them.
 
 ## review-base and knowledge-base
 
