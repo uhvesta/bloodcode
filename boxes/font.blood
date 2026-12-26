@@ -1,0 +1,339 @@
+/// How wide text is, read from the font files themselves. So a page can be laid out, and its
+/// layout tested, without a window: the widths are those that HarfBuzz gives the renderer, with
+/// kerning, but without ligatures.
+namespace boxes
+
+/// One font file: what of it says how wide and how tall text is.
+pub struct Face {
+    data: Vec<u8>
+    /// Units an em has.
+    units: f32
+    /// Of an em, above and below the baseline.
+    pub ascent: f32
+    pub descent: f32
+    /// Where a line below the text goes, and how thick it is, of an em.
+    pub under: f32
+    pub thick: f32
+    /// Where the widths stand, and how many glyphs have one of their own.
+    widths: u64
+    wide: u64
+    /// Glyphs of the first 128 characters, and runs of characters with their first glyph.
+    ascii: Vec<u32>
+    runs: Vec<(u32, u32, u32)>
+    /// The lookups for kerning: each the places of its subtables.
+    kerning: Vec<Vec<u64>>
+    /// Pairs of the first 128 characters, a width past any for those not looked up yet.
+    pairs: Vec<f32>
+}
+
+/// Text isn't narrower than this anywhere, so it stands for "not known yet".
+priv const UNKNOWN: f32 = -1000000.0
+
+priv fn u8_at(d: Vec<u8>, at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+priv fn u16_at(d: Vec<u8>, at: u64) -> u64 { u8_at(d, at) * 256 + u8_at(d, at + 1) }
+priv fn u32_at(d: Vec<u8>, at: u64) -> u64 { u16_at(d, at) * 65536 + u16_at(d, at + 2) }
+priv fn i16_at(d: Vec<u8>, at: u64) -> f32 {
+    let v = u16_at(d, at)
+    if v >= 32768 { v.to_f32() - 65536.0 } else { v.to_f32() }
+}
+
+/// Where the table called `tag` is.
+priv fn table(d: Vec<u8>, tag: str) -> Option<u64> {
+    for i in 0..u16_at(d, 4) {
+        let at = 12 + i * 16
+        let same = true
+        for k in 0..4 { same = same && u8_at(d, at + k) == tag.byte(k).to_u64() }
+        if same { return .Some(u32_at(d, at + 8)) }
+    }
+    .None
+}
+
+/// Reads a TrueType or OpenType font, if it is one.
+pub fn Face.read(move data: Vec<u8>) -> Option<Face> {
+    let d = move data
+    let .Some(head) = table(d, "head") else { return .None }
+    let .Some(hhea) = table(d, "hhea") else { return .None }
+    let .Some(hmtx) = table(d, "hmtx") else { return .None }
+    let .Some(cmap) = table(d, "cmap") else { return .None }
+    let units = u16_at(d, head + 18).to_f32()
+    if units == 0.0 { return .None }
+    let runs = runs_of(d, cmap)
+    if runs.is_empty() { return .None }
+    let under: f32 = -0.1
+    let thick: f32 = 0.05
+    if table(d, "post") is .Some(post) {
+        under = i16_at(d, post + 8) / units
+        thick = i16_at(d, post + 10) / units
+    }
+    let f = Face {
+        units, under, thick
+        ascent: i16_at(d, hhea + 4) / units
+        descent: 0.0 - i16_at(d, hhea + 6) / units
+        widths: hmtx, wide: u16_at(d, hhea + 34)
+        ascii: [], runs
+        kerning: kerning_of(d)
+        pairs: Vec.filled(128 * 128, UNKNOWN)
+        data: move d
+    }
+    for c in 0u32..128 { f.ascii.push(f.search(c)) }
+    .Some(move f)
+}
+
+/// The runs of characters that a font has, in their order.
+priv fn runs_of(d: Vec<u8>, cmap: u64) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let all: u64 = 0
+    let plane: u64 = 0
+    for i in 0..u16_at(d, cmap + 2) {
+        let sub = cmap + u32_at(d, cmap + 4 + i * 8 + 4)
+        if u16_at(d, sub) == 12 { all = sub }
+        if u16_at(d, sub) == 4 { plane = sub }
+    }
+    if all > 0 {
+        for i in 0..u32_at(d, all + 12) {
+            let at = all + 16 + i * 12
+            out.push((u32_at(d, at).to_u32(), u32_at(d, at + 4).to_u32(), u32_at(d, at + 8).to_u32()))
+        }
+    } else if plane > 0 {
+        let twice = u16_at(d, plane + 6)
+        for i in 0..twice / 2 {
+            let at = plane + 14 + i * 2
+            let last = u16_at(d, at)
+            let first = u16_at(d, at + twice + 2)
+            let delta = u16_at(d, at + twice * 2 + 2)
+            let from = at + twice * 3 + 2
+            if last == 65535 { continue }
+            if u16_at(d, from) == 0 {
+                out.push((first.to_u32(), last.to_u32(), ((first + delta) % 65536).to_u32()))
+                continue
+            }
+            for c in first..=last {
+                let g = u16_at(d, from + u16_at(d, from) + (c - first) * 2)
+                if g != 0 { out.push((c.to_u32(), c.to_u32(), ((g + delta) % 65536).to_u32())) }
+            }
+        }
+    }
+    out
+}
+
+/// The subtables that the feature `kern` goes through, by lookup.
+priv fn kerning_of(d: Vec<u8>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let .Some(gpos) = table(d, "GPOS") else { return out }
+    let features = gpos + u16_at(d, gpos + 6)
+    let lookups = gpos + u16_at(d, gpos + 8)
+    let of: Vec<u64> = []
+    for i in 0..u16_at(d, features) {
+        let at = features + 2 + i * 6
+        if u32_at(d, at) != 0x6B65726E { continue }
+        let feature = features + u16_at(d, at + 4)
+        for k in 0..u16_at(d, feature + 2) {
+            let l = u16_at(d, feature + 4 + k * 2)
+            if !of.contains(l) { of.push(l) }
+        }
+    }
+    of.sort()
+    for l in of {
+        let lookup = lookups + u16_at(d, lookups + 2 + l * 2)
+        let subs: Vec<u64> = []
+        for k in 0..u16_at(d, lookup + 4) {
+            let sub = lookup + u16_at(d, lookup + 6 + k * 2)
+            let kind = u16_at(d, lookup)
+            if kind == 9 {
+                kind = u16_at(d, sub + 2)
+                sub += u32_at(d, sub + 4)
+            }
+            if kind == 2 { subs.push(sub) }
+        }
+        if !subs.is_empty() { out.push(move subs) }
+    }
+    out
+}
+
+/// The glyph of a character, 0 if the font has none.
+priv fn Face.search(f: Face, c: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = f.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (first, last, glyph) = f.runs[mid]
+        if c < first { hi = mid } else if c > last { lo = mid + 1 } else { return glyph + c - first }
+    }
+    0
+}
+
+pub fn Face.glyph(f: Face, c: std.text.Char) -> u32 {
+    let v: u32 = c
+    if v < 128 { f.ascii[v.to_u64()] } else { f.search(v) }
+}
+
+pub fn Face.has(f: Face, c: std.text.Char) -> bool { f.glyph(c) != 0 }
+
+/// How far the pen goes on after a glyph, of an em.
+priv fn Face.advance(f: Face, glyph: u32) -> f32 {
+    let g = std.num.min(glyph.to_u64(), f.wide.saturating_sub(1))
+    u16_at(f.data, f.widths + g * 4).to_f32() / f.units
+}
+
+/// The width of a character on its own, of an em. A character that the font lacks is as wide as
+/// one of the fallback font: about an em for the wide ones, and for the others a bit more than half.
+pub fn Face.width_of(f: Face, c: u32) -> f32 {
+    let g = f.search(c)
+    if g != 0 { return f.advance(g) }
+    let v = c
+    if v >= 0x1100 && (v <= 0x115F || (v >= 0x2E80 && v <= 0xD7A3) || (v >= 0xF900 && v <= 0xFAFF) || (v >= 0xFE30 && v <= 0xFE6F) || (v >= 0xFF00 && v <= 0xFF60) || v >= 0x1F300) { 1.0 }
+    else if v < 32 || (v >= 0x300 && v <= 0x36F) || v == 0x200D || (v >= 0xFE00 && v <= 0xFE0F) { 0.0 }
+    else { 0.6 }
+}
+
+/// Where in a coverage table the glyph is.
+priv fn covered(d: Vec<u8>, at: u64, glyph: u64) -> Option<u64> {
+    let kind = u16_at(d, at)
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if kind == 1 {
+            let g = u16_at(d, at + 4 + mid * 2)
+            if g == glyph { return .Some(mid) }
+            if glyph < g { hi = mid } else { lo = mid + 1 }
+        } else {
+            let r = at + 4 + mid * 6
+            if glyph < u16_at(d, r) { hi = mid }
+            else if glyph > u16_at(d, r + 2) { lo = mid + 1 }
+            else { return .Some(u16_at(d, r + 4) + glyph - u16_at(d, r)) }
+        }
+    }
+    .None
+}
+
+/// The class a glyph has in a table of classes, 0 if it isn't in it.
+priv fn class_of(d: Vec<u8>, at: u64, glyph: u64) -> u64 {
+    if u16_at(d, at) == 1 {
+        let first = u16_at(d, at + 2)
+        return if glyph >= first && glyph < first + u16_at(d, at + 4) { u16_at(d, at + 6 + (glyph - first) * 2) } else { 0 }
+    }
+    let lo: u64 = 0
+    let hi = u16_at(d, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let r = at + 4 + mid * 6
+        if glyph < u16_at(d, r) { hi = mid }
+        else if glyph > u16_at(d, r + 2) { lo = mid + 1 }
+        else { return u16_at(d, r + 4) }
+    }
+    0
+}
+
+priv fn bits(v: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0u64..8 { n += (v >> i) & 1 }
+    n
+}
+
+/// How much closer two glyphs stand, of an em.
+priv fn Face.kern(f: Face, a: u32, b: u32) -> f32 {
+    if a == 0 || b == 0 { return 0.0 }
+    let sum: f32 = 0.0
+    let l = a.to_u64()
+    let r = b.to_u64()
+    for subs in f.kerning {
+        for sub in subs {
+            let .Some(at) = covered(f.data, sub + u16_at(f.data, sub + 2), l) else { continue }
+            let first = u16_at(f.data, sub + 4)
+            // The advance is the third of the values that there may be.
+            if (first >> 2) & 1 == 0 { continue }
+            let skip = bits(first & 3) * 2
+            let size = (bits(first) + bits(u16_at(f.data, sub + 6))) * 2
+            if u16_at(f.data, sub) == 1 {
+                let set = sub + u16_at(f.data, sub + 10 + at * 2)
+                let lo: u64 = 0
+                let hi = u16_at(f.data, set)
+                let found = false
+                while lo < hi {
+                    let mid = (lo + hi) / 2
+                    let rec = set + 2 + mid * (2 + size)
+                    let g = u16_at(f.data, rec)
+                    if g == r { sum += i16_at(f.data, rec + 2 + skip); found = true; break }
+                    if r < g { hi = mid } else { lo = mid + 1 }
+                }
+                if found { break }
+            } else {
+                let c1 = class_of(f.data, sub + u16_at(f.data, sub + 8), l)
+                let c2 = class_of(f.data, sub + u16_at(f.data, sub + 10), r)
+                let n = u16_at(f.data, sub + 14)
+                sum += i16_at(f.data, sub + 16 + (c1 * n + c2) * size + skip)
+                break
+            }
+        }
+    }
+    sum / f.units
+}
+
+/// How far the pen goes on after a character that stands alone, of an em.
+pub fn Face.alone(f: Face, c: u32) -> f32 {
+    if c < 128 && f.ascii[c.to_u64()] != 0 { f.advance(f.ascii[c.to_u64()]) } else { f.width_of(c) }
+}
+
+/// How much further two characters stand apart, less than 0 for closer; 0 is no character.
+pub fn Face.near(mut f: Face, a: u32, b: u32) -> f32 {
+    if a == 0 || f.kerning.is_empty() { return 0.0 }
+    if a >= 128 || b >= 128 { return f.kern(f.search(a), f.search(b)) }
+    let at = (a * 128 + b).to_u64()
+    if f.pairs[at] == UNKNOWN { f.pairs[at] = f.kern(f.ascii[a.to_u64()], f.ascii[b.to_u64()]) }
+    f.pairs[at]
+}
+
+/// The width of `text`, set in one go, of an em.
+pub fn Face.measure(mut f: Face, text: str) -> f32 {
+    let sum: f32 = 0.0
+    let before: u32 = 0
+    for c in text.chars() {
+        let v: u32 = c
+        sum += f.near(before, v) + f.alone(v)
+        before = v
+    }
+    sum
+}
+
+/// The fonts of a page, by the slots that `ui.Window.font` keeps them in.
+pub struct Fonts { faces: Vec<Face> }
+
+/// The slots from 16 on, which are free for a program's own fonts.
+pub const SANS: u8 = 16
+pub const MEDIUM: u8 = 17
+pub const SEMIBOLD: u8 = 18
+pub const BOLD: u8 = 19
+pub const ITALIC: u8 = 20
+pub const MONO: u8 = 21
+pub const MONO_BOLD: u8 = 22
+pub const ICONS: u8 = 23
+
+/// The files of those slots, in their order.
+pub const FILES: [str; 8] = ["Inter-Regular.otf", "Inter-Medium.otf", "Inter-SemiBold.otf", "Inter-Bold.otf", "Inter-Italic.otf", "JetBrainsMono-Regular.ttf", "JetBrainsMono-Bold.ttf", "Icons.otf"]
+
+pub enum NoFont { Missing { file: str }, Broken { file: str } }
+
+pub fn NoFont.text(e: NoFont) -> str {
+    match e { .Missing { file } => "$file isn't there", .Broken { file } => "$file is no font" }
+}
+
+/// Reads the fonts from their folder.
+pub fn Fonts.open(folder: str) -> Fonts needs { std.sys.Fs } fails { NoFont } {
+    let faces: Vec<Face> = []
+    for file in FILES {
+        let .Some(data) = (try std.sys.Fs.read("$folder/$file")).ok() else { fail .Missing { file: file.clone() } }
+        let .Some(face) = Face.read(move data) else { fail .Broken { file: file.clone() } }
+        faces.push(move face)
+    }
+    Fonts { faces }
+}
+
+pub fn Fonts.face(f: Fonts, slot: u8) -> view Face { f.faces[slot.to_u64().saturating_sub(16)] }
+
+/// The width of `text` in points.
+pub fn Fonts.width(mut f: Fonts, text: str, slot: u8, size: f32) -> f32 {
+    if text.is_empty() { return 0.0 }
+    let at = slot.to_u64().saturating_sub(16)
+    f.faces[at].measure(text) * size
+}
