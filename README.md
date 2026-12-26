@@ -2,7 +2,7 @@
 
 [CheapHand](https://github.com/uhvesta/CheapHand), a lean coding agent, written again in [Blood](https://github.com/anomalyco/blood) to see how the two languages compare for the same program.
 
-**This is work in progress.** The program for the terminal runs, with its server and its command line, and the desktop app does on Linux; on a Mac nobody has tried that one yet. All of it goes by the Rust app at commit `95e387d`.
+**This is work in progress.** The program for the terminal runs, with its server and its command line, and so does the desktop app, on Linux and on a Mac. All of it goes by the Rust app at commit `95e387d`.
 
 - [docs/checklist.md](docs/checklist.md) has everything the Rust app has, with what is ported, tested and compared.
 - [docs/parity.md](docs/parity.md) says how the two were held against each other, and what came of it.
@@ -39,6 +39,8 @@ blood test          # without `easel`, unless clang and a Vulkan driver are ther
 ```
 
 The desktop app is `blood build window --release -o build/cheaphand-desktop`, on Linux with `BLOOD_CC=$PWD/scripts/cc`. It takes the `cheaphand` beside it for its server, or the first one on your PATH.
+
+On a Mac with Apple silicon, `scripts/mac-app.sh` builds `dist/CheapHand.app`, with `cheaphand` in it. Move it to your Applications. It is signed ad hoc, which is enough on the Mac that built it; one that you downloaded, for example from a run of the workflow `app`, has to be let in once: `xattr -dr com.apple.quarantine CheapHand.app`.
 
 If you have the Rust app as well, a terminal runs the one that comes first on your PATH. `cheaphand doctor` lists every copy with its version, and which one runs. Both keep what they have in `~/.cheaphand` and read each other's sessions and settings; `CHEAPHAND_HOME` gives one a folder of its own.
 
@@ -442,6 +444,7 @@ They are in `~/.cheaphand/config.json`, all optional. Lines you add yourself sta
 | `view` | What every front end shows and does, whatever it is drawn with |
 | `term` | The terminal window |
 | `boxes`, `easel` | Layout, text and clicks as plain values, and what draws them |
+| `mac` | What a Mac has and Blood's `ui` doesn't: the menu bar, dropped files, names for a screen reader |
 | `desktop`, `review`, `window` | The desktop window, and its page with a change |
 | `names` | Where names in code are defined |
 | `cli` | The `cheaphand` program |

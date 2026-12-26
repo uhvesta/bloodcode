@@ -20,7 +20,7 @@ say() { printf '%s\n' "$*"; }
 # What has to be so: a name, and a command.
 holds() {
   local name=$1; shift
-  if "$@"; then say "ok    $name"; else say "NOT   $name"; bad=1; see "failed-$(tr -c 'a-z0-9\n' - <<< "$name")"; fi
+  if "$@"; then say "ok    $name"; else say "NOT   $name"; bad=1; see "failed-$(tr -c 'a-z0-9\n' - <<< "$name")"; hand said 2>&1 | sed 's/^/        /' | cut -c1-150 | head -60; fi
 }
 hand() { "$root/build/hand" "$pid" "$@"; }
 see() { hand shot "$pictures/$1.png" || true; }
@@ -41,14 +41,19 @@ start() {
   for _ in $(seq 60); do hand window > "$work/where" 2>/dev/null && break; sleep 0.5; done
   say "The window of $pid: $(cat "$work/where")"
   sleep 2
+  say "In front: $(osascript -e 'tell application "System Events" to get {name, unix id} of first process whose frontmost is true')"
+  osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true'
+  sleep 1
 }
 ended() { for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.3; done; return 1; }
 
 # Where something stands that is read aloud: the middle of it, by its name.
 middle() { hand said 2>/dev/null | sed -n 's/.*"'"$1"'".* \[\(-*[0-9]*\) \(-*[0-9]*\) \([0-9]*\) \([0-9]*\)\]$/\1 \2 \3 \4/p' | awk 'NR == 1 { print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
+# The same of the message box: what one writes in that stands lowest.
+box() { hand said 2>/dev/null | sed -n 's/.*AXTextArea.* \[\(-*[0-9]*\) \(-*[0-9]*\) \([0-9]*\) \([0-9]*\)\]$/\1 \2 \3 \4/p' | awk '{ x = int($1 + $3 / 2); y = int($2 + $4 / 2) } END { print x + 0, y + 0 }'; }
 click_on() { local at; at=$(middle "$1"); [ -n "$at" ] || return 1; hand click $at; }
 menu() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to click menu item "'"$2"'" of menu 1 of menu bar item "'"$1"'" of menu bar 1' > /dev/null; }
-points() { hand move $1 $2; sleep 0.5; local is; is=$(hand pointer); [ "$is" = "$3" ] || { say "      it is $is"; return 1; }; }
+points() { [ $# = 3 ] || return 1; hand move $1 $2; sleep 0.5; local is; is=$(hand pointer); [ "$is" = "$3" ] || { say "      it is $is"; return 1; }; }
 
 start
 see 1-start
@@ -69,7 +74,7 @@ holds "the answer comes" until_reads 'The coupon was taken off' 60
 see 4-answer
 
 # Letters that take two keys, and those with Option.
-hand click $(middle 'Message' || echo 700 780) 2>/dev/null || hand click 700 780
+hand click $(box)
 hand key alt+e
 sleep 0.5
 see 5-composing
@@ -90,19 +95,19 @@ hand key cmd+a backspace
 
 # Files that are let go of.
 echo notes > "$work/notes.txt"
-SHOT="$pictures/8-carried.png" hand files 700 400 "$work/notes.txt"
+SHOT="$pictures/8-carried.png" hand files 600 400 "$work/notes.txt"
 holds "a file goes into the message box" until_reads 'notes.txt' 6
 see 9-dropped
 hand key cmd+a backspace
 hand key cmd+shift+i; sleep 1
-hand files 1150 400 "$work/notes.txt"
+hand files 900 400 "$work/notes.txt"
 sleep 1; see 10-panel
 holds "a file is kept in the panel" until_reads 'notes.txt' 6
 
 # The pointer.
-holds "it is a bar in the message box" points $(middle 'Message' || echo 600 780) text
-holds "it is a hand on a button" points $(middle settings || echo 30 790) hand
-holds "it is an arrow elsewhere" points 700 25 arrow
+holds "it is a bar in the message box" points $(box) text
+holds "it is a hand on a button" points $(middle settings) hand
+holds "it is an arrow elsewhere" points 500 25 arrow
 
 # A terminal.
 hand key 'ctrl+`'; sleep 2
@@ -112,7 +117,7 @@ holds "a command runs in the terminal" grep -q 42 "$(sed -n "s/^cd '\(.*\)'$/\1/
 hand key 'ctrl+`'
 
 # A review.
-hand click $(middle 'Message' || echo 600 780) 2>/dev/null
+hand click $(box)
 hand type "send me a review"; hand key enter
 for i in $(seq 12); do sleep 3; reads 'Yes' && hand type 2; reads 'ready for you to review\|there for you to review' && break; done
 see 12-sent
