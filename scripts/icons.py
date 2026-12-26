@@ -16,7 +16,7 @@ from fontTools.svgLib.path import parse_path
 HERE = Path(__file__).resolve().parent.parent / "boxes"
 EM = 1024
 # Where the letters of each folder start. Seti's keep the codes that VS Code's font has for them.
-FIRST = {"octicon": 0xE200, "codicon": 0xE400, "plain": 0xE600}
+FIRST = {"octicon": 0xE200, "codicon": 0xE400, "plain": 0xE600, "desktop": 0xE700}
 CAPS = {"round": pathops.LineCap.ROUND_CAP, "square": pathops.LineCap.SQUARE_CAP}
 JOINS = {"round": pathops.LineJoin.ROUND_JOIN, "bevel": pathops.LineJoin.BEVEL_JOIN}
 
@@ -64,13 +64,14 @@ def outline(file):
 
 def main():
     glyphs, codes, names = {".notdef": T2CharStringPen(EM, None).getCharString()}, {}, []
-    for folder in ("octicon", "codicon", "plain", "seti"):
+    for folder in ("octicon", "codicon", "plain", "desktop", "seti"):
         for i, file in enumerate(sorted((HERE / "icons" / folder).glob("*.svg"))):
             code = int(file.stem[1:], 16) if folder == "seti" else FIRST[folder] + i
             glyph = f"{folder}.{file.stem}"
             glyphs[glyph], codes[code] = outline(file), glyph
             if folder != "seti":
-                names.append((f"{folder}/{file.stem}", code))
+                # The pictures of the desktop app go by their own names.
+                names.append((file.stem if folder == "desktop" else f"{folder}/{file.stem}", code))
     fb = FontBuilder(EM, isTTF=False)
     fb.setupGlyphOrder(list(glyphs))
     fb.setupCharacterMap(codes)
