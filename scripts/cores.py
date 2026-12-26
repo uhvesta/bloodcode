@@ -133,6 +133,7 @@ class Session:
         self.calls = []
         self.nr = 0
         self.record = []
+        self.begun = True
         self.running = {}
         self.jobs = []
         self.tasks = []
@@ -227,6 +228,7 @@ class Session:
 
     def reads(self, prompt, name=None):
         """The runtime writes down that the model has a message."""
+        self.begun = True
         d = dict(content=prompt)
         if name:
             d["messageId"] = name
@@ -268,6 +270,7 @@ class Session:
         if ask in ("History", "BranchIn", "PillKeep", "PillBack", "Caught", "SwapCheck"):
             return ok(msgs())
         if ask == "Send":
+            self.begun = False
             ok({})
             prompt = params["prompt"]
             if r.random() < 0.9:
@@ -314,7 +317,9 @@ class Session:
         if ask == "Stopped":
             if method == "session.abort":
                 ok({})
-                if r.random() < 0.85:
+                # One that has begun always says that it is over. Where that comes later than the next
+                # one begins, ours goes on and the Rust app doesn't: see differences.md.
+                if self.begun or r.random() < 0.85:
                     self.idle(True)
                 return
             return ok(dict(processing=r.random() < 0.2))
