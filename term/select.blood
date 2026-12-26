@@ -1,0 +1,247 @@
+/// The mouse, selecting and copying. The terminal hands every mouse event to the program, so the
+/// screen selects text itself. A selection is kept in lines of the whole transcript, not of the
+/// window, and can be longer than what is in view.
+// TODO(port): the part of select.rs that is `impl Screen`, once there are `Screen` and `view.Chat`:
+// mouse, target, point, press, is_again, open_again, unit_of_press, drag, stretch, creep, creeping,
+// release and copy_best. What they need of the lines is here.
+namespace term.select
+
+/// How long the pointer stays at an edge between two steps of scrolling, in milliseconds.
+pub const CREEP: u64 = 60
+
+/// A place in the transcript: the line from its start, and the column.
+@derive(Copy, Eq, Show) pub struct term.Point { line: u64, col: u64 }
+
+/// Whether `a` stands before `b`.
+priv fn comes_before(a: term.Point, b: term.Point) -> bool { a.line < b.line || a.line == b.line && a.col < b.col }
+
+/// An entry that a click inside it folded, and the first line that was in view then. If a second
+/// click follows, which picks a word there, it is opened again.
+@derive(Copy, Eq, Show) pub struct term.Folded { entry: u64, top: u64 }
+
+/// What a selection grows by: a second press takes a word, and a third a line.
+@derive(Copy, Eq, Show) pub enum Unit { Cell, Word, Line }
+
+/// How soon after another a press belongs to it, in milliseconds.
+pub const AGAIN: u64 = 400
+
+/// The last press, for telling a second one on the same place from another.
+@derive(Copy, Eq, Show) pub struct term.Tap { at: u64 = 0, col: u64 = 0, row: u64 = 0, unit: Unit = .Cell }
+
+@derive(Copy, Eq, Show) pub struct term.Selection {
+    from: term.Point
+    to: term.Point
+    /// What the first press took, which stays selected wherever the pointer goes.
+    first: (term.Point, term.Point)
+    unit: Unit
+    /// The button is still down, and the pointer has moved since.
+    held: bool = false
+    moved: bool = false
+    /// The window followed what is written when the button went down.
+    follows: bool = false
+    /// Where the pointer is now, for scrolling at the edges.
+    row: u64 = 0
+    col: u64 = 0
+}
+
+/// The columns `from` to `to` of a line.
+pub fn term.Selection.over(line: u64, from: u64, to: u64) -> term.Selection {
+    let a = term.Point { line, col: from }
+    term.Selection { from: a, to: term.Point { line, col: to.saturating_sub(1) }, first: (a, a), unit: .Word }
+}
+
+pub fn term.Selection.ends(s: term.Selection) -> (term.Point, term.Point) {
+    if comes_before(s.to, s.from) { (s.to, s.from) } else { (s.from, s.to) }
+}
+
+/// Whether anything is selected, and not only a place pressed.
+pub fn term.Selection.is_some(s: term.Selection) -> bool { s.unit != .Cell || s.from != s.to }
+
+/// The columns of line `n` that are selected. The cell under the pointer is one of them.
+pub fn term.Selection.span(s: term.Selection, n: u64) -> Option<(u64, u64)> {
+    let (a, b) = s.ends()
+    if !s.is_some() || n < a.line || n > b.line { return .None }
+    .Some((if n == a.line { a.col } else { 0 }, if n == b.line { if b.col == std.u64.MAX { b.col } else { b.col + 1 } } else { std.u64.MAX }))
+}
+
+/// The button is down on the transcript, which then has to hold still.
+pub fn term.Selection.holds(s: term.Selection) -> bool { s.held }
+
+/// Changes the lines it is kept in, to move them with the text.
+pub fn term.Selection.move_lines(mut s: term.Selection, to: u64 -> u64) {
+    s.from.line = to(s.from.line)
+    s.to.line = to(s.to.line)
+    s.first.0.line = to(s.first.0.line)
+    s.first.1.line = to(s.first.1.line)
+}
+
+/// Goes from what the first press took to `a` and `b`, what is under the pointer now.
+pub fn term.Selection.reach(mut s: term.Selection, a: term.Point, b: term.Point) {
+    if comes_before(a, s.first.0) {
+        s.from = s.first.1
+        s.to = a
+    } else {
+        s.from = s.first.0
+        s.to = if comes_before(b, s.first.1) { s.first.1 } else { b }
+    }
+}
+
+/// Something in the window that can be clicked.
+@derive(Copy, Eq, Show) pub enum term.Target {
+    /// Something that waits, which a click takes back.
+    Waits(view.Which)
+    Choice(u64)
+    /// What can be set on the chosen line of a list.
+    Level(u64)
+    Size(u64)
+    /// Where the sessions of a table are from.
+    Source(u64)
+    Answer(u64)
+    /// One of several questions that are asked at once.
+    Page(u64)
+    Down
+    /// The first line of an opened entry, which stays at the top while the rest is scrolled.
+    Head(u64)
+    /// What is done with the pasted text that is open.
+    PutIn
+    TakeOut
+    Close
+}
+
+/// It takes the columns `from` up to `to` of a row.
+@derive(Copy, Eq, Show) pub struct term.Hit { row: u64, from: u64, to: u64, what: term.Target }
+
+pub fn term.Hit.has(h: term.Hit, col: u64) -> bool { col >= h.from && col < h.to }
+
+/// The same so many rows further down and columns to the right.
+pub fn term.Hit.moved(h: term.Hit, rows: u64, cols: u64) -> term.Hit {
+    term.Hit { row: h.row + rows, from: h.from + cols, to: h.to + cols, what: h.what }
+}
+
+/// A press that may become a click: on what, and which question was asked then.
+@derive(Eq, Show) pub struct term.Press {
+    what: Option<term.Target>
+    /// The column and the row.
+    cell: (u64, u64)
+    /// It took a selection away, which is all that this click does.
+    clears: bool
+    question: str
+}
+
+/// What was copied, in words.
+pub fn amount(s: str) -> str {
+    let n: u64 = 1
+    for i in 0..s.len() { if s.byte(i) == '\n' { n += 1 } }
+    if n == 1 { text.plural(term.width_of(s), "character") } else { "$n lines" }
+}
+
+/// What belongs to a path, an address or a name in code is one word: 0. A blank is 1.
+priv fn kind_of(c: u32) -> u8 {
+    if text.is_word(c) { return 0 }
+    if text.is_space(c) { return 1 }
+    match c {
+        '_' | '-' | '.' | '/' | '~' | '+' | '@' | '%' | ':' | '=' | '?' | '&' | '#' | '$' => 0
+        _ => 2
+    }
+}
+
+/// A character of a line: its first and its last column, its kind and what it begins with.
+@derive(Copy) priv struct Sign { from: u64, to: u64, kind: u8, c: u32 }
+
+/// The columns of the first and the last cell of the word at `col`.
+pub fn word_at(l: term.Line, col: u64) -> Option<(u64, u64)> {
+    let cells: Vec<Sign> = []
+    let at: u64 = 0
+    let on: Option<u64> = .None
+    for s in l.spans {
+        let i: u64 = 0
+        while i < s.text.len() {
+            let next = std.text.next_grapheme(s.text, i)
+            let w = term.width_of(s.text[i..next])
+            let c = std.text.scalar_at(s.text, i)
+            let to = at + std.num.max(w, 1) - 1
+            if on is .None && col >= at && col <= to { on = .Some(cells.len()) }
+            // A sign such as `.` is one only without a mark on it.
+            cells.push(Sign { from: at, to, kind: kind_of(c), c: if next == i + 1 { c } else { 0 } })
+            at += w
+            i = next
+        }
+    }
+    let on = on ?? return .None
+    if cells[on].from < l.margin { return .None }
+    let kind = cells[on].kind
+    let a = on
+    while a > 0 && cells[a - 1].kind == kind && cells[a - 1].from >= l.margin { a -= 1 }
+    let b = on
+    while b + 1 < cells.len() && cells[b + 1].kind == kind && cells[b + 1].from >= l.margin { b += 1 }
+    // The end of a sentence isn't part of its last word.
+    if kind == 0 {
+        while b > on && ends_word(cells[b].c) { b -= 1 }
+        while a < on && (cells[a].c == ':' || cells[a].c == '=') { a += 1 }
+    }
+    .Some((cells[a].from, cells[b].to))
+}
+
+priv fn ends_word(c: u32) -> bool { c == '.' || c == ':' || c == '?' || c == '&' || c == '=' }
+
+/// Where the lines of the transcript come from.
+pub trait term.Lines { fn line(s: Self, n: u64) -> Option<view term.Line> from { s } }
+
+priv fn joins<L: term.Lines>(ls: L, n: u64) -> term.Join { if ls.line(n) is .Some(l) { l.join } else { .Not } }
+priv fn width_at<L: term.Lines>(ls: L, n: u64) -> u64 { if ls.line(n) is .Some(l) { l.width() } else { 0 } }
+priv fn margin_at<L: term.Lines>(ls: L, n: u64) -> u64 { if ls.line(n) is .Some(l) { l.margin } else { 0 } }
+priv fn word_in<L: term.Lines>(ls: L, n: u64, col: u64) -> Option<(u64, u64)> { if ls.line(n) is .Some(l) { word_at(l, col) } else { .None } }
+
+/// The first and the last of the lines that line `n` was broken into.
+pub fn whole_line<L: term.Lines>(ls: L, n: u64) -> (u64, u64) {
+    let a = n
+    while a > 0 && joins<L>(ls, a) != .Not { a -= 1 }
+    let b = n
+    while joins<L>(ls, b + 1) != .Not { b += 1 }
+    (a, b)
+}
+
+/// The word or the line around a place.
+pub fn around<L: term.Lines>(ls: L, p: term.Point, unit: Unit) -> (term.Point, term.Point) {
+    if unit == .Cell { return (p, p) }
+    if unit == .Line {
+        let (a, b) = whole_line<L>(ls, p.line)
+        return (term.Point { line: a, col: 0 }, term.Point { line: b, col: std.u64.MAX })
+    }
+    let .Some(w) = word_in<L>(ls, p.line, p.col) else { return (p, p) }
+    let from = term.Point { line: p.line, col: w.0 }
+    let to = term.Point { line: p.line, col: w.1 }
+    // A long path may be broken in its middle.
+    while joins<L>(ls, from.line) == .Tight && from.col <= margin_at<L>(ls, from.line) && from.line > 0 {
+        let n = from.line - 1
+        let .Some(before) = word_in<L>(ls, n, width_at<L>(ls, n).saturating_sub(1)) else { break }
+        from = term.Point { line: n, col: before.0 }
+    }
+    while joins<L>(ls, to.line + 1) == .Tight && to.col + 1 >= width_at<L>(ls, to.line) {
+        let n = to.line + 1
+        let .Some(next) = word_in<L>(ls, n, margin_at<L>(ls, n)) else { break }
+        to = term.Point { line: n, col: next.1 }
+    }
+    (from, to)
+}
+
+/// The selected text, without the margin and with wrapped lines whole again.
+pub fn selected<L: term.Lines>(ls: L, s: term.Selection) -> str {
+    let (a, b) = s.ends()
+    let out = ""
+    for n in a.line..b.line + 1 {
+        let .Some((from, to)) = s.span(n) else { continue }
+        if n > a.line {
+            match joins<L>(ls, n) {
+                .Not => {
+                    while out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+                    out.push("\n")
+                }
+                .Tight => {}
+                .Spaced(k) => out.push(std.text.repeat(" ", k))
+            }
+        }
+        if ls.line(n) is .Some(l) { out.push(l.cut(std.num.max(from, l.margin), to).1.text()) }
+    }
+    text.trim_end(out).to_owned()
+}
