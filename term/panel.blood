@@ -1,38 +1,586 @@
 /// What takes the place of the message box: a list to pick from, or a question.
-// TODO(port): the rest of panel.rs, which draws a question and a list other than the table of
-// sessions: it needs `view.Chat`, its `Form` and its `Choice`, and `Screen`.
-namespace term
+namespace term.panel
+
+/// Most rows of a list, and of one with headings, which is long.
+priv const ROWS: u64 = 10
+priv const LONG_ROWS: u64 = 16
+/// What stays of the conversation over a list or a question.
+priv const LEAST: u64 = 3
+/// Most rows of what is written for an answer.
+priv const WORDS: u64 = 5
+/// Wider than any window.
+priv const ENDLESS: u64 = 1 << 60
 
 /// Where the message box is: its first row on screen, the first of its rows in view, how wide it is
 /// and where it begins.
-@derive(Copy, Eq, Show) pub struct Field { row: u64 = 0, first: u64 = 0, width: u64 = 1, col: u64 = 2 }
+@derive(Copy, Eq, Show) pub struct term.Field { row: u64 = 0, first: u64 = 0, width: u64 = 1, col: u64 = 2 }
 
 /// Lines in place of the message box.
-pub struct Panel {
-    lines: Vec<Line> = []
-    hits: Vec<Hit> = []
+pub struct term.Panel {
+    lines: Vec<term.Line> = []
+    hits: Vec<term.Hit> = []
     /// The line at its left.
-    side: Look
+    side: term.Look
     /// Where something is written in it: the row and the column of the caret.
     caret: Option<(u64, u64)> = .None
     /// Where the message box is in it, for clicks.
-    field: Option<Field> = .None
+    field: Option<term.Field> = .None
     keys: Vec<(str, str)> = []
     /// It stands between two lines, and not in the shaded part of the window. What is written in it
     /// has these rows, which are shaded.
-    framed: Option<Part> = .None
+    framed: Option<term.Part> = .None
+}
+
+/// Leaves `room` lines of the answers where there are more, with the chosen one among them.
+priv fn term.Panel.keep(mut p: term.Panel, chosen: u64, room: u64, width: u64) {
+    let n = p.lines.len()
+    if n <= room || room == 0 { return }
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for h in p.hits {
+        if h.what != term.Target.Answer(chosen) { continue }
+        if first is .None { first = .Some(h.row) }
+        last = h.row
+    }
+    let from = std.num.min((last + 1).saturating_sub(room), first ?? 0)
+    let lines: Vec<term.Line> = []
+    for i in from..from + room { lines.push(std.mem.take(mut p.lines[i])) }
+    p.lines = lines
+    term.mark_more(mut p.lines, from > 0, from + room < n, width)
+    p.hits.retain({ h => h.row >= from && h.row < from + room })
+    for i in 0..p.hits.len() { p.hits[i].row -= from }
+    if p.caret is .Some((row, col)) { p.caret = if row >= from && row - from < room { .Some((row - from, col)) } else { .None } }
+    if p.field is .Some(f) { p.field = if f.row >= from { .Some(term.Field { row: f.row - from, ..f }) } else { .None } }
+}
+
+/// What stands in place of the message box now, in at most `room` lines, right of the edge that
+/// the box has.
+pub fn term.Screen.panel(s: term.Screen, width: u64, room: u64) -> Option<term.Panel> {
+    let width = width - term.sheet.EDGE
+    let most = room.saturating_sub(1)
+    let room = std.num.max(room.saturating_sub(LEAST), 4)
+    if s.chat.menu is .Some(m) {
+        if !m.typed {
+            let about = s.chat.about_chosen()
+            return .Some(if m.table is .Some(t) { term.table(m, t, about, width, room) } else { list(m, about, width, room) })
+        }
+    }
+    if s.chat.opened_paste() is .None && s.chat.answers_now() { .Some(s.question(width, room, most)) } else { .None }
+}
+
+/// What is to be allowed: a change as a diff, and all else as it is.
+priv fn approved(tool: str, detail: str, inner: u64) -> Vec<term.Line> {
+    if tool == "edit" || tool == "write" {
+        if text.split_once(detail, "\n@@ ") is .Some((path, change)) {
+            let ls = term.wrap(view.plain_command(path), inner, term.TEXT.bold())
+            let path = text.trim_end(path).to_owned()
+            term.blocks.draw_diff("@@ $change", view.lang_of(path), inner, mut ls)
+            return ls
+        }
+    }
+    let ls = term.wrap(view.plain_command(detail), inner, term.TEXT)
+    for l in mut ls { l.ground = .Well }
+    ls
+}
+
+/// In `room` lines if that will do, and in no more than `most`.
+priv fn term.Screen.question(s: term.Screen, width: u64, room: u64, most: u64) -> term.Panel {
+    let q = s.chat.questions[0]
+    let inner = std.num.max(width.saturating_sub(3), 1)
+    let out: Vec<term.Line> = []
+    let body: Vec<term.Line> = []
+    let why = ""
+    match q.subject {
+        .Permission { tool, detail, why: says, .. } => {
+            body = approved(tool, detail, inner)
+            why = says.clone()
+        }
+        .Question { text, form, .. } => return s.form(q, text, form, width, room)
+    }
+    let title = term.Line.of(q.title(s.chat.host), term.WARN.bold())
+    let beside = s.beside(q)
+    if beside != "" { title.add("  $beside", term.FAINT) }
+    out.push(title)
+    if why != "" {
+        let lines = term.below.within(term.wrap(why, inner, term.QUIET))
+        if lines.len() > 3 { lines.truncate(3) }
+        out.append_move(lines)
+    }
+    let answers = s.answers(width)
+    // Every answer has to be in view, and what is approved as well: when the middle doesn't
+    // fit, the end shows too.
+    let rows = std.num.max(room.saturating_sub(out.len() + answers.lines.len() + 1), 3)
+    let hidden = if body.len() > rows { body.len() + 1 - rows } else { 0 }
+    let head = if hidden > 0 { rows / 2 } else { body.len() }
+    let i: u64 = 0
+    for b in move body {
+        if hidden > 0 && i == head { out.push(term.Line.of(term.fit("  … $hidden more lines: Ctrl-O shows them above", width), term.WARN)) }
+        if i < head || i >= head + hidden { out.push(b.after("  ", term.TEXT)) }
+        i += 1
+    }
+    out.push(term.Line {})
+    let first = out.len()
+    answers.keep(s.chat.answer_at, most.saturating_sub(first), width)
+    for i in 0..answers.hits.len() { answers.hits[i].row += first }
+    if answers.caret is .Some((row, col)) { answers.caret = .Some((row + first, col)) }
+    if answers.field is .Some(f) { answers.field = .Some(term.Field { row: f.row + first, ..f }) }
+    out.append_move(std.mem.replace(mut answers.lines, []))
+    answers.lines = out
+    answers
+}
+
+/// For whom something is asked, and how much more is.
+priv fn term.Screen.beside(s: term.Screen, q: view.Asked) -> str {
+    let out: Vec<str> = []
+    if q.agent is .Some(id) { if s.chat.task_of(id) is .Some(task) { out.push("for the sub-agent: ${text.first_line(task, 40)}") } }
+    let n = s.chat.questions.len()
+    if n > 1 { out.push("and ${n - 1} more after this") }
+    std.text.join(out, ", ")
+}
+
+/// What the model or a server wants to know: what it is about, a tab for each question where
+/// there are several, and the one in view with its choices.
+priv fn term.Screen.form(s: term.Screen, q: view.Asked, about: str, form: view.Form, width: u64, room: u64) -> term.Panel {
+    let inner = std.num.max(width.saturating_sub(1), 1)
+    // Empty lines come only where there is room for them.
+    let airy = room >= 14
+    let p = term.Panel { side: term.ACCENT, keys: s.chat.answer_keys(), framed: .Some(term.Part { from: 0, to: 0 }) }
+    let title = term.Line.of(term.fit(q.title(s.chat.host), inner), term.TEXT.bold())
+    let beside = s.beside(q)
+    if beside != "" { title.add("  ${term.fit(beside, inner.saturating_sub(title.width() + 2))}", term.FAINT) }
+
+    // What stands under what it is about, which gets the room that this leaves.
+    let low: Vec<term.Line> = []
+    if airy { low.push(term.Line {}) }
+    let tabs: Vec<term.Hit> = []
+    if form.has_pages() {
+        let (lines, hits) = pages(form, inner)
+        for h in hits { tabs.push(h.moved(low.len(), 0)) }
+        low.append_move(lines)
+        if airy { low.push(term.Line {}) }
+    }
+    let f = form.field()
+    if f.title != "" {
+        let end = f.title.byte(f.title.len() - 1)
+        let colon = if end == '?' || end == ':' || end == '.' || end == '!' { "" } else { ":" }
+        let lines = said("${view.plain_command(f.title)}$colon", true, inner, term.TEXT.bold())
+        let takes = f.takes()
+        if !lines.is_empty() && takes != "" {
+            let n = lines.len() - 1
+            if lines[n].width() + term.width_of(takes) + 2 < inner { lines[n].add("  $takes", term.FAINT) }
+        }
+        low.append_move(lines)
+    }
+    push_full(mut low, term.markdown.asked(f.about, inner, term.QUIET))
+
+    let all = s.chat.answers()
+    let writes = s.chat.amends()
+    let field: Option<term.Shown> = if writes { .Some(s.written(std.num.max(inner.saturating_sub(4), 1))) } else { .None }
+    let bar = if field is .Some(x) { std.num.clamp(x.lines.len(), 1, WORDS) + if airy { 2 } else { 0 } } else { 0 }
+    let wrong: Vec<term.Line> = []
+    push_full(mut wrong, term.wrap(form.wrong, inner, term.WARN))
+
+    // Of many choices those around the chosen one show.
+    let rows: Vec<term.Line> = []
+    let which: Vec<u64> = []
+    let wide: u64 = 0
+    for a in all { if a.about != "" && !a.is_own() { wide = std.num.max(wide, wide_of(a, true)) } }
+    let at_end: u64 = 0
+    for i in 0..all.len() {
+        // Where there is nothing to choose, what is written is all there is.
+        if all[i].is_own() && all.len() == 1 { break }
+        pick(all[i], i == s.chat.answer_at, writes, wide, inner, mut rows)
+        while which.len() < rows.len() { which.push(i) }
+        if i == s.chat.answer_at { at_end = rows.len() }
+    }
+    let used = 2 + low.len() + bar + wrong.len()
+    let n = std.num.min(rows.len(), std.num.max(room.saturating_sub(used), std.num.min(3, rows.len())))
+    let from = std.num.min(at_end.saturating_sub(n), rows.len() - n)
+    let shown: Vec<term.Line> = []
+    for i in from..from + n { shown.push(rows[i].clone()) }
+    term.mark_more(mut shown, from > 0, from + n < rows.len(), width)
+
+    p.lines.push(title)
+    let left = std.num.max(room.saturating_sub(used - 1 + n), 1)
+    let words = term.markdown.asked(about, inner, term.QUIET)
+    if words.len() > left {
+        words.truncate(left)
+        words[left - 1] = term.Line.of(term.fit("${words[left - 1].text()} …", inner), term.QUIET)
+    }
+    push_full(mut p.lines, words)
+    let top = p.lines.len()
+    for h in tabs { p.hits.push(h.moved(top, 0)) }
+    p.lines.append_move(low)
+    let i = from
+    for l in move shown {
+        p.hits.push(term.Hit { row: p.lines.len(), from: 0, to: width, what: .Answer(which[i]) })
+        p.lines.push(l)
+        i += 1
+    }
+    if field is .Some(x) { s.bar(x, airy, width, mut p) }
+    p.lines.append_move(wrong)
+    p
+}
+
+/// Those with something in them.
+priv fn push_full(mut out: Vec<term.Line>, move lines: Vec<term.Line>) { for l in move lines { if l.width() > 0 { out.push(l) } } }
+
+/// The rows for what is written in answer.
+priv fn term.Screen.bar(s: term.Screen, x: term.Shown, airy: bool, width: u64, mut p: term.Panel) {
+    if airy { p.lines.push(term.Line {}) }
+    let top = p.lines.len()
+    let from = (x.row + 1).saturating_sub(WORDS)
+    let all = s.chat.answers()
+    let hint = if s.chat.answer_at < all.len() { all[s.chat.answer_at].asks_for() } else { "" }
+    for k in from..std.num.min(from + WORDS, x.lines.len()) {
+        let l = term.Line.of(if k == from { " › " } else { "   " }, term.ACCENT.bold())
+        if s.editor.is_empty() { l.add(term.fit(hint, width.saturating_sub(5)), term.FAINT) }
+        for r in x.lines[k].spans { l.spans.push(r.clone()) }
+        p.hits.push(term.Hit { row: p.lines.len(), from: 0, to: width, what: .Answer(s.chat.answer_at) })
+        p.lines.push(l)
+    }
+    p.framed = .Some(term.Part { from: top, to: p.lines.len() })
+    if airy { p.lines.push(term.Line {}) }
+    p.caret = .Some((top + x.row - from, std.num.min(3 + x.col, width - 1)))
+    p.field = .Some(term.Field { row: top, first: from, width: std.num.max(width.saturating_sub(5), 1), col: 3 })
+}
+
+/// The answers alone, and what is written for the chosen one.
+priv fn term.Screen.answers(s: term.Screen, width: u64) -> term.Panel {
+    let all = s.chat.answers()
+    let p = term.Panel { side: term.WARN, keys: s.chat.answer_keys() }
+    if s.hint != "" { for i in 0..p.keys.len() { if p.keys[i].0 == "Esc" && p.keys[i].1 == "stops" { p.keys[i].0 = "Ctrl-C" } } }
+    // What the model wrote may have marks in it, and a rule is what it says.
+    let wide: u64 = 0
+    for a in all { if a.about != "" { wide = std.num.max(wide, wide_of(a, false)) } }
+    for i in 0..all.len() {
+        let a = all[i]
+        let first = p.lines.len()
+        let on = i == s.chat.answer_at
+        let l = term.Line.of(if on { "› " } else { "  " }, term.WARN.bold())
+        l.add(if a.key is .Some(k) { "${std.text.from_scalar(k)}. " } else { "   " }, if on { term.WARN.bold() } else { term.FAINT })
+        if on && (s.chat.amends() && a.writes || a.is_own()) {
+            s.words(a, l, width, mut p)
+        } else {
+            answer(a, if on { term.TEXT.bold() } else { term.TEXT }, on, wide, false, l, width, mut p.lines)
+        }
+        for row in first..p.lines.len() {
+            if on { p.lines[row].ground = .Chosen }
+            p.hits.push(term.Hit { row, from: 0, to: width, what: .Answer(i) })
+        }
+    }
+    p
+}
+
+/// The chosen answer with what is written behind it.
+priv fn term.Screen.words(s: term.Screen, a: view.Choice, move l: term.Line, width: u64, mut p: term.Panel) {
+    let label = view.plain_command(a.with_words())
+    if a.scope < a.scopes.len() {
+        // The choice of how long it holds has no room beside the words.
+        let n = label.len()
+        while label[0..n].ends_with(", ") { n -= 2 }
+        label = "${label[0..n]} ${a.scopes[a.scope]}, "
+    }
+    let start = l.width()
+    l.add(text.trim_end(label), term.TEXT.bold())
+    if l.width() > start { l.add(" ", term.TEXT) }
+    let col = l.width()
+    if col > width / 2 {
+        let all = l
+        let words = ""
+        for i in 2..std.num.max(all.spans.len(), 2) { words.push(all.spans[i].text) }
+        let inner = std.num.max(width.saturating_sub(start + 1), 8)
+        let first = true
+        for part in term.wrap(text.trim_end(words), inner, term.TEXT.bold()) {
+            let row = term.Line {}
+            if first { for i in 0..std.num.min(2, all.spans.len()) { row.spans.push(all.spans[i].clone()) } }
+            else { row = blank(start) }
+            for x in part.spans { row.spans.push(x.clone()) }
+            p.lines.push(row)
+            first = false
+        }
+        col = start
+        l = blank(start)
+    }
+    let room = std.num.max(width.saturating_sub(col + 1), 1)
+    let x = s.written(room)
+    let from = (x.row + 1).saturating_sub(WORDS)
+    let top = p.lines.len()
+    for k in from..std.num.min(from + WORDS, x.lines.len()) {
+        let row = if k == from { std.mem.take(mut l) } else { blank(col) }
+        if s.editor.is_empty() { row.add(term.fit(a.asks_for(), room), term.FAINT) }
+        for r in x.lines[k].spans { row.spans.push(r.clone()) }
+        p.lines.push(row)
+    }
+    p.caret = .Some((top + x.row - from, std.num.min(col + x.col, width - 1)))
+    p.field = .Some(term.Field { row: top, first: from, width: room, col })
+}
+
+priv fn blank(n: u64) -> term.Line { term.Line.of(std.text.repeat(" ", n), term.TEXT) }
+
+/// How wide a label is.
+priv fn wide_of(a: view.Choice, marks: bool) -> u64 {
+    let ls = said(a.label, marks, ENDLESS, term.TEXT)
+    if ls.is_empty() { 0 } else { ls[0].width() }
+}
+
+/// The words of an answer, with the marks in them as what they mean or as they are.
+priv fn said(words: str, marks: bool, width: u64, look: term.Look) -> Vec<term.Line> {
+    let t = view.plain_command(words)
+    if marks { term.markdown.within_line(t, width, look) } else { term.wrap(t, width, look) }
+}
+
+/// The names of several questions, in as many lines as they take, and where each stands.
+priv fn pages(form: view.Form, width: u64) -> (Vec<term.Line>, Vec<term.Hit>) {
+    let lines: Vec<term.Line> = []
+    let hits: Vec<term.Hit> = []
+    let l = term.Line {}
+    let i: u64 = 0
+    for (name, answered) in form.pages() {
+        let done = if answered { "✓ " } else { "" }
+        let room = std.num.max(width.saturating_sub(2 + term.width_of(done)), 1)
+        let name = term.fit(view.plain_command(name), std.num.min(room, 24))
+        let wide = term.width_of(name) + term.width_of(done) + 2
+        if l.width() > 0 && l.width() + 1 + wide > width { lines.push(std.mem.take(mut l)) }
+        if l.width() > 0 { l.add(" ", term.TEXT) }
+        let from = l.width()
+        if i == form.at {
+            l.add(" $done$name ", term.Look { reverse: true, ..term.ACCENT.bold() })
+        } else {
+            l.add(" $done", term.Look { pill: true, ..term.Look.of(.Ok) })
+            l.add("$name ", term.Look { pill: true, ..term.QUIET })
+        }
+        hits.push(term.Hit { row: lines.len(), from, to: l.width(), what: .Page(i) })
+        i += 1
+    }
+    lines.push(l)
+    (lines, hits)
+}
+
+/// One of the choices of a question: with an arrow where it is the chosen one, and with a tick
+/// where it is picked.
+priv fn pick(a: view.Choice, on: bool, writes: bool, wide: u64, width: u64, mut out: Vec<term.Line>) {
+    let done = term.Look.of(.Ok)
+    let l = term.Line {}
+    // Where one alone can be picked, the tick stands where the arrow would.
+    if a.ticked && !a.several && !on { l.add("✓ ", done) } else { l.add(if on { "› " } else { "  " }, term.ACCENT.bold()) }
+    if a.several { l.add(if a.ticked { "✓ " } else { "• " }, if a.ticked { done } else { term.FAINT }) }
+    let look = if on { term.ACCENT.bold() } else if a.is_own() { term.FAINT } else { term.TEXT }
+    if a.is_own() {
+        let about = if on && writes { "type your answer below" } else { a.about.clone() }
+        l.add(term.fit("${a.label} ($about)", width.saturating_sub(l.width())), look)
+        out.push(l)
+        return
+    }
+    answer(a, look, false, wide, true, l, width, mut out)
+}
+
+/// One answer as it stands when nothing is written for it.
+priv fn answer(a: view.Choice, look: term.Look, on: bool, wide: u64, marks: bool, move first: term.Line, width: u64, mut out: Vec<term.Line>) {
+    let start = first.width()
+    let inner = std.num.max(width.saturating_sub(start + 1), 8)
+    // What an answer allows has to be read whole.
+    let label = said(a.label, marks, inner, look)
+    let one = label.len() == 1
+    let long = if label.is_empty() { 0 } else { label[0].width() }
+    let row = first
+    for i in 0..label.len() {
+        if i > 0 { row = blank(start) }
+        for x in label[i].spans { row.spans.push(x.clone()) }
+        out.push(std.mem.take(mut row))
+    }
+    let behind = term.Line {}
+    if a.scopes.len() > 1 && on {
+        for n in 0..a.scopes.len() {
+            if n > 0 { behind.add("  ", term.TEXT) }
+            if n == a.scope { behind.add("[${a.scopes[n]}]", term.ACCENT.bold()) } else { behind.add(" ${a.scopes[n]} ", term.FAINT) }
+        }
+    } else if a.scope < a.scopes.len() {
+        behind.add(a.scopes[a.scope], term.FAINT)
+    } else {
+        for l in said(a.about, marks, ENDLESS, term.FAINT) { for x in l.spans { behind.spans.push(x.clone()) } }
+    }
+    if behind.width() == 0 || out.is_empty() { return }
+    let last = out.len() - 1
+    // What is offered has its words in a column of their own.
+    let gap = if one && a.about != "" && wide <= width / 2 { wide + 2 - long } else { 2 }
+    if out[last].width() + gap + behind.width() < width {
+        out[last].add(std.text.repeat(" ", gap), term.TEXT)
+        for x in behind.spans { out[last].spans.push(x.clone()) }
+    } else if a.scopes.len() > 1 {
+        let row = blank(start)
+        for x in behind.spans { row.spans.push(x.clone()) }
+        out.push(row)
+    } else {
+        for l in move term.flow(behind.spans, inner) { out.push(l.after(std.text.repeat(" ", start), term.TEXT)) }
+    }
+}
+
+/// The chosen line of a list, and how wide its names are.
+pub fn row(item: view.Item, on: bool, wide: u64, width: u64) -> term.Line {
+    let l = term.Line.of(if on { "› " } else { "  " }, term.ACCENT.bold())
+    let label = term.fit(text.first_line(view.plain_command(item.label), wide), wide)
+    let pad = std.text.repeat(" ", wide + 2 - term.width_of(label))
+    l.add(label, if on { term.ACCENT.bold() } else if item.unread { term.TEXT.bold() } else { term.TEXT })
+    l.add(pad, term.TEXT)
+    let hint = view.plain_command(item.hint).replace("\n", " ")
+    // What was changed from how it is by itself stands out.
+    l.add(term.fit(hint, width.saturating_sub(wide + 6)), if item.group == "" || item.plain { term.FAINT } else { term.ACCENT })
+    if on { l.ground = .Chosen }
+    l
+}
+
+/// How wide the names in a list are.
+pub fn names(m: view.Menu, width: u64) -> u64 {
+    let items = m.shown()
+    let wide: u64 = 0
+    let hints = false
+    let grouped = false
+    for i in 0..items.len() {
+        wide = std.num.max(wide, term.width_of(items[i].label))
+        hints = hints || items[i].hint != ""
+        grouped = grouped || items[i].group != ""
+    }
+    // The settings have long names and short values.
+    let half = if grouped { width * 5 / 8 } else { width / 2 }
+    let most = if hints { std.num.min(48, half) } else { std.num.max(width.saturating_sub(4), 1) }
+    std.num.clamp(wide, 12, std.num.max(most, 12))
 }
 
 /// Shows at the end of the first and the last row that there are more.
-fn mark_more(mut rows: Vec<Line>, before: bool, after: bool, width: u64) {
+fn term.mark_more(mut rows: Vec<term.Line>, before: bool, after: bool, width: u64) {
     if rows.is_empty() { return }
     if before { put_sign(mut rows, 0, "↑", width) }
     if after { put_sign(mut rows, rows.len() - 1, "↓", width) }
 }
 
-priv fn put_sign(mut rows: Vec<Line>, at: u64, sign: str, width: u64) {
+priv fn put_sign(mut rows: Vec<term.Line>, at: u64, sign: str, width: u64) {
     let w = rows[at].width()
     if w + 2 >= width { return }
-    rows[at].add(std.text.repeat(" ", width - 2 - w), TEXT)
-    rows[at].add(sign, QUIET)
+    rows[at].add(std.text.repeat(" ", width - 2 - w), term.TEXT)
+    rows[at].add(sign, term.QUIET)
+}
+
+/// A row of a list as it is laid out: a line, or a heading over some.
+priv struct Listed { item: Option<u64>, line: term.Line }
+
+priv fn list(m: view.Menu, about: Option<str>, width: u64, room: u64) -> term.Panel {
+    let p = term.Panel { side: term.ACCENT, keys: m.keys() }
+    let items = m.shown()
+    let count = items.len()
+    let l = term.Line.of(term.fit(m.title, width.saturating_sub(4)), term.TEXT.bold())
+    let writes = m.writes != ""
+    let sought = if m.sought is .Some(t) { t.clone() } else { "" }
+    if m.sought is .Some(_) && !writes {
+        l.add("  ", term.FAINT)
+        if sought == "" {
+            p.caret = .Some((0, l.width()))
+            l.add("type to search", term.FAINT)
+        } else {
+            l.add(term.fit(sought, width.saturating_sub(l.width() + 2)), term.ACCENT)
+            p.caret = .Some((0, l.width()))
+        }
+    }
+    p.lines.push(l)
+    if writes {
+        let l = term.Line.of("› ", term.ACCENT.bold())
+        l.add(term.fit(sought, width.saturating_sub(4)), term.TEXT)
+        p.caret = .Some((1, l.width()))
+        p.lines.push(l)
+    }
+
+    let tail: Vec<term.Line> = []
+    let inner = std.num.max(width.saturating_sub(4), 1)
+    if m.any_levels() {
+        tail.push(term.Line {})
+        tail.push(sets(m, mut p.hits, width))
+    }
+    let words: Vec<term.Line> = []
+    if about is .Some(a) { words.append_move(told(a, inner)) }
+    for a in m.about { words.append_move(told(a, inner)) }
+    let grouped = false
+    let explains = false
+    for i in 0..count {
+        grouped = grouped || items[i].group != ""
+        explains = explains || items[i].about != ""
+    }
+    if explains {
+        // The list stays where it is from line to line.
+        if words.len() > 3 { words.truncate(3) }
+        while words.len() < 2 { words.push(term.Line {}) }
+    }
+    if !words.is_empty() && !writes { tail.push(term.Line {}) }
+    tail.append_move(words)
+
+    // The headings are rows as well.
+    let wide = names(m, width)
+    let rows: Vec<Listed> = []
+    let at: u64 = 0
+    let group = ""
+    for i in 0..count {
+        if items[i].group != group {
+            group = items[i].group.clone()
+            rows.push(Listed { item: .None, line: term.Line.of("  $group", term.QUIET.bold()) })
+        }
+        if i == m.at { at = rows.len() }
+        rows.push(Listed { item: .Some(i), line: row(items[i], i == m.at, wide, width) })
+    }
+    let most = if grouped { LONG_ROWS } else { ROWS }
+    // The choices come before the words on them.
+    let n = std.num.min(std.num.min(most, rows.len()), std.num.max(room.saturating_sub(1), 1))
+    let left = room.saturating_sub(p.lines.len() + n)
+    if tail.len() > left { tail.truncate(left) }
+    let from = std.num.min((at + 1).saturating_sub(n), rows.len() - n)
+    if at > 0 && from == at && rows[at - 1].item is .None { from -= 1 }
+    if at == 1 && grouped { from = 0 }
+    let more = rows.len() > from + n
+    let first = p.lines.len()
+    let lines: Vec<term.Line> = []
+    for k in from..std.num.min(from + n, rows.len()) {
+        if rows[k].item is .Some(i) { p.hits.push(term.Hit { row: first + k - from, from: 0, to: width, what: .Choice(i) }) }
+        lines.push(rows[k].line.clone())
+    }
+    term.mark_more(mut lines, from > 0, more, width)
+    p.lines.append_move(lines)
+    if count == 0 && !writes { p.lines.push(term.Line.of("  Nothing fits.", term.QUIET)) }
+    for i in 0..p.hits.len() { if p.hits[i].what is .Level(_) | .Size(_) { p.hits[i].row = p.lines.len() + 1 } }
+    p.lines.append_move(tail)
+    if count > n && !grouped {
+        let many = text.plural(count, "line")
+        let w = p.lines[0].width()
+        if w + term.width_of(many) + 4 < width {
+            p.lines[0].add(std.text.repeat(" ", width - w - term.width_of(many) - 1), term.TEXT)
+            p.lines[0].add(many, term.FAINT)
+        }
+    }
+    p
+}
+
+priv fn told(a: str, inner: u64) -> Vec<term.Line> { term.below.within(term.wrap(view.plain_command(a).replace("\n", "↵"), inner, term.FAINT)) }
+
+/// What can be set on the chosen line, each with its key.
+priv fn sets(m: view.Menu, mut hits: Vec<term.Hit>, width: u64) -> term.Line {
+    let l = term.Line.of("  ", term.TEXT)
+    let some = if m.chosen() is .Some(i) { i.levels.len() > 1 || i.sizes.len() > 1 } else { false }
+    if !some {
+        l.add("Nothing to set on this one", term.FAINT)
+        return l
+    }
+    if m.chosen() is .Some(i) {
+        one_of("Effort", i.levels, i.level, "← →", false, mut l, mut hits)
+        one_of("Context", i.sizes, i.size, "Tab", true, mut l, mut hits)
+    }
+    if l.width() > width { l.cut(0, width).1 } else { l }
+}
+
+priv fn one_of(name: str, all: Vec<str>, at: u64, key: str, size: bool, mut l: term.Line, mut hits: Vec<term.Hit>) {
+    if all.len() < 2 { return }
+    if l.width() > 2 { l.add("     ", term.TEXT) }
+    l.add("$name ", term.QUIET)
+    for n in 0..all.len() {
+        let from = l.width()
+        if n == at { l.add("[${all[n]}]", term.ACCENT.bold()) } else { l.add(" ${all[n]} ", term.FAINT) }
+        hits.push(term.Hit { row: 0, from, to: l.width(), what: if size { .Size(n) } else { .Level(n) } })
+    }
+    l.add(" $key", term.QUIET)
 }

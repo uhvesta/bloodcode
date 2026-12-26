@@ -1,9 +1,6 @@
 /// The mouse, selecting and copying. The terminal hands every mouse event to the program, so the
 /// screen selects text itself. A selection is kept in lines of the whole transcript, not of the
 /// window, and can be longer than what is in view.
-// TODO(port): the part of select.rs that is `impl Screen`, once there are `Screen` and `view.Chat`:
-// mouse, target, point, press, is_again, open_again, unit_of_press, drag, stretch, creep, creeping,
-// release and copy_best. What they need of the lines is here.
 namespace term.select
 
 /// How long the pointer stays at an edge between two steps of scrolling, in milliseconds.
@@ -244,4 +241,203 @@ pub fn selected<L: term.Lines>(ls: L, s: term.Selection) -> str {
         if ls.line(n) is .Some(l) { out.push(l.cut(std.num.max(from, l.margin), to).1.text()) }
     }
     text.trim_end(out).to_owned()
+}
+
+pub fn term.Screen.mouse(mut s: term.Screen, m: term.MouseEvent) {
+    let col = m.column
+    let row = m.row
+    match m.kind {
+        .ScrollUp | .ScrollDown => {
+            s.scroll(3, m.kind == .ScrollUp)
+            // With the button down the selection goes along.
+            if s.selection is .Some(x) && x.held { s.selection = .Some(term.Selection { moved: true, row, col, follows: false, ..x }) }
+        }
+        .Down(.Left) => s.press(col, row)
+        .Drag(.Left) => s.drag(col, row)
+        .Up(.Left) => s.release(col, row)
+        _ => {}
+    }
+}
+
+/// What a cell of the window is of that can be clicked.
+priv fn term.Screen.target(s: term.Screen, col: u64, row: u64) -> Option<term.Target> {
+    for h in s.hits { if h.row == row && h.has(col) { return .Some(h.what) } }
+    .None
+}
+
+/// The place in the transcript under a cell of the window, or the nearest one.
+priv fn term.Screen.point(s: term.Screen, col: u64, row: u64) -> term.Point {
+    let line = s.top + std.num.min(row, s.page.saturating_sub(1))
+    term.Point { line: std.num.min(line, s.total.saturating_sub(1)), col }
+}
+
+priv fn term.Screen.press(mut s: term.Screen, col: u64, row: u64) {
+    let clears = if s.selection is .Some(x) { x.is_some() } else { false }
+    s.selection = .None
+    let was = s.folded
+    s.folded = .None
+    let again = was is .Some(_) && s.is_again(col, row)
+    if again { if was is .Some(f) { s.open_again(f) } }
+    let on = s.target(col, row)
+    s.pressed = .Some(term.Press { what: if again { .None } else { on }, cell: (col, row), clears, question: s.question_asked() })
+    if !again && on is .Some(.Head(_)) { return }
+    if row < s.page && s.total > 0 {
+        let p = s.point(col, row)
+        let unit = s.unit_of_press(col, row)
+        let first = around(s, p, unit)
+        s.selection = .Some(term.Selection { from: first.0, to: first.1, first, unit, held: true, follows: s.up == 0, row, col })
+    } else if row >= s.input.row && on is .None && !s.editor.is_empty() {
+        s.press_in_box(col, row)
+    }
+}
+
+/// Puts the caret where the message box was clicked, and opens the pasted text that is there.
+priv fn term.Screen.press_in_box(mut s: term.Screen, col: u64, row: u64) {
+    s.editor.click(row - s.input.row + s.input.first, col.saturating_sub(s.input.col), s.input.width)
+    let at = s.editor.caret()
+    let on: Option<(u64, str)> = .None
+    let all = s.chat.pastes().spans(s.editor.text())
+    for i in 0..all.len() { if on is .None && at >= all[i].0.from && at < all[i].0.to { on = .Some((all[i].0.to, all[i].1.word.clone())) } }
+    if on is .Some((end, _)) { s.editor.go(end) }
+    let open = if s.chat.opened_paste() is .Some(p) { p.word.clone() } else { "" }
+    s.typed()
+    let _ = s.chat.close_paste()
+    // A second click closes it.
+    if on is .Some((end, w)) && w != open { s.chat.open_paste(w, end) }
+}
+
+/// Whether a press here comes so soon after another that they belong together.
+priv fn term.Screen.is_again(s: term.Screen, col: u64, row: u64) -> bool {
+    let t = s.tapped
+    t.at > 0 && s.chat.now < t.at + AGAIN && t.row == row && t.col <= col + 1 && col <= t.col + 1
+}
+
+/// Opens what the click before this one folded, with everything where it was.
+priv fn term.Screen.open_again(mut s: term.Screen, f: term.Folded) {
+    let at = s.chat.entries.find_index({ e => e.key == f.entry }) ?? return
+    if s.is_open(at) { return }
+    s.fold(at)
+    s.up = s.total.saturating_sub(f.top + s.page)
+    s.top = f.top
+}
+
+/// What this press takes: a word where it is the second one on this place, then a line.
+priv fn term.Screen.unit_of_press(mut s: term.Screen, col: u64, row: u64) -> Unit {
+    if row < s.page && s.entry_at(s.point(col, row).line) is .Some((i, n)) && n == 0 && s.chat.entries[i].folds() {
+        // Two quick clicks here open and fold.
+        s.tapped = term.Tap {}
+        return .Cell
+    }
+    let unit: Unit = if !s.is_again(col, row) { .Cell } else if s.tapped.unit == .Cell { .Word } else if s.tapped.unit == .Word { .Line } else { .Cell }
+    s.tapped = term.Tap { at: std.num.max(s.chat.now, 1), col, row, unit }
+    unit
+}
+
+priv fn term.Screen.drag(mut s: term.Screen, col: u64, row: u64) {
+    let .Some(x) = s.selection else { return }
+    // Some terminals tell of the smallest move, within the same cell.
+    if !x.moved && s.pressed is .Some(p) && p.cell == (col, row) { return }
+    if !x.held { return }
+    s.selection = .Some(term.Selection { moved: true, row, col, ..x })
+    s.stretch()
+}
+
+/// Selects up to where the pointer is, which may be over another text than before.
+pub fn term.Screen.stretch(mut s: term.Screen) {
+    let .Some(x) = s.selection else { return }
+    if !x.held || !x.moved { return }
+    let (a, b) = around(s, s.point(x.col, x.row), x.unit)
+    x.reach(a, b)
+    s.selection = .Some(x)
+}
+
+/// While the pointer is held at an edge, goes on in that direction.
+pub fn term.Screen.creep(mut s: term.Screen) {
+    let .Some(x) = s.selection else { return }
+    if !x.held || !x.moved { return }
+    let back = x.row == 0 && s.top > 0
+    let on = x.row + 1 >= s.page && s.up > 0
+    if !(back || on) || s.chat.now < s.crept + CREEP { return }
+    s.crept = s.chat.now
+    x.follows = false
+    s.selection = .Some(x)
+    // Further out goes faster.
+    s.scroll(2 + std.num.min(x.row.saturating_sub(s.page), 6), back)
+}
+
+/// Whether the window has to be drawn again soon because the pointer is at an edge.
+pub fn term.Screen.creeping(s: term.Screen) -> bool {
+    if s.selection is .Some(x) { x.held && x.moved && s.total > s.page } else { false }
+}
+
+priv fn term.Screen.release(mut s: term.Screen, col: u64, row: u64) {
+    let .Some(p) = std.mem.replace(mut s.pressed, .None) else { return }
+    if s.selection is .Some(x) { return s.release_text(x, p, col, row) }
+    // A click counts only where the button went down and up on the same thing.
+    let .Some(what) = p.what else { return }
+    if s.target(col, row) != Option.Some(what) { return }
+    let same = p.question == s.question_asked()
+    match what {
+        .Choice(i) => {
+            if s.change_menu({ mut m => { m.at = i; true } }) { s.chat.choose() }
+        }
+        .Level(n) => { let _ = s.change_menu({ mut m => { m.set_level(m.at, n); true } }) }
+        .Source(n) => { let _ = s.change_menu({ mut m => { m.set_source(n); true } }) }
+        .Size(n) => { let _ = s.change_menu({ mut m => { m.set_size(m.at, n); true } }) }
+        .Waits(w) => s.chat.take_away(w)
+        .Down => s.up = 0
+        .Head(i) => s.fold(i)
+        .PutIn => s.chat.put_in()
+        .TakeOut => s.chat.take_out()
+        .Close => { let _ = s.chat.close_paste() }
+        .Answer(i) => if same { let _ = s.chat.answer(i) }
+        .Page(i) => if same { s.chat.go_to_page(i) }
+    }
+}
+
+/// The button went up after it was down on the transcript: something was selected, or it is a click.
+priv fn term.Screen.release_text(mut s: term.Screen, move x: term.Selection, p: term.Press, col: u64, row: u64) {
+    x.held = false
+    s.selection = .Some(x)
+    let some = x.is_some()
+    if some {
+        let words = selected(s, x)
+        if !text.is_blank(words) {
+            let what = amount(words)
+            s.chat.copy_text(words, what)
+        }
+    } else {
+        s.selection = .None
+    }
+    let on = s.entry_at(s.point(col, row).line)
+    // The window held still while the button was down, and goes along again.
+    if x.follows { s.up = 0 }
+    // A click opens what is folded, and one anywhere in it folds it again, unless it is
+    // one that only takes a selection away.
+    if some || x.moved || p.cell != (col, row) { return }
+    let (i, n) = on ?? return
+    if i >= s.chat.entries.len() { return }
+    let entry = s.chat.entries[i].key
+    let inside = n > 0 && s.is_open(i)
+    if inside && p.clears { return }
+    let top = s.top
+    s.fold(i)
+    s.folded = if inside { .Some(term.Folded { entry, top }) } else { .None }
+}
+
+/// The selected text, without the margin and with wrapped lines whole again.
+pub fn term.Screen.selected(s: term.Screen) -> str { if s.selection is .Some(x) { selected(s, x) } else { "" } }
+
+/// Ctrl-Y: the selection, else the entry Tab is on, else the last answer.
+pub fn term.Screen.copy_best(mut s: term.Screen) {
+    let words = s.selected()
+    if words != "" {
+        let what = amount(words)
+        return s.chat.copy_text(words, what)
+    }
+    if s.cursor is .Some(i) && i < s.chat.entries.len() {
+        let (words, what) = s.chat.entries[i].source()
+        return s.chat.copy_text(words, what)
+    }
+    s.chat.copy_named("")
 }
