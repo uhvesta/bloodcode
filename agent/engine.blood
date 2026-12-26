@@ -114,6 +114,9 @@ pub fn Common.end(move c: Common) needs { std.sys.Clock } {
 @derive(Eq, Show)
 pub enum Report {
     Happened { session: str, h: protocol.Happened }
+    /// Much happened to the session itself, one after the other, as where it is told again what was
+    /// said in it. A channel keeps the room of the most that ever waited in it.
+    Past { session: str, all: Vec<protocol.Event> }
     /// What it wants of other sessions.
     Wants { session: str, want: Want }
     /// It is over: its files are written, and it is on no runtime. Nothing comes after this.
@@ -176,12 +179,15 @@ pub fn start(how: Start, common: Common, move out: std.sync.Sink<Report>) -> Age
     let (id, bounds) = (b.core.session.clone(), b.core.bounds())
     let mail: rt.Mail<agent.engine.Said> = rt.Mail.new()
     let to = mail.sink()
-    let e = agent.engine.Engine.new(b, common.share(), move mail, move out)
-    match std.sys.Thread.spawn(move e, rt.named("session"), { move e => agent.engine.Engine.live(move e) }) {
+    // Apart from the stack: it is big, and each function that it goes through would hold it, for as
+    // long as the thread waits. One, and not the four that a list begins with.
+    let here: Vec<agent.engine.Engine> = Vec.with_capacity<agent.engine.Engine>(1)
+    here.push_linear(agent.engine.Engine.new(b, common.share(), move mail, move out))
+    match std.sys.Thread.spawn(move here, rt.named("session"), { move here => agent.engine.live(move here) }) {
         .Ok(t) => Agent { id, bounds, to: move to, thread: move t }
         .Err(err) => {
             std.sync.Sink.release(move to)
-            agent.engine.Engine.give_up(rt.arg_of(move err))
+            Vec.drain_with(rt.arg_of(move err)) { move e => agent.engine.Engine.give_up(move e) }
             fail cant("There is no room for one more thread.")
         }
     }
@@ -681,10 +687,8 @@ fn Engine.give_up(move e: Engine) {
 }
 
 /// The session's own thread, until it is over.
-fn Engine.live(move e: Engine) needs { rt.World } {
-    // Apart from the stack: it is big, and each function that it goes through would hold it.
-    let here: Vec<Engine> = Vec.new_linear()
-    here.push_linear(move e)
+fn live(move here: Vec<Engine>) needs { rt.World } {
+    let here = move here
     loop {
         here = in_a_thread(move here)
         if here.is_empty() { return Vec.drain_with(move here) { move e => Engine.close(move e) } }
@@ -764,6 +768,11 @@ fn Engine.report(e: Engine, move by: Option<str>, move ev: protocol.Event) {
 }
 
 fn Engine.tell(e: Engine, move ev: protocol.Event) { e.report(.None, ev) }
+/// More events than this at once go in pieces of so many.
+priv const MANY: u64 = 256
+
+priv fn Engine.tell_past(e: Engine, move all: Vec<protocol.Event>) { if !all.is_empty() { let _ = e.out.send(.Past { session: e.core.session.clone(), all }) } }
+
 fn Engine.note(e: Engine, whole: str) { e.tell(.Note { text: whole.clone() }) }
 fn Engine.error(e: Engine, whole: str) { e.tell(.Error { text: whole.clone(), way: .None }) }
 fn Engine.want(e: Engine, move w: agent.Want) { let _ = e.out.send(.Wants { session: e.core.session.clone(), want: w }) }
@@ -848,6 +857,9 @@ priv fn Engine.run(mut e: Engine) needs { rt.World } {
                 else if passed(quiet, now) {
                     e.sleeps = first
                     e.heavy = .None
+                    // Each has its stack until somebody asks how it went.
+                    e.crew.sweep()
+                    e.helpers.sweep()
                     return
                 }
             }
@@ -1024,7 +1036,7 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
             for s in e.subs { if s.core.asks_user(id) { who = s.core.session.clone(); break } }
             e.with(who) { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
         }
-        .Usage => e.tell(.Spending { spending: e.core.ledger.told(e.core.opts.home, e.core.session, e.core.opts.own_provider) })
+        .Usage => e.tell(.Spending { spending: Box.new(e.core.ledger.told(e.core.opts.home, e.core.session, e.core.opts.own_provider)) })
         .Pair { on } => e.writes.set(on)
         .Stir => {
             let id = e.core.session.clone()
@@ -1178,13 +1190,23 @@ fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
     if !mine { e.mind_record(who, fx.events) } else if changed { e.want(.Bounds(e.core.bounds())) }
     // And whoever hears of the end of a turn may ask for the list. Where it can't be written is said below.
     if mine && idle && e.core.title != "" { let _ = try agent.save_session(e.core.opts.home, e.own_record()) }
-    for v in fx.events {
+    let all = move std.mem.take(mut fx.events)
+    let told: Vec<protocol.Event> = []
+    let gathers = mine && all.len() > MANY
+    for v in move all {
         if e.writes.on && v is .ToolEnd { .. } { e.look_for_changes(who) }
         // A message that was only now sent says no time of its own.
         let new = v is .User { .. } && !past
-        e.show(who, v.clone())
-        if new && mine { e.tell(.Sent { at: agent.now_ms() }) }
+        if !gathers {
+            e.show(who, move v)
+            if new && mine { e.tell(.Sent { at: agent.now_ms() }) }
+            continue
+        }
+        told.push(move v)
+        if new { told.push(.Sent { at: agent.now_ms() }) }
+        if told.len() >= MANY { e.tell_past(move std.mem.take(mut told)) }
     }
+    e.tell_past(move told)
     if mine && !fx.charges.is_empty() { e.core.ledger.save(e.c.home, who) }
     if fx.kill && mine {
         if fx.leave { e.leave_subs(who) }
