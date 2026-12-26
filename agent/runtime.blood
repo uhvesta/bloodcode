@@ -1,0 +1,364 @@
+/// The Copilot runtime as a child process, and sessions on it by the protocol of the official SDK.
+/// The conversation itself is in the package `copilot`; this is what cheaphand wants of it.
+namespace agent
+
+/// The version of the SDK's runtime package that `cheaphand setup` installs.
+pub const RUNTIME_VERSION: str = "2.0.16"
+/// How long the runtime may take to say hello.
+priv const HELLO: u64 = 30_000_000_000
+/// How old a folder has to be to be taken for one that is left over.
+priv const SETTLED: i64 = 60_000_000_000
+/// How long after its last word its end may come.
+priv const LAST_BREATH: u64 = 1_000_000_000
+/// With more tools than this the model gets those of MCP servers by their names only, and a tool
+/// to look their schemas up with. Below it the look-up would cost more than it spares.
+priv const MANY_TOOLS: u64 = 20
+
+/// What a provider of the user's own is called there.
+pub const PROVIDER_NAME: str = "byok"
+
+/// `linux-x64` and the like: how the SDK names this machine.
+pub fn platform() -> str {
+    let arm = std.os.host_arch_raw() is .Some(.Aarch64)
+    if std.os.target() is .MacOs { if arm { "darwin-arm64" } else { "darwin-x64" } }
+    else if arm { "linux-arm64" } else { "linux-x64" }
+}
+
+pub fn installed_runtime(home: str) -> str {
+    let p = platform()
+    std.path.join(home, "runtime/node_modules/@microsoft/copilot-sdk-$p/prebuilds/$p/copilot-runtime")
+}
+
+/// Where the runtime is: the setting, `$CHEAPHAND_RUNTIME`, what `cheaphand setup` installed, or the
+/// `PATH`.
+pub fn find_runtime(c: Config, env: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    if c.runtime != "" { return .Some(c.runtime.clone()) }
+    if var_of(env, "CHEAPHAND_RUNTIME") is .Some(p) { return .Some(p) }
+    let ours = installed_runtime(c.home)
+    if rt.exists(ours) { return .Some(ours) }
+    let path = env.lookup("PATH") ?? return .None
+    for d in path.split(":") {
+        let at = std.path.join(d, "copilot-runtime")
+        if rt.is_file(at) { return .Some(at) }
+    }
+    .None
+}
+
+// ── A folder for its temporary files ───────────────────────────────────────────────────────
+
+/// A folder for what the runtime puts into the temporary one: it leaves an empty folder there each
+/// time it starts, and never takes it away. This one goes with it. Programs that the runtime starts
+/// get the user's own, see [[with_own]]. It is locked for as long as its owner lives.
+linear struct RuntimeTemp { at: str, lock: std.os.Fd }
+
+/// What the names of those begin with.
+priv const TEMP: str = "cheaphand-rt-"
+
+priv fn RuntimeTemp.new(env: Map<str, str>) -> Option<RuntimeTemp> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let name = new_id().replace("-", "")
+    let at = std.path.join(temp_of(env), "$TEMP${name[..12]}")
+    // It has to be a new one, and nobody else's.
+    if (try std.sys.Fs.create_dir_mode(at, 0o700)).is_err() { return .None }
+    let lock = std.sys.Fs.open(at, .Read) catch { _ => return .None }
+    let _ = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+    .Some(RuntimeTemp { at, lock: move lock })
+}
+
+priv fn RuntimeTemp.end(move t: RuntimeTemp) needs { std.sys.Fs } {
+    let RuntimeTemp { at, lock } = move t
+    let _ = try std.sys.Fs.remove_tree(at)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// Takes away those in `dir` that a server or a `cheaphand -p` left when it was killed.
+pub fn sweep_temp(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.starts_with(TEMP) { continue }
+        let at = std.path.join(dir, e.name)
+        // Between its making and its lock it is nobody's.
+        let .Ok(st) = try std.sys.Fs.stat(at) else { continue }
+        if now - st.modified.ns <= SETTLED { continue }
+        let .Ok(fd) = try std.sys.Fs.open(at, .Read) else { continue }
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { let _ = try std.sys.Fs.remove_tree(at) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// The temporary folder of whoever has this environment.
+pub fn temp_of(env: Map<str, str>) -> str { var_of(env, "TMPDIR") ?? "/tmp" }
+
+/// An MCP server is started by the runtime, and is to find what it would without it: the temporary
+/// folder, and what the runtime doesn't have of the session's terminal.
+pub fn with_own(mut server: std.json.Value, env: Map<str, str>) {
+    if server.text("command") == "" { return }
+    let own = server.get("env") ?? serde.none()
+    if !own.is_object() { return }
+    if own.get_view("TMPDIR") is .None { serde.put_key(mut own, "TMPDIR", serde.string(temp_of(env))) }
+    let names: Vec<str> = []
+    for k in env.keys_view() { names.push(k.clone()) }
+    // The Rust app gives them in whatever order its map has.
+    names.sort()
+    for k in names {
+        // Not where it is or what ran last, which changes with it.
+        if !of_terminal(k) || k == "PWD" || k == "OLDPWD" || k == "_" || own.get_view(k) is .Some(_) { continue }
+        serde.put_key(mut own, k.clone(), serde.string(env.lookup(k) ?? ""))
+    }
+    serde.put_key(mut server, "env", own)
+}
+
+// ── Its start and its end ──────────────────────────────────────────────────────────────────
+
+/// A runtime that said hello, and the thread that talks to it.
+pub linear struct Runtime<M> { pub client: copilot.Client<M>, pub thread: std.sys.Thread<()> }
+
+linear struct RuntimeKeeper<M> { link: copilot.Link<M>, temp: Option<RuntimeTemp> }
+
+priv fn keep_runtime<M: ?Discard + std.Portable + copilot.Hears>(move k: RuntimeKeeper<M>) needs { rt.World } {
+    let RuntimeKeeper { link, temp } = move k
+    copilot.Link.run(move link)
+    if move temp is .Some(t) { RuntimeTemp.end(move t) }
+}
+
+/// Starts one, and waits until it says hello. What goes wrong with it is written to the file `log`,
+/// or nowhere. Without `signs_in` it doesn't look for a GitHub sign-in, for which it would run `gh`
+/// three times before it answers.
+pub fn Runtime.start<M: ?Discard + std.Portable + copilot.Hears>(program: str, env: Map<str, str>, log: Option<str>, signs_in: bool, nr: u64) -> Runtime<M> needs { rt.World } fails { Why } {
+    // It looks for its other half beside itself, and on macOS a program that is started by a link
+    // finds itself where the link is.
+    let real = rt.canonical(program) ?? program.clone()
+    let temp = RuntimeTemp.new(env)
+    let all = env.clone()
+    if temp is .Some(t) { all.insert("TMPDIR", t.at.clone()) }
+    let args: Vec<str> = ["--headless", "--no-auto-update", "--stdio"]
+    if !signs_in { args.push("--no-auto-login") }
+    let (client, link) = copilot.start<M>(copilot.How { program: real, args, env: rt.env_list(all), errors: log.clone() }, nr) catch { e => {
+        if move temp is .Some(t) { RuntimeTemp.end(move t) }
+        fail said("The Copilot runtime at $program can't be started: ${rt.io_text(e)}. Run `cheaphand setup` again.")
+    } }
+    let thread = match std.sys.Thread.spawn(RuntimeKeeper { link: move link, temp: move temp }, rt.named("runtime"), { move k => keep_runtime(move k) }) {
+        .Ok(t) => move t
+        .Err(e) => {
+            // No room for a thread: then it has to go again.
+            client.kill()
+            keep_runtime(rt.arg_of(move e))
+            copilot.Client.release(move client)
+            fail no_hello("there is no room for one more thread")
+        }
+    }
+    let hello = try client.hello(HELLO)
+    if hello is .Err(e) {
+        let why = if e.code == copilot.TIMED_OUT { "nothing came for 30 seconds" }
+            // Where a pipe broke, its end says more, and comes in a moment.
+            else if is_over_soon(client) { how_it_ended(client.exit()) }
+            else { plain(e) }
+        client.kill()
+        copilot.Client.release(move client)
+        std.sys.Thread.join(move thread)
+        fail no_hello(why)
+    }
+    Runtime { client: move client, thread: move thread }
+}
+
+priv fn no_hello(why: str) -> Why { said("The Copilot runtime doesn't answer: $why. Run `cheaphand setup` to install the matching one.") }
+
+priv fn is_over_soon<M: ?Discard + std.Portable + copilot.Hears>(c: copilot.Client<M>) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 2 * LAST_BREATH
+    while !c.is_over() {
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    true
+}
+
+fn how_it_ended(exit: Option<std.sys.Exit>) -> str {
+    match exit {
+        .Some(.Code(n)) => "it ended at once (exit status: $n), and logs/runtime.log says why"
+        .Some(.Signal(n)) => "it ended at once (signal: $n${signal_name(n)}), and logs/runtime.log says why"
+        _ => "it closed its output at once"
+    }
+}
+
+/// The signals that may end it, as Rust shows them.
+priv fn signal_name(signal: u8) -> str {
+    match signal {
+        1 => " (SIGHUP)", 2 => " (SIGINT)", 3 => " (SIGQUIT)", 4 => " (SIGILL)", 5 => " (SIGTRAP)", 6 => " (SIGABRT)", 8 => " (SIGFPE)",
+        9 => " (SIGKILL)", 11 => " (SIGSEGV)", 13 => " (SIGPIPE)", 14 => " (SIGALRM)", 15 => " (SIGTERM)"
+        _ => ""
+    }
+}
+
+/// Lets it write its session files, then ends it.
+pub fn Runtime.stop<M: ?Discard + std.Portable + copilot.Hears>(move r: Runtime<M>) {
+    let Runtime { client, thread } = move r
+    client.end()
+    copilot.Client.release(move client)
+    std.sys.Thread.join(move thread)
+}
+
+/// An error of the runtime as the user reads it.
+pub fn plain(e: copilot.Error) -> str {
+    let t = if e.message.starts_with("Error: ") { e.message[7..].clone() } else { e.message.clone() }
+    while t.ends_with(".") { t = t[..t.len() - 1].clone() }
+    t
+}
+
+// ── Answers to what it asks ────────────────────────────────────────────────────────────────
+
+/// What an MCP server hears of what the user did with its question.
+pub fn form_result(how: protocol.Reaction, content: Option<std.json.Value>) -> copilot.ElicitationResult {
+    let action = match how { .Answer => "accept", .Decline => "decline", .Cancel => "cancel" }
+    copilot.ElicitationResult { action, content: content.clone() }
+}
+
+/// Most pictures of one result, and most bytes of one, that go to the model.
+priv const MOST_PICTURES: u64 = 4
+pub const MOST_PICTURE: u64 = 5 * 1_048_576
+
+/// What a tool answers, with the pictures that its text names in lines such as `image:shot.png`, or
+/// why one of them can't be shown.
+pub fn tool_result(said: str, ok: bool, cwd: str) -> copilot.ToolResult needs { std.sys.Fs } {
+    let found: Vec<copilot.ToolBinaryResult> = []
+    let why = ""
+    let seen: u64 = 0
+    for l in text.lines(said) {
+        let .Some(rest) = text.strip_prefix(text.trim(l), "image:") else { continue }
+        let name = text.trim(rest).to_owned()
+        let at = std.path.join(cwd, name)
+        // It may only look like one.
+        if !text.is_image(name) || !rt.exists(at) { continue }
+        if seen == MOST_PICTURES { break }
+        seen += 1
+        match try read_picture(at, MOST_PICTURE) {
+            .Ok((bytes, kind)) => found.push(copilot.ToolBinaryResult {
+                data: std.enc.base64_str(bytes, .Standard), mime_type: kind, kind: "image", description: .Some(name),
+            })
+            .Err(e) => why.push("\n[$name isn't shown: it ${e.text}]")
+        }
+    }
+    copilot.ToolResult {
+        text_result_for_llm: "$said$why", result_type: if ok { "success" } else { "failure" },
+        binary_results_for_llm: found, skip_large_output_processing: true,
+    }
+}
+
+pub fn permission_result(allow: bool, feedback: str) -> copilot.PermissionResult {
+    if allow { copilot.PermissionResult.approve_once() } else { copilot.PermissionResult.reject(if feedback == "" { .None } else { .Some(feedback.clone()) }) }
+}
+
+/// What the runtime hears of a question that nobody will answer any more: the turn was stopped.
+pub fn dismiss<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, ask: copilot.Ask) needs { std.sys.Fs } {
+    match ask.kind() {
+        .Tool => client.answer_tool(ask, tool_result("stopped", false, ""))
+        .Permit => client.answer_permit(ask, copilot.PermissionResult.user_not_available())
+        .Form => client.answer_form(ask, form_result(.Cancel, .None))
+    }
+}
+
+// ── Sessions ───────────────────────────────────────────────────────────────────────────────
+
+/// What a session is made of. The same options create a session and resume one.
+@derive(Eq, Show)
+pub struct SessionSetup {
+    pub id: str
+    pub cwd: str
+    /// Its name, for what goes wrong.
+    pub profile: str = ""
+    /// The whole system prompt: it replaces the runtime's own.
+    pub system: str
+    /// Empty leaves the choice to the runtime.
+    pub model: str = ""
+    pub effort: str = ""
+    /// It is a model of Copilot's, which may have a size by itself and a longer one.
+    pub tiers: bool = false
+    /// `Toolset.declared(timeout)`: the tools that are ours.
+    pub tools: Vec<copilot.Tool> = []
+    /// `Toolset.builtins()`: those of the runtime that the model may use.
+    pub builtins: Vec<str> = []
+    /// `Toolset.named()`: those of them that the profile names, which may not be there.
+    pub named: Vec<str> = []
+    /// Servers by name, as an object each.
+    pub mcp: Vec<(str, std.json.Value)> = []
+    /// The names of servers that aren't started, one of the runtime's own among them.
+    pub mcp_off: Vec<str> = []
+    pub hook_dirs: Vec<str> = []
+    pub provider: Option<copilot.NamedProviderConfig> = .None
+    /// The provider's models take pictures.
+    pub vision: bool = false
+    pub compact: Option<copilot.InfiniteSessionConfig> = .None
+}
+
+/// What the runtime is told of a model it doesn't know.
+pub fn sees(vision: bool) -> std.json.Value { serde.obj([("supports", serde.obj([("vision", serde.flag(vision))]))]) }
+
+/// A model's own name, and whether it is meant with long context.
+pub fn tier_of(model: str) -> (str, bool) {
+    if text.strip_suffix(model, protocol.LONG) is .Some(name) { (name.to_owned(), true) } else { (model.clone(), false) }
+}
+
+/// A model without the name of the user's own provider before it.
+pub fn plain_model(id: str) -> str { (text.strip_prefix(id, "${PROVIDER_NAME}/") ?? id).to_owned() }
+
+/// A provider of the user's own, with its key.
+pub fn provider_of(v: std.json.Value, key: Option<str>) -> Option<copilot.NamedProviderConfig> {
+    if v.text("base_url") == "" { return .None }
+    let kind = v.text("type")
+    let api = v.text("wire_api")
+    .Some(copilot.NamedProviderConfig {
+        name: PROVIDER_NAME, base_url: v.text("base_url").to_owned(),
+        provider_type: .Some(if kind == "" { "openai" } else { kind.to_owned() }),
+        wire_api: if api == "" { .None } else { .Some(api.to_owned()) }, api_key: key.clone(),
+    })
+}
+
+/// When the runtime summarizes by itself: cheaphand does it before, so only when a single step
+/// runs past the limit.
+pub fn compaction(c: Config) -> copilot.InfiniteSessionConfig {
+    copilot.InfiniteSessionConfig { enabled: .Some(c.compact), background_compaction_threshold: .Some(0.95), buffer_exhaustion_threshold: .Some(0.98) }
+}
+
+/// A session can't be opened.
+@derive(Eq, Show)
+pub enum CantOpen {
+    /// The runtime says no, and may say yes to another model or effort.
+    Runtime(str)
+    /// The setup itself is wrong, and only the user can right it.
+    Setup(str)
+}
+
+pub fn CantOpen.text(c: CantOpen) -> str { match c { .Runtime(why) => why.clone(), .Setup(why) => why.clone() } }
+
+/// Why the session wasn't opened, from what the runtime said.
+pub fn SessionSetup.cant(s: SessionSetup, e: copilot.Error) -> CantOpen {
+    if e.code != copilot.NO_SUCH_TOOL { return .Runtime(plain(e)) }
+    let n = e.message
+    .Setup("The profile ${s.profile} names the tool $n, which there isn't. A tool of your own goes into tools/$n.json beside the profiles.")
+}
+
+/// What the runtime is asked to open. Whether it has the tools that the profile wants of it is asked
+/// before, since it would leave out others without a word: hand `named` to [[copilot.Client.open]].
+pub fn SessionSetup.options(s: SessionSetup) -> copilot.SessionOptions {
+    let allowed: Vec<str> = ["custom:*", "mcp:*"]
+    for b in s.builtins { allowed.push("builtin:$b") }
+    let search = !s.mcp.is_empty()
+    if search { allowed.push("builtin:tool_search_tool") }
+    let (model, long) = tier_of(s.model)
+    let servers: Vec<(str, copilot.McpServerConfig)> = []
+    // One that isn't as it has to be is left out.
+    for (name, v) in s.mcp { if (try serde.from_value<copilot.McpServerConfig>(v)) is .Ok(c) { servers.push((name.clone(), c.clone())) } }
+    let own = s.provider is .Some(_)
+    copilot.SessionOptions {
+        session_id: s.id.clone(), client_name: "cheaphand", system: s.system.clone(), working_directory: s.cwd.clone(),
+        model: if model == "" { .None } else { .Some(model) },
+        // Without a word on it the runtime goes to the end of the longest, at its price.
+        context_tier: if long { .Some("long_context") } else if s.tiers { .Some("default") } else { .None },
+        reasoning_effort: if s.effort == "" { .None } else { .Some(s.effort.clone()) },
+        default_provider: if own { .Some(PROVIDER_NAME) } else { .None },
+        providers: if s.provider is .Some(p) { [p.clone()] } else { [] },
+        // The runtime can't know what such a model takes, and would leave pictures out.
+        capabilities: if own { sees(s.vision) } else { .Null },
+        capi: if own { .Some(false) } else { .None },
+        tools: s.tools.clone(), available_tools: allowed, search, defer_threshold: MANY_TOOLS,
+        mcp: servers, disabled_servers: s.mcp_off.clone(), hook_dirs: s.hook_dirs.clone(), infinite_sessions: s.compact.clone(),
+    }
+}

@@ -1,0 +1,226 @@
+/// Runtimes that are shell scripts: they say hello, open what they are asked to, and end when they
+/// are told nothing more. Each writes down that it was started and that it ended.
+namespace agent.runtimes.tests
+
+priv const SCRIPT: str = r#"#!/bin/sh
+echo "start $* $TMPDIR" >> "$DIR/said"
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+HELLO
+while read -r h; do
+  read -r _; n=${h#*: }; body=$(head -c "${n%?}")
+  id=${body#*\"id\":}; id=${id%%,*}
+  case $body in
+    *'"method":"die"'*) exit 3;;
+    *'"method":"connect"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":4}}";;
+    *) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"success\":true}}";;
+  esac
+done
+echo end >> "$DIR/said"
+"#
+
+/// Puts one there that does this before it says hello.
+priv fn program(dir: str, first: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.path.join(dir, "copilot-runtime")
+    rt.write_into(at, SCRIPT.replace("HELLO", first))?
+    rt.set_mode(at, 0o755)?
+    at
+}
+
+priv fn needs_of(dir: str, at: str) -> agent.Needs {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/usr/bin:/bin")
+    env.insert("DIR", dir.clone())
+    env.insert("TMPDIR", dir.clone())
+    env.insert("TERM", "xterm")
+    agent.Needs { program: at.clone(), home: std.path.join(dir, "home"), env, signs_in: false }
+}
+
+priv fn said(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for l in text.lines(agent.text_of_file(std.path.join(dir, "said")) ?? "") { out.push((text.split_once(l, " ") ?? (l, "")).0.to_owned()) }
+    out
+}
+
+/// Of the folders for what is temporary.
+priv fn temps(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.starts_with("cheaphand-rt-") { n += 1 } }
+    n
+}
+
+priv fn place(r: agent.Runtimes<copilot.Heard>, id: str, n: agent.Needs) -> agent.Lease<copilot.Heard> needs { rt.World } fails { agent.Why } { r.place(id, n)? }
+
+/// Takes a place for each, says how many runtimes there were with all of them, and leaves again.
+priv fn fill(r: agent.Runtimes<copilot.Heard>, n: agent.Needs, ids: Vec<str>) -> u64 needs { rt.World } {
+    let all = Vec.new_linear<agent.Lease<copilot.Heard>>()
+    for id in ids { if move (try place(r, id, n)) is .Ok(l) { all.push_linear(move l) } }
+    let count = r.len()
+    all.drain_with { move l => agent.Lease.leave(move l) }
+    count
+}
+
+test "sessions share a runtime, which goes with the last" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let n = needs_of(t.path(), program(t.path(), "")?)
+        let r = agent.Runtimes.staying<copilot.Heard>(0)
+        defer agent.Runtimes.release(move r)
+        assert fill(r, n, ["a", "b", "c"]) == 1
+        // Who left last waited for its end.
+        assert said(t.path()) == ["start", "end"] && r.len() == 0
+        assert temps(t.path()) == 0
+        assert (agent.text_of_file(t.join("said")?) ?? "").starts_with("start --headless --no-auto-update --stdio --no-auto-login ${t.path()}/cheaphand-rt-")
+        // Another terminal is no reason for another runtime, and another account is.
+        let other = n.clone()
+        other.env.insert("TERM", "dumb")
+        let token = n.clone()
+        token.env.insert("GH_TOKEN", "x")
+        let whole = agent.Needs { whole: true, ..n.clone() }
+        let all = Vec.new_linear<agent.Lease<copilot.Heard>>()
+        for one in [n, other, token, whole] { if move (try place(r, "a", one)) is .Ok(l) { all.push_linear(move l) } }
+        let count = r.len()
+        all.drain_with { move l => agent.Lease.leave(move l) }
+        assert count == 3
+    }
+}
+
+test "only so many are on one, and one that ended isn't used again" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let n = needs_of(t.path(), program(t.path(), "")?)
+        let r = agent.Runtimes.staying<copilot.Heard>(60_000_000_000)
+        defer agent.Runtimes.release(move r)
+        let ids: Vec<str> = []
+        for i in 0..17 { ids.push("$i") }
+        assert fill(r, n, ids) == 2
+        // Both stay for a while, and the next session gets one of them.
+        assert r.len() == 2 && fill(r, n, ["x"]) == 2
+        r.end()
+        assert r.len() == 0
+        let ends: u64 = 0
+        for s in said(t.path()) { if s == "end" { ends += 1 } }
+        assert ends == 2
+    }
+}
+
+test "one that ends by itself is replaced, and who was at work there gets one alone" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let n = needs_of(t.path(), program(t.path(), "")?)
+        let r = agent.Runtimes.staying<copilot.Heard>(60_000_000_000)
+        defer agent.Runtimes.release(move r)
+        let .Ok(l) = try place(r, "a", n) else { assert false; return }
+        let answer = try l.client.call("die", serde.none(), .Some(10_000_000_000))
+        let over = l.is_over()
+        agent.Lease.leave(move l)
+        assert over && answer.is_err()
+        r.hurt("a")
+        let .Ok(l) = try place(r, "a", n) else { assert false; return }
+        let alone = l.is_alone() && !l.is_over()
+        let count = fill(r, n, ["b"])
+        l.is_stuck()
+        agent.Lease.leave(move l)
+        assert alone && count == 2
+        r.end()
+        assert temps(t.path()) == 0
+    }
+}
+
+test "one that isn't needed for a while ends by itself" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let n = needs_of(t.path(), program(t.path(), "")?)
+        let r = agent.Runtimes.staying<copilot.Heard>(200_000_000)
+        defer agent.Runtimes.release(move r)
+        assert fill(r, n, ["a"]) == 1
+        assert r.len() == 1
+        assert fill(r, n, ["b"]) == 1
+        let until = std.sys.Clock.now() + 5_000_000_000
+        while r.len() > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+        assert said(t.path()) == ["start", "end"]
+    }
+}
+
+/// Why it can't be used.
+priv fn trouble(n: agent.Needs) -> str needs { rt.World } {
+    let r = agent.Runtimes.staying<copilot.Heard>(0)
+    let why = match try place(r, "a", n) { .Ok(l) => { agent.Lease.leave(move l); "" }, .Err(e) => e.text.clone() }
+    let left = r.len()
+    agent.Runtimes.release(move r)
+    if left == 0 { why } else { "$left left: $why" }
+}
+
+test "what is wrong with a runtime is said, and nothing of it stays" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let at = t.join("copilot-runtime")?
+        let n = needs_of(t.path(), at)
+        assert trouble(n) == "The Copilot runtime at $at can't be started: No such file or directory (os error 2). Run `cheaphand setup` again."
+        let _ = program(t.path(), "echo oh >&2; exit 3")?
+        assert trouble(n) == "The Copilot runtime doesn't answer: it ended at once (exit status: 3), and logs/runtime.log says why. Run `cheaphand setup` to install the matching one."
+        assert agent.text_of_file(t.join("home/logs/runtime.log")?) == .Some("oh\n")
+        let _ = program(t.path(), "kill -9 $$$$")?
+        assert trouble(n).contains("it ended at once (signal: 9 (SIGKILL))")
+        let _ = program(t.path(), "exec >/dev/null; sleep 5")?
+        assert trouble(n).contains("it closed its output at once")
+        assert temps(t.path()) == 0
+    }
+}
+
+test "a runtime is where the setting, the environment, the setup or the path has it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let env: Map<str, str> = Map.new()
+        let c = agent.Config.load(env)?
+        c.home = t.path().clone()
+        assert agent.find_runtime(c, env) is .None
+        env.insert("PATH", "/nothing:${t.path()}")
+        let at = program(t.path(), "")?
+        assert agent.find_runtime(c, env) == .Some(at)
+        let ours = agent.installed_runtime(t.path())
+        rt.make_dirs(std.path.parent(ours)?, 0o755)?
+        rt.write_into(ours, "")?
+        assert agent.find_runtime(c, env) == .Some(ours)
+        env.insert("CHEAPHAND_RUNTIME", "/x")
+        assert agent.find_runtime(c, env) == .Some("/x")
+        c.runtime = "/y"
+        assert agent.find_runtime(c, env) == .Some("/y")
+    }
+}
+
+priv linear struct Comer { r: agent.Runtimes<copilot.Heard>, id: str, n: agent.Needs }
+
+/// A session that comes, stays for a moment and leaves.
+priv fn come(move c: Comer) needs { rt.World } {
+    let Comer { r, id, n } = move c
+    if move (try place(r, id, n)) is .Ok(l) {
+        std.sys.Clock.sleep(std.time.millis(300))
+        agent.Lease.leave(move l)
+    }
+    agent.Runtimes.release(move r)
+}
+
+test "those who come at the same time wait for one start" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let n = needs_of(t.path(), program(t.path(), "sleep 0.1")?)
+        let r = agent.Runtimes.staying<copilot.Heard>(0)
+        let crew = rt.Crew.new()
+        for i in 0..6 {
+            match std.sys.Thread.spawn(Comer { r: r.share(), id: "$i", n: n.clone() }, rt.named("comer"), { move c => come(move c) }) {
+                .Ok(t) => crew.keep(move t)
+                .Err(e) => come(rt.arg_of(move e))
+            }
+        }
+        rt.Crew.end(move crew)
+        agent.Runtimes.release(move r)
+        assert said(t.path()) == ["start", "end"]
+    }
+}
