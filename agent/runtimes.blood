@@ -7,6 +7,8 @@ namespace agent
 const MOST_ON_ONE: u64 = 16
 /// It keeps a little of each session that it had, so it takes no more after so many.
 const WORN_AFTER: u64 = 1000
+/// How often a session was at work on one that ended by itself, until it gets one of its own.
+const ALONE: u8 = 2
 /// How long all of them may take to end.
 priv const ALL_GOODBYE: u64 = 8_000_000_000
 /// How often it is looked whether one is there, or gone.
@@ -15,13 +17,15 @@ priv const LOOK_AGAIN: i64 = 5
 /// What a terminal, or what runs in it, says of itself to the programs in it. Sessions from two
 /// terminals can share a runtime though these differ, since it has no use for them. What it starts
 /// may have, see [[of_terminal]].
-priv const TERMINAL: [str; 30] = [
+priv const TERMINAL: [str; 34] = [
     "_", "COLORTERM", "COLUMNS", "GPG_TTY", "INSIDE_EMACS", "LINES", "LC_TERMINAL", "LC_TERMINAL_VERSION", "NVIM", "OLDPWD",
-    "PWD", "SECURITYSESSIONID", "SHELL_SESSION_ID", "SHLVL", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "STARSHIP_SESSION_KEY",
+    "P9K_TTY", "PWD", "SECURITYSESSIONID", "SHELL_SESSION_ID", "SHLVL", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "STARSHIP_SESSION_KEY",
     "STY", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "TERMINFO", "TMUX", "TMUX_PANE", "VTE_VERSION",
-    "WINDOW", "WINDOWID", "WINDOWPATH",
+    "WINDOW", "WINDOWID", "WINDOWPATH", "WT_SESSION", "_P9K_SSH_TTY", "_P9K_TTY",
 ]
-priv const TERMINALS: [str; 9] = ["ALACRITTY_", "CMUX_", "GHOSTTY_", "ITERM_", "KITTY_", "KONSOLE_", "WARP_", "WEZTERM_", "ZELLIJ"]
+priv const TERMINALS: [str; 12] = [
+    "ALACRITTY_", "ATUIN_", "CMUX_", "GHOSTTY_", "GNOME_TERMINAL_", "ITERM_", "KITTY_", "KONSOLE_", "MCFLY_", "WARP_", "WEZTERM_", "ZELLIJ",
+]
 
 /// Whether this variable is about the terminal, and says nothing to the runtime itself.
 pub fn of_terminal(name: str) -> bool {
@@ -77,17 +81,17 @@ linear struct OneRuntime<M> {
     /// How many sessions are on it, and how many ever were.
     on: u64 = 0
     had: u64 = 0
-    /// It is for one session alone, and takes no other.
-    alone: bool
+    /// How often the sessions on it were hurt before, up to [[ALONE]].
+    hurt: u8
     /// It takes no more.
     full: bool = false
 }
 
 linear struct AllRuntimes<M> {
     list: Vec<OneRuntime<M>>
-    /// Sessions that were at work when a runtime ended. It may have been for one of them, so each
-    /// gets one of its own.
-    hurt: Vec<str> = []
+    /// Sessions that were at work when a runtime ended, and how often. It may have been for one of
+    /// them, so they are on others among themselves, and the next time each is on one of its own.
+    hurt: Map<str, u8> = Map.new()
     last: u64 = 0
 }
 
@@ -97,7 +101,7 @@ linear struct AllRuntimes<M> {
 pub linear struct Runtimes<M> { priv all: std.sync.Shared<std.sync.Mutex<AllRuntimes<M>>>, priv stays: u64 }
 
 /// A session's place on a runtime, for as long as it is there.
-pub linear struct Lease<M> { pub client: copilot.Client<M>, priv from: Runtimes<M>, priv nr: u64, priv alone: bool }
+pub linear struct Lease<M> { pub client: copilot.Client<M>, priv from: Runtimes<M>, priv nr: u64, priv hurt: u8 }
 
 priv fn AllRuntimes.at<M: ?Discard + std.Portable + copilot.Hears>(a: AllRuntimes<M>, nr: u64) -> Option<u64> {
     for i in 0..a.list.len_linear() { if a.list[i].nr == nr { return .Some(i) } }
@@ -116,7 +120,7 @@ priv fn AllRuntimes.sweep<M: ?Discard + std.Portable + copilot.Hears>(mut a: All
 }
 
 priv fn drop_one<M: ?Discard + std.Portable + copilot.Hears>(move one: OneRuntime<M>) {
-    let OneRuntime { at_work, nr: _, kind: _, starting: _, on: _, had: _, alone: _, full: _ } = move one
+    let OneRuntime { at_work, nr: _, kind: _, starting: _, on: _, had: _, hurt: _, full: _ } = move one
     if move at_work is .Some(r) { Runtime.stop(move r) }
 }
 
@@ -141,25 +145,25 @@ pub fn Runtimes.release<M: ?Discard + std.Portable + copilot.Hears>(move r: Runt
 /// said hello.
 pub fn Runtimes.place<M: ?Discard + std.Portable + copilot.Hears>(r: Runtimes<M>, id: str, n: Needs) -> Lease<M> needs { rt.World } fails { Why } {
     let kind = RuntimeKind.of(n)
-    let alone = false
+    let hurt: u8 = 0
     let nr = r.all.with_mutex { mut a =>
         a.sweep()
-        alone = a.hurt.contains(id)
+        hurt = a.hurt.lookup(id) ?? 0
         // Where most are, so that others come to their end.
         let best: Option<u64> = .None
         for i in 0..a.list.len_linear() {
-            if alone || !takes(a.list[i], kind) { continue }
+            if !takes(a.list[i], kind, hurt) { continue }
             if best is .None || a.list[i].on >= a.list[best ?? 0].on { best = .Some(i) }
         }
         // One that nobody is on may be about to end.
         while best is .Some(i) && !holds(a.list[i]) {
             best = .None
-            for i in 0..a.list.len_linear() { if takes(a.list[i], kind) { best = .Some(i) } }
+            for i in 0..a.list.len_linear() { if takes(a.list[i], kind, hurt) { best = .Some(i) } }
         }
         if best is .None {
             a.last += 1
             best = .Some(a.list.len_linear())
-            a.list.push_linear(OneRuntime { nr: a.last, kind: kind.clone(), at_work: .None, alone })
+            a.list.push_linear(OneRuntime { nr: a.last, kind: kind.clone(), at_work: .None, hurt })
         }
         let i = best ?? 0
         a.list[i].on += 1
@@ -179,7 +183,7 @@ pub fn Runtimes.place<M: ?Discard + std.Portable + copilot.Hears>(r: Runtimes<M>
             }
             Option<copilot.Client<M>>.None
         }
-        if move there is .Some(client) { return Lease { client: move client, from: r.share(), nr, alone } }
+        if move there is .Some(client) { return Lease { client: move client, from: r.share(), nr, hurt } }
         if !begins {
             std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN))
             continue
@@ -206,9 +210,9 @@ priv fn put_runtime<M: ?Discard + std.Portable + copilot.Hears>(r: Runtimes<M>, 
     if move left is .Some(x) { Runtime.stop(move x) }
 }
 
-priv fn takes<M: ?Discard + std.Portable + copilot.Hears>(o: OneRuntime<M>, kind: RuntimeKind) -> bool {
+priv fn takes<M: ?Discard + std.Portable + copilot.Hears>(o: OneRuntime<M>, kind: RuntimeKind, hurt: u8) -> bool {
     let over = if o.at_work is .Some(r) { r.client.is_over() } else { false }
-    o.kind == kind && !o.alone && !o.full && !over && o.on < MOST_ON_ONE
+    o.kind == kind && o.hurt == hurt && hurt < ALONE && !o.full && !over && o.on < MOST_ON_ONE
 }
 
 /// Whether it stays, now that somebody comes.
@@ -216,8 +220,11 @@ priv fn holds<M: ?Discard + std.Portable + copilot.Hears>(o: OneRuntime<M>) -> b
 
 /// This session was at work on one that ended by itself.
 pub fn Runtimes.hurt<M: ?Discard + std.Portable + copilot.Hears>(r: Runtimes<M>, id: str) {
-    r.all.with_mutex { mut a => if !a.hurt.contains(id) { a.hurt.push(id.clone()) } }
+    r.all.with_mutex { mut a => a.hurt.insert(id.clone(), std.num.min((a.hurt.lookup(id) ?? 0) + 1, ALONE)) }
 }
+
+/// It did what it had to since.
+pub fn Runtimes.healed<M: ?Discard + std.Portable + copilot.Hears>(r: Runtimes<M>, id: str) { r.all.with_mutex { mut a => { let _ = a.hurt.remove(id) } } }
 
 /// How many there are, with those that are about to be there or to go.
 pub fn Runtimes.len<M: ?Discard + std.Portable + copilot.Hears>(r: Runtimes<M>) -> u64 { r.all.with_mutex { mut a => a.sweep(); a.list.len_linear() } }
@@ -246,7 +253,7 @@ priv fn Runtimes.wait_gone<M: ?Discard + std.Portable + copilot.Hears>(r: Runtim
 pub fn Lease.is_over<M: ?Discard + std.Portable + copilot.Hears>(l: Lease<M>) -> bool { l.client.is_over() }
 
 /// Whether no other session was on it.
-pub fn Lease.is_alone<M: ?Discard + std.Portable + copilot.Hears>(l: Lease<M>) -> bool { l.alone }
+pub fn Lease.is_alone<M: ?Discard + std.Portable + copilot.Hears>(l: Lease<M>) -> bool { l.hurt == ALONE }
 
 /// It didn't let go of a session, so that one can't be opened on it again.
 pub fn Lease.is_stuck<M: ?Discard + std.Portable + copilot.Hears>(l: Lease<M>) {
@@ -262,13 +269,15 @@ pub fn Lease.leave<M: ?Discard + std.Portable + copilot.Hears>(move l: Lease<M>)
 
 /// Leaves it without waiting. Gives whether nobody else is on it.
 pub fn Lease.release<M: ?Discard + std.Portable + copilot.Hears>(move l: Lease<M>) -> bool {
-    let Lease { client, from, nr, alone: _ } = move l
+    let Lease { client, from, nr, hurt: _ } = move l
     copilot.Client.release(move client)
-    let stays = from.stays
     let last = from.all.with_mutex { mut a =>
         let i = a.at(nr) ?? return false
         a.list[i].on -= 1
         if a.list[i].on > 0 { return false }
+        // One that takes nobody has nobody to stay for, and those that were hurt are on others once
+        // they have rested.
+        let stays = if a.list[i].hurt == 0 && !a.list[i].full { from.stays } else { 0 }
         if a.list[i].at_work is .Some(w) { let _ = w.client.stay(.Some(std.sync.wait_clock_ns() + stays)) }
         true
     }

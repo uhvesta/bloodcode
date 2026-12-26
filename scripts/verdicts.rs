@@ -100,6 +100,7 @@ fn main() {
         }
         o.push(b(names_secrets(&s, t)));
         o.push(b(looks_elsewhere(t)));
+        o.push(b(reaches_others(t)));
         write!(o, "|{}|{}|", danger(&s, &cwd, &home).unwrap_or(""), script(&s)).unwrap();
         for c in &s.commands {
             write!(o, "{{{}/{}/{}/{}/{}", esc(&stem(c).unwrap_or("-".into())), words(&bared(c)), words(unwrapped(&c.words)), b(hands_on(&s, c)),
