@@ -64,6 +64,22 @@ pub enum Event {
 
 A field that is missing has its default unless it is `required` (in Rust: one without `#[serde(default)]` that isn't an `Option`). `skip` is `skip_serializing_if`. Variants are in snake case by themselves; `rename`, `alias: "a|b"`, `flatten`, `strict` (`deny_unknown_fields`) and `default` (of a variant) are there too.
 
+## The runtime
+
+`copilot` stands in for the crate copilot-sdk, with what this app needs of it. It needs no `async`:
+
+```
+engine's thread ── rt.Mail<M> ◄── events, questions, answers ── Link.run, one thread per runtime ◄──► the process
+       └── copilot.Client<M>: ask, open, answer_tool ──────────────────────────────►┘
+```
+
+- `Link.run` is the only one that reads and writes the pipes. It waits for both the pipe and the messages of others at once (`std.sync.wait_any`), and writes without waiting. So nobody is ever held up by a runtime that doesn't read, and none of its threads outlives the process.
+- `M` is the engine's own message type. It says by the trait `copilot.Hears` how a `copilot.Heard` becomes one of its messages, and so events, questions, answers and the end of the runtime are in one queue, in the order in which the runtime told them. In Rust they are in three, and the engine has to match them: a question comes right before the event that tells of it here, and an answer after all that was said before it.
+- `client.join(mail.sink())` gives a port. `client.ask(port, method, params)` gives the number under which its `Heard.Answer` comes. `client.open(port, options, resume, needs)` does the same for a session, whose events come right after that answer. `client.call(..)` and `client.open_now(..)` wait instead, and are for threads that may.
+- A question is answered with its `Ask`, by `client.answer_tool`, `answer_permit` or `answer_form`, or by `agent.dismiss` where nobody will.
+- `Heard.Over` is the last that comes, however the runtime ended. Calls that had no answer have failed by then.
+- `agent.Runtime` is one with its temporary folder and its thread, `agent.Runtimes` are those that sessions share, and an `agent.Lease` is a place on one. They are linear: the compiler sees to it that each place is left.
+
 ## Work in progress
 
 One package, one worker, one branch. Push small, finished pieces to `main`, rebased, with `blood check` and the tests of what changed passing. [parity.md](parity.md) says what was compared with the Rust app by running both.

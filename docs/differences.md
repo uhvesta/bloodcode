@@ -34,3 +34,13 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A file or folder whose name isn't UTF-8, or that a link leads to over such a name, counts as one that nobody can tell. A command that would come to it is asked about, and a search leaves it out. The Rust app reads such names as they are.
 - Folders are read in the order of their names, there in the one that the system gives them. Where links lead in a circle, that can change which files are named as left out, though not whether a command is asked about.
 - Braces within braces in one word are followed for 1000 levels, and `!` and `(` in `find` for 500. What goes deeper is asked about. The Rust app runs out of stack on far more of them, and ends.
+
+## The runtime
+
+- What happens in a session that nobody has open is dropped. The SDK keeps a little of it for whoever opens the session next, which this app never relied on.
+- When a runtime's output ends, calls fail up to a second later: the client waits that long for the process to say how it ended, so that a failure and the reason come together. The Rust app hears of the failure first and of the end after it.
+- The SDK asks for a list of all tools whenever a tool named `tool_search_tool` of the app's own is called. There is none, and so no such call here.
+- A runtime without `session.sendAndWait` can't be used for the second model: the SDK would send a message and wait for the events instead. The runtime that `cheaphand setup` installs has it.
+- The variables that an MCP server gets from the terminal are in the order of their names. In the Rust app they are in any order.
+- `$/cancelRequest` goes out for a call that isn't waited for any more under the same methods as with the SDK. One that opens a session is given up at once, also where it was only at the settings that come after.
+- Running a command: the Rust app hears at once when it ends. This one looks, every millisecond at first and every 20 later, so a command may seem to take that much longer.
