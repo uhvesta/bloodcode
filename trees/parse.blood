@@ -1,0 +1,1191 @@
+/// The parser of tree-sitter, for a text that is read once from its beginning to its end: what it
+/// makes of a text is what the C library (0.27.3) makes of it, where the text is wrong as well. What
+/// that library has for changes to a text isn't here, and its `Subtree` is a number.
+///
+/// While there is one way to read the text, `nodes` is a plain stack. Where a grammar allows several
+/// they go on beside each other, each with a head of its own, on nodes that they share, until one is
+/// left.
+namespace trees
+
+/// A node of the raw tree, with those that nobody sees.
+@derive(Copy)
+struct Raw {
+    symbol: u16
+    prod: u16 = 0
+    /// Bits: [[EXTRA]] and so on.
+    is_: u16 = 0
+    from: u32
+    to: u32
+    /// Where its parts begin in `kids`. Of a token that a scanner read, the scanner's state.
+    kids: u32 = 0
+    n: u32 = 0
+    /// How many nodes below it can be seen.
+    below: u32 = 0
+}
+
+const EXTRA: u16 = 1
+const WORD: u16 = 2
+/// A scanner read one of its tokens, and its state was another then.
+const SCANNED: u16 = 4
+const TURNED: u16 = 8
+const MISSING: u16 = 16
+/// There is a cost or a rank of its own in `odd`.
+const ODD: u16 = 32
+
+@derive(Copy)
+struct Odd { cost: u32 = 0, rank: i32 = 0 }
+
+/// A step of the stack, with the tree that led to it from the one before.
+@derive(Copy)
+struct Step {
+    before: u32
+    tree: u32
+    at: u32
+    cost: u32 = 0
+    count: u32 = 0
+    rank: i32 = 0
+    state: u16
+    links: u16 = 0
+    /// The other ways that led here, in `links`.
+    more: u32 = 0xffffffff
+}
+
+@derive(Copy)
+struct Link { before: u32, tree: u32, next: u32 }
+
+const ACTIVE: u8 = 0
+const PAUSED: u8 = 1
+const HALTED: u8 = 2
+
+@derive(Copy)
+struct Head {
+    step: u32
+    /// The count when it last went wrong.
+    since: u32 = 0
+    /// The scanner's state after the last token that it read.
+    scanned: u32 = 0
+    paused: u32 = 0xffffffff
+    status: u8 = 0
+    /// Its place in `summaries`.
+    summary: u32 = 0xffffffff
+}
+
+/// A way back through the stack.
+@derive(Copy)
+struct Walk { step: u32, trees: u32, count: u32 }
+
+@derive(Copy)
+struct Path { tree: u32, next: u32 }
+
+@derive(Copy)
+struct Slice { head: u32, trees: u32 }
+
+@derive(Copy)
+struct Sum { state: u16, depth: u32, at: u32 }
+
+priv const MOST_HEADS: u64 = 6
+priv const OVER: u64 = 4
+priv const DEEPEST_SUM: u32 = 16
+priv const RECOVERY: u32 = 500
+priv const PER_MISSING: u32 = 110
+priv const PER_TREE: u32 = 100
+priv const PER_LINE: u32 = 30
+priv const MOST_COST: u32 = 1800
+priv const MOST_LINKS: u16 = 8
+priv const MOST_WALKS: u64 = 64
+
+pub struct Parser {
+    raw: Vec<Raw> = []
+    kids: Vec<u32> = []
+    odd: Map<u32, Odd> = Map.new()
+    steps: Vec<Step> = []
+    links: Vec<Link> = []
+    /// Steps that several ways lead to, since there was only one head.
+    joined: Vec<u32> = []
+    heads: Vec<Head> = []
+    summaries: Vec<Vec<Sum>> = []
+    walks: Vec<Walk> = []
+    paths: Vec<Path> = []
+    slices: Vec<Slice> = []
+    scanner: Scanner = Scanner {}
+    /// The last token, for the other heads.
+    token: u32 = 0xffffffff
+    token_at: u32 = 0
+    token_state: u16 = 0
+    token_scanned: u32 = 0
+    done: u32 = 0xffffffff
+    accepted: u32 = 0
+    /// The parts of the node that is being made, and the extras after them.
+    parts: Vec<u32> = []
+    extras: Vec<u32> = []
+    others: Vec<u32> = []
+    room: Vec<u32> = []
+    /// Where each line begins.
+    lines: Vec<u32> = []
+    /// Up to where the steps were a plain stack when it last went several ways.
+    plain_to: u32 = 0
+}
+
+pub fn Parser.new() -> Parser { Parser {} }
+
+fn Parser.clear(mut p: Parser) {
+    p.raw.clear()
+    p.kids.clear()
+    if !p.odd.is_empty() { p.odd = Map.new() }
+    p.steps.clear()
+    p.links.clear()
+    p.joined.clear()
+    p.heads.clear()
+    p.summaries.clear()
+    p.scanner.clear()
+    p.token = NONE
+    p.done = NONE
+    p.accepted = 0
+}
+
+// Trees.
+
+@inline
+fn Parser.cost(p: Parser, id: u32) -> u32 {
+    let r = p.raw[id.to_u64()]
+    if r.is_ & (MISSING | ODD) == 0 { return 0 }
+    if r.is_ & MISSING != 0 { return PER_MISSING + RECOVERY }
+    (p.odd.lookup(id) ?? Odd {}).cost
+}
+
+@inline
+priv fn Parser.rank(p: Parser, id: u32) -> i32 {
+    let r = p.raw[id.to_u64()]
+    if r.is_ & ODD == 0 || r.n == 0 { return 0 }
+    (p.odd.lookup(id) ?? Odd {}).rank
+}
+
+/// The rows between two places.
+priv fn Parser.rows(p: Parser, from: u32, to: u32) -> u32 { if to <= from { 0 } else { p.line(to) - p.line(from) } }
+
+priv fn Parser.line(p: Parser, at: u32) -> u32 {
+    let (lo, hi) = (0u64, p.lines.len())
+    while lo + 1 < hi { let m = (lo + hi) / 2; if p.lines[m] <= at { lo = m } else { hi = m } }
+    lo.to_u32()
+}
+
+priv fn Parser.extent_cost(p: Parser, r: Raw) -> u32 { RECOVERY + (r.to - r.from) + PER_LINE * p.rows(r.from, r.to) }
+
+/// How many of its parts can be seen, those of the ones that can't included.
+priv fn Parser.seen_parts(mut p: Parser, g: Grammar, id: u32) -> u32 {
+    let n: u32 = 0
+    p.room.clear()
+    p.room.push(id)
+    while !p.room.is_empty() {
+        let r = p.raw[(p.room.pop() ?? 0).to_u64()]
+        let others = g.others_of[r.prod.to_u64()]
+        let at: u32 = 0
+        for k in r.kids..r.kids + r.n {
+            let kid = p.kids[k.to_u64()]
+            let c = p.raw[kid.to_u64()]
+            let other = c.is_ & EXTRA == 0 && at < others.n && g.others[(others.from + at).to_u64()] != 0 && c.symbol != 0
+            if other || g.seen(c.symbol) { n += 1 } else if c.n > 0 { p.room.push(kid) }
+            if c.is_ & EXTRA == 0 { at += 1 }
+        }
+    }
+    n
+}
+
+/// Makes a node of `parts`.
+@overflow(wrap)
+priv fn Parser.node(mut p: Parser, g: Grammar, symbol: u16, prod: u16, extra: bool, rank: i32, at: u32) -> u32 {
+    let id = p.raw.len().to_u32()
+    let first = p.kids.len().to_u32()
+    let n = p.parts.len()
+    let below: u32 = 0
+    let is_: u16 = if extra { EXTRA } else { 0 }
+    let odd = false
+    let others = if symbol >= ERROR_PART { Few { from: 0, n: 0 } } else { g.others_of[prod.to_u64()] }
+    let part: u32 = 0
+    for i in 0..n {
+        let kid = p.parts[i]
+        p.kids.push(kid)
+        let c = p.raw[kid.to_u64()]
+        below += c.below
+        if part < others.n && c.is_ & EXTRA == 0 && c.symbol != 0 && g.others[(others.from + part).to_u64()] != 0 { below += 1 }
+        else if g.seen(c.symbol) { below += 1 }
+        if c.is_ & EXTRA == 0 { part += 1 }
+        is_ |= c.is_ & (SCANNED | TURNED)
+        if c.is_ & (ODD | MISSING) != 0 { odd = true }
+    }
+    let (from, to) = if n == 0 { (at, at) } else { (p.raw[p.parts[0].to_u64()].from, p.raw[p.parts[n - 1].to_u64()].to) }
+    let r = Raw { symbol, prod, is_, from, to, kids: first, n: n.to_u32(), below }
+    let rank = rank
+    if odd || rank != 0 || symbol >= ERROR_PART {
+        let cost: u32 = 0
+        for i in 0..n {
+            let kid = p.parts[i]
+            let c = p.raw[kid.to_u64()]
+            rank = rank.saturating_add(p.rank(kid))
+            cost += p.cost(kid)
+            if c.symbol == ERROR_PART { cost -= p.extent_cost(c) }
+            else if symbol >= ERROR_PART && c.is_ & EXTRA == 0 {
+                if g.seen(c.symbol) { cost += PER_TREE } else if c.n > 0 { cost += PER_TREE * p.seen_parts(g, kid) }
+            }
+        }
+        if symbol >= ERROR_PART { cost += p.extent_cost(r) }
+        if cost != 0 || rank != 0 {
+            r.is_ |= ODD
+            p.odd.insert(id, Odd { cost, rank })
+        }
+    }
+    p.raw.push(r)
+    id
+}
+
+/// Whether the second tree is to be taken for the first.
+priv fn Parser.is_better(mut p: Parser, left: u32, right: u32) -> bool {
+    let (a, b) = (p.cost(left), p.cost(right))
+    if b < a { return true }
+    if a < b { return false }
+    let (x, y) = (p.rank(left), p.rank(right))
+    if y > x { return true }
+    if x > y { return false }
+    if a > 0 { return true }
+    p.room.clear()
+    p.room.push(left)
+    p.room.push(right)
+    while !p.room.is_empty() {
+        let r = p.raw[(p.room.pop() ?? 0).to_u64()]
+        let l = p.raw[(p.room.pop() ?? 0).to_u64()]
+        if l.symbol != r.symbol { return r.symbol < l.symbol }
+        if l.n != r.n { return r.n < l.n }
+        for i in 0..l.n {
+            let k = (l.n - 1 - i).to_u64()
+            let (a, b) = (p.kids[l.kids.to_u64() + k], p.kids[r.kids.to_u64() + k])
+            // What both share is the same.
+            if a != b { p.room.push(a); p.room.push(b) }
+        }
+    }
+    false
+}
+
+/// The scanner's state after the last token in a tree that a scanner read.
+priv fn Parser.scanned_in(p: Parser, id: u32) -> u32 {
+    let r = p.raw[id.to_u64()]
+    while r.n > 0 {
+        let k = r.kids + r.n
+        while true {
+            k -= 1
+            let c = p.raw[p.kids[k.to_u64()].to_u64()]
+            if c.is_ & SCANNED != 0 { r = c; break }
+            if k == r.kids { return 0 }
+        }
+    }
+    r.kids
+}
+
+// The stack.
+
+@inline
+priv fn Parser.push(mut p: Parser, g: Grammar, head: u64, tree: u32, state: u16) {
+    let before = p.heads[head].step
+    let s = p.step(g, before, tree, state)
+    p.heads[head].step = p.steps.len().to_u32()
+    if tree == NONE { p.heads[head].since = s.count }
+    p.steps.push(s)
+}
+
+@inline
+@overflow(wrap)
+priv fn Parser.step(p: Parser, g: Grammar, before: u32, tree: u32, state: u16) -> Step {
+    let b = p.steps[before.to_u64()]
+    let s = Step { before, tree, at: b.at, cost: b.cost, count: b.count, rank: b.rank, state, links: 1 }
+    if tree != NONE {
+        let r = p.raw[tree.to_u64()]
+        s.at = r.to
+        s.count += p.weight(g, r)
+        if r.is_ & (ODD | MISSING) != 0 { s.cost += p.cost(tree); s.rank += p.rank(tree) }
+    }
+    s
+}
+
+/// What it counts for as something that was read.
+@inline
+priv fn Parser.weight(p: Parser, g: Grammar, r: Raw) -> u32 { r.below + if r.symbol == ERROR_PART || g.seen(r.symbol) { 1 } else { 0 } }
+
+priv fn Parser.same(p: Parser, left: u32, right: u32) -> bool {
+    if left == right { return true }
+    if left == NONE || right == NONE { return false }
+    let (l, r) = (p.raw[left.to_u64()], p.raw[right.to_u64()])
+    if l.symbol != r.symbol { return false }
+    if p.cost(left) > 0 && p.cost(right) > 0 { return true }
+    l.from == r.from && l.to == r.to && l.n == r.n && l.is_ & EXTRA == r.is_ & EXTRA && state_of(l) == state_of(r)
+}
+
+priv fn state_of(r: Raw) -> u32 { if r.is_ & SCANNED != 0 && r.n == 0 { r.kids } else { 0 } }
+
+/// The scanner's state at a step.
+priv fn Parser.scanned_at(p: Parser, step: u32) -> u32 {
+    let at = step
+    while p.steps[at.to_u64()].links > 0 {
+        let s = p.steps[at.to_u64()]
+        if s.tree != NONE && p.raw[s.tree.to_u64()].is_ & SCANNED != 0 { return p.scanned_in(s.tree) }
+        at = s.before
+    }
+    0
+}
+
+/// Another way that leads to a step.
+priv fn Parser.link(mut p: Parser, g: Grammar, step: u32, before: u32, tree: u32) {
+    if before == step { return }
+    let i = step.to_u64()
+    let was = Link { before: p.steps[i].before, tree: p.steps[i].tree, next: p.steps[i].more }
+    let place = NONE
+    for k in 0..p.steps[i].links {
+        if p.same(was.tree, tree) {
+            if was.before == before {
+                if tree != NONE && p.rank(tree) > p.rank(was.tree) {
+                    if k == 0 { p.steps[i].tree = tree } else { p.links[place.to_u64()].tree = tree }
+                    p.steps[i].rank = p.steps[before.to_u64()].rank.saturating_add(p.rank(tree))
+                }
+                return
+            }
+            let (a, b) = (p.steps[was.before.to_u64()], p.steps[before.to_u64()])
+            if a.state == b.state && a.at == b.at && a.cost == b.cost {
+                let scans = (was.tree != NONE && p.raw[was.tree.to_u64()].is_ & SCANNED != 0) || (tree != NONE && p.raw[tree.to_u64()].is_ & SCANNED != 0)
+                if !scans || p.scanned_at(was.before) == p.scanned_at(before) {
+                    p.join(g, was.before, before)
+                    let rank = b.rank
+                    if tree != NONE { rank = rank.saturating_add(p.rank(tree)) }
+                    if rank > p.steps[i].rank { p.steps[i].rank = rank }
+                    return
+                }
+            }
+        }
+        place = was.next
+        if place != NONE { was = p.links[place.to_u64()] }
+    }
+    if p.steps[i].links == MOST_LINKS { return }
+    // After the others.
+    p.links.push(Link { before, tree, next: NONE })
+    let new = p.links.len().to_u32() - 1
+    if p.steps[i].more == NONE { p.steps[i].more = new } else {
+        let at = p.steps[i].more.to_u64()
+        while p.links[at].next != NONE { at = p.links[at].next.to_u64() }
+        p.links[at].next = new
+    }
+    p.steps[i].links += 1
+    if p.steps[i].links == 2 { p.joined.push(step) }
+    let count = p.steps[before.to_u64()].count
+    let rank = p.steps[before.to_u64()].rank
+    if tree != NONE { count += p.weight(g, p.raw[tree.to_u64()]); rank = rank.saturating_add(p.rank(tree)) }
+    if count > p.steps[i].count { p.steps[i].count = count }
+    if rank > p.steps[i].rank { p.steps[i].rank = rank }
+}
+
+/// All that leads to a step leads to another as well.
+priv fn Parser.join(mut p: Parser, g: Grammar, step: u32, of: u32) {
+    let s = p.steps[of.to_u64()]
+    if s.links == 0 { return }
+    p.link(g, step, s.before, s.tree)
+    let at = s.more
+    while at != NONE {
+        let l = p.links[at.to_u64()]
+        p.link(g, step, l.before, l.tree)
+        at = l.next
+    }
+}
+
+priv fn Parser.can_merge(p: Parser, a: u64, b: u64) -> bool {
+    let (x, y) = (p.heads[a], p.heads[b])
+    if x.status != ACTIVE || y.status != ACTIVE { return false }
+    let (s, t) = (p.steps[x.step.to_u64()], p.steps[y.step.to_u64()])
+    s.state == t.state && s.at == t.at && s.cost == t.cost && x.scanned == y.scanned
+}
+
+priv fn Parser.merge(mut p: Parser, g: Grammar, a: u64, b: u64) -> bool {
+    if !p.can_merge(a, b) { return false }
+    let into = p.heads[a].step
+    p.join(g, into, p.heads[b].step)
+    if p.steps[into.to_u64()].state == 0 { p.heads[a].since = p.steps[into.to_u64()].count }
+    p.drop_head(b)
+    true
+}
+
+priv fn Parser.drop_head(mut p: Parser, head: u64) { let _ = try p.heads.remove(head) }
+
+/// Puts a head in the place of an earlier one.
+priv fn Parser.renumber(mut p: Parser, from: u64, to: u64) {
+    if from == to { return }
+    let h = p.heads[from]
+    if h.summary == NONE { h.summary = p.heads[to].summary }
+    p.heads[to] = h
+    p.drop_head(from)
+}
+
+priv fn Parser.head_cost(p: Parser, head: u64) -> u32 {
+    let h = p.heads[head]
+    let s = p.steps[h.step.to_u64()]
+    if h.status == PAUSED || (s.state == 0 && s.links > 0 && s.tree == NONE) { s.cost + RECOVERY } else { s.cost }
+}
+
+priv fn Parser.count_since(mut p: Parser, head: u64) -> u32 {
+    let count = p.steps[p.heads[head].step.to_u64()].count
+    if count < p.heads[head].since { p.heads[head].since = count }
+    count - p.heads[head].since
+}
+
+priv fn Parser.add_slice(mut p: Parser, of: u64, step: u32, trees: u32) {
+    let i = p.slices.len()
+    while i > 0 {
+        i -= 1
+        let head = p.slices[i].head
+        if p.heads[head.to_u64()].step == step { let _ = try p.slices.insert(i + 1, Slice { head, trees }); return }
+    }
+    p.slices.push(Slice { head: p.heads.len().to_u32(), trees })
+    p.heads.push(Head { step, since: p.heads[of].since, scanned: p.heads[of].scanned })
+}
+
+/// Goes back over `count` trees, extras left out, or over all of them, on every way that there is.
+/// `slices` then has the ways, each with a head at its end, and `paths` the trees of each, the first
+/// one first.
+priv fn Parser.pop(mut p: Parser, head: u64, count: u32) {
+    p.slices.clear()
+    p.walks.clear()
+    p.paths.clear()
+    p.walks.push(Walk { step: p.heads[head].step, trees: NONE, count: 0 })
+    while !p.walks.is_empty() {
+        let i: u64 = 0
+        let size = p.walks.len()
+        while i < size {
+            let w = p.walks[i]
+            let s = p.steps[w.step.to_u64()]
+            if if count == NONE { s.links == 0 } else { w.count == count } {
+                p.add_slice(head, w.step, w.trees)
+                let _ = try p.walks.remove(i)
+                size -= 1
+                continue
+            }
+            if s.links == 0 { let _ = try p.walks.remove(i); size -= 1; continue }
+            let at = s.more
+            while at != NONE {
+                let l = p.links[at.to_u64()]
+                if p.walks.len() < MOST_WALKS { let next = p.walked(w, l.before, l.tree); p.walks.push(next) }
+                at = l.next
+            }
+            p.walks[i] = p.walked(w, s.before, s.tree)
+            i += 1
+        }
+    }
+}
+
+@inline
+priv fn Parser.walked(mut p: Parser, w: Walk, before: u32, tree: u32) -> Walk {
+    if tree == NONE { return Walk { step: before, trees: w.trees, count: w.count + 1 } }
+    p.paths.push(Path { tree, next: w.trees })
+    Walk { step: before, trees: p.paths.len().to_u32() - 1, count: if p.raw[tree.to_u64()].is_ & EXTRA != 0 { w.count } else { w.count + 1 } }
+}
+
+/// The trees of a way into `parts`, with the extras at its end into `extras`.
+priv fn Parser.take(mut p: Parser, trees: u32, extras: bool) {
+    p.parts.clear()
+    let at = trees
+    while at != NONE { let l = p.paths[at.to_u64()]; p.parts.push(l.tree); at = l.next }
+    if extras { p.cut() }
+}
+
+priv fn Parser.cut(mut p: Parser) {
+    p.extras.clear()
+    let n = p.parts.len()
+    while n > 0 && p.raw[p.parts[n - 1].to_u64()].is_ & EXTRA != 0 { n -= 1 }
+    for i in n..p.parts.len() { p.extras.push(p.parts[i]) }
+    p.parts.truncate(n)
+}
+
+// The steps of the parser.
+
+/// Reads the token at a place, or [[NONE]] where a rule ends without one.
+priv fn Parser.lex(mut p: Parser, g: Grammar, src: [u8], start: u32, state: u16, scanned: u32, moved: bool) -> u32 {
+    let mode = g.modes[state.to_u64()]
+    if mode.lex == NONE16 { return NONE }
+    let lost = state == 0
+    let skipped = false
+    let (bad_from, bad_to) = (0u32, 0u32)
+    let at = start
+    let token = Raw { symbol: 0, from: start, to: start }
+    while true {
+        if mode.ext != 0 {
+            let e = Eye.new(src, at)
+            p.scanner.at(g.lang, scanned)
+            let found = p.scanner.scan(g.lang, mut e, src, g.ext_modes[mode.ext.to_u64()])
+            if found {
+                if e.to == NONE { e.to = e.at }
+                if e.to < e.from { e.from = e.to }
+                let now = p.scanner.state(g.lang)
+                let turned = now != scanned
+                token.symbol = g.ext_symbols[e.is_.to_u64()]
+                if e.to <= at && !turned && (lost || !moved || g.after(state, token.symbol) == state) { found = false }
+                if found {
+                    token.from = e.from
+                    token.to = e.to
+                    token.is_ = SCANNED | if turned { TURNED } else { 0 }
+                    token.kids = now
+                    break
+                }
+            }
+        }
+        let l = g.lexer.lex(src, at, mode.lex.to_u64())
+        if l.found {
+            token.symbol = l.symbol
+            token.from = l.from
+            token.to = l.to
+            if !skipped && l.symbol == g.word && l.symbol != 0 {
+                let w = g.lexer.lex(src, l.from, g.lexer.words)
+                if w.found {
+                    token.is_ = WORD
+                    if w.to == l.to && (g.on_token.get(state, w.symbol.to_u64()) != 0 || g.is_reserved(state, w.symbol)) { token.symbol = w.symbol }
+                }
+            }
+            break
+        }
+        if !lost {
+            lost = true
+            mode = g.modes[0]
+            at = start
+            continue
+        }
+        if !skipped { skipped = true; bad_from = l.from; bad_to = l.from }
+        at = l.at
+        if at == bad_to {
+            if at.to_u64() >= src.len() { break }
+            let d = std.bytes.decode_utf8_at(src, at.to_u64()) catch { _ => std.text.Decoded { c: std.text.Char(0), len: 1 } }
+            at += d.len.to_u32()
+        }
+        bad_to = at
+    }
+    // The end of the text belongs to no rule.
+    if token.symbol == 0 { token.is_ |= EXTRA }
+    p.raw.push(if skipped { Raw { symbol: ERROR, from: bad_from, to: bad_to } } else { token })
+    (p.raw.len() - 1).to_u32()
+}
+
+/// The last token, if a head in this state would have read the same.
+priv fn Parser.kept(p: Parser, g: Grammar, state: u16, at: u32, scanned: u32) -> u32 {
+    if p.token == NONE || p.token_at != at || p.token_scanned != scanned { return NONE }
+    let t = p.raw[p.token.to_u64()]
+    let e = g.entry(state, t.symbol)
+    let (now, then) = (g.modes[state.to_u64()], g.modes[p.token_state.to_u64()])
+    if now.lex == NONE16 { return NONE }
+    if e.n > 0 && then.lex == now.lex && then.ext == now.ext && then.reserved == now.reserved && (t.symbol != g.word || (t.is_ & WORD == 0 && p.token_state == state)) { return p.token }
+    if t.from == t.to && t.symbol != 0 { return NONE }
+    if now.ext == 0 && e.reusable && (t.symbol != g.word || then.reserved == now.reserved) { p.token } else { NONE }
+}
+
+priv fn Parser.next_token(mut p: Parser, g: Grammar, src: [u8], at: u32, state: u16, scanned: u32, moved: bool) -> u32 {
+    let t = p.lex(g, src, at, state, scanned, moved)
+    if t != NONE { p.token = t; p.token_at = at; p.token_state = state; p.token_scanned = scanned }
+    t
+}
+
+/// A copy of a token that is something else.
+priv fn Parser.other(mut p: Parser, token: u32, symbol: u16, extra: bool) -> u32 {
+    let r = p.raw[token.to_u64()]
+    r.symbol = symbol
+    r.is_ = if extra { r.is_ | EXTRA } else { r.is_ & (65535 ^ EXTRA) }
+    p.raw.push(r)
+    (p.raw.len() - 1).to_u32()
+}
+
+@inline
+priv fn Parser.shifted(mut p: Parser, token: u32, extra: bool) -> u32 {
+    let r = p.raw[token.to_u64()]
+    if (r.is_ & EXTRA != 0) == extra { token } else { p.other(token, r.symbol, extra) }
+}
+
+/// What to do for a token, if it is one thing: a repetition that could go on as well ends.
+@inline
+priv fn Grammar.only(g: Grammar, e: Entry) -> Option<Action> {
+    if e.n == 0 { return .None }
+    let a = g.actions[e.from.to_u64()]
+    if e.n == 1 { return if a.what == SHIFT && a.repeats { .None } else { .Some(a) } }
+    if e.n > 2 { return .None }
+    let b = g.actions[e.from.to_u64() + 1]
+    if b.what == SHIFT && b.repeats && a.what == REDUCE { .Some(a) } else { .None }
+}
+
+/// Goes on while there is one head and one thing to do. The token that it stopped at, if there is one.
+priv fn Parser.run(mut p: Parser, g: Grammar, src: [u8]) -> u32 {
+    let scanned = p.heads[0].scanned
+    while true {
+        let top = p.steps[p.steps.len() - 1]
+        let state = top.state
+        let at = top.at
+        let token = p.kept(g, state, at, scanned)
+        if token == NONE {
+            if top.cost != 0 { p.heads[0].step = p.steps.len().to_u32() - 1 }
+            token = p.next_token(g, src, at, state, scanned, top.cost == 0 || p.moved(0))
+        }
+        while true {
+            let symbol = if token == NONE { 0u16 } else { p.raw[token.to_u64()].symbol }
+            let e = g.entry(state, symbol)
+            let what = g.only(e)
+            if what is .None && e.n == 0 && token != NONE {
+                let r = p.raw[token.to_u64()]
+                if r.is_ & WORD != 0 && r.symbol != g.word && !g.is_reserved(state, r.symbol) && g.entry(state, g.word).n > 0 {
+                    token = p.other(token, g.word, r.is_ & EXTRA != 0)
+                    continue
+                }
+            }
+            let .Some(a) = what else { p.heads[0].step = p.steps.len().to_u32() - 1; p.heads[0].scanned = scanned; return token }
+            if a.what == SHIFT {
+                let t = p.shifted(token, a.extra)
+                let s = p.step(g, p.steps.len().to_u32() - 1, t, if a.extra { state } else { a.to })
+                p.steps.push(s)
+                if p.heads[0].since > s.count { p.heads[0].since = s.count }
+                let r = p.raw[t.to_u64()]
+                if r.is_ & SCANNED != 0 { scanned = r.kids }
+                break
+            }
+            if a.what != REDUCE { p.heads[0].step = p.steps.len().to_u32() - 1; p.heads[0].scanned = scanned; return token }
+            state = p.reduce_plain(g, a, token == NONE)
+            if token == NONE { break }
+        }
+    }
+    NONE
+}
+
+/// Makes a node of what lies on the plain stack.
+@overflow(wrap)
+priv fn Parser.reduce_plain(mut p: Parser, g: Grammar, a: Action, ends_extra: bool) -> u16 {
+    p.parts.clear()
+    p.extras.clear()
+    let i = p.steps.len()
+    let n = a.count
+    while n > 0 && i > 1 {
+        i -= 1
+        let tree = p.steps[i].tree
+        if p.raw[tree.to_u64()].is_ & EXTRA == 0 { n -= 1 } else if p.parts.is_empty() { p.extras.push(tree); continue }
+        p.parts.push(tree)
+    }
+    if p.parts.len() > 1 { p.parts.reverse() }
+    let state = p.steps[i - 1].state
+    let next = g.after(state, a.to)
+    let id = p.node(g, a.to, a.prod, ends_extra && next == state, a.prec, p.steps[i - 1].at)
+    p.steps.truncate(i)
+    let s = p.step(g, (i - 1).to_u32(), id, next)
+    p.steps.push(s)
+    while !p.extras.is_empty() {
+        let tree = p.extras.pop() ?? NONE
+        let s = p.step(g, p.steps.len().to_u32() - 1, tree, next)
+        p.steps.push(s)
+    }
+    next
+}
+
+/// Whether something was read since it last went wrong.
+priv fn Parser.moved(p: Parser, head: u64) -> bool {
+    let h = p.heads[head]
+    let s = p.steps[h.step.to_u64()]
+    if s.cost == 0 { return true }
+    while s.links > 0 && s.tree != NONE {
+        let b = p.steps[s.before.to_u64()]
+        if s.at > b.at { return true }
+        if s.count > h.since && p.cost(s.tree) == 0 { s = b; continue }
+        break
+    }
+    false
+}
+
+/// The head that a rule's end led to, or [[NONE]] if it led to where another is.
+priv fn Parser.reduce(mut p: Parser, g: Grammar, head: u64, a: Action, ends_extra: bool) -> u64 {
+    let first = p.heads.len()
+    p.pop(head, a.count.to_u32())
+    let slices = std.mem.take(mut p.slices)
+    let gone: u64 = 0
+    let halted: u64 = 0
+    for h in p.heads { if h.status == HALTED { halted += 1 } }
+    let i: u64 = 0
+    while i < slices.len() {
+        let slice = slices[i]
+        let at = slice.head.to_u64() - gone
+        if at > MOST_HEADS + OVER + halted {
+            p.drop_head(at)
+            gone += 1
+            while i + 1 < slices.len() && slices[i + 1].head == slice.head { i += 1 }
+            i += 1
+            continue
+        }
+        p.take(slice.trees, true)
+        let begins = p.steps[p.heads[at].step.to_u64()].at
+        let id = p.node(g, a.to, a.prod, false, 0, begins)
+        while i + 1 < slices.len() && slices[i + 1].head == slice.head {
+            i += 1
+            // Several ways led to one place: the best one stays.
+            std.mem.swap(mut p.extras, mut p.others)
+            p.take(slices[i].trees, true)
+            let other = p.node(g, a.to, a.prod, false, 0, begins)
+            if p.is_better(id, other) { id = other } else { std.mem.swap(mut p.extras, mut p.others) }
+        }
+        let state = p.steps[p.heads[at].step.to_u64()].state
+        let next = g.after(state, a.to)
+        if ends_extra && next == state { p.raw[id.to_u64()].is_ |= EXTRA }
+        if a.prec != 0 && p.raw[id.to_u64()].n > 0 {
+            let odd = p.odd.lookup(id) ?? Odd {}
+            odd.rank = odd.rank.saturating_add(a.prec)
+            p.odd.insert(id, odd)
+            p.raw[id.to_u64()].is_ |= ODD
+        }
+        p.push(g, at, id, next)
+        for k in 0..p.extras.len() { let tree = p.extras[k]; p.push(g, at, tree, next) }
+        for k in 0..at {
+            if k == head { continue }
+            if p.merge(g, k, at) { gone += 1; break }
+        }
+        i += 1
+    }
+    p.slices = slices
+    if p.heads.len() > first { first } else { NONE.to_u64() }
+}
+
+priv fn Parser.accept(mut p: Parser, g: Grammar, head: u64, end: u32) {
+    p.push(g, head, end, 1)
+    p.pop(head, NONE)
+    for i in 0..p.slices.len() {
+        p.take(p.slices[i].trees, false)
+        let k = p.parts.len()
+        while k > 0 && p.raw[p.parts[k - 1].to_u64()].is_ & EXTRA != 0 { k -= 1 }
+        if k == 0 { continue }
+        // The root takes in what is beside it.
+        let root = p.raw[p.parts[k - 1].to_u64()]
+        let all: Vec<u32> = []
+        for j in 0..k - 1 { all.push(p.parts[j]) }
+        for j in root.kids..root.kids + root.n { all.push(p.kids[j.to_u64()]) }
+        for j in k..p.parts.len() { all.push(p.parts[j]) }
+        p.parts = all
+        let id = p.node(g, root.symbol, root.prod, false, 0, 0)
+        p.accepted += 1
+        if p.done == NONE || p.is_better(p.done, id) { p.done = id }
+    }
+    p.drop_head(p.slices[0].head.to_u64())
+    p.heads[head].status = HALTED
+}
+
+/// Takes one token on one head, as far as it goes.
+priv fn Parser.advance(mut p: Parser, g: Grammar, src: [u8], head: u64, given: u32, has_given: bool) {
+    let h = p.heads[head]
+    let state = p.steps[h.step.to_u64()].state
+    let at = p.steps[h.step.to_u64()].at
+    let token = if has_given { given } else { p.kept(g, state, at, h.scanned) }
+    let lexes = token == NONE && !has_given
+    while true {
+        if lexes {
+            lexes = false
+            token = p.next_token(g, src, at, state, h.scanned, p.moved(head))
+        }
+        let e = g.entry(state, if token == NONE { 0 } else { p.raw[token.to_u64()].symbol })
+        let reduced = false
+        let last = NONE.to_u64()
+        for k in e.from..e.from + e.n.to_u32() {
+            let a = g.actions[k.to_u64()]
+            match a.what {
+                SHIFT => {
+                    if a.repeats { continue }
+                    let t = p.shifted(token, a.extra)
+                    p.push(g, head, t, if a.extra { state } else { a.to })
+                    let r = p.raw[t.to_u64()]
+                    if r.is_ & SCANNED != 0 { p.heads[head].scanned = r.kids }
+                    return
+                }
+                REDUCE => {
+                    let to = p.reduce(g, head, a, token == NONE)
+                    reduced = true
+                    if to != NONE.to_u64() { last = to }
+                }
+                ACCEPT => { p.accept(g, head, token); return }
+                _ => { p.recover(g, src, head, token); return }
+            }
+        }
+        if last != NONE.to_u64() {
+            p.renumber(last, head)
+            state = p.steps[p.heads[head].step.to_u64()].state
+            if token == NONE { lexes = true }
+            continue
+        }
+        if reduced { p.heads[head].status = HALTED; return }
+        if token != NONE {
+            let r = p.raw[token.to_u64()]
+            if r.is_ & WORD != 0 && r.symbol != g.word && !g.is_reserved(state, r.symbol) && g.entry(state, g.word).n > 0 {
+                token = p.other(token, g.word, r.is_ & EXTRA != 0)
+                continue
+            }
+        }
+        if state == 0 { p.recover(g, src, head, token); return }
+        p.heads[head].status = PAUSED
+        p.heads[head].paused = token
+        p.heads[head].since = p.steps[p.heads[head].step.to_u64()].count
+        return
+    }
+}
+
+// Getting over a mistake.
+
+/// Ends every rule that could end here, whatever comes, or for one token. Whether one of the heads
+/// can go on with it.
+priv fn Parser.reduce_all(mut p: Parser, g: Grammar, start: u64, token: u16) -> bool {
+    let first = p.heads.len()
+    let can = false
+    let head = start
+    let i: u64 = 0
+    while true {
+        let count = p.heads.len()
+        if head >= count { break }
+        i += 1
+        let merged = false
+        for k in first..head { if p.merge(g, k, head) { merged = true; break } }
+        if merged { continue }
+        let state = p.steps[p.heads[head].step.to_u64()].state
+        let shifts = false
+        let todo: Vec<Action> = []
+        if token != 0 {
+            let e = g.entry(state, token)
+            for k in e.from..e.from + e.n.to_u32() {
+                let a = g.actions[k.to_u64()]
+                if a.what == RECOVER || (a.what == SHIFT && !a.extra && !a.repeats) { shifts = true }
+                else if a.what == REDUCE && a.count > 0 && todo.find_index({ t => t.to == a.to && t.count == a.count }) is .None { todo.push(a) }
+            }
+        } else {
+            let l = g.lost_of[state.to_u64()].to_u64()
+            shifts = g.lost_shifts[l]
+            for k in g.lost[l].from..g.lost[l].from + g.lost[l].n { todo.push(g.lost_actions[k.to_u64()]) }
+        }
+        let to = NONE.to_u64()
+        for a in todo { to = p.reduce(g, head, a, false) }
+        if shifts { can = true }
+        else if to != NONE.to_u64() && i <= MOST_HEADS { p.renumber(to, head); continue }
+        else if token != 0 { p.drop_head(head); continue }
+        if head == start { head = count } else { head += 1 }
+    }
+    can
+}
+
+@derive(Copy)
+struct Stand { cost: u32, count: u32, rank: i32, bad: bool }
+
+priv fn Parser.stand(mut p: Parser, head: u64) -> Stand {
+    let h = p.heads[head]
+    let paused = h.status == PAUSED
+    let s = p.steps[h.step.to_u64()]
+    Stand { cost: p.head_cost(head) + if paused { PER_TREE } else { 0 }, count: p.count_since(head), rank: s.rank, bad: paused || s.state == 0 }
+}
+
+/// How the first one does beside the second: 0 is far better and 4 far worse.
+@overflow(wrap)
+priv fn compare(a: Stand, b: Stand) -> u8 {
+    if !a.bad && b.bad { return if a.cost < b.cost { 0 } else { 1 } }
+    if a.bad && !b.bad { return if b.cost < a.cost { 4 } else { 3 } }
+    if a.cost < b.cost { return if (b.cost - a.cost) * (1 + a.count) > MOST_COST { 0 } else { 1 } }
+    if b.cost < a.cost { return if (a.cost - b.cost) * (1 + b.count) > MOST_COST { 4 } else { 3 } }
+    if a.rank > b.rank { 1 } else if b.rank > a.rank { 3 } else { 2 }
+}
+
+priv fn Parser.has_better(mut p: Parser, head: u64, cost: u32) -> bool {
+    if p.done != NONE && p.cost(p.done) <= cost { return true }
+    let s = p.steps[p.heads[head].step.to_u64()]
+    let at = s.at
+    let mine = Stand { cost, count: p.count_since(head), rank: s.rank, bad: false }
+    for i in 0..p.heads.len() {
+        if i == head || p.heads[i].status != ACTIVE || p.steps[p.heads[i].step.to_u64()].at < at { continue }
+        let other = p.stand(i)
+        match compare(mine, other) { 4 => return true, 3 => { if p.can_merge(i, head) { return true } }, _ => {} }
+    }
+    false
+}
+
+/// Goes back to where a state was, with what came since as a mistake.
+priv fn Parser.recover_to(mut p: Parser, g: Grammar, head: u64, depth: u32, state: u16) -> bool {
+    p.pop(head, depth)
+    let slices = std.mem.take(mut p.slices)
+    let last = NONE
+    for slice in slices {
+        if slice.head == last { continue }
+        let at = slice.head.to_u64()
+        if p.steps[p.heads[at].step.to_u64()].state != state { p.heads[at].status = HALTED; continue }
+        p.take(slice.trees, false)
+        // One that is there already takes this one in.
+        let step = p.steps[p.heads[at].step.to_u64()]
+        let error = p.error_before(p.heads[at].step)
+        if error is .Some(l) {
+            p.heads[at].step = l.before
+            let r = p.raw[l.tree.to_u64()]
+            if r.n > 0 {
+                let had = std.mem.take(mut p.parts)
+                for k in r.kids..r.kids + r.n { p.parts.push(p.kids[k.to_u64()]) }
+                let part = p.node(g, ERROR_PART, 0, false, 0, step.at)
+                p.parts.clear()
+                p.parts.push(part)
+                for t in had { p.parts.push(t) }
+            }
+        }
+        p.cut()
+        if !p.parts.is_empty() {
+            let id = p.node(g, ERROR, 0, true, 0, 0)
+            p.push(g, at, id, state)
+        }
+        for k in 0..p.extras.len() { let tree = p.extras[k]; p.push(g, at, tree, state) }
+        last = slice.head
+    }
+    last != NONE
+}
+
+/// The first of the ways to a step whose tree is a mistake.
+priv fn Parser.error_before(p: Parser, step: u32) -> Option<Link> {
+    let s = p.steps[step.to_u64()]
+    if s.links == 0 { return .None }
+    let l = Link { before: s.before, tree: s.tree, next: s.more }
+    while true {
+        if l.tree != NONE && p.raw[l.tree.to_u64()].symbol == ERROR { return .Some(l) }
+        if l.next == NONE { return .None }
+        l = p.links[l.next.to_u64()]
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Parser.recover(mut p: Parser, g: Grammar, src: [u8], head: u64, token: u32) {
+    let recovered = false
+    let count = p.heads.len()
+    let at = p.steps[p.heads[head].step.to_u64()].at
+    let since = p.count_since(head)
+    let cost = p.head_cost(head)
+    let t = p.raw[token.to_u64()]
+    let summary = p.heads[head].summary
+    if summary != NONE && t.symbol != ERROR {
+        for i in 0..p.summaries[summary.to_u64()].len() {
+            let one = p.summaries[summary.to_u64()][i]
+            if one.state == 0 || one.at == at { continue }
+            let again = false
+            for k in 0..count {
+                let s = p.steps[p.heads[k].step.to_u64()]
+                if s.state == one.state && s.at == at { again = true; break }
+            }
+            if again { continue }
+            let new = cost + one.depth * PER_TREE + (at - one.at) + p.rows(one.at, at) * PER_LINE
+            if p.has_better(head, new) { break }
+            if t.symbol < g.tokens && g.on_token.get(one.state, t.symbol.to_u64()) != 0 {
+                if p.recover_to(g, head, if since > 0 { one.depth + 1 } else { one.depth }, one.state) { recovered = true; break }
+            }
+        }
+    }
+    let i = count
+    while i < p.heads.len() { if p.heads[i].status != ACTIVE { p.drop_head(i) } else { i += 1 } }
+    if t.symbol == 0 {
+        p.parts.clear()
+        let id = p.node(g, ERROR, 0, false, 0, at)
+        p.push(g, head, id, 1)
+        p.accept(g, head, token)
+        return
+    }
+    if recovered && (p.heads.len() > MOST_HEADS || t.is_ & TURNED != 0) { p.heads[head].status = HALTED; return }
+    let new = cost + PER_TREE + (t.to - at) + p.rows(at, t.to) * PER_LINE
+    if p.has_better(head, new) { p.heads[head].status = HALTED; return }
+    let token = token
+    let e = g.entry(1, t.symbol)
+    if e.n > 0 {
+        let a = g.actions[e.from.to_u64() + e.n.to_u64() - 1]
+        if a.what == SHIFT && a.extra { token = p.other(token, t.symbol, true) }
+    }
+    p.parts.clear()
+    p.parts.push(token)
+    let part = p.node(g, ERROR_PART, 0, false, 0, at)
+    if since > 0 {
+        p.pop(head, 1)
+        let slice = p.slices[0]
+        while p.heads.len() > slice.head.to_u64() + 1 { p.drop_head(slice.head.to_u64() + 1) }
+        p.renumber(slice.head.to_u64(), head)
+        p.take(slice.trees, false)
+        p.parts.push(part)
+        part = p.node(g, ERROR_PART, 0, false, 0, at)
+    }
+    p.push(g, head, part, 0)
+    if t.is_ & SCANNED != 0 { p.heads[head].scanned = t.kids }
+}
+
+priv fn Parser.handle_error(mut p: Parser, g: Grammar, src: [u8], head: u64, token: u32) {
+    let before = p.heads.len()
+    let _ = p.reduce_all(g, head, 0)
+    let count = p.heads.len()
+    let t = p.raw[token.to_u64()].symbol
+    let inserted = false
+    let v = head
+    while v < count {
+        if !inserted {
+            let s = p.steps[p.heads[v].step.to_u64()]
+            for missing in 1..g.tokens {
+                let next = g.after(s.state, missing)
+                if next == 0 || next == s.state { continue }
+                let e = g.entry(next, t)
+                if e.n == 0 || g.actions[e.from.to_u64()].what != REDUCE { continue }
+                let copy = p.heads[v]
+                copy.summary = NONE
+                p.heads.push(copy)
+                let new = p.heads.len() - 1
+                p.raw.push(Raw { symbol: missing, is_: MISSING, from: s.at, to: s.at })
+                let id = p.raw.len().to_u32() - 1
+                p.push(g, new, id, next)
+                if p.reduce_all(g, new, t) { inserted = true; break }
+            }
+        }
+        p.push(g, v, NONE, 0)
+        v = if v == head { before } else { v + 1 }
+    }
+    for _ in before..count { let _ = p.merge(g, head, before) }
+    p.sum_up(head)
+    p.recover(g, src, head, token)
+}
+
+/// Keeps which states there were on the way here, for finding one that knows what to do.
+priv fn Parser.sum_up(mut p: Parser, head: u64) {
+    let all: Vec<Sum> = []
+    p.walks.clear()
+    p.walks.push(Walk { step: p.heads[head].step, trees: NONE, count: 0 })
+    while !p.walks.is_empty() {
+        let i: u64 = 0
+        let size = p.walks.len()
+        while i < size {
+            let w = p.walks[i]
+            let s = p.steps[w.step.to_u64()]
+            let stop = w.count > DEEPEST_SUM
+            if !stop {
+                let known = false
+                let k = all.len()
+                while k > 0 {
+                    k -= 1
+                    if all[k].depth < w.count { break }
+                    if all[k].depth == w.count && all[k].state == s.state { known = true; break }
+                }
+                if !known { all.push(Sum { state: s.state, depth: w.count, at: s.at }) }
+            }
+            if stop || s.links == 0 { let _ = try p.walks.remove(i); size -= 1; continue }
+            let at = s.more
+            while at != NONE {
+                let l = p.links[at.to_u64()]
+                if p.walks.len() < MOST_WALKS { let next = p.passed(w, l.before, l.tree); p.walks.push(next) }
+                at = l.next
+            }
+            p.walks[i] = p.passed(w, s.before, s.tree)
+            i += 1
+        }
+    }
+    p.summaries.push(all)
+    p.heads[head].summary = p.summaries.len().to_u32() - 1
+}
+
+priv fn Parser.passed(p: Parser, w: Walk, before: u32, tree: u32) -> Walk {
+    Walk { step: before, trees: NONE, count: if tree != NONE && p.raw[tree.to_u64()].is_ & EXTRA != 0 { w.count } else { w.count + 1 } }
+}
+
+/// Leaves the heads that are worth going on with, the best one first. The least cost of one.
+priv fn Parser.condense(mut p: Parser, g: Grammar, src: [u8]) -> u32 {
+    let least = NONE
+    let i: u64 = 0
+    while i < p.heads.len() {
+        if p.heads[i].status == HALTED { p.drop_head(i); continue }
+        let mine = p.stand(i)
+        if !mine.bad && mine.cost < least { least = mine.cost }
+        let gone = false
+        let j: u64 = 0
+        while j < i {
+            let other = p.stand(j)
+            match compare(other, mine) {
+                0 => { p.drop_head(i); gone = true }
+                1 | 2 => gone = p.merge(g, j, i)
+                3 => {
+                    if p.merge(g, j, i) { gone = true } else {
+                        let h = p.heads[i]
+                        p.heads[i] = p.heads[j]
+                        p.heads[j] = h
+                    }
+                }
+                _ => { p.drop_head(j); i -= 1; continue }
+            }
+            if gone { break }
+            j += 1
+        }
+        if !gone { i += 1 }
+    }
+    if p.heads.len() > MOST_HEADS { p.heads.truncate(MOST_HEADS) }
+    let going = false
+    let k: u64 = 0
+    let n = p.heads.len()
+    while k < n {
+        if p.heads[k].status != PAUSED { going = true; k += 1; continue }
+        if !going && p.accepted < MOST_HEADS.to_u32() {
+            least = p.head_cost(k)
+            let token = p.heads[k].paused
+            p.heads[k].status = ACTIVE
+            p.heads[k].paused = NONE
+            p.handle_error(g, src, k, token)
+            going = true
+            k += 1
+        } else { p.drop_head(k); n -= 1 }
+    }
+    least
+}
+
+/// Makes a plain stack of the only head, if one way led to it.
+priv fn Parser.flatten(mut p: Parser) -> bool {
+    if p.heads.len() != 1 || p.done != NONE || p.heads[0].status != ACTIVE { return false }
+    // Below a step that lies right on the one before all do.
+    p.room.clear()
+    let at = p.heads[0].step
+    let low = p.plain_to
+    while at > low {
+        let s = p.steps[at.to_u64()]
+        if s.links != 1 || s.tree == NONE { return false }
+        p.room.push(at)
+        at = s.before
+    }
+    for j in p.joined { if j <= at { return false } }
+    let kept = Vec.with_capacity<Step>(p.room.len())
+    while !p.room.is_empty() { kept.push(p.steps[(p.room.pop() ?? 0).to_u64()]) }
+    p.steps.truncate(at.to_u64() + 1)
+    for s in kept { let s = s; s.before = p.steps.len().to_u32() - 1; p.steps.push(s) }
+    p.links.clear()
+    p.joined.clear()
+    p.heads[0].step = p.steps.len().to_u32() - 1
+    true
+}
+
+fn Parser.parse_raw(mut p: Parser, g: Grammar, src: [u8]) -> u32 {
+    p.steps.push(Step { before: 0, tree: NONE, at: 0, state: 1 })
+    p.heads.push(Head { step: 0 })
+    let last: u32 = 0
+    let plain = true
+    let (wait, pause) = (0u64, 0u64)
+    while true {
+        let given = NONE
+        let has_given = false
+        if plain {
+            given = p.run(g, src)
+            has_given = true
+            p.plain_to = p.steps.len().to_u32() - 1
+            last = p.steps[p.steps.len() - 1].at
+        }
+        let head: u64 = 0
+        while head < p.heads.len() {
+            while p.heads[head].status == ACTIVE {
+                let was = p.steps[p.heads[head].step.to_u64()].at
+                p.advance(g, src, head, given, has_given)
+                has_given = false
+                let at = p.steps[p.heads[head].step.to_u64()].at
+                if at > last || (head > 0 && at == last && at > was) { last = at; break }
+            }
+            head += 1
+        }
+        let least = p.condense(g, src)
+        if p.done != NONE && p.cost(p.done) < least { break }
+        if p.heads.is_empty() { break }
+        // A walk back for each token would be too much where many ways stay open for long.
+        if wait > 0 { wait -= 1; plain = false } else {
+            plain = p.flatten()
+            if plain { pause = 0 } else if p.heads.len() == 1 { pause = std.num.min(pause * 2 + 1, 64); wait = pause }
+        }
+    }
+    p.done
+}

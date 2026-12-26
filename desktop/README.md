@@ -2,13 +2,12 @@
 
 The Blood version of `crates/desktop`. It is drawn by our own `boxes` and Blood's `ui` instead of gpui, and is otherwise the same: every text, key, file and picture.
 
-## Its packages
+## Three packages
 
 | Package | |
 |---|---|
 | `desktop` | What the window is at, what happens to it, and its pages in `boxes`. It has no window, no clock, no file and no thread, so everything in it is tested as plain values, and `blood test desktop` needs no C compiler. In `desktop/scene` is the server that answers from a script, with the days of work that the tests go through. |
 | `scenes` | Goes through the same days and writes a picture wherever they ask for one, to hold against those of the Rust app. |
-| `mac` | What a Mac has and `ui` doesn't: see [below](#what-of-macos-is-used). |
 | `window` | The program `cheaphand-desktop`: opens the window by `easel` and `ui.app`, does what `desktop` asks for, and tells it what comes back. |
 
 ## State and drawing
@@ -67,20 +66,14 @@ What a key does stands in one table, `bindings` in `shell/binds.blood`, with the
 
 | | |
 |---|---|
-| The menu bar | `ui` sets one of its own and takes no items, so `mac` puts another in its place: `Shell.menu_bar` has the items of the Rust app's. A key goes to the window first, as in gpui; the bar shows it. |
+| The menu bar | Blood's `ui` can't set one yet: it has menus only for the tray. Every item of the Rust app's bar has its key here already. |
 | Notifications, and a press on one | `ui.desktop`: `notify`, `poll_notification_click`. The identifier is the number of the conversation. |
 | The folder panel | `ui.desktop.open_files` with `directories` |
 | A picture on the clipboard, and copied files | `ui.desktop.clipboard_read_png`, `clipboard_read_files`. Text goes by `ui.engine.host_clipboard_read` and `_write`. On Linux `term.clipboard` asks `wl-paste` or `xclip`. |
 | A picture in the page | `boxes.Page.picture` names its file, a `Wish.Picture` has the window read it by Blood's `image`, `Easel.keep_picture` gives it to `ui`, and `Shell.pictured` says how large it is |
 | Pages in the browser, a file in its folder | `ui.desktop.open_url`, which takes nothing but pages, and `reveal_file` |
-| Files let go of over the window | `mac`, since the capability `file_drop` of `ui` is there by name only. `Shell.files_over`, `files_away` and `files_dropped`. |
-| The window's place | `mac` says where it stands, and whether it fills a screen; `WindowSpec` of `ui` takes the place at the start |
-| Light or dark, and when that changes | `mac` |
-| What stands in the window, for a screen reader | `Shell.aloud` reads the page: its texts, buttons, fields and boxes, each with its name. `mac` gives them to VoiceOver, and only once something asks. A press by it comes back as `Shell.press_aloud`. |
-| Input methods, and the pointer's shape | `ui` has both, on Linux too: `set_ime_cursor` where `Shell.writes_at` says, and `set_cursor` with what `Shell.pointer` says. `mac` keeps the letters with Option from an input method while they mean something here (`option_letters`). |
+| Files let go of over the window | The capability `file_drop` of `ui` is there by name only: nothing comes of it yet |
 | The badge | `ui.desktop.set_dock_badge`. The Rust app has none, and so nor does this one. |
-
-`mac` is one file of Objective-C, `mac/csrc/mac.m`, and a service in Blood, `mac.Sys`, that asks it. It gives the view and the window of `ui` the methods that they lack and what happens there waits in a list that the window goes through at each of its steps. On Linux the package has nothing in it: `mac.Sys` says nothing, and no C is compiled.
 
 On Linux `ui.desktop` can do none of it.
 
@@ -109,7 +102,11 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 
 All files of `crates/desktop` are here, and all of its tests. What isn't:
 
-- **On Linux, files let go of over the window, and names for a screen reader.** `ui` reads what is dropped on Wayland but tells nobody, and on X11 it doesn't take part at all; for the names there would have to be AT-SPI by D-Bus. Files can be pasted there. The place of the window is kept on X11; Wayland tells no program where it stands.
+- **Files let go of over the window.** `Shell.dropped_files` does what follows for the message box; `shell/panel.blood` and `shell/aim.blood` say with `TODO(port)` where they are attached. `ui` tells of none.
+- **The menu bar of a Mac.** `ui` puts up its own and takes no items.
+- **Where the window stood.** Its size is kept; `ui` neither says nor takes its place.
+- **Names for a screen reader.** `boxes` knows the names of all that can be pressed, but `easel` hands `ui` one picture.
+- `window` has been tried on Linux by hand, and not yet on a Mac.
 
 ## Pictures
 

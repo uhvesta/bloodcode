@@ -64,7 +64,7 @@ Each line has three marks:
 | `serve --leave` · ends once nobody needs it | x | x | x |
 | `serve --port N` · listens there too, with the token | x | x | x |
 | `bridge` · hidden: joins input and output to the server, for another machine | x | x | ~ |
-| `names` · hidden: where names in code are defined, for the server | x | x | ~ |
+| `names` · hidden: where names in code are defined, for the server | x | x | x |
 | `stop` · ends the server and every session | x | x | x |
 | `login` · signs in to Copilot by a code | x | ~ |  |
 | `setup` · installs the runtime from npm, or with curl | x | ~ |  |
@@ -843,7 +843,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 
 | Part | P | T | C |
 |---|---|---|---|
-| The window · its size and place kept, the title, close and leave, one window for a second start | x | ~ |  |
+| The window · its size and place kept, the title, close and leave, one window for a second start | ~ | ~ |  |
 | Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
 | A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
 | Dragging a session · under another, onto a machine, an intent before another | x | x | ~ |

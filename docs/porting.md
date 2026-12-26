@@ -13,6 +13,8 @@ The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `95
 | (copilot-sdk) | `copilot` | what of the SDK is used |
 | `core` | `agent` | Blood has a package `core` |
 | `names` | `names` | |
+| (rb-names) | `names.code` | what a name in Go, Python, Rust, TypeScript and JavaScript is |
+| (tree-sitter) | `trees` | the same grammars, whose tables `scripts/grammars.py` packs |
 | `server` | `server` | |
 | `client` | `client` | |
 | `view` | `view` | |
@@ -21,7 +23,6 @@ The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `95
 | `testkit` | `testkit` | |
 | (gpui) | `boxes` | layout, text and clicks as plain values, without a window |
 | (gpui) | `easel` | draws that by Blood's `ui`, and hears its input |
-| (gpui) | `mac` | what a Mac has and `ui` doesn't: the menu bar, files let go of over the window, where it stands, names for a screen reader. Empty on Linux |
 | (review-base-app, knowledge-base-app) | `review` | the page with a pull request and the editor, see [its notes](../review/README.md) |
 | | `pictures` | pictures of the pages without a display, to hold against those of the Rust app |
 | `desktop` | `desktop` | |

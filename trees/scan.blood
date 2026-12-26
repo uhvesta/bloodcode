@@ -1,0 +1,554 @@
+/// The tokens that no table can tell of: strings of Rust with any number of `#`, Python's indents,
+/// JavaScript's semicolons that nobody wrote. What the scanner.c of each grammar does, step by step.
+namespace trees
+
+/// Goes over the text, and says how far a token reaches.
+@derive(Copy)
+struct Eye {
+    at: u32
+    from: u32
+    /// Where it was said to end, or [[NONE]].
+    to: u32 = 0xffffffff
+    /// The letter here, or 0 at the end.
+    c: u32 = 0
+    wide: u32 = 0
+    /// Which of the grammar's own tokens it is.
+    is_: u16 = 0
+}
+
+@inline
+fn Eye.look(mut e: Eye, src: [u8]) {
+    let at = e.at.to_u64()
+    if at >= src.len() { e.c = 0; e.wide = 0; return }
+    let b = src[at]
+    if b < 128 { e.c = b.to_u32(); e.wide = 1; return }
+    let d = std.bytes.decode_utf8_at(src, at) catch { _ => { e.c = 0xfffd; e.wide = 1; return } }
+    e.c = plain_of(d.c)
+    e.wide = d.len.to_u32()
+}
+
+fn Eye.new(src: [u8], at: u32) -> Eye {
+    let e = Eye { at, from: at }
+    e.look(src)
+    if at == 0 && e.c == 0xfeff { e.skip(src) }
+    e
+}
+
+priv fn plain_of(c: u32) -> u32 { c }
+
+@inline fn Eye.over(e: Eye) -> bool { e.wide == 0 }
+@inline fn Eye.go(mut e: Eye, src: [u8]) { e.at += e.wide; e.look(src) }
+@inline fn Eye.skip(mut e: Eye, src: [u8]) { if e.wide == 0 { return }; e.at += e.wide; e.from = e.at; e.look(src) }
+@inline fn Eye.end(mut e: Eye) { e.to = e.at }
+
+@inline priv fn blank(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) }
+@inline priv fn digit(c: u32) -> bool { c >= '0' && c <= '9' }
+@inline priv fn letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// What a scanner keeps from one token to the next.
+struct Scanner {
+    /// Rust's: how many `#` the string began with.
+    hashes: u8 = 0
+    /// Python's.
+    indents: Vec<u16> = []
+    strings: Vec<u8> = []
+    in_format: bool = false
+    /// Every state that there was, as bytes. The first is that of the beginning.
+    known: Vec<Vec<u8>> = [[]]
+    room: Vec<u8> = []
+}
+
+fn Scanner.clear(mut s: Scanner) { s.known.truncate(1); s.in_format = false; s.hashes = 0 }
+
+/// Goes back to how it stood after a token.
+fn Scanner.at(mut s: Scanner, lang: Lang, state: u32) {
+    match lang {
+        .Rust => { let b = s.known[state.to_u64()]; s.hashes = if b.len() == 1 { b[0] } else { 0 } }
+        .Python => {
+            s.strings.clear()
+            s.indents.clear()
+            s.indents.push(0)
+            let n = s.known[state.to_u64()].len()
+            if n == 0 { return }
+            s.in_format = s.known[state.to_u64()][0] != 0
+            let k = 2 + s.known[state.to_u64()][1].to_u64()
+            for i in 2..k { s.strings.push(s.known[state.to_u64()][i]) }
+            while k + 1 < n {
+                s.indents.push(s.known[state.to_u64()][k].to_u16() | s.known[state.to_u64()][k + 1].to_u16() << 8)
+                k += 2
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Keeps how it stands, and says by which number to go back to it.
+fn Scanner.state(mut s: Scanner, lang: Lang) -> u32 {
+    s.room.clear()
+    match lang {
+        .Rust => s.room.push(s.hashes)
+        .Python => {
+            s.room.push(if s.in_format { 1 } else { 0 })
+            let n = std.num.min(s.strings.len(), 255)
+            s.room.push(n.to_u8())
+            for i in 0..n { s.room.push(s.strings[i]) }
+            for i in 1..s.indents.len() {
+                if s.room.len() >= 1024 { break }
+                s.room.push((s.indents[i] & 255).to_u8())
+                s.room.push((s.indents[i] >> 8).to_u8())
+            }
+        }
+        _ => return 0
+    }
+    // The last ones are the likeliest.
+    let i = s.known.len()
+    while i > 0 {
+        i -= 1
+        if s.known[i].view_of() == s.room.view_of() { return i.to_u32() }
+    }
+    s.known.push(s.room.clone())
+    (s.known.len() - 1).to_u32()
+}
+
+/// Whether there is one of the tokens that `may` has a bit for.
+fn Scanner.scan(mut s: Scanner, lang: Lang, mut e: Eye, src: [u8], may: u32) -> bool {
+    match lang {
+        .Rust => scan_rust(mut s, mut e, src, may)
+        .Python => scan_python(mut s, mut e, src, may)
+        .TypeScript | .Tsx => scan_web(mut e, src, may)
+        .Go => false
+    }
+}
+
+@inline priv fn has(may: u32, one: u16) -> bool { may >> one.to_u32() & 1 == 1 }
+
+// Rust.
+
+priv const R_TEXT: u16 = 0
+priv const R_CLOSE: u16 = 1
+priv const R_RAW: u16 = 2
+priv const R_RAW_TEXT: u16 = 3
+priv const R_RAW_END: u16 = 4
+priv const R_FLOAT: u16 = 5
+priv const R_OUTER: u16 = 6
+priv const R_INNER: u16 = 7
+priv const R_BLOCK: u16 = 8
+priv const R_LINE: u16 = 9
+priv const R_LOST: u16 = 10
+
+priv fn scan_rust(mut s: Scanner, mut e: Eye, src: [u8], may: u32) -> bool {
+    if has(may, R_LOST) { return false }
+    if has(may, R_BLOCK) || has(may, R_INNER) || has(may, R_OUTER) { return rust_comment(mut e, src, may) }
+    if has(may, R_TEXT) && !has(may, R_FLOAT) {
+        let some = false
+        while e.c != '"' && e.c != '\\' && !e.over() { some = true; e.go(src) }
+        if !e.over() {
+            e.is_ = R_TEXT
+            e.end()
+            if some { return true }
+        }
+    }
+    if has(may, R_CLOSE) && e.c == '"' { e.go(src); e.is_ = R_CLOSE; e.end(); return true }
+    if has(may, R_LINE) {
+        e.is_ = R_LINE
+        while !e.over() { let last = e.c == '\n'; e.go(src); if last { break } }
+        return true
+    }
+    while blank(e.c) { e.skip(src) }
+    if has(may, R_RAW) && (e.c == 'r' || e.c == 'b' || e.c == 'c') {
+        if e.c == 'b' || e.c == 'c' { e.go(src) }
+        if e.c != 'r' { return false }
+        e.go(src)
+        let n: u8 = 0
+        while e.c == '#' { e.go(src); n = n.wrapping_add(1) }
+        if e.c != '"' { return false }
+        e.go(src)
+        s.hashes = n
+        e.is_ = R_RAW
+        return true
+    }
+    if has(may, R_RAW_TEXT) {
+        while !e.over() {
+            if e.c != '"' { e.go(src); continue }
+            e.end()
+            e.go(src)
+            let n: u8 = 0
+            while e.c == '#' && n < s.hashes { e.go(src); n += 1 }
+            if n == s.hashes { e.is_ = R_RAW_TEXT; return true }
+        }
+        return false
+    }
+    if has(may, R_RAW_END) && e.c == '"' {
+        e.go(src)
+        for _ in 0..s.hashes.to_u64() { e.go(src) }
+        e.is_ = R_RAW_END
+        return true
+    }
+    if has(may, R_FLOAT) && digit(e.c) { return rust_float(mut e, src) }
+    false
+}
+
+priv fn rust_float(mut e: Eye, src: [u8]) -> bool {
+    e.is_ = R_FLOAT
+    e.go(src)
+    while e.c == '_' || digit(e.c) { e.go(src) }
+    let (fraction, exponent) = (false, false)
+    if e.c == '.' {
+        fraction = true
+        e.go(src)
+        // `1.max(2)` is no such number, and neither is `1..2`.
+        if letter(e.c) || e.c == '.' { return false }
+        while e.c == '_' || digit(e.c) { e.go(src) }
+    }
+    e.end()
+    if e.c == 'e' || e.c == 'E' {
+        exponent = true
+        e.go(src)
+        if e.c == '+' || e.c == '-' { e.go(src) }
+        if e.c != '_' && !digit(e.c) { return true }
+        e.go(src)
+        while e.c == '_' || digit(e.c) { e.go(src) }
+        e.end()
+    }
+    if !exponent && !fraction { return false }
+    if e.c != 'u' && e.c != 'i' && e.c != 'f' { return true }
+    e.go(src)
+    if !digit(e.c) { return true }
+    while digit(e.c) { e.go(src) }
+    e.end()
+    true
+}
+
+priv const SLASH: u8 = 0
+priv const STAR: u8 = 1
+priv const ON: u8 = 2
+
+priv fn rust_comment(mut e: Eye, src: [u8], may: u32) -> bool {
+    // The C code compares the letter's low byte.
+    let first = e.c & 255
+    if has(may, R_INNER) && first == '!' { e.is_ = R_INNER; e.go(src); return true }
+    if has(may, R_OUTER) && first == '*' {
+        e.go(src)
+        e.end()
+        if e.c == '/' { return false }
+        if e.c != '*' { e.is_ = R_OUTER; return true }
+    } else { e.go(src) }
+    if !has(may, R_BLOCK) { return false }
+    let depth: u32 = 1
+    let how = ON
+    if first == '*' {
+        how = STAR
+        if e.c == '/' { return false }
+    } else if first == '/' { how = SLASH }
+    while !e.over() && depth != 0 {
+        let c = e.c & 255
+        match how {
+            SLASH => { if c == '*' { depth += 1 }; how = ON }
+            STAR => {
+                if c == '*' { e.end() } else { if c == '/' { depth -= 1 }; how = ON }
+            }
+            _ => {
+                e.end()
+                if c == '/' { how = SLASH } else if c == '*' { how = STAR }
+            }
+        }
+        e.go(src)
+        if c == '/' && depth != 0 { e.end() }
+    }
+    e.is_ = R_BLOCK
+    true
+}
+
+// Python.
+
+priv const P_LINE: u16 = 0
+priv const P_INDENT: u16 = 1
+priv const P_DEDENT: u16 = 2
+priv const P_START: u16 = 3
+priv const P_TEXT: u16 = 4
+priv const P_ESCAPE: u16 = 5
+priv const P_END: u16 = 6
+priv const P_EXCEPT: u16 = 11
+
+priv const SINGLE: u8 = 1
+priv const DOUBLE: u8 = 2
+priv const BACK: u8 = 4
+priv const RAW: u8 = 8
+priv const FORMAT: u8 = 16
+priv const TRIPLE: u8 = 32
+priv const BYTES: u8 = 64
+
+priv fn closes(string: u8) -> u32 { if string & SINGLE != 0 { 39 } else if string & DOUBLE != 0 { 34 } else if string & BACK != 0 { 96 } else { 0 } }
+
+priv fn scan_python(mut s: Scanner, mut e: Eye, src: [u8], may: u32) -> bool {
+    let lost = has(may, P_TEXT) && has(may, P_INDENT)
+    let bracketed = has(may, 8) || has(may, 9) || has(may, 10)
+    if has(may, P_ESCAPE) && !s.strings.is_empty() && (e.c == '{' || e.c == '}') && !lost && s.strings[s.strings.len() - 1] & FORMAT != 0 {
+        e.end()
+        let first = e.c
+        e.go(src)
+        if e.c == first { e.go(src); e.end(); e.is_ = P_ESCAPE; return true }
+        return false
+    }
+    if has(may, P_TEXT) && !s.strings.is_empty() && !lost {
+        let string = s.strings[s.strings.len() - 1]
+        let end = closes(string)
+        let some = false
+        while e.c != 0 {
+            if (e.c == '{' || e.c == '}') && string & FORMAT != 0 { e.end(); e.is_ = P_TEXT; return some }
+            if e.c == '\\' {
+                if string & RAW != 0 {
+                    e.go(src)
+                    if e.c == end || e.c == '\\' { e.go(src) }
+                    if e.c == '\r' { e.go(src); if e.c == '\n' { e.go(src) } } else if e.c == '\n' { e.go(src) }
+                    continue
+                }
+                e.end()
+                if string & BYTES == 0 { e.is_ = P_TEXT; return some }
+                e.go(src)
+                if e.c != 'N' && e.c != 'u' && e.c != 'U' { e.is_ = P_TEXT; return some }
+                e.go(src)
+            } else if e.c == end {
+                if string & TRIPLE != 0 {
+                    e.end()
+                    e.go(src)
+                    if e.c == end {
+                        e.go(src)
+                        if e.c == end {
+                            if some { e.is_ = P_TEXT } else {
+                                e.go(src)
+                                e.end()
+                                s.strings.truncate(s.strings.len() - 1)
+                                e.is_ = P_END
+                                s.in_format = false
+                            }
+                            return true
+                        }
+                    }
+                    e.end()
+                    e.is_ = P_TEXT
+                    return true
+                }
+                if some { e.is_ = P_TEXT } else {
+                    e.go(src)
+                    s.strings.truncate(s.strings.len() - 1)
+                    e.is_ = P_END
+                    s.in_format = false
+                }
+                e.end()
+                return true
+            } else if e.c == '\n' && some && string & TRIPLE == 0 { return false }
+            e.go(src)
+            some = true
+        }
+    }
+    e.end()
+    let ended = false
+    let indent: u16 = 0
+    let comment: i32 = -1
+    while true {
+        if e.c == '\n' { ended = true; indent = 0; e.skip(src) }
+        else if e.c == ' ' { indent = indent.wrapping_add(1); e.skip(src) }
+        else if e.c == '\r' || e.c == 12 { indent = 0; e.skip(src) }
+        else if e.c == '\t' { indent = indent.wrapping_add(8); e.skip(src) }
+        else if e.c == '#' && (has(may, P_INDENT) || has(may, P_DEDENT) || has(may, P_LINE) || has(may, P_EXCEPT)) {
+            if !ended { return false }
+            if comment == -1 { comment = indent.to_i32() }
+            while e.c != 0 && e.c != '\n' { e.skip(src) }
+            e.skip(src)
+            indent = 0
+        } else if e.c == '\\' {
+            e.skip(src)
+            if e.c == '\r' { e.skip(src) }
+            if e.c == '\n' || e.over() { e.skip(src) } else { return false }
+        } else if e.over() { indent = 0; ended = true; break }
+        else { break }
+    }
+    if ended {
+        if !s.indents.is_empty() {
+            let now = s.indents[s.indents.len() - 1]
+            if has(may, P_INDENT) && indent > now { s.indents.push(indent); e.is_ = P_INDENT; return true }
+            let quoted = e.c == 34 || e.c == 39 || e.c == 96
+            if (has(may, P_DEDENT) || (!has(may, P_LINE) && !(has(may, P_START) && quoted) && !bracketed)) && indent < now && !s.in_format && comment < now.to_i32() {
+                s.indents.truncate(s.indents.len() - 1)
+                e.is_ = P_DEDENT
+                return true
+            }
+        }
+        if has(may, P_LINE) && !lost { e.is_ = P_LINE; return true }
+    }
+    if comment == -1 && has(may, P_START) {
+        let string: u8 = 0
+        while e.c != 0 {
+            match e.c {
+                'f' | 'F' | 't' | 'T' => string |= FORMAT
+                'r' | 'R' => string |= RAW
+                'b' | 'B' => string |= BYTES
+                'u' | 'U' => {}
+                _ => break
+            }
+            e.go(src)
+        }
+        let quote = e.c
+        if quote == 96 { string |= BACK; e.go(src); e.end() }
+        else if quote == 39 || quote == 34 {
+            string |= if quote == 39 { SINGLE } else { DOUBLE }
+            e.go(src)
+            e.end()
+            if e.c == quote {
+                e.go(src)
+                if e.c == quote { e.go(src); e.end(); string |= TRIPLE }
+            }
+        }
+        if closes(string) != 0 {
+            s.strings.push(string)
+            e.is_ = P_START
+            s.in_format = string & FORMAT != 0
+            return true
+        }
+    }
+    false
+}
+
+// TypeScript and JavaScript.
+
+priv const W_SEMICOLON: u16 = 0
+priv const W_TEMPLATE: u16 = 1
+priv const W_ASK: u16 = 2
+priv const W_COMMENT: u16 = 3
+priv const W_OR: u16 = 4
+priv const W_ESCAPE: u16 = 5
+priv const W_REGEX: u16 = 6
+priv const W_MARKUP: u16 = 7
+priv const W_SIGNATURE: u16 = 8
+
+priv fn scan_web(mut e: Eye, src: [u8], may: u32) -> bool {
+    if has(may, W_TEMPLATE) {
+        if has(may, W_SEMICOLON) { return false }
+        e.is_ = W_TEMPLATE
+        let some = false
+        while true {
+            e.end()
+            match e.c {
+                96 | '\\' => return some
+                0 => return false
+                '$' => { e.go(src); if e.c == '{' { return some } }
+                _ => e.go(src)
+            }
+            some = true
+        }
+    }
+    if has(may, W_MARKUP) && web_text(mut e, src) { return true }
+    if has(may, W_SEMICOLON) || has(may, W_SIGNATURE) {
+        let commented = false
+        let yes = web_semicolon(mut e, src, may, mut commented)
+        if !yes && !commented && has(may, W_ASK) && e.c == '?' { return web_ask(mut e, src) }
+        return yes
+    }
+    if has(may, W_ASK) { return web_ask(mut e, src) }
+    if has(may, W_COMMENT) && !has(may, W_OR) && !has(may, W_ESCAPE) && !has(may, W_REGEX) { return web_comment(mut e, src) }
+    false
+}
+
+priv fn web_text(mut e: Eye, src: [u8]) -> bool {
+    let (some, line) = (false, false)
+    while e.c != 0 && e.c != '<' && e.c != '>' && e.c != '{' && e.c != '}' && e.c != '&' {
+        if e.c == '\n' { line = true } else {
+            line = line && blank(e.c)
+            if !line { some = true }
+        }
+        e.go(src)
+    }
+    e.is_ = W_MARKUP
+    some
+}
+
+/// Past what may stand before the next token. It says no at a slash that begins no comment.
+priv fn web_past(mut e: Eye, src: [u8], mut commented: bool) -> bool {
+    while true {
+        while blank(e.c) { e.skip(src) }
+        if e.c != '/' { return true }
+        e.skip(src)
+        if e.c == '/' {
+            e.skip(src)
+            while e.c != 0 && e.c != '\n' { e.skip(src) }
+            commented = true
+        } else if e.c == '*' {
+            e.skip(src)
+            while e.c != 0 {
+                if e.c == '*' {
+                    e.skip(src)
+                    if e.c == '/' { e.skip(src); break }
+                } else { e.skip(src) }
+            }
+        } else { return false }
+    }
+    true
+}
+
+priv fn web_semicolon(mut e: Eye, src: [u8], may: u32, mut commented: bool) -> bool {
+    e.is_ = W_SEMICOLON
+    e.end()
+    while true {
+        if e.c == 0 { return true }
+        if e.c == '}' {
+            // `({a}: {a: number}) => number` has none after its first `}`.
+            e.skip(src)
+            while blank(e.c) { e.skip(src) }
+            return if e.c == ':' { has(may, W_OR) } else { true }
+        }
+        if !blank(e.c) { return false }
+        if e.c == '\n' { break }
+        e.skip(src)
+    }
+    e.skip(src)
+    if !web_past(mut e, src, mut commented) { return false }
+    match e.c {
+        96 | ',' | '.' | ';' | '*' | '%' | '>' | '<' | '=' | '?' | '^' | '|' | '&' | '/' | ':' => false
+        '{' => !has(may, W_SIGNATURE)
+        '(' | '[' => !has(may, W_OR)
+        '+' => { e.skip(src); e.c == '+' }
+        '-' => { e.skip(src); e.c == '-' }
+        '!' => { e.skip(src); e.c != '=' }
+        'i' => {
+            // Not before `in` and `instanceof`.
+            e.skip(src)
+            if e.c != 'n' { return true }
+            e.skip(src)
+            if !letter(e.c) { return false }
+            for c in b"stanceof" {
+                if e.c != c.to_u32() { return true }
+                e.skip(src)
+            }
+            letter(e.c)
+        }
+        _ => true
+    }
+}
+
+priv fn web_ask(mut e: Eye, src: [u8]) -> bool {
+    while blank(e.c) { e.skip(src) }
+    if e.c != '?' { return false }
+    e.go(src)
+    if e.c == '?' || e.c == '.' { return false }
+    e.end()
+    e.is_ = W_ASK
+    // `(a ?: string)` has one that is no question.
+    while blank(e.c) { e.go(src) }
+    if e.c == ':' || e.c == ')' || e.c == ',' { return false }
+    if e.c == '.' { e.go(src); return digit(e.c) }
+    true
+}
+
+priv fn web_comment(mut e: Eye, src: [u8]) -> bool {
+    while blank(e.c) || e.c == 0x2028 || e.c == 0x2029 { e.skip(src) }
+    if e.c == '<' {
+        for c in b"<!--" { if e.c != c.to_u32() { return false }; e.go(src) }
+    } else if e.c == '-' {
+        for c in b"-->" { if e.c != c.to_u32() { return false }; e.go(src) }
+    } else { return false }
+    while e.c != 0 && e.c != '\n' && e.c != 0x2028 && e.c != 0x2029 { e.go(src) }
+    e.is_ = W_COMMENT
+    e.end()
+    true
+}

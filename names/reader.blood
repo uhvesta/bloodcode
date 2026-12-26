@@ -1,0 +1,283 @@
+/// What the readers of all languages share.
+namespace names.code
+
+/// How deep into nested code to read. The rest of a deeper nest, which only generated code has, is
+/// left unread.
+const DEEPEST: u32 = 1500
+
+/// The parser, and the grammars that were needed so far.
+struct Kit { parser: trees.Parser = trees.Parser.new(), grammars: Map<u64, trees.Grammar> = Map.new() }
+
+fn Kit.parse(mut k: Kit, lang: trees.Lang, src: [u8], lines: [u32]) -> trees.Tree {
+    let key: u64 = match lang { .Go => 0, .Rust => 1, .Python => 2, .TypeScript => 3, .Tsx => 4 }
+    if !k.grammars.contains(key) { k.grammars.insert(key, trees.Grammar.of(lang)) }
+    let .Some(g) = k.grammars.get_view(key) else { return trees.Tree {} }
+    k.parser.parse(g, src, lines)
+}
+
+/// What the function that is being read returns, and what's wanted of it.
+struct Returned { all: Vec<u32> = [], want: u32 = 0xffffffff }
+
+struct Reader {
+    facts: Facts
+    kit: Kit
+    /// What the nodes' bytes are in: the file, or a macro's arguments.
+    src: str
+    tree: trees.Tree
+    /// What to add to a node's byte for the file's.
+    shift: i64 = 0
+    depth: u32 = 0
+    returns: Vec<Returned> = []
+    /// The functions and types this is in, by their number.
+    owners: Vec<u32> = []
+    /// The trait this is part of an `impl` of.
+    of: u32 = 0
+    /// Whether the whole file is tests.
+    testing: bool = false
+}
+
+fn Reader.new(move kit: Kit, lang: trees.Lang, src: str) -> Reader {
+    let facts = Facts.new(src)
+    let kit = kit
+    let tree = kit.parse(lang, src, facts.lines)
+    let r = Reader { facts, kit, src: src[0..].clone(), tree }
+    // Nothing has the number 0.
+    r.of = r.facts.sym("")
+    r
+}
+
+// Nodes.
+
+@inline fn Reader.kind(r: Reader, n: u32) -> u16 { if n == NONE { trees.k.OTHER } else { r.tree.nodes[n.to_u64()].kind } }
+@inline fn Reader.from(r: Reader, n: u32) -> u32 { r.tree.nodes[n.to_u64()].from }
+@inline fn Reader.to(r: Reader, n: u32) -> u32 { r.tree.nodes[n.to_u64()].to }
+@inline fn Reader.up(r: Reader, n: u32) -> u32 { r.tree.nodes[n.to_u64()].up }
+
+/// The child that a field has, or [[NONE]].
+@inline
+fn Reader.field(r: Reader, n: u32, f: u8) -> u32 {
+    if n == NONE { return NONE }
+    let nodes = r.tree.nodes.view_of()
+    let end = nodes[n.to_u64()].next
+    let c = n + 1
+    while c < end {
+        let x = nodes[c.to_u64()]
+        if x.field == f { return c }
+        c = x.next
+    }
+    NONE
+}
+
+/// Every child with a name that a field has.
+fn Reader.fields(r: Reader, n: u32, f: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let end = r.tree.nodes[n.to_u64()].next
+    let c = n + 1
+    while c < end { let x = r.tree.nodes[c.to_u64()]; if x.field == f && x.named { out.push(c) }; c = x.next }
+    out
+}
+
+@inline
+priv fn is_comment(k: u16) -> bool { k == trees.k.COMMENT || k == trees.k.LINE_COMMENT || k == trees.k.BLOCK_COMMENT }
+
+@inline
+priv fn Reader.next_from(r: Reader, at: u32, end: u32) -> u32 {
+    let nodes = r.tree.nodes.view_of()
+    let c = at
+    while c < end {
+        let x = nodes[c.to_u64()]
+        if x.named && !is_comment(x.kind) { return c }
+        c = x.next
+    }
+    NONE
+}
+
+/// The first child with a name that isn't a comment, and with [[Reader.after]] the ones after it.
+@inline fn Reader.first(r: Reader, n: u32) -> u32 { if n == NONE { NONE } else { r.next_from(n + 1, r.tree.nodes[n.to_u64()].next) } }
+@inline fn Reader.after(r: Reader, c: u32) -> u32 { let x = r.tree.nodes[c.to_u64()]; r.next_from(x.next, r.tree.nodes[x.up.to_u64()].next) }
+
+/// Those with a name that aren't comments.
+fn Reader.named(r: Reader, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let c = r.first(n)
+    while c != NONE { out.push(c); c = r.after(c) }
+    out
+}
+
+/// The same, of a node that may not be there.
+fn Reader.named_of(r: Reader, n: u32) -> Vec<u32> { if n == NONE { [] } else { r.named(n) } }
+
+/// The child at a place, of all or of those with a name.
+fn Reader.child(r: Reader, n: u32, i: u64, named: bool) -> u32 {
+    if n == NONE { return NONE }
+    let end = r.tree.nodes[n.to_u64()].next
+    let c = n + 1
+    let i = i
+    while c < end {
+        let x = r.tree.nodes[c.to_u64()]
+        if x.named || !named { if i == 0 { return c }; i -= 1 }
+        c = x.next
+    }
+    NONE
+}
+
+/// Whether one of the children is of a kind.
+fn Reader.has(r: Reader, n: u32, kind: u16) -> bool {
+    let end = r.tree.nodes[n.to_u64()].next
+    let c = n + 1
+    while c < end { let x = r.tree.nodes[c.to_u64()]; if x.kind == kind { return true }; c = x.next }
+    false
+}
+
+/// Whether it is what a call calls.
+fn Reader.is_called(r: Reader, n: u32) -> bool { let p = r.up(n); r.kind(p) == trees.k.CALL_EXPRESSION && r.field(p, trees.f.FUNCTION) == n }
+
+/// Those in brackets, each with how many commas are before it: Rust's `_` isn't a node of its own, and
+/// `(_, row)` has `row` second, as `[, setRow]` does in JavaScript.
+fn Reader.slots(r: Reader, n: u32) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let end = r.tree.nodes[n.to_u64()].next
+    let c = n + 1
+    let at: u32 = 0
+    let inside = false
+    while c < end {
+        let x = r.tree.nodes[c.to_u64()]
+        if x.kind == trees.k.S_OPEN || x.kind == trees.k.S_OPEN_LIST { inside = true }
+        else if x.kind == trees.k.S_COMMA { at += 1 }
+        else if x.kind == trees.k.ATTRIBUTE_ITEM || is_comment(x.kind) {}
+        else if inside && x.named { out.push(Pair { a: at, b: c }) }
+        c = x.next
+    }
+    out
+}
+
+fn Reader.str(r: Reader, n: u32) -> view str { let x = r.tree.nodes[n.to_u64()]; r.src[x.from.to_u64()..x.to.to_u64()] }
+
+@inline
+fn Reader.sym(mut r: Reader, n: u32) -> u32 {
+    let x = r.tree.nodes[n.to_u64()]
+    let (from, to) = (x.from.to_u64(), x.to.to_u64())
+    // Rust's `r#type` is a `type`.
+    let raw = to - from > 2 && r.src.byte(from) == 'r' && r.src.byte(from + 1) == '#'
+    r.facts.texts.add(r.src[if raw { from + 2 } else { from }..to])
+}
+
+// What is said of them.
+
+/// Goes a level deeper, unless it's too deep already.
+@inline fn Reader.enter(mut r: Reader) -> bool { if r.depth >= DEEPEST { return false }; r.depth += 1; true }
+@inline fn Reader.leave(mut r: Reader) { r.depth -= 1 }
+
+/// A node's byte in the file.
+@inline fn Reader.byte(r: Reader, n: u32) -> u32 { r.moved(r.from(n)) }
+@inline fn Reader.moved(r: Reader, byte: u32) -> u32 { if r.shift == 0 { byte } else { std.num.max(byte.to_i64() + r.shift, 0).to_u32() } }
+
+fn Reader.write(mut r: Reader, n: u32, what: Use) { let x = r.tree.nodes[n.to_u64()]; let byte = r.moved(x.from); r.facts.write(byte, x.to - x.from, what) }
+
+fn Reader.def(mut r: Reader, n: u32, kind: Kind, scope: u32, from: u32, bind: Bind) -> Def {
+    let name = r.sym(n)
+    r.def_as(n, name, kind, scope, from, bind)
+}
+
+fn Reader.def_as(r: Reader, n: u32, name: u32, kind: Kind, scope: u32, from: u32, bind: Bind) -> Def {
+    let (line, col) = r.facts.place(r.byte(n))
+    Def { name, kind, line, col, scope, from, bind }
+}
+
+fn Reader.define(mut r: Reader, n: u32, kind: Kind, scope: u32, from: u32, bind: Bind) -> u32 {
+    let d = r.def(n, kind, scope, from, bind)
+    let id = r.facts.define(d)
+    r.write(n, .Def(id))
+    id
+}
+
+fn Reader.member(mut r: Reader, n: u32, kind: Kind, scope: u32, bind: Bind, mut members: Vec<Member>) -> u32 {
+    let d = r.def(n, kind, scope, 0, bind)
+    let id = r.facts.hold(d)
+    members.push(Member { name: d.name, def: id })
+    r.write(n, .Def(id))
+    id
+}
+
+@inline fn Reader.at(mut r: Reader, e: Expr, scope: u32, n: u32) -> u32 { let byte = r.byte(n); r.facts.expr(e, scope, byte) }
+@inline fn Reader.unknown(mut r: Reader, scope: u32, n: u32) -> u32 { r.at(.Unknown, scope, n) }
+@inline fn Reader.untyped(mut r: Reader) -> u32 { r.facts.ty(.Unknown) }
+@inline fn Reader.block(mut r: Reader, scope: u32) -> u32 { r.facts.scope(scope, .Block) }
+
+/// The expression with this number, if it is one.
+@inline fn Reader.expr_of(r: Reader, id: u32) -> Expr { if id.to_u64() < r.facts.exprs.len() { r.facts.exprs[id.to_u64()] } else { .Unknown } }
+
+fn Reader.any(mut r: Reader, all: Vec<u32>, scope: u32, n: u32) -> u32 { let run = r.facts.list(all); r.at(.Any(run), scope, n) }
+fn Reader.named_ty(mut r: Reader, name: str, args: Vec<u32>) -> TyExpr { let run = r.facts.list(args); .Named { name: r.facts.sym(name), args: run } }
+
+/// Lists a definition in the file's outline. `n` is all of it.
+fn Reader.list(mut r: Reader, def: u32, n: u32) {
+    let k = r.kind(n)
+    r.list_as(def, n, if k == trees.k.METHOD_SIGNATURE || k == trees.k.ABSTRACT_METHOD_SIGNATURE || k == trees.k.METHOD_ELEM { "declaration" } else { "" })
+}
+
+/// The same, for what's declared as something its kind doesn't say.
+fn Reader.list_as(mut r: Reader, def: u32, n: u32, word: str) {
+    let last = r.moved(std.num.max(r.to(n), 1) - 1)
+    let (end, _) = r.facts.place(last)
+    let owners = r.facts.list(r.owners)
+    r.facts.items.push(Item { def, end, owners, of: r.of, word: word[0..].clone(), for_tests: r.testing })
+}
+
+fn Reader.own(mut r: Reader, n: u32) { let name = r.sym(n); r.owners.push(name) }
+fn Reader.disown(mut r: Reader) { let _ = try r.owners.pop() }
+
+/// A type with no name of its own, written at `n`.
+fn Reader.own_type(mut r: Reader, n: u32, scope: u32, move members: Vec<Member>, bases: Vec<u32>) -> u32 {
+    let id = r.facts.types.len().to_u32()
+    let name = r.facts.sym("")
+    let d = r.def_as(n, name, .Struct, scope, 0, .Type(id))
+    let def = r.facts.hold(d)
+    let members = r.facts.keep(members)
+    let bases = r.facts.list(bases)
+    r.facts.types.push(TypeDecl { def, members, bases })
+    r.facts.ty(.Own(def))
+}
+
+fn Reader.func(mut r: Reader, f: Func) -> Bind { r.facts.fns.push(f); .Func(r.facts.fns.len().to_u32() - 1) }
+
+/// Says what a type has, once all of it is read.
+fn Reader.finish(mut r: Reader, id: u32, generics: Vec<u32>, move members: Vec<Member>, bases: Vec<u32>, alias: u32) {
+    let g = r.facts.list(generics)
+    let m = r.facts.keep(members)
+    let b = r.facts.list(bases)
+    let i = id.to_u64()
+    r.facts.types[i].generics = g
+    r.facts.types[i].members = m
+    r.facts.types[i].bases = b
+    r.facts.types[i].alias = alias
+}
+
+/// A text without the letters of `these`, all of ASCII, at its ends.
+fn without(s: str, these: str) -> str {
+    let (from, to) = (0u64, s.len())
+    while from < to && one_of(these, s.byte(from)) { from += 1 }
+    while to > from && one_of(these, s.byte(to - 1)) { to -= 1 }
+    s[from..to].clone()
+}
+
+priv fn one_of(these: str, b: u8) -> bool { for i in 0..these.len() { if these.byte(i) == b { return true } }; false }
+
+
+/// Starts a type, named before what's in it so that it can have itself in it.
+fn Reader.start(mut r: Reader, name: u32, kind: Kind, scope: u32, from: u32) -> u32 {
+    let id = r.facts.types.len().to_u32()
+    let def = r.define(name, kind, scope, from, .Type(id))
+    r.facts.types.push(TypeDecl { def })
+    id
+}
+
+/// Ties the closures among a call's arguments to it: what they take is what it gives them.
+fn Reader.tie(mut r: Reader, args: Vec<u32>, call: u32) {
+    for i in 0..args.len() {
+        if r.expr_of(args[i]) is .Closure(c) { r.facts.closures[c.to_u64()].call = call; r.facts.closures[c.to_u64()].at = i.to_u32() }
+    }
+}
+
+fn is_small(c: u32) -> bool { if c < 128 { c >= 'a' && c <= 'z' } else { c == 0xdf || std.text.upper_char(std.text.Char(c)) != std.text.Char(c) } }
+fn is_capital(c: u32) -> bool { if c < 128 { c >= 'A' && c <= 'Z' } else { std.text.lower_char(std.text.Char(c)) != std.text.Char(c) } }

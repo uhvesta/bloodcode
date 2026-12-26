@@ -59,15 +59,21 @@ Of 18,000 of these scripts with 4.4 million lines, all were the same but one, in
 
 ## What a session does with what comes in
 
-`agent.Core` was held against the Rust app's `Core` by a script that plays the user, the engine and the runtime around both: `scripts/cores.py`, with `testkit/cores.blood` and `scripts/cores.rs`, whose heads say how they are built. It thinks up a session step by step. The runtime's part answers the calls that the core made, late, out of order or with a failure, writes messages down as it reads them, runs tools, summarizes, stops, and falls over in the middle. The user's part sends messages for now and for later, takes them back, stops, forces, picks models and modes, sets goals, pins intents, compacts parts of the conversation and puts them back. The engine's part ends jobs, starts background commands, edits the file with the context, takes the session's folder away, and closes the session and opens it again.
+`agent.Core` was held against the Rust app's `Core` by a script that plays the user, the engine and the runtime around both: `scripts/cores.py`, with `testkit/cores.blood` and `scripts/cores.rs`, whose heads say how they are built. It thinks up a session step by step. The runtime's part answers the calls that the core made, late, out of order or with a failure, writes messages down as it reads them, runs tools, summarizes, stops, and falls over in the middle. The user's part sends messages for now and for later, takes them back, stops, forces, picks models and modes, sets goals, pins intents, compacts parts of the conversation and puts them back. The engine's part ends jobs, starts background commands, edits the file with the context, takes the session's folder away, and closes the session and opens it again. It also opens the session with MCP servers whose tools are known or not, gives messages that name skills, stops calls before they run and answers in the middle, copies the session while it works, lifts and sets the rules of those that handed it off, and stops at a limit of credits.
 
-After each step the two have to want the same done, every event, call and answer to the byte, and have to stand the same: 29 flags, 12 counts, the conversation, the messages to go back to, what is owed, held, parked and summarized. Files that one writes, only it reads, under the same path for both.
+After each step the two have to want the same done, every event, call and answer to the byte, and have to stand the same: 30 flags, 12 counts, the system prompt, the tools, how each MCP server is and what a rule says of its tools, the conversation, the messages to go back to, what is owed, held, parked and summarized. Files that one writes, only it reads, under the same path for both.
 
-In 1,600 sessions with 439,000 steps there was no difference but the one that differences.md names.
+At `95e387d` there was no difference in 1,000 sessions with 296,271 steps (seeds 2000 to 2999), 21 of which ended early, since the Rust app falls over in the place that differences.md names. A run before that had found one fault, now put right: a command that waits was taken for a message where one before it had just been taken back.
 
 `scripts/asks.py` does the same for what a session asks its user and lets run. Its runtime wants commands, edits, web pages, MCP tools and tools of the app, several at once; its user answers in any order, once, for good or with a refusal in words, adds and takes away rules, and changes what runs unasked while questions wait. In between, a second model judges, files change under a question, servers send forms with fields of every kind and get answers that fit and that don't, the session signs in, servers go on and off, intents are drafted and pinned, chats beside a session take over its bounds, and texts of 5,000 lines are pasted. The two then also have to have the same rules, the same questions open and the same answer for each tool.
 
-In 550 sessions with 205,166 steps, which came to 13,530 answers about a tool, 6,584 questions about one and 5,277 forms and questions, there was no difference.
+At `95e387d` there was no difference in 700 sessions with 208,098 steps (seeds 3000 to 3699), which came to 12,694 steps with an answer about a tool, 6,424 questions about one and 4,905 forms and questions. In 15 of them the Rust app fell over in the same place.
+
+## What the model is told before a conversation
+
+`scripts/prompts.py` thinks up homes and projects: skills in all the folders that they may lie in, named agents with lists of tools, profiles that change others or stand by themselves, tools of one's own, instructions, settings, and MCP servers with what they told of their tools the last time, some of it nonsense. For every profile and kind of chat both programs of `scripts/cores.py` then say the whole prompt, how large each of its parts is, all tools with their descriptions and schemas, what the page of kinds shows of them, what the model hears that asks a server for its tools, and how 12 calls of servers, written as models write them, are read.
+
+At `95e387d` there was no difference in 1,000 homes with 4,388 kinds of chat and 25,420 tools (seeds 5000 to 5999).
 
 ## What the server says
 
@@ -114,15 +120,21 @@ The last two are where ours takes more: the C library and the threads keep room 
 
 ## Where names lead
 
-`scripts/names.py RUST OURS FOLDER` asks both programs where every name in a folder leads. Both go by the same rules but read code with another reader, so they can't agree everywhere:
+`scripts/names.py RUST OURS FOLDER` asks both programs what every name in a folder is, where it leads and how surely, and what every file defines. At `95e387d`:
 
-| Code | Names known to both | Of those that lead somewhere in both, to at least one same place | The same list of places |
-|---|---|---|---|
-| the Rust app itself | 378,218 | 99.96% | 96.2% |
-| `net` of Go 1.27 | 269,174 | 99.8% | 92.8% |
-| `asyncio` of Python 3.12 | 20,841 | 97.8% | 89.5% |
+| Code | Names | The same | The first names, Rust | here | Memory then, Rust | here |
+|---|---|---|---|---|---|---|
+| the Rust app itself | 398,182 | all | 2.22 s | 0.57 s | 114 MB | 74 MB |
+| `net` of Go 1.27 | 271,568 | all | 0.76 s | 0.34 s | 76 MB | 60 MB |
+| `cmd/compile` of Go 1.27 | 1,010,278 | all | 3.40 s | 1.23 s | 226 MB | 186 MB |
+| `asyncio` of Python 3.12 | 20,842 | all | 0.11 s | 0.05 s | 19 MB | 12 MB |
+| `zod`, in TypeScript | 327,592 | all, and 17 more are read here | 1.61 s | 0.41 s | 108 MB | 76 MB |
+| `eslint`, in JavaScript | 87,873 | all | 0.25 s | 0.10 s | | |
+| `syn` 2.0.119, in Rust | 101,856 | 97.0% | 0.23 s | 0.10 s | | |
 
-Reading them took 1.8, 1.9 and 0.8 s there, and 2.2, 1.2 and 0.2 s here.
+differences.md says what is other in the last but one and in `syn`. More of Go's library, of Python's and of crates and packages were compared, with some 4 million names, and there were no other differences. Files in Java and Starlark, which are only searched there, aren't asked about.
+
+The code is read by the grammars of tree-sitter for Go, Python, Rust, TypeScript and JavaScript, and by a parser of our own (`trees`). `scripts/trees.py CRATES OURS LANGUAGE PATH...` holds its trees against those of the C library, node by node: of 1,841 files of these with 5.5 million nodes all are the same, also of the 76 in which something is wrong. In 27,500 other files it was the same.
 
 ## The pages of the desktop app
 
