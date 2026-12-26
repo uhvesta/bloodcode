@@ -1,0 +1,95 @@
+namespace copilot.message.tests
+
+test "messages are told apart by their id and method" {
+    let notice = copilot.message_of(r#"{"jsonrpc":"2.0","method":"session.event","params":{"id":"e1"}}"#)?
+    assert notice == .Notice { method: "session.event", params: serde.obj([("id", serde.string("e1"))]) }
+    let asks = copilot.message_of(r#"{"jsonrpc":"2.0","id":5,"method":"permission.request"}"#)?
+    assert asks == .Request { id: 5, method: "permission.request", params: .Null }
+    let answer = copilot.message_of(r#"{"jsonrpc":"2.0","id":3,"result":{"ok":true}}"#)?
+    assert answer == .Answer { id: 3, result: .Ok(serde.obj([("ok", serde.flag(true))])) }
+    for bad in ["[]", "{}", "{\"id\":1}", "{\"jsonrpc\":\"2.0\",\"id\":null}", "nothing"] { assert (try copilot.message_of(bad)).is_err() }
+}
+
+test "an error without an id is about anything" {
+    let m = copilot.message_of(r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"recursion limit"}}"#)?
+    assert m == .Lost(copilot.Fault { code: -32700, message: "recursion limit" })
+    // With a number it is still an answer.
+    let m = copilot.message_of(r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32600,"message":"Invalid","data":[1]}}"#)?
+    assert m == .Answer { id: 7, result: .Err(copilot.Fault { code: -32600, message: "Invalid", data: serde.list([serde.num(1)]) }) }
+}
+
+test "a code wider than the public one is kept in the words" {
+    let e = copilot.answered(4294967296, "wide", .Null, "")
+    assert e.code == 2147483647 && e.message.contains("4294967296")
+}
+
+priv fn said(m: str, s: str) -> str { copilot.text(copilot.answered(-32603, m, .Null, s)) }
+
+test "a session that there isn't is named" {
+    assert said("Request session.resume failed with message: Session not found: x", "s1") == "session not found: s1"
+    assert said("Request session.delete failed with message: Session file not found for s1", "") == "session not found: unknown"
+    assert said("It is broken", "s1") == "RPC error -32603: It is broken"
+    let kept = copilot.answered(1, "Session not found", serde.obj([("code", serde.string("session_not_found"))]), "s1")
+    assert kept.message == "Session not found"
+}
+
+test "what the runtime repeats is left out" {
+    assert copilot.without_quoted(r#"invalid type: string "ghp_secret\"token", expected u64"#) == "invalid type: string \"…\", expected u64"
+    assert copilot.without_quoted("unknown variant `ghp`, expected one of `a`") == "unknown variant `…`, expected one of `…`"
+    assert copilot.without_quoted("x".repeat(500)) == "${"x".repeat(200)}…"
+}
+
+priv fn mended(t: str) -> str {
+    match try copilot.message_of("{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":\"$t\"}") { .Ok(.Notice { params, .. }) => params.as_str() ?? "", _ => "?" }
+}
+
+test "half a surrogate pair is mended, and a whole one left" {
+    assert mended("\\ud800") == "\u{fffd}"
+    assert mended("a\\udc00b\\ud83d\\ude00\\\\ud800") == "a\u{fffd}b😀\\ud800"
+    assert copilot.mend_surrogates("\"\\ud83d\\ude00\"") is .None
+}
+
+priv fn of(t: str) -> Option<copilot.Message> { (try copilot.message_of(t)).ok() }
+
+test "a message that can't be read hurts nothing else" {
+    let deep = "${"[".repeat(300)}${"]".repeat(300)}"
+    assert of("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"id\":9,\"a\":$deep}}") is .Some(.Answer { id: 4, result: .Err(_) })
+    assert of("{\"params\":$deep,\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"x\"}") is .Some(.BadRequest { id: 4, .. })
+    assert of("{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":$deep}") is .Some(.BadNotice { .. })
+    assert of("{\"jsonrpc\":\"2.0\",\"params\":$deep") is .None
+}
+
+test "how deep a message goes" {
+    let v = serde.obj([("a", serde.list([serde.obj([])]))])
+    assert copilot.nests_deeper(v, 2) && !copilot.nests_deeper(v, 3)
+}
+
+test "frames are taken apart wherever they are cut" {
+    let bodies = ["first", "", "é\r\n\r\nlast", "x".repeat(5000)]
+    let all: Vec<u8> = []
+    for b in bodies { all.append_copy(copilot.frame(b)) }
+    for step in [1u64, 3, 7, all.len()] {
+        let f = copilot.Frames.new()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at < all.len() {
+            let to = std.num.min(at + step, all.len())
+            f.feed(all.view_of()[at..to])
+            at = to
+            while f.next()? is .Some(b) { got.push(std.text.from_utf8_lossy(b)) }
+        }
+        assert got == bodies.to_vec() && f.is_empty()
+    }
+}
+
+priv fn after(t: str) -> str {
+    let f = copilot.Frames.new()
+    f.feed(t)
+    match try f.next() { .Ok(_) => "", .Err(e) => copilot.text(e) }
+}
+
+test "a frame has a length, and may promise anything" {
+    assert after("Other: 1\r\n\r\n") == "missing Content-Length header"
+    assert after("Content-Length: x\r\n\r\n") == "invalid Content-Length value: \"x\""
+    assert after("Content-Length: 1125899906842624\r\n\r\n{}") == ""
+}
