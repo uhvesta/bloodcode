@@ -1,0 +1,227 @@
+/// What a session used, request by request, in `usage.json` of its folder. Copilot says with each
+/// answer what it cost, and the runtime hands that on; what it says nothing of is counted as
+/// untold and never guessed.
+namespace agent
+
+/// How many turns and sub-agents are kept one by one. The sums have the others too.
+priv const MOST_KEPT: u64 = 1000
+
+/// What a request was for.
+@derive(Eq, Show)
+pub enum For {
+    Talk
+    Compacting
+    Checks
+    /// The sub-agent that this call started, and the call of the one above it.
+    Agent { call: str, above: str, task: str }
+}
+
+/// One request, or a few that were told of together.
+@derive(Eq, Show)
+pub struct Charge {
+    pub what: For
+    pub model: str
+    pub used: protocol.Tally
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct TurnUse {
+    /// The user's message that began it.
+    pub id: str = ""
+    pub used: protocol.Parts = protocol.Parts {}
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct Ledger {
+    pub session: protocol.Parts = protocol.Parts {}
+    pub models: std.BTreeMap<str, protocol.Tally> = std.BTreeMap.new()
+    pub agents: Vec<protocol.AgentUse> = []
+    pub turns: Vec<TurnUse> = []
+    /// The session is older than this file.
+    pub partly: bool = false
+}
+
+/// What a request took, from what the runtime says of it.
+pub fn tally_of(v: std.json.Value) -> protocol.Tally {
+    let nano: Option<f64> = if v.get_view("copilotUsage") is .Some(u) { u.under("totalNanoAiu").as_f64() } else { .None }
+    let requests = std.num.max(v.num("requestCount"), 1)
+    let status = v.text("aiCreditsStatus")
+    protocol.Tally {
+        requests
+        // Of several, some may have had no cost told, but not how many.
+        untold: if nano is .None || status == "unavailable" { requests } else if status == "partial" { 1 } else { 0 }
+        input: v.num("inputTokens")
+        output: v.num("outputTokens")
+        cached: v.num("cacheReadTokens")
+        nano: (std.num.max(nano ?? 0.0, 0.0) + 0.5).to_u64()
+    }
+}
+
+/// A request that the runtime makes for a question on the side, and says nothing of.
+pub fn unheard() -> protocol.Tally { protocol.Tally { requests: 1, untold: 1 } }
+
+priv fn usage_path(home: str, id: str) -> str { std.path.join(session_dir(home, id), "usage.json") }
+
+/// That of an earlier session, or `None` where nothing was counted yet.
+pub fn Ledger.load(home: str, id: str) -> Option<Ledger> needs { std.sys.Fs } {
+    let .Ok(b) = try std.sys.Fs.read(usage_path(home, id)) else { return .None }
+    (try serde.decode_bytes<Ledger>(b)).ok()
+}
+
+/// Without it only the count is lost, and everything else goes on.
+pub fn Ledger.save(l: Ledger, home: str, id: str) needs { rt.Disk } {
+    let _ = try rt.make_dirs(session_dir(home, id), 0o777)
+    let _ = try write_whole(usage_path(home, id), serde.encode(l))
+}
+
+pub fn Ledger.total(l: Ledger) -> protocol.Tally { l.session.total() }
+
+pub fn Ledger.begin_turn(mut l: Ledger, id: str) {
+    if l.turns.len() >= MOST_KEPT { l.turns.drop_front(1) }
+    l.turns.push(TurnUse { id: id.clone() })
+}
+
+pub fn Ledger.turn(l: Ledger, id: str) -> Option<TurnUse> {
+    let i = l.turns.len()
+    while i > 0 {
+        i -= 1
+        if l.turns[i].id == id { return .Some(l.turns[i].clone()) }
+    }
+    .None
+}
+
+/// A message has another id now.
+pub fn Ledger.rename(mut l: Ledger, was: str, now: str) { for t in mut l.turns { if t.id == was { t.id = now.clone() } } }
+
+priv fn add_model(mut all: std.BTreeMap<str, protocol.Tally>, model: str, used: protocol.Tally) {
+    let sum = all.get_cloned(model) ?? protocol.Tally {}
+    sum.add(used)
+    all.insert(model.clone(), sum)
+}
+
+priv fn add_part(mut p: protocol.Parts, what: For, used: protocol.Tally) {
+    match what {
+        .Talk => p.talk.add(used)
+        .Compacting => p.compacting.add(used)
+        .Checks => p.checks.add(used)
+        .Agent { .. } => p.agents.add(used)
+    }
+}
+
+pub fn Ledger.add(mut l: Ledger, c: Charge) {
+    add_model(mut l.models, c.model, c.used)
+    add_part(mut l.session, c.what, c.used)
+    if !l.turns.is_empty() { add_part(mut l.turns[l.turns.len() - 1].used, c.what, c.used) }
+    let .Agent { call, above, task } = c.what else { return }
+    let i = l.agents.len()
+    while i > 0 {
+        i -= 1
+        if l.agents[i].call == call {
+            l.agents[i].used.add(c.used)
+            l.agents[i].model = c.model.clone()
+            return
+        }
+    }
+    if l.agents.len() < MOST_KEPT {
+        l.agents.push(protocol.AgentUse { call: call.clone(), above: above.clone(), task: text.first_line(task, 80), model: c.model.clone(), used: c.used })
+    }
+}
+
+/// Each sub-agent followed by those that it started.
+priv fn Ledger.agents_in_order(l: Ledger) -> Vec<protocol.AgentUse> {
+    let known: Set<str> = Set.new()
+    for a in l.agents { let _ = known.insert(a.call.clone()) }
+    let out: Vec<protocol.AgentUse> = []
+    let next: Vec<u64> = []
+    let n = l.agents.len()
+    for k in 0..n { if !known.contains(l.agents[n - 1 - k].above) { next.push(n - 1 - k) } }
+    while next.try_pop() is .Some(i) {
+        let a = l.agents[i].clone()
+        for k in 0..n {
+            let kid = l.agents[n - 1 - k]
+            if kid.above == a.call && kid.call != a.call { next.push(n - 1 - k) }
+        }
+        out.push(a)
+    }
+    out
+}
+
+/// All there is to say of what the session `id` used.
+pub fn Ledger.told(l: Ledger, home: str, id: str, own_provider: bool) -> protocol.Spending needs { std.sys.Fs } {
+    let all = list_sessions(home)
+    let ids = was_too(all, id)
+    let models = l.models.clone()
+    let beside: Vec<protocol.SessionUse> = []
+    let chats = sessions_beside(home)
+    let left = left_for(chats)
+    for s in chats {
+        // One that goes on elsewhere since a rewind counts there.
+        if !ids.contains(s.origin.from) || left.contains(s.id) { continue }
+        let .Some(own) = Ledger.load(home, s.id) else { continue }
+        for (m, t) in own.models.entries_cloned() { add_model(mut models, m, t) }
+        beside.push(protocol.SessionUse { title: s.title.clone(), how: s.origin.how.clone(), used: own.total(), session: s.id.clone() })
+    }
+    let by_model: Vec<protocol.ModelUse> = []
+    for (model, used) in move models.entries_cloned() { by_model.push(protocol.ModelUse { model, used }) }
+    by_model.sort_by { a, b => if a.used.nano != b.used.nano { b.used.nano.cmp(a.used.nano) } else { (b.used.input + b.used.output).cmp(a.used.input + a.used.output) } }
+    let (under, below) = under_it(home, all, chats, ids)
+    protocol.Spending {
+        turn: if l.turns.is_empty() { protocol.Parts {} } else { l.turns[l.turns.len() - 1].used }
+        session: l.session
+        beside
+        models: by_model
+        agents: l.agents_in_order()
+        under
+        below
+        own_provider
+        partly: l.partly
+    }
+}
+
+/// The session and those that it goes on from since a rewind.
+priv fn was_too(all: Vec<SessionInfo>, id: str) -> Vec<str> {
+    let ids: Vec<str> = [id.clone()]
+    while true {
+        let .Some(i) = all.find_index({ s => s.id == ids[ids.len() - 1] }) else { break }
+        let o = all[i].origin
+        if o.how != "rewind" || ids.contains(o.from) { break }
+        ids.push(o.from.clone())
+    }
+    ids
+}
+
+/// How many sessions stand under the one with these ids in the tree, and what they and the chats
+/// beside them used.
+priv fn under_it(home: str, all: Vec<SessionInfo>, chats: Vec<SessionInfo>, ids: Vec<str>) -> (u64, protocol.Tally) needs { std.sys.Fs } {
+    let kids: Map<str, Vec<str>> = Map.new()
+    for s in all {
+        let above = load_about(home, s.id).parent
+        if above == "-" { continue }
+        if above == "" { above = s.origin.from.clone() }
+        kids.push_entry(above, s.id.clone())
+    }
+    let found: Set<str> = Set.new()
+    let next: Vec<str> = []
+    for i in ids { if kids.remove(i) is .Some(k) { next.append_cloned(k) } }
+    while next.try_pop() is .Some(k) {
+        if kids.remove(k) is .Some(more) { next.append_cloned(more) }
+        let _ = found.insert(k)
+    }
+    // One that was rewound goes on in another, which has what it used too.
+    let left = left_for(all)
+    let over = left_for(chats)
+    let sum = protocol.Tally {}
+    for c in chats {
+        if over.contains(c.id) || !found.contains(c.origin.from) { continue }
+        if Ledger.load(home, c.id) is .Some(l) { sum.add(l.total()) }
+    }
+    let count: u64 = 0
+    for s in all {
+        if !found.contains(s.id) || left.contains(s.id) || ids.contains(s.id) { continue }
+        // What was handed off counts where that was done, until the user goes on with it by itself.
+        if s.origin.how == HANDED && !rt.exists(usage_path(home, s.id)) { continue }
+        count += 1
+        if Ledger.load(home, s.id) is .Some(l) { sum.add(l.total()) }
+    }
+    (count, sum)
+}
