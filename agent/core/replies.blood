@@ -1,0 +1,403 @@
+/// The runtime's answers to what was asked of it.
+namespace agent.replies
+
+pub fn agent.Core.reply(mut c: agent.Core, move ask: agent.Ask, move r: Result<std.json.Value, str>, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    match r {
+        .Ok(v) => c.told(ask, v, now, mut fx)
+        .Err(why) => c.fault(ask, why, now, mut fx)
+    }
+}
+
+/// Says so, and where what was said is still to be read.
+fn agent.Core.cant_open(c: agent.Core, why: str, mut fx: agent.Fx) needs { rt.Disk } {
+    let out = "The session can't be ${if c.resuming { "resumed" } else { "opened" }}: $why"
+    let said = agent.conversation_path(c.opts.home, c.session)
+    if c.resuming && rt.exists(said) { out.push("\nWhat was said in it is still to be read in $said.") }
+    fx.error(out)
+}
+
+/// The session is open, or can't be opened: then `cant` says why.
+pub fn agent.Core.opened(mut c: agent.Core, cant: Option<agent.CantOpen>, mut fx: agent.Fx) needs { rt.Disk } {
+    let why = match cant {
+        .None => return fx.call("session.model.getCurrent", c.of(serde.none()), .ModelNow)
+        .Some(.Runtime(why)) => why.clone()
+        .Some(.Setup(why)) => {
+            fx.error(why)
+            fx.events.push(.Stopped)
+            return
+        }
+    }
+    // One with a single size may not take a word on it.
+    if c.tiers && text.lower(why).contains("tier") {
+        c.tiers = false
+        return c.open(mut fx)
+    }
+    // A model or an effort from the settings may not be there for this account.
+    if c.effort != "" {
+        fx.note("${if c.model == "" { "The model" } else { c.model }} doesn't take the effort ${c.effort}, so this session goes without it.")
+        c.effort = ""
+        return c.open(mut fx)
+    }
+    if c.model != "" && !c.opts.own_provider && why.contains("odel") {
+        fx.note("The model ${c.model} can't be used, so Copilot picks one: $why")
+        c.model = ""
+        return c.open(mut fx)
+    }
+    c.cant_open(why, mut fx)
+    fx.events.push(.Stopped)
+}
+
+/// The model that the runtime names in `data`, with what it says of its context.
+pub fn agent.Core.with_tier(c: agent.Core, move model: str, data: std.json.Value) -> str needs { rt.Disk } {
+    let tier = data.text("contextTier")
+    let long = if tier == "" { agent.core.tier_of(c.model) == (model.clone(), true) } else { tier == "long_context" }
+    if long && model != "" { "$model${protocol.LONG}" } else { model }
+}
+
+fn agent.Core.open_done(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.ready = true
+    c.settle_servers(mut fx)
+    // It is open again with another profile, and only the runtime has to hear of it all.
+    if std.mem.replace(mut c.greeted, true) { return c.opened_again(now, mut fx) }
+    c.show_own("", mut fx)
+    c.show_cost("", mut fx)
+    c.show_due("", mut fx)
+    if c.unsent is .Some(p) {
+        fx.events.push(.User { text: c.picked_up(agent.core.said(p)) })
+        fx.note(agent.core.UNHEARD)
+    }
+    c.tell_line(mut fx)
+    if c.title != "" { fx.events.push(.Title { text: c.title.clone() }) }
+    c.login_if_wanted(mut fx)
+    fx.events.push(.Ready { model: c.model.clone(), effort: c.effort.clone(), cwd: c.ground.cwd.clone(), resumed: c.resuming, mode: c.mode, permissions: c.permissions })
+    let cwd = c.ground.cwd.clone()
+    if c.resuming && !c.opts.child && agent.space_of(c.opts.home, cwd) is .None && agent.no_way_in(cwd) is .Some(why) {
+        fx.note("The folder $cwd $why. What was said is here to read, and nothing is sent before that is put right. /cd FOLDER goes on elsewhere.")
+    }
+    if c.goal is .Some(_) { c.push_goal(mut fx) }
+    c.mind_intent()
+    if c.has_intent() { c.push_intent(mut fx) }
+    if !c.opts.child { fx.call("session.mcp.list", c.of(serde.none()), .Mcp { show: false }) }
+    // It may be past the limit already; what was typed waits until that is known.
+    if c.resuming && !c.items.is_empty() { return c.ask_room(false, mut fx) }
+    c.flush_waiting(now, mut fx)
+}
+
+fn agent.Core.opened_again(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.name_again(mut fx)
+    c.flush_waiting(now, mut fx)
+}
+
+/// One in which nothing was said has its name from nobody else.
+pub fn agent.Core.name_again(c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.named && c.is_new() { fx.call("session.name.set", c.of(serde.obj([("name", serde.string(agent.core.name_of(c.title)))])), .Other) }
+}
+
+pub fn agent.Core.ask_room(mut c: agent.Core, show: bool, mut fx: agent.Fx) needs { rt.Disk } {
+    c.sizing = c.sizing || !show
+    fx.call("session.tools.initializeAndValidate", c.of(serde.none()), .Tools { show })
+}
+
+fn agent.Core.room(c: agent.Core, show: bool, mut fx: agent.Fx) needs { rt.Disk } {
+    let params = serde.obj([("promptTokenLimit", serde.num(0)), ("outputTokenLimit", serde.num(0)), ("resolveOutputTokenLimit", serde.flag(true))])
+    fx.call("session.metadata.contextInfo", c.of(params), .Room { show })
+}
+
+fn agent.Core.sized(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.sizing = false
+    c.flush_waiting(now, mut fx)
+}
+
+/// What the runtime answers with another request, of which it says nothing but the answer.
+fn cost_untold(ask: agent.Ask) -> Option<agent.For> {
+    match ask {
+        .GoalCheck => .Some(.Checks)
+        .PillWords(_) | .PillDraft => .Some(.Compacting)
+        .Aside { .. } => .Some(.Talk)
+        _ => .None
+    }
+}
+
+fn agent.Core.told(mut c: agent.Core, move ask: agent.Ask, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if cost_untold(ask) is .Some(what) { c.charge(what, c.model.clone(), agent.unheard(), mut fx) }
+    match ask {
+        .Auth => c.auth(r, mut fx)
+        .AuthWhy => c.auth_why(r, mut fx)
+        .AuthAgain => c.auth_again(r, now, mut fx)
+        .AuthApply { login } => c.auth_applied(r, login, now, mut fx)
+        .LoginLook => c.login_look(r, mut fx)
+        .LoginBegin => c.login_begun(r, mut fx)
+        .LoginStep { flow } => c.login_stepped(flow, .Ok(r.clone()), mut fx)
+        .ModelNow => c.model_now(r, now, mut fx)
+        .History => c.history(r, now, mut fx)
+        .Sizes => {
+            c.learn_sizes(r, mut fx)
+            c.open(mut fx)
+        }
+        .Models => {
+            c.learn_sizes(r, mut fx)
+            fx.events.push(.Models { list: agent.items_of(r.under("models")).map { m => model_info(m) }, failed: "" })
+        }
+        .Quota => {
+            let list: Vec<protocol.Quota> = []
+            for (name, q) in r.members("quotaSnapshots") { if quota_of(name, q) is .Some(one) { list.push(one) } }
+            list.sort_by { (a: protocol.Quota, b: protocol.Quota) -> Ordering => b.name.cmp(a.name) }
+            fx.events.push(.Quota { list })
+        }
+        .Model { id, effort, waited } => c.model_changed(id, effort, waited, r, now, mut fx)
+        .Tools { show } => c.room(show, mut fx)
+        .Room { show } => c.room_known(show, r, now, mut fx)
+        .BranchIn { at, title, rewind } => {
+            let .Some(start) = c.up_to(r, at) else { return fx.error("There is no such message to go back to.") }
+            let p = c.of(serde.obj([("toEventId", serde.string(c.first)), ("name", serde.string(agent.core.name_of(title)))]))
+            let start: Option<Vec<std.json.Value>> = if start.is_empty() { .None } else { .Some(start) }
+            fx.call("sessions.fork", p, .Branch { at, title, rewind, start })
+        }
+        .Branch { at, title, rewind, start } => {
+            let id = r.text("sessionId").to_owned()
+            let back = ""
+            if rewind { for p in c.all_points() { if p.id == at { back = c.picked_up(p.text); break } } }
+            fx.branched = .Some(agent.Branched { id: id.clone(), at, title, rewind, start })
+            fx.events.push(.Moved { to: id, how: if rewind { "rewind" } else { "fork" }, text: back })
+        }
+        .PillKeep(want) => c.keep_pill(r, want, now, mut fx)
+        .PillWords(n) => c.pill_words(n, r.text("answer").to_owned(), now, mut fx)
+        .Give { id } => {
+            c.is_given(id, .Ok(r.text("messageId").to_owned()), now, mut fx)
+            c.force_after(now, mut fx)
+        }
+        .Append { id } => {
+            c.is_added(id, r.flag("updated"), now, mut fx)
+            c.force_after(now, mut fx)
+        }
+        .Withdraw { id } => c.is_withdrawn(id, r, now, mut fx)
+        .Pending(no) => c.pending(no, r, now, mut fx)
+        .GiveUp => c.gave_up(r, now, mut fx)
+        .PillDraft => fx.events.push(.Draft { text: text.trim(r.text("answer")).to_owned() })
+        .PillBack { id } => c.put_back(r, id, now, mut fx)
+        .SwapEmpty => c.swap_emptied(mut fx)
+        .SwapImport => fx.call("session.getMessages", c.of(serde.none()), .SwapPoints)
+        .SwapPoints => c.swap_placed(r, now, mut fx)
+        .SwapCheck => c.swap_checked(r, now, mut fx)
+        .Caught => c.caught_up(r, now, mut fx)
+        .GoalCheck => c.goal_checked(.Ok(r.text("answer").to_owned()), now, mut fx)
+        .Aside { question } => fx.events.push(.Aside { question, answer: r.text("answer").to_owned() })
+        .Mcp { show } => {
+            if show { return c.told_servers(r, mut fx) }
+            for s in agent.items_of(r.under("servers")) { c.mcp_note(s, mut fx) }
+        }
+        .McpLogin { name } => {
+            let url = r.text("authorizationUrl").to_owned()
+            if url == "" { fx.note("The MCP server $name is signed in.") } else { fx.events.push(.Device { url, code: "" }) }
+        }
+        .Stopped(times) => c.is_stopped(r, times, now, mut fx)
+        // What comes of these is told by events.
+        .Send => c.was_sent(mut fx)
+        .Compact | .SwapAbort | .SwapCompact | .SwapGo | .Other => {}
+        .McpSwitch { name, .. } => c.server_switched(name, mut fx)
+    }
+}
+
+fn agent.Core.model_now(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let m = c.with_tier(agent.plain_model(r.text("modelId").to_owned()), r)
+    if m != "" { c.model = m }
+    if c.suit(mut fx) { return }
+    if c.resuming { fx.call("session.getMessages", c.of(serde.none()), .History) } else { c.open_done(now, mut fx) }
+}
+
+fn agent.Core.history(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let start = c.begins_with()
+    let all = if start is .Some(m) { m.all.clone() } else { agent.items_of(r.under("events")) }
+    for e in all { c.replay(e, mut fx) }
+    for p in c.all_points() { c.heard(p.text) }
+    c.owes_less()
+    if start is .Some(m) { c.begin_with(m.clone(), r, mut fx) }
+    c.open_done(now, mut fx)
+}
+
+fn agent.Core.model_changed(mut c: agent.Core, id: str, effort: str, waited: bool, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.model_asked = c.model_asked.saturating_sub(1)
+    if r.flag("deferred") {
+        c.next_effort = effort.clone()
+        fx.note("The model changes to $id once this turn is over.")
+        return c.serve(now, mut fx)
+    }
+    let used = agent.plain_model(r.text("modelId").to_owned())
+    c.model = if used == "" || agent.core.tier_of(id).0 == used { id.clone() } else { used }
+    c.effort = effort.clone()
+    fx.events.push(.ModelChanged { id: c.model.clone(), effort: c.effort.clone(), waited })
+    if c.suit(mut fx) { return }
+    // It may hold less than the conversation has by now.
+    if c.items.is_empty() { c.serve(now, mut fx) } else { c.ask_room(false, mut fx) }
+}
+
+fn agent.Core.room_known(mut c: agent.Core, show: bool, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let i = r.under("contextInfo")
+    if i.is_object() {
+        c.context = i.num("totalTokens")
+        let limit = std.num.max(i.num("limit"), i.num("promptTokenLimit"))
+        if limit > 0 { c.limit = limit }
+        c.push_usage(mut fx)
+    }
+    if !show { return c.sized(now, mut fx) }
+    let mcp = i.num("mcpToolsTokens")
+    let parts = agent.core.parts_of([
+        ("system prompt", i.num("systemTokens")), ("tools", i.num("toolDefinitionsTokens").saturating_sub(mcp))
+        ("MCP tools", mcp), ("conversation", i.num("conversationTokens"))
+    ])
+    fx.events.push(.Context { parts, loaded: c.loaded(mcp), limit: c.limit, compact_at: c.compact_at(), profile: c.profile_name() })
+}
+
+/// Which models Copilot calls small, for the sessions to come as well.
+fn agent.Core.learn_sizes(mut c: agent.Core, r: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    let sizes: Map<str, bool> = Map.new()
+    for m in agent.items_of(r.under("models")) { if agent.is_small(m) is .Some(small) { sizes.insert(m.text("id").to_owned(), small) } }
+    if sizes.len() == 0 || is_same(sizes, c.sizes) { return }
+    c.sizes = sizes.clone()
+    fx.sizes = .Some(sizes)
+}
+
+fn is_same(a: Map<str, bool>, b: Map<str, bool>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() { if a.lookup(k) != b.lookup(k) { return false } }
+    true
+}
+
+fn agent.Core.fault(mut c: agent.Core, move ask: agent.Ask, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    match ask {
+        .Auth => if c.waits_for_auth() { c.open(mut fx) }
+        .Sizes => c.open(mut fx)
+        .AuthWhy => c.auth_why(.Null, mut fx)
+        .AuthAgain => c.looked(now, mut fx)
+        .AuthApply { login } => c.auth_applied(.Null, login, now, mut fx)
+        .LoginLook => c.login_begin(mut fx)
+        .LoginStep { flow } => c.login_stepped(flow, .Err(why.clone()), mut fx)
+        // The session is open; it only can't say which model it has.
+        .ModelNow => c.told(.ModelNow, .Null, now, mut fx)
+        .History => {
+            c.cant_open(why, mut fx)
+            fx.events.push(.Stopped)
+        }
+        .Send => c.not_sent(why, now, mut fx)
+        .PillWords(n) => if n == c.pill_no { c.not_compacted(why, now, mut fx) }
+        .PillKeep(_) | .PillBack { .. } => c.not_compacted(why, now, mut fx)
+        .Give { id } => {
+            c.is_given(id, .Err(why.clone()), now, mut fx)
+            c.force_after(now, mut fx)
+        }
+        .Append { id } => {
+            c.is_added(id, false, now, mut fx)
+            c.force_after(now, mut fx)
+        }
+        .Withdraw { id } => c.is_withdrawn(id, .Null, now, mut fx)
+        // Then it has nothing, as far as that can be known.
+        .Pending(no) => c.pending(no, .Null, now, mut fx)
+        .Compact | .SwapCompact => c.summarized(.Err(why.clone()), now, mut fx)
+        .Tools { show } => c.room(show, mut fx)
+        .Room { show } => if show { fx.error(why) } else { c.sized(now, mut fx) }
+        .SwapAbort | .SwapEmpty | .SwapImport | .SwapPoints | .SwapCheck | .SwapGo => c.swap_failed(ask, why, now, mut fx)
+        .Caught => {
+            c.again = false
+            fx.failed("The conversation can't be read: $why\nGo on with /retry.", .Retry)
+            c.turn_over(false, now, mut fx)
+        }
+        .GoalCheck => c.goal_checked(.Err(why.clone()), now, mut fx)
+        .Model { id, .. } => {
+            c.model_asked = c.model_asked.saturating_sub(1)
+            let stays = if c.model == "" { "This session stays as it was." } else { "This session stays with ${c.model}." }
+            fx.error(if is_gone(why) { "There is no model $id for your account. $stays /model has those that there are." } else { "${stopped(friendly(why))} $stays" })
+            c.serve(now, mut fx)
+        }
+        .Models => fx.events.push(.Models { list: [], failed: friendly(why) })
+        .Quota | .Branch { .. } | .BranchIn { .. } | .PillDraft | .LoginBegin | .Aside { .. } | .McpLogin { .. } => fx.error(friendly(why))
+        .Mcp { show } => if show { fx.error(why) }
+        .McpSwitch { name, told } => {
+            if told { fx.error(friendly(why)) }
+            c.server_switched(name, mut fx)
+        }
+        .Stopped(_) | .GiveUp | .Other => {}
+    }
+}
+
+/// It never got to the conversation, so it goes along with the next try.
+fn agent.Core.not_sent(mut c: agent.Core, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.sending = c.sending.saturating_sub(1)
+    let sent = std.mem.take(mut c.sent)
+    c.begins = .None
+    c.unsent = if sent == "" { .None } else { .Some(sent) }
+    let (said, way) = agent.events.explain(serde.obj([("message", serde.string(why))]), c.opts)
+    fx.failed(said, way)
+    c.mind_intent()
+    c.failed = true
+    c.turn_over(false, now, mut fx)
+}
+
+/// How much dearer long context is, such as `2x`.
+fn dearer(prices: std.json.Value, what: str) -> Option<str> {
+    let long = prices.under("longContext").under(what).as_f64()?
+    let plain = prices.under(what).as_f64()?
+    if !(long > 0.0 && plain > 0.0) { return .None }
+    .Some("${short_number(std.f64.round(long / plain * 100.0) / 100.0)}x")
+}
+
+/// A number as Rust shows it: a whole one without a point.
+pub fn short_number(n: f64) -> str {
+    let s = std.text.show(n)
+    if text.strip_suffix(s, ".0") is .Some(whole) { whole.to_owned() } else { s }
+}
+
+/// A model as Copilot lists it.
+pub fn model_info(m: std.json.Value) -> protocol.ModelInfo {
+    let (context, long) = windows(m)
+    let prices = m.under("billing").under("tokenPrices")
+    protocol.ModelInfo {
+        id: m.text("id").to_owned(), name: m.text("name").to_owned(), context, long
+        long_in: if long > 0 { dearer(prices, "inputPrice") ?? "" } else { "" }
+        long_out: if long > 0 { dearer(prices, "outputPrice") ?? "" } else { "" }
+        efforts: m.texts("supportedReasoningEfforts"), effort: m.text("defaultReasoningEffort").to_owned()
+        cost: agent.core.cost_of(m.under("billing")), off: m.under("policy").text("state") == "disabled"
+    }
+}
+
+/// What the model holds, output included: by itself, and with long context, or 0 where that isn't
+/// more. The limit in its capabilities is that of the longest.
+fn windows(m: std.json.Value) -> (u64, u64) {
+    let limits = m.under("capabilities").under("limits")
+    let whole = limits.num("max_context_window_tokens")
+    let of = limits.num("max_output_tokens")
+    let prices = m.under("billing").under("tokenPrices")
+    let most = prices.num("maxPromptTokens")
+    let normal = if most == 0 { whole } else if whole > 0 { std.num.min(most.saturating_add(of), whole) } else { most.saturating_add(of) }
+    let longest = prices.under("longContext").num("maxPromptTokens")
+    let long = if longest == 0 { 0 } else { longest.saturating_add(of) }
+    (normal, if long > normal && normal > 0 { long } else { 0 })
+}
+
+/// The parts of an account's quota that cheaphand uses. Unlimited ones say little.
+fn quota_of(name: str, q: std.json.Value) -> Option<protocol.Quota> {
+    let name = match name {
+        "premium_interactions" => "premium requests"
+        "chat" => "chat"
+        _ => return .None
+    }
+    .Some(protocol.Quota {
+        name, used: q.num("usedRequests"), limit: if q.flag("isUnlimitedEntitlement") { 0 } else { q.num("entitlementRequests") }
+        left: std.num.clamp(q.under("remainingPercentage").as_f64() ?? 0.0, 0.0, 100.0).to_u64()
+        resets: text.first_chars(q.text("resetDate"), 10).to_owned()
+    })
+}
+
+const GONE: [str; 8] = ["not found", "not available", "unavailable", "unknown", "not supported", "no such", "does not exist", "invalid model"]
+
+/// Whether a model can't be used since there is none of that name, or none any more.
+fn is_gone(why: str) -> bool {
+    let low = text.lower(why)
+    if !low.contains("model") { return false }
+    for w in GONE { if low.contains(w) { return true } }
+    false
+}
+
+/// With a full stop behind it.
+fn stopped(whole: str) -> str { if whole.ends_with(".") || whole.ends_with("!") || whole.ends_with("?") { whole.clone() } else { "$whole." } }
+
+fn friendly(why: str) -> str { if why.starts_with("Not authenticated") { "You're not signed in yet. Sign in with /login." } else { why[0..].clone() } }

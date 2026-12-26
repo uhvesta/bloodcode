@@ -46,3 +46,136 @@ fn agent.Servers.moves(mut s: agent.Servers, name: str) -> bool {
     s.moving.push(name.clone())
     true
 }
+
+fn mcp_server(s: std.json.Value) -> protocol.McpServer {
+    let name = s.text("name")
+    protocol.McpServer {
+        name: if name == "" { s.text("serverName").to_owned() } else { name.to_owned() }
+        status: s.text("status").to_owned(), error: s.text("error").to_owned()
+    }
+}
+
+/// Only these are off from now on.
+pub fn agent.Core.turn_off(mut c: agent.Core, move off: agent.ServersOff, mut fx: agent.Fx) needs { rt.Disk } {
+    c.servers.off = off
+    c.settle_servers(mut fx)
+}
+
+/// Turns those on and off in the runtime that aren't as the user has them.
+pub fn agent.Core.settle_servers(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    if !c.ready { return }
+    for i in 0..c.servers.there.len() {
+        let name = c.servers.there[i].name.clone()
+        let on = !c.servers.off.has(name)
+        if on == c.servers.there[i].on || !c.servers.moves(name) { continue }
+        c.servers.there[i].on = on
+        c.move_server(name, on, mut fx)
+    }
+}
+
+fn agent.Core.move_server(c: agent.Core, name: str, on: bool, mut fx: agent.Fx) needs { rt.Disk } {
+    let method = if on { "session.mcp.enable" } else { "session.mcp.disable" }
+    // One that can't start says so itself.
+    fx.call(method, c.of(serde.obj([("serverName", serde.string(name))])), .McpSwitch { name: name.clone(), told: !on })
+}
+
+pub fn agent.Core.server_switched(mut c: agent.Core, name: str, mut fx: agent.Fx) needs { rt.Disk } {
+    c.servers.moving.retain { m => m != name }
+    c.settle_servers(mut fx)
+}
+
+/// The user turned `name` on or off, or with an empty name all of them.
+pub fn agent.Core.switch_server(mut c: agent.Core, name: str, on: bool, mut fx: agent.Fx) needs { rt.Disk } {
+    if on {
+        if name == "" {
+            c.servers.told.clear()
+            c.servers.fallen.clear()
+        } else {
+            let _ = c.servers.told.shift_remove(name)
+            let _ = c.servers.fallen.shift_remove(name)
+        }
+        if c.ready && name != "" && !c.servers.off.has(name) {
+            if !c.servers.knows(name) { fx.note("$name is on. Sessions opened from now on start it where it is set up.") }
+            // It is on already, and is tried again.
+            else if c.servers.moves(name) { c.move_server(name, true, mut fx) }
+        }
+    }
+    c.tell_servers(mut fx)
+}
+
+/// Says how they are.
+pub fn agent.Core.tell_servers(c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.ready { return fx.call("session.mcp.list", c.of(serde.none()), .Mcp { show: true }) }
+    c.told_servers(.Null, mut fx)
+}
+
+/// Tells of those in the runtime's list, and of those that are off.
+pub fn agent.Core.told_servers(c: agent.Core, r: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    let list: Vec<protocol.McpServer> = []
+    for s in agent.items_of(r.under("servers")) {
+        let m = mcp_server(s)
+        // What was only named to the runtime, in case it brings that, isn't there.
+        if m.status != OFF || c.servers.off.by_itself(m.name) || c.servers.knows(m.name) { list.push(m) }
+    }
+    let names = c.servers.there.map { t => t.name.clone() }
+    for n in c.servers.off.names { names.push(n.clone()) }
+    for name in names {
+        if !list.any({ m => m.name == name }) { list.push(protocol.McpServer { name: name.clone(), status: "pending" }) }
+    }
+    for m in mut list {
+        m.off = c.servers.off.by_itself(m.name)
+        if c.servers.off.has(m.name) {
+            m.status = OFF.clone()
+            m.error = ""
+        }
+    }
+    fx.events.push(.Mcp { list, off: c.servers.off.all })
+}
+
+/// Tells of a server that isn't there, once and not each time it is said.
+pub fn agent.Core.mcp_note(mut c: agent.Core, s: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    let m = mcp_server(s)
+    let name = m.name.clone()
+    if c.servers.off.has(name) {
+        // One that nobody here knew of, such as the runtime's own.
+        if m.status != OFF && !c.servers.knows(name) {
+            c.servers.there.push(There { name, on: true })
+            c.settle_servers(mut fx)
+        }
+        return
+    }
+    let said = match m.status {
+        "failed" => if m.error == "" { "The MCP server $name failed to start." } else { "The MCP server $name failed: ${m.error}" }
+        "needs-auth" => "The MCP server $name needs a sign-in: /mcp login $name"
+        "connected" => {
+            let _ = c.servers.told.shift_remove(name)
+            return
+        }
+        _ => return
+    }
+    if c.servers.told.lookup(name) != .Some(said.clone()) { fx.note(said) }
+    c.servers.told.insert(name, said)
+}
+
+/// Starts an MCP server again that ended in the middle of a call. The call isn't made again, since
+/// nobody knows how far it came: that is up to the model.
+pub fn agent.Core.mind_server(mut c: agent.Core, data: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    let why = data.under("error").text("message").to_owned()
+    let .Some(rest) = text.strip_prefix(why, "MCP server '") else { return }
+    if !text.lower(rest.to_owned()).contains("transport closed") { return }
+    let .Some((name, _)) = text.split_once(rest, "'") else { return }
+    let name = name.to_owned()
+    // Or the user turned it off meanwhile.
+    if c.servers.off.has(name) || !c.servers.moves(name) { return }
+    let times = (c.servers.fallen.lookup(name) ?? 0) + 1
+    c.servers.fallen.insert(name.clone(), times)
+    if times > MOST_FALLS {
+        c.servers.moving.retain { m => m != name }
+        return fx.note("The MCP server $name ended again. /mcp turns it off and on.")
+    }
+    if !c.servers.knows(name) { c.servers.there.push(There { name: name.clone(), on: false }) }
+    for t in mut c.servers.there { if t.name == name { t.on = false } }
+    // Once it is off it is found to be one that should be on.
+    c.move_server(name, false, mut fx)
+    fx.note("The MCP server $name ended by itself. It starts again.")
+}
