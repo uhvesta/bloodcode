@@ -41,9 +41,6 @@ start() {
   for _ in $(seq 60); do hand window > "$work/where" 2>/dev/null && break; sleep 0.5; done
   say "The window of $pid: $(cat "$work/where")"
   sleep 2
-  # A program that a shell starts isn't always given the keys, until somebody clicks into it.
-  hand click $(box)
-  sleep 1
 }
 ended() { for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.3; done; return 1; }
 
@@ -145,10 +142,7 @@ say "      in front: $(lsappinfo info -only name "$(lsappinfo front)")"
 pid=$(pgrep -nf "$app/Contents/MacOS/cheaphand-desktop")
 holds "the Finder opens it" [ -n "$pid" ]
 screencapture -x "$pictures/finder.png"
-hand keys | sed 's/^/      /'
-# On a runner nobody sits before the screen, and the system gives the keys to no program before the
-# first click, whatever is in front. So these go to the program itself.
-hand send "without a click"
+hand type "without a click"
 holds "keys come to it without a click" until_reads '= "without a click"' 6
 see 15-finder
 osascript -e 'tell application "cheaphand" to quit' || hand key cmd+q

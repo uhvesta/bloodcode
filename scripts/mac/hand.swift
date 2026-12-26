@@ -133,15 +133,14 @@ case "key":
             rest(30)
         }
     }
-case "type", "send":
+case "type":
     for c in args.joined(separator: " ") {
         let s = Array(String(c).utf16)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)!
             e.flags = []
             e.keyboardSetUnicodeString(stringLength: s.count, unicodeString: s)
-            // `send` goes to the program itself, whoever the system gives the keys to.
-            if what == "send" { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }
+            e.post(tap: .cghidEventTap)
             rest(8)
         }
     }
@@ -193,14 +192,6 @@ case "press":
     }
     stop("Nothing has the name \(want).")
 case "window": let r = window().1; print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
-case "keys":
-    // Who has the keys, as a screen reader hears it.
-    let app = AXUIElementCreateApplication(pid)
-    for k in [kAXFrontmostAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute, kAXFocusedUIElementAttribute] {
-        var v: CFTypeRef?
-        let r = AXUIElementCopyAttributeValue(app, k as CFString, &v)
-        print(k, r.rawValue, v.map { CFGetTypeID($0) == AXUIElementGetTypeID() ? name($0 as! AXUIElement, kAXRoleAttribute) : "\($0)" } ?? "none")
-    }
 case "pointer":
     guard let now = NSCursor.currentSystem else { stop("There is no pointer.") }
     // A program without a window of its own gets no pictures to compare with, so they are told by where
