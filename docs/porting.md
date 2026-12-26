@@ -86,4 +86,4 @@ engine's thread ── rt.Mail<M> ◄── events, questions, answers ── Li
 
 ## Work in progress
 
-One package, one worker, one branch. Push small, finished pieces to `main`, rebased, with `blood check` and the tests of what changed passing. [parity.md](parity.md) says what was compared with the Rust app by running both.
+One package, one worker, one branch. Push small, finished pieces to `main`, rebased, with `blood check` and the tests of what changed passing. [checklist.md](checklist.md) has everything that there is to port, with what is done: whoever finishes something sets its marks there. [parity.md](parity.md) says what was compared with the Rust app by running both.
