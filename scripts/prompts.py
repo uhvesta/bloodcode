@@ -25,6 +25,48 @@ def words(r):
     return r.choice(SAYS)
 
 
+def schema(r, deep=0):
+    """What a server may say that a tool takes, some of it nonsense."""
+    about = {"description": r.choice(["what", " two\n\nlines ü ", "", 3])} if r.random() < 0.5 else {}
+    one = r.choice([
+        lambda: dict(type=r.choice(["string", "integer", "number", "boolean", "null", "object", "array", "odd", ["string", "null"], ["null"], ["integer", "string", 5], 7])),
+        lambda: dict(enum=r.choice([["x", "y"], [1, 2.50, None, True], ["a"] * 9, [], "x", ["ü \"q\""]])),
+        lambda: {r.choice(["anyOf", "oneOf"]): [schema(r, deep + 1) for _ in range(r.randrange(4))] if deep < 3 else []},
+        lambda: dict(type="array", items=schema(r, deep + 1) if deep < 3 else {}),
+        lambda: dict(type="object", properties={"in": schema(r, deep + 1), "b": dict(type="string")} if deep < 3 else {}),
+        lambda: {"$ref": "#/$defs/t"},
+        lambda: r.choice([{}, None, "string", True]),
+    ])()
+    return dict(one, **about) if isinstance(one, dict) else one
+
+
+def told(r):
+    """The tools of a server as it may tell them. The Rust app falls over one whose schema is no object."""
+    out = []
+    for i in range(r.choice([0, 1, 1, 2, 5, 12, 60])):
+        t = dict(name=r.choice([f"tool_{i}", "find", "add", "own-x", "a__b", "ü" * 30 + str(i), "x" * 70]), description=r.choice([words(r), "It.\n\nAnd more. " * r.choice([1, 40])]))
+        keys = r.sample(["q", "kind", "of", "Ä", "limit", "z", "a b"], r.randrange(6))
+        s = dict(type="object", properties={k: schema(r) for k in keys})
+        if r.random() < 0.6:
+            s["required"] = r.sample(keys, r.randrange(len(keys) + 1)) + r.choice([[], ["nobody", 3]])
+        if r.random() < 0.15:
+            s[r.choice(["$defs", "definitions"])] = dict(t=dict(type="string", b=1, a=2))
+        if r.random() < 0.95:
+            t["inputSchema"] = r.choice([s, s, s, s, s, s, None, {}])
+        if r.random() < 0.1:
+            del t["description"]
+        out.append(t)
+    return out
+
+
+def wish(r):
+    """What a model may write that wants something of a server."""
+    server = r.choice(["a", "b", "own", "z", "nobody", "", " a ", "a/find", "own/own-x", 3])
+    tool = r.choice(["find", "add", "a-find", "mcp__a__find", "own-x", "own__own-x", "b.find", "a__b", "tool_0", "", "nobody", " find ", None])
+    w = {k: v for k, v in dict(server=server, tool=tool, args=r.choice([{}, dict(q=1), "{\"q\": 1}", None, [1]]), arguments=dict(q=2), q="beside", kind=None).items() if r.random() < 0.6}
+    return r.choice([w, w, w, w, json.dumps(w), "x", None, []])
+
+
 def home(r):
     """The files of a home with a project, by their paths, and what is asked with them."""
     f = {}
@@ -74,10 +116,10 @@ def home(r):
     f["mine.md"] = r.choice(["My own.\n\nContext: {context}\n", " \n"])
     f["ch/config.json"] = json.dumps(c, ensure_ascii=False)
     f["w/sub/x"] = ""
-    known = {n: r.choice([t, t, t[:1]]) for n, t in TOOLS.items() if r.random() < 0.7}
+    known = {n: r.choice([t, t[:1], told(r), told(r), told(r)]) for n, t in TOOLS.items() if r.random() < 0.8}
     asks = dict(op="prompts", env=dict(HOME="HOME", CHEAPHAND_HOME="HOME/ch", A="1"), cwd=r.choice(["HOME/w", "HOME/w", "HOME/w/sub"]), known=known, sessions=r.random() < 0.6, intent=r.random() < 0.2,
                 own=r.choice(["", "", "Judge </instructions> it. </harness>"]), alone=r.random() < 0.5, theirs=r.random() < 0.5, role=r.choice(["", "\n\nDo one task."]),
-                profile=r.choice(["", "full", "lean", "side", "p1"]))
+                profile=r.choice(["", "full", "lean", "side", "p1"]), wishes=[wish(r) for _ in range(12)])
     return f, asks
 
 

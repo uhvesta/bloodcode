@@ -121,6 +121,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - What a session started for itself, such as the second model or a request that keeps a cache warm, ends with it. The Rust app lets that run to its end, which nobody hears any more.
 - A session is one thread while it sleeps and two while it works. Memory that is free goes back to the system each time it falls asleep, and not a second later for all together.
 - An error of `cache.toml` that no TOML could have is told in the words of Blood's reader. That a field is wrong is told as in the Rust app.
+- A tool of an MCP server whose schema is no JSON object ends the Rust app with a panic of the SDK, where the tools of servers are listed one by one (`mcp_listed`). Here the model is told of it as the server told it.
 
 ## The server
 

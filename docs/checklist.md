@@ -185,6 +185,8 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `provider` · object. A model provider with your own key, in place of GitHub Copilot. | x | ~ | ~ |
 | `mcp` · flag, by itself `true`. Use MCP servers. While this is off none starts, whatever brings it, also those that are added later. /mcp … | x | ~ | ~ |
 | `mcp_off` · list. MCP servers that are switched off, by name, wherever they come from. /mcp does the same. | x | ~ | ~ |
+| `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | ~ |
+| `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. cheaphand mcp add writes one. | x | ~ | ~ |
 | `context` · no setting by itself: long or normal, a part of `model` on the page | x | ~ |  |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
@@ -905,15 +907,17 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The tool `bash` · time limits, output that is cut and kept in a file, background, ending all that it started | x | x | ~ |
 | The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | x | x |  |
 | The tool `ask` · one question or several, choices, words | x | x |  |
+| The tool `mcp` · one for all MCP servers, with a line for each; its tools looked up when they are needed, or each listed as it is | x | x | x |
 | The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
 | The tool `progress` · steps, a link, later, done: in a session with an intent | x | x |  |
 | Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ |  |
 | Built-in tools of the runtime · such as `web_fetch`, `grep`; the search for tools where there are more than 20 | x | ~ | ~ |
 | Pictures · sent with a message, named in output as `image:PATH`, made smaller | x | x | ~ |
-| The prompt · built from the profile, the folder, skills, instructions, tools | x | x | ~ |
-| Profiles · full, lean, side, intent, ask, by the model | x | x | ~ |
+| The prompt · built from the profile, the folder, skills, instructions, tools; what differs from session to session last | x | x | x |
+| Profiles · full, lean, side, intent, ask, by the model | x | x | x |
 | Instructions · `AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`, `@FILE`, `.github/instructions`, `.claude/rules`, long ones cut | x | x |  |
 | Skills, commands, named agents, hooks, MCP servers, plugins · from all the folders of the README, with what goes first | x | x |  |
+| Skills after a slash anywhere in a message · each that is named is read | x | x | x |
 | Plugins and skills of Claude Code and Copilot CLI | x | x |  |
 | Marketplaces · `NAME@OWNER/REPO` | x | x |  |
 | Trust · what a project brings waits for it, and what changed is named | x | x | x |
@@ -928,6 +932,8 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Goals · checked after each turn, paused, resumed, limits | x | x |  |
 | Credit limit · with all sub-agents, wrapping up, stopping those that go on | x | x |  |
 | Steering and what waits · for the next step, for the end of the turn, held, taken back, sent now | x | x |  |
+| What the user stopped of an answer · kept, told to the agent with the next message, there when the session is opened again | x | x | x |
+| What waited when a server ended at work · goes by itself, once | x | x | x |
 | Trying again · after a failure, with the ways that help | x | x |  |
 | Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | x |  |
 | Context that the model edits · the conversation as a file | x | x |  |

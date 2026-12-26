@@ -412,6 +412,7 @@ fn prompts(s: &Value) -> Value {
             "tools": told.iter().map(|t| json!([t.name, t.description, serde_json::to_string(&t.parameters).unwrap()])).collect::<Vec<_>>(),
             "more": [json!(tools.builtins().collect::<Vec<_>>()), json!(tools.named()), json!(tools.named_servers()), json!(tools.lines())],
             "told": list.iter().map(|x| x.told()).collect::<Vec<_>>(),
+            "wishes": s.list("wishes").iter().map(|a| Wish::read(a, &list)).map(|w| json!([w.server, w.tool, w.args.map(|x| [x.to_string()])])).collect::<Vec<_>>(),
         }));
     }
     let one = crate::prompt::system_prompt(&c, &k, s.text("profile")).unwrap_or_else(|e| format!("no: {e}"));
