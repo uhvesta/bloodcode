@@ -70,6 +70,7 @@ fn word_of(v: &Value) -> Word {
         "came" => Word::Came { text },
         "says" => Word::Says { text },
         "told" => Word::Told { session: at(v, "session"), title: at(v, "title"), text },
+        "above" => Word::Above(serde_json::from_value(v["rules"].clone()).unwrap_or_default()),
         _ => Word::Servers,
     }
 }
