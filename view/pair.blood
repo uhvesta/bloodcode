@@ -1,0 +1,231 @@
+/// The editor beside the conversation that goes along with what the agent writes.
+namespace view.pair
+
+/// Files of one command that are opened.
+priv const MOST: u64 = 12
+
+@derive(Eq, Show)
+pub enum Pairing {
+    /// Opens the view, or closes it.
+    Toggle
+    /// Goes along with the agent, or stays where the user is.
+    Follow(bool)
+    /// The user looks at this file.
+    Front(u64)
+    /// A file as it stands on disk.
+    File { path: str, text: str }
+    /// More of what the agent hands to a tool.
+    Piece { call: str, tool: str, piece: str }
+    /// The call ended: what it wrote is in the file, or it isn't.
+    Over { call: str, saved: bool }
+    /// The turn is over, and nothing that was only on its way comes any more.
+    Still
+    /// Goes along with this sub-agent, or with the session's own agent.
+    Of(Option<str>)
+    /// What the server says of a file.
+    Read { path: str, answer: Result<std.json.Value, str> }
+}
+
+/// A call whose arguments come in.
+priv struct Writing {
+    call: str
+    tool: str
+    args: text.Partial
+    /// How many bytes came, and how many had when it was last shown.
+    came: u64 = 0
+    shown: u64 = 0
+}
+
+@derive(Default)
+pub struct Pair {
+    pub open: bool = false
+    /// Whether it goes to where the agent writes.
+    pub follow: bool = false
+    pub docs: Vec<view.doc.Doc> = []
+    pub at: u64 = 0
+    priv calls: Vec<Writing> = []
+    /// The session whose writing the server sends, and the sub-agent that is followed.
+    pub session: str = ""
+    pub host: str = ""
+    pub agent: Option<str> = .None
+    /// Files to read, and those that were asked for.
+    pub wants: Vec<str> = []
+    priv asked: Set<str> = Set.new()
+    /// Changes when the place that the agent is at is to be in view.
+    pub moved: u64 = 0
+    /// What the settings said last of whether it is open.
+    priv set: str = ""
+}
+
+pub fn Pair.new() -> Pair { Pair {} }
+
+pub fn Pair.doc(p: Pair) -> Option<view view.doc.Doc> { p.docs.get_view(p.at) }
+
+priv fn Pair.where_is(p: Pair, path: str) -> Option<u64> { p.docs.find_index({ d => d.path == path }) }
+
+priv fn Pair.of(mut p: Pair, path: str) -> u64 {
+    if p.where_is(path) is .Some(at) { return at }
+    p.docs.push(view.doc.Doc.new(path, ""))
+    p.docs.len() - 1
+}
+
+priv fn Pair.went(mut p: Pair, at: u64) {
+    if !p.follow { return }
+    p.at = at
+    p.moved += 1
+}
+
+/// Has a file read, unless that is on its way.
+priv fn Pair.want(mut p: Pair, at: u64) {
+    let path = p.docs[at].path.clone()
+    if p.asked.insert(path.clone()) { p.wants.push(path) }
+}
+
+priv fn Pair.stay_within(mut p: Pair) { p.at = std.num.min(p.at, p.docs.len().saturating_sub(1)) }
+
+/// Takes in what happened in the session. `cwd` is the folder that paths count from.
+pub fn Pair.happened(mut p: Pair, h: protocol.Happened, cwd: str) {
+    if h.agent != p.agent { return }
+    match h.event {
+        .Writing { call, tool, piece } => p.act(.Piece { call: call.clone(), tool: tool.clone(), piece: piece.clone() })
+        .ToolEnd { id, ok, .. } => p.act(.Over { call: id.clone(), saved: ok })
+        .Idle { .. } => p.act(.Still)
+        .Wrote { root, files } => {
+            let n: u64 = 0
+            for f in files {
+                if f.kind == "deleted" { continue }
+                n += 1
+                if n > MOST { break }
+                let full = "$root/${f.path}"
+                let at = p.of((text.strip_prefix(full, "$cwd/") ?? full).to_owned())
+                p.want(at)
+                p.went(at)
+            }
+            for f in files {
+                if f.kind != "deleted" { continue }
+                let full = "$root/${f.path}"
+                p.docs.retain({ d => !full.ends_with("/${d.path}") && d.path != full })
+                p.stay_within()
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Begins with nothing, for another session.
+pub fn Pair.turn_to(mut p: Pair, session: str) {
+    p = Pair { open: p.open, follow: true, session: session.clone(), moved: p.moved, set: p.set.clone() }
+}
+
+/// Opens or closes it where the setting says something new.
+pub fn Pair.mind_setting(mut p: Pair, value: str) {
+    if value == "" || value == p.set { return }
+    let first = p.set == ""
+    p.set = value.clone()
+    let on = value == "true"
+    if p.open != on && (on || !first) { p.act(.Toggle) }
+}
+
+pub fn Pair.act(mut p: Pair, move it: Pairing) {
+    match move it {
+        .Toggle => {
+            p.open = !p.open
+            p.follow = p.follow || p.open
+        }
+        .Follow(on) => {
+            p.follow = on
+            if on { p.went(p.docs.find_index({ d => d.pending() }) ?? p.at) }
+        }
+        .Front(at) => {
+            if at < p.docs.len() && at != p.at {
+                p.at = at
+                p.follow = false
+            }
+        }
+        .File { path, text } => p.take_file(path, text)
+        .Read { path, answer } => p.take_read(path, answer)
+        .Still => p.hold_still()
+        .Of(agent) => {
+            p.hold_still()
+            p.agent = agent
+        }
+        .Piece { call, tool, piece } => p.take_piece(call, tool, piece)
+        .Over { call, saved } => p.end_call(call, saved)
+    }
+}
+
+priv fn Pair.hold_still(mut p: Pair) {
+    p.calls.clear()
+    for i in 0..p.docs.len() { p.docs[i].dropped() }
+}
+
+priv fn Pair.take_file(mut p: Pair, path: str, content: str) {
+    let known = if p.where_is(path) is .Some(at) { !p.docs[at].is_blank() } else { false }
+    let at = p.of(path)
+    let was = p.docs[at].place()
+    if known { p.docs[at].renewed(content) } else { p.docs[at] = view.doc.Doc.new(path, content) }
+    for i in 0..p.calls.len() { p.write(i) }
+    if p.at == at && p.docs[at].place() != was { p.went(at) }
+}
+
+priv fn Pair.take_read(mut p: Pair, path: str, answer: Result<std.json.Value, str>) {
+    let _ = p.asked.remove(path)
+    if answer is .Ok(v) {
+        let f = serde.from_value<protocol.FileText>(v) ?? protocol.FileText { gone: true }
+        if !f.gone { return p.take_file(path, f.text) }
+    }
+    // One that is only on its way, or that can't be shown.
+    let .Some(at) = p.docs.find_index({ d => d.path == path && !d.pending() }) else { return }
+    let _ = try p.docs.remove(at)
+    p.stay_within()
+}
+
+priv fn Pair.take_piece(mut p: Pair, move call: str, move tool: str, piece: str) {
+    let at = p.calls.find_index({ c => c.call == call }) ?? p.calls.len()
+    if at == p.calls.len() { p.calls.push(Writing { call, tool, args: text.Partial.new() }) }
+    p.calls[at].args.feed(piece)
+    p.calls[at].came += piece.len()
+    let shown = p.calls[at].shown
+    // What is shown is made anew each time. In a long text a few letters can wait, so that a file
+    // ten times as long doesn't take a hundred times the work.
+    if p.calls[at].came - shown > shown / 200 { p.write(at) }
+}
+
+priv fn Pair.end_call(mut p: Pair, call: str, saved: bool) {
+    let .Some(n) = p.calls.find_index({ c => c.call == call }) else { return }
+    p.write(n)
+    let path = match p.calls[n].args.path() { .Some(path) => path.to_owned(), .None => "" }
+    let known = p.calls[n].args.path() is .Some(_)
+    let _ = try p.calls.remove(n)
+    if !known { return }
+    let at = p.of(path)
+    if saved {
+        p.docs[at].saved()
+        p.want(at)
+    } else {
+        p.docs[at].dropped()
+    }
+}
+
+/// Shows what a call writes, as far as it came.
+priv fn Pair.write(mut p: Pair, call: u64) {
+    p.calls[call].shown = p.calls[call].came
+    let path = match p.calls[call].args.path() { .Some(path) => path.to_owned(), .None => return }
+    if p.where_is(path) is .None {
+        let at = p.of(path)
+        p.want(at)
+    }
+    let .Some(at) = p.where_is(path) else { return }
+    let found = false
+    let writes = p.calls[call].args.writes(p.calls[call].tool)
+    for nth in 0..writes.len() {
+        let w = writes[nth]
+        if w.old is .Some(old) {
+            if p.docs[at].edit(nth, old, w.new, w.whole) { found = true }
+        } else {
+            p.docs[at].write(w.new, w.whole)
+            found = true
+        }
+    }
+    if found { p.went(at) }
+}
