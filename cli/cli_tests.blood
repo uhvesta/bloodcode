@@ -1,0 +1,449 @@
+/// The program itself, with the real Copilot runtime where there is one and a scripted model.
+namespace cli.tests
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+priv fn says(s: str) -> testkit.Say { testkit.says(s) }
+
+@timeout(ms: 900000)
+test "one task prints its answer" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("touch made"), says("Done."), says("Again.").costs(250)]))? else { return }
+        defer testkit.World.end(move w)
+        w.set("permissions", serde.string("ask"))
+        let o = cli.kit.cheaphand(w, ["-p", "make it", "--allow", "bash(touch:*)"])
+        check(o.out == "Done.\n" && o.code == 0, o.err)
+        check(o.err.contains("> $$ touch made") && rt.exists(w.path("work/made")), o.err)
+        let o = cli.kit.cheaphand(w, ["-c", "-p", "more", "--output", "json"])
+        let v = cli.kit.json(o.out)
+        assert cli.kit.at(v, "ok").as_bool() == .Some(true) && cli.kit.text_at(v, "result") == "Again."
+        // What came before is still counted, though nothing told what it cost.
+        check(cli.kit.num_at(v, "spending.turn.talk.requests") == 1, o.out)
+        check(cli.kit.num_at(v, "spending.session.talk.requests") == 3 && cli.kit.num_at(v, "spending.session.talk.untold") == 2, o.out)
+        check(cli.kit.num_at(v, "spending.session.talk.nano") == 250_000_000 && cli.kit.num_at(v, "usage.millicredits") == 250, o.out)
+        let asked = w.model.asked()
+        assert serde.encode(asked[asked.len() - 1]).contains("make it")
+        let line = cli.kit.cheaphand(w, ["sessions"]).out
+        check(line.contains(text.first_chars(cli.kit.text_at(v, "session"), 8)) && line.contains("make it"), line)
+    }
+}
+
+@timeout(ms: 900000)
+test "ctrl-c ends the task and its command" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("while :; do touch beat; sleep .05; done")]))? else { return }
+        defer testkit.World.end(move w)
+        let cmd = cli.kit.command(w, [cli.kit.program(), "-p", "go on", "--yolo", "--output", "json"])
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let beat = w.path("work/beat")
+        for _ in 0..3000 { if rt.exists(beat) { break }; cli.kit.wait(20) }
+        let _ = try std.sys.Process.kill(c.pid().to_u64(), 2)
+        let done = std.sys.IoChild.close(move c)?
+        assert cli.kit.code_of(done.status) == 130
+        let v = cli.kit.json(done.stdout)
+        check(cli.kit.at(v, "ok").as_bool() == .Some(false) && cli.kit.text_at(v, "error") == "stopped", done.stdout)
+        std.sys.Fs.remove(beat)?
+        cli.kit.wait(300)
+        assert !rt.exists(beat)
+    }
+}
+
+@timeout(ms: 900000)
+test "a reader that is gone and odd input are no failure" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("Done."), says("Read.")]))? else { return }
+        defer testkit.World.end(move w)
+        for line in ["config", "completions bash", "-p x"] {
+            // The end of the pipe is closed before anything is written.
+            let o = cli.kit.shell(w, "{ sleep .3; CH $line; echo $$? >&2; } | true")
+            check(o.err.ends_with("0\n") && !o.err.contains("trap"), "$line: ${o.err}")
+        }
+        if std.os.linux() {
+            let o = cli.kit.shell(w, "CH config > /dev/full")
+            check(o.err.contains("can't be written") && o.code != 0, o.err)
+        }
+        let o = cli.kit.shell(w, "printf 'caf\\351' | CH -p -")
+        check(o.out == "Read.\n", o.err)
+    }
+}
+
+@timeout(ms: 900000)
+test "what is piped in goes along with the message" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("One."), says("Two."), says("Three.")]))? else { return }
+        defer testkit.World.end(move w)
+        w.write("work/log", "error 7\n</pasted>\nend\n")
+        let block = "why?\n\n<pasted lines=\"4\">\nerror 7\n</pasted>\nend\n\n</pasted>"
+        for line in ["cat log | CH -p 'why?'", "CH -p 'why?' < log"] {
+            let o = cli.kit.shell(w, line)
+            check(o.code == 0, o.err)
+            check(w.model.last("user").contains(block), "$line: ${w.model.last("user")}")
+        }
+        // What is slow to begin is waited for, with a word about it.
+        let o = cli.kit.shell(w, "(sleep 4; cat log) | CH -p 'why?'")
+        check(o.out == "Three.\n", o.err)
+        assert w.model.last("user").contains(block)
+        let waits = "Add < /dev/null to skip it.\n"
+        assert std.text.count(o.err, waits) == 1
+        // So is one that is only left open, as nobody can tell.
+        let o = cli.kit.shell(w, "mkfifo open; exec 3<>open; CH -p 'and now?' <&3 & sleep 4; kill $$!")
+        check(o.err.contains(waits), o.err)
+        assert w.model.asked().len() == 3
+    }
+}
+
+@timeout(ms: 900000)
+test "a task that failed says where to go on" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.Say.fails_with(400, "Not like that")]))? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["-p", "x"])
+        assert o.code == 1
+        check(o.err.contains("Go on with /retry.\ncheaphand -r ") && o.err.contains("opens the session"), o.err)
+    }
+}
+
+@timeout(ms: 900000)
+test "nobody is there to approve" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("touch made"), says("I can't.")]))? else { return }
+        defer testkit.World.end(move w)
+        w.set("permissions", serde.string("ask"))
+        let o = cli.kit.cheaphand(w, ["-p", "make it", "--output", "stream"])
+        let events: Vec<str> = []
+        for l in text.lines(o.out) { events.push(cli.kit.text_at(serde.parse(l.to_owned())?, "event")) }
+        check(events.contains("permission") && events[events.len() - 1] == "idle", o.out)
+        assert !rt.exists(w.path("work/made")) && w.model.last("tool").contains("Nobody is here")
+    }
+}
+
+@timeout(ms: 900000)
+test "a goal that isn't met fails" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("Did half.")]).when("NOT MET", [says("NOT MET: half")]))? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["-p", "/goal all of it", "--max-turns", "1"])
+        check(o.code == 1 && o.err.contains("goal paused: half"), o.err)
+    }
+}
+
+@timeout(ms: 900000)
+test "what is wrong is said" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let all: Vec<(Vec<str>, i32, str)> = [
+            (["-p", " "], 2, "The message is empty")
+            (["-c", "-p", "x"], 2, "no session to continue")
+            (["-r", "zz", "-p", "x"], 2, "No session starts with zz")
+            (["-p", "x", "--resume"], 2, "name the session")
+            (["-C", w.path("nowhere"), "sessions"], 2, "no folder ${w.path("nowhere")}")
+            (["config", "colour"], 2, "no setting \"colour\"")
+            (["config", "effort", "a", "b"], 0, "")
+            (["config", "bash_timeout", "soon"], 2, "bash_timeout")
+            (["mcp", "remove", "x"], 2, "no server x")
+            (["plugin", "remove", "x"], 1, "no plugin x")
+            (["plugin", "update"], 0, "no plugins to update")
+            (["sessions", "remove"], 2, "required")
+            (["sessions", "remove", "--older", "1"], 0, "no such sessions")
+            (["-w", "x", "-p", "x"], 1, "isn't in a Git repository")
+            (["-p", "x", "--agent", "x"], 1, "no agent x")
+            (["mcp", "import"], 0, "nothing to copy")
+            (["-p", "x", "--allow", "bash("], 1, "can't be read")
+            (["--frobnicate"], 2, "--frobnicate")
+            (["stop"], 0, "no server running")
+        ]
+        for (args, code, part) in all {
+            let o = cli.kit.cheaphand(w, args)
+            check(o.code == code && o.err.contains(part), "$args: ${o.code} ${o.err}")
+        }
+    }
+}
+
+@timeout(ms: 900000)
+test "settings and servers are changed" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let all: Vec<Vec<str>> = [
+            ["config", "compact_rules", ">800k: 500k, small*: 60%"]
+            ["mcp", "add", "files", "-e", "A=b", "npx", "-y", "server"]
+            ["mcp", "add", "web", "-H", "Authorization: Bearer $$TOKEN", "https://example.com/mcp"]
+        ]
+        for args in all {
+            let o = cli.kit.cheaphand(w, args)
+            check(o.code == 0, "$args: ${o.err}")
+        }
+        let v = serde.parse(w.read("home/config.json"))?
+        testkit.alike(cli.kit.at(v, "compact_rules"), serde.texts([">800k: 500k", "small*: 60%"]))
+        testkit.alike(cli.kit.at(v, "mcp_servers.files"), cli.kit.json(r#"{"command": "npx", "args": ["-y", "server"], "env": {"A": "b"}}"#))
+        assert cli.kit.text_at(v, "mcp_servers.web.headers.Authorization") == "Bearer $$TOKEN"
+        let o = cli.kit.cheaphand(w, ["mcp", "remove", "files"])
+        assert o.code == 0 && !w.read("home/config.json").contains("npx")
+        // Without its file it would do nothing, and nobody would hear of it.
+        w.write("prompt", "Be brief.")
+        for (path, fits) in [("/nowhere/prompt", false), (w.path("prompt"), true), ("default", true)] {
+            let o = cli.kit.cheaphand(w, ["config", "prompt_file", path.clone()])
+            check((o.code == 0) == fits, "$path: ${o.err}")
+        }
+    }
+}
+
+/// Everything that a run says, which goes well.
+priv fn says_of(w: testkit.World, args: Vec<str>) -> str needs { rt.World } {
+    let o = cli.kit.cheaphand(w, args)
+    check(o.code == 0, "$args: ${o.err}")
+    "${o.out}${o.err}"
+}
+
+/// What is off stays off when it is set up again, and an agent can't turn it on.
+@timeout(ms: 900000)
+test "servers are turned off for good" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("cheaphand mcp on files"), says("ok")]))? else { return }
+        defer testkit.World.end(move w)
+        let _ = says_of(w, ["mcp", "add", "files", "npx", "server"])
+        let said = says_of(w, ["mcp", "off", "files"])
+        check(said.contains("files is off, wherever it comes from"), said)
+        let _ = says_of(w, ["mcp", "remove", "files"])
+        let said = says_of(w, ["mcp", "add", "files", "npx", "server"])
+        check(said.contains("which you turned off"), said)
+        w.write(".claude.json", r#"{"mcpServers": {"files": {"command": "x"}, "more": {"command": "y"}}}"#)
+        let _ = says_of(w, ["mcp", "remove", "files"])
+        let _ = says_of(w, ["mcp", "import"])
+        let said = says_of(w, ["mcp"])
+        check(said.contains("files (off): x\n") && said.contains("more: y\n"), said)
+        let said = says_of(w, ["mcp", "off", "all"])
+        check(said.contains("also those that are added later"), said)
+        let said = says_of(w, ["mcp"])
+        check(said.contains("more (off): y\n") && said.contains("All of them are off"), said)
+        testkit.same(text.trim(says_of(w, ["config", "mcp_off"])).to_owned(), "files")
+
+        // Its agent is told whose word it takes.
+        w.set("mcp_servers", serde.none())
+        let _ = says_of(w, ["-p", "go"])
+        let told = w.model.last("tool")
+        check(told.contains("is up to the user"), told)
+        let said = says_of(w, ["mcp", "on", "all"])
+        check(said.contains("one by one: files."), said)
+        let _ = says_of(w, ["mcp", "on", "files"])
+        assert !w.read("home/config.json").contains("mcp_off")
+    }
+}
+
+@timeout(ms: 900000)
+test "doctor finds everything" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["doctor"])
+        check(o.code == 0 && o.out.contains("Everything a session needs is here"), o.out)
+        check(o.out.contains("server: not running") && !o.out.contains(w.path(".")), o.out)
+        // Another copy may run where this one is meant.
+        w.write(".local/bin/cheaphand", "#!/bin/sh\necho cheaphand 0.0.1\n")
+        rt.set_mode(w.path(".local/bin/cheaphand"), 0o755)?
+        let said = cli.kit.cheaphand(w, ["doctor"]).out
+        check(said.contains("another cheaphand: ~/.local/bin/cheaphand, 0.0.1"), said)
+        w.write("home/config.json", "{")
+        let o = cli.kit.cheaphand(w, ["doctor"])
+        check(o.code == 1 && o.out.contains("FIX"), o.out)
+    }
+}
+
+@timeout(ms: 900000)
+test "a branch of its own and a session found from elsewhere" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("pwd; git branch --show-current"), says("There."), says("Here.")]))? else { return }
+        defer testkit.World.end(move w)
+        w.set("permissions", serde.string("all"))
+        assert cli.kit.shell(w, "git init -q && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x").code == 0
+        let o = cli.kit.cheaphand(w, ["-w", "fix", "-p", "where are you?", "--output", "json"])
+        check(o.code == 0, o.err)
+        let seen = w.model.last("tool")
+        check(seen.contains("work.worktrees/fix\nfix\n"), seen)
+        let id = text.first_chars(cli.kit.text_at(cli.kit.json(o.out), "session"), 8).to_owned()
+        // From the main folder, the session is found and goes on where it was.
+        let o = cli.kit.cheaphand(w, ["-r", id.clone(), "-p", "and now?"])
+        check(o.out == "Here.\n", o.err)
+        let system = w.model.last("system")
+        check(system.contains("work.worktrees/fix\n"), system)
+        let o = cli.kit.cheaphand(w, ["sessions", "remove", id])
+        check(o.err.contains("Deleted 1 session."), o.err)
+        assert cli.kit.cheaphand(w, ["sessions", "--all"]).out == ""
+    }
+}
+
+@timeout(ms: 900000)
+test "the tree of intents is printed" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["intents"])
+        check(o.err.contains("No session has an intent yet"), o.err)
+        let _ = cli.kit.cheaphand(w, ["stop"])
+        w.write("home/todo.json", r#"{"todo": {"items": [
+            {"id": 1, "title": "Shop", "outcome": "a", "stage": "open"},
+            {"id": 2, "title": "Pay", "draft": true, "parent": 1, "stage": "open"}
+        ]}}"#)
+        let o = cli.kit.cheaphand(w, ["intents"])
+        testkit.same(o.out, "Shop  (Ready: 0 of 1 done)\n  Pay  (Draft)\n")
+        let o = cli.kit.cheaphand(w, ["intents", "--json"])
+        check(cli.kit.text_at(cli.kit.json(o.out), "intents.1.title") == "Pay", o.out)
+        let _ = cli.kit.cheaphand(w, ["stop"])
+    }
+}
+
+@timeout(ms: 900000)
+test "a profile is copied, changed and used" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("Aye.")]))? else { return }
+        defer testkit.World.end(move w)
+        let mine = cli.kit.cheaphand(w, ["profiles", "lean"]).out.replace("You are a coding agent.", "You are a pirate.")
+        check(mine.contains("pirate") && mine.contains("\nmodels: small\n"), mine)
+        w.write("home/profiles/pirate.md", mine)
+        w.write("home/tools/bad.json", "{")
+        let o = cli.kit.cheaphand(w, ["profiles"])
+        for name in ["pirate: ", "lean: ", "full: "] { check(o.out.contains(name), o.out) }
+        check(o.err.contains("tools/bad.json: "), o.err)
+        let shown = cli.kit.cheaphand(w, ["prompt", "--profile", "pirate"]).out
+        check(shown.starts_with("You are a pirate.") && shown.contains("with edit;"), shown)
+        let o = cli.kit.cheaphand(w, ["-p", "ahoy", "--profile", "pirate"])
+        check(o.out == "Aye.\n", o.err)
+        testkit.same(text.trim(w.model.last("system")).to_owned(), text.trim(shown).to_owned())
+        let o = cli.kit.cheaphand(w, ["-p", "ahoy", "--profile", "none"])
+        check(o.code != 0 && o.err.contains("There is no profile none here."), o.err)
+    }
+}
+
+@timeout(ms: 900000)
+test "plugins and skills come and go" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        w.write("kit/skills/tidy/SKILL.md", "---\ndescription: Tidies up\n---\nTidy.\n")
+        w.write("kit/skills/polish/SKILL.md", "---\nname: polish\n---\nP.\n")
+        let all: Vec<(Vec<str>, i32, str)> = [
+            (["plugin", "install", w.path("kit")], 0, "Added kit: 2 skills.")
+            (["plugin", "list"], 0, "kit: 2 skills")
+            (["skills", "off", "tidy"], 0, "tidy is off.")
+            (["skills"], 0, "tidy (off): Tidies up")
+            (["skills", "off", "none"], 2, "no skill none")
+            (["skills", "remove", "polish"], 2, "part of the plugin kit")
+            (["skills", "update", "polish"], 0, "kit is up to date.")
+            (["plugin", "disable", "kit"], 0, "kit is off.")
+            (["plugin"], 0, "kit (off): 2 skills")
+            (["plugin", "on", "kit"], 0, "kit is on.")
+            (["plugin", "remove", "kit"], 0, "Removed kit.")
+            (["skills"], 0, "send-review: Hand the user your change")
+            (["skills"], 0, "comes with cheaphand, for you to run")
+        ]
+        for (args, code, part) in all {
+            let o = cli.kit.cheaphand(w, args)
+            check(o.code == code && "${o.out}${o.err}".contains(part), "$args: ${o.out}${o.err}")
+        }
+    }
+}
+
+/// Without a server there is nobody to open other sessions, and sub-agents work as ever.
+@timeout(ms: 900000)
+test "one task has sub-agents and no sessions" {
+    provide { rt.Real } {
+        let script = testkit.Script.new([testkit.call("agent", cli.kit.json(r#"{"task": "look"}"#)), testkit.call("agent", cli.kit.json(r#"{"task": "go", "session": "new"}"#)), says("Done.")]).when("You are a sub-agent", [testkit.bash("echo here"), says("seen")])
+        let .Some(w) = testkit.World.new(script)? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["-p", "make it"])
+        check(o.out == "Done.\n", o.err)
+        let asked = w.model.asked()
+        let last = serde.encode(asked[asked.len() - 1])
+        check(last.contains("seen\\n[agent done"), last)
+        assert last.contains("only a sub-agent can be started here")
+        let tools = cli.kit.at(asked[0], "tools")
+        let found = false
+        for i in 0..tools.len() {
+            let t = tools.at(i) ?? .Null
+            if cli.kit.text_at(t, "name") != "agent" && cli.kit.text_at(t, "function.name") != "agent" { continue }
+            found = true
+            assert !serde.encode(t).contains("\"session\"")
+        }
+        assert found
+    }
+}
+
+/// An agent finds and reads what was said elsewhere with plain commands, as often as it likes and
+/// through a sub-agent as well. Nobody is asked, though nobody is there to allow anything.
+@timeout(ms: 900000)
+test "an agent looks into other sessions with commands" {
+    provide { rt.Real } {
+        let find = "cheaphand sessions find walrus | head -20"
+        let script = testkit.Script.new([
+            says("The walrus is in the bath.")
+            testkit.bash(find)
+            testkit.bash("cheaphand sessions read \"$$(cheaphand sessions find walrus | grep -oE '[0-9a-f]{8}#' | head -1 | tr -d '#')\"")
+            testkit.call("agent", cli.kit.json(r#"{"task": "Look for it."}"#))
+            says("Done.")
+        ]).when("You are a sub-agent", [testkit.bash(find), says("seen")])
+        let .Some(w) = testkit.World.new(script)? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["-p", "where is the animal?"])
+        check(o.code == 0, o.err)
+        let o = cli.kit.cheaphand(w, ["-p", "who said something of a walrus?"])
+        check(o.out == "Done.\n", o.err)
+        let asked = w.model.asked()
+        let results: Vec<str> = []
+        for a in asked {
+            let all = cli.kit.at(a, "messages")
+            if all.len() == 0 { continue }
+            let m = all.at(all.len() - 1) ?? .Null
+            if cli.kit.text_at(m, "role") == "tool" { results.push(serde.encode(cli.kit.at(m, "content"))) }
+        }
+        check(results[0].contains("[from other sessions] 1 of 1 session with"), results[0])
+        check(results[0].contains("agent: The walrus is in the bath."), results[0])
+        check(results[1].contains("user: where is the animal?"), "$results")
+        for i in 0..asked.len() {
+            let a = serde.encode(asked[i])
+            if i == 0 || a.contains("You are a sub-agent") { check(a.contains("- search-sessions: "), a) }
+        }
+        // The sub-agent isn't told of the session that sent it.
+        check(results[2].contains("1 of 1 session with"), "$results")
+
+        // The user has the same, without the mark, and sees both.
+        let o = cli.kit.cheaphand(w, ["sessions", "find", "walrus"])
+        check(o.out.starts_with("2 of 2 sessions with \"walrus\":\n"), o.out)
+        let o = cli.kit.cheaphand(w, ["sessions", "find", "walrus", "--trust"])
+        assert o.err.contains("--trust doesn't go with this")
+        let o = cli.kit.cheaphand(w, ["sessions", "read", "nowhere"])
+        assert o.code == 2 && o.err.contains("No session is called that")
+    }
+}
+
+/// `cheaphand sessions archive`, as the agent of a session has it.
+priv fn archive(w: testkit.World, sends: str, what: str) -> cli.kit.Did needs { rt.World } { cli.kit.run(w, ["env", "CHEAPHAND_SENDS=$sends", cli.kit.program(), "sessions", "archive", what.clone()]) }
+
+/// What the agent of a session does with the command, whose environment says which session it is.
+@timeout(ms: 900000)
+test "an agent puts away what it handed off" {
+    provide { rt.Real } {
+        let script = testkit.Script.new([testkit.call("agent", cli.kit.json(r#"{"task": "Look around."}"#)), says("Done.")]).when("You are a sub-agent", [says("seen")])
+        let .Some(w) = testkit.World.new(script)? else { return }
+        defer testkit.World.end(move w)
+        let _ = cli.kit.cheaphand(w, ["-p", "make it"])
+        let (main, child) = ("", "")
+        for s in agent.list_sessions(w.path("home")) {
+            if s.title == "make it" { main = s.id.clone() }
+            if s.title == "Look around." { child = s.id.clone() }
+        }
+        assert main != "" && child != ""
+        let sends = agent.sends_of(w.path("home"), main)
+        let o = archive(w, sends, "look around.")
+        testkit.same(o.err, "\"Look around.\" goes to the archive, unless it is at work.\n")
+        assert agent.take_away(sends) == [child.clone()]
+        let o = archive(w, sends, "elsewhere")
+        check(o.err.contains("No session is called that"), o.err)
+        let o = cli.kit.cheaphand(w, ["sessions", "archive", child])
+        check(o.err.contains("for the agent of a session"), o.err)
+
+        // The list has what the user began, and `-c` goes on with that.
+        let list = cli.kit.cheaphand(w, ["sessions"]).out
+        check(list.contains("make it") && !list.contains("Look around."), list)
+        assert cli.kit.cheaphand(w, ["sessions", "--all"]).out.contains("Look around.")
+    }
+}

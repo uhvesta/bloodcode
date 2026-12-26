@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Runs two programs with the same command lines in equal fresh homes and says where they differ.
 
-    scripts/cli.py RUST OURS [--runtime copilot-runtime] [--model testkit-model] [--random N] [--seed S] [-k WORD] [-v]
+    scripts/cli.py RUST OURS [--runtime copilot-runtime] [--random N] [--seed S] [-k WORD] [-v]
 
 Each case has the same folders at the same paths, made anew for each of the two. Compared are
 standard output, standard error, the exit code and every file that is left. What can't be the same
 is evened out first: ids, times, process numbers and ports.
 
 RUST is the program `cheaphand` of the Rust app at afe19a6, OURS is `blood build cli.main`. With
-`--runtime` and `--model` (`blood build testkit.model_main`) whole tasks are run with `-p` as well,
-against the real runtime and a scripted model.
+`--runtime` whole tasks are run with `-p` as well, against the real runtime and a scripted model that
+says what the one of `testkit` does. What the model was asked is compared too.
 """
-import argparse, itertools, json, os, pty, random, re, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time
+import argparse, http.server, itertools, json, os, pty, random, re, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time
 
 VERBS = ["serve", "stop", "login", "setup", "doctor", "sessions", "skills", "mcp", "plugin", "config", "intents", "models", "prompt", "profiles", "review", "completions", "bridge", "names"]
 SUBS = {
@@ -26,8 +26,75 @@ OPTIONS = ["-p", "--print", "--output", "--json", "-c", "--continue", "-r", "--r
 WORDS = ["x", "", "-", "--", "chat", "plan", "ask", "all", "text", "json", "5", "0", "-1", "99999", "+3", "abc", "a=b", "A: b", "zsh", "bash", "é", "two words", "--=x", "-x", "-cx", "-cr", "-mfoo", "-m=foo", "--model=", "--yolo=1", "--mod", "--trus", "--prnt", "--outptu", "--helpp", "--lave", "sesions", "stp", "enable", "install", "disable", "uninstall", "help"]
 
 
+def say(text="", *calls, tokens=100, status=0, after=0, cost=None):
+    return {"text": text, "calls": list(calls), "tokens": tokens, "status": status, "after": after, "cost": cost}
+
+
+def bash(command):
+    return say("", ("bash", {"command": command}))
+
+
+class Model:
+    """Says what the script has, one thing for each request, and keeps what it was asked."""
+
+    def __init__(self, script):
+        self.rest, self.asked, self.lock = list(script), [], threading.Lock()
+        model = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with model.lock:
+                    model.asked.append(body)
+                    n = len(model.asked)
+                    one = model.rest.pop(0) if model.rest else say("Nothing more.")
+                try:
+                    model.answer(self, one, n)
+                except OSError:
+                    pass
+
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.http.daemon_threads = True
+        self.url = "http://127.0.0.1:%d/v1" % self.http.server_port
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+
+    def answer(self, h, one, n):
+        time.sleep(one["after"])
+        if one["status"]:
+            body = json.dumps({"error": {"message": one["text"], "type": "error"}}).encode()
+            h.send_response(one["status"]), h.send_header("Content-Type", "application/json"), h.send_header("Content-Length", str(len(body))), h.end_headers()
+            h.wfile.write(body)
+            return
+        h.send_response(200), h.send_header("Content-Type", "text/event-stream"), h.send_header("Connection", "close"), h.end_headers()
+
+        def piece(delta, finish=None, **more):
+            v = {"id": "c%d" % n, "object": "chat.completion.chunk", "created": 1, "model": "scripted", "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            v.update(more)
+            h.wfile.write(("data: %s\n\n" % json.dumps(v)).encode())
+
+        piece({"role": "assistant", "content": ""})
+        for w in re.findall(r"[^ ]* |[^ ]+", one["text"]):
+            piece({"content": w})
+        for i, (tool, args) in enumerate(one["calls"]):
+            piece({"tool_calls": [{"index": i, "id": "call_%d_%d" % (n, i), "type": "function", "function": {"name": tool, "arguments": json.dumps(args)}}]})
+        piece({}, "tool_calls" if one["calls"] else "stop")
+        last = {"usage": {"prompt_tokens": one["tokens"], "completion_tokens": 10, "total_tokens": one["tokens"] + 10, "prompt_tokens_details": {"cached_tokens": 0}}, "choices": []}
+        if one["cost"] is not None:
+            last["copilot_usage"] = {"total_nano_aiu": one["cost"] * 1000000}
+        piece({}, **last)
+        h.wfile.write(b"data: [DONE]\n\n")
+        h.close_connection = True
+
+    def close(self):
+        self.http.shutdown(), self.http.server_close()
+
+
 class Case:
-    def __init__(self, name, args, stdin="", files=None, env=None, tty=False, before=None, cwd="work", keep=False, steps=None, limit=60):
+    def __init__(self, name, args, stdin="", files=None, env=None, tty=False, before=None, cwd="work", keep=False, steps=None, limit=60, script=None, signals=None, reads=None):
+        self.script, self.signals, self.reads = script, signals, reads
         limit = 15 if tty else limit
         self.name, self.args, self.stdin, self.files, self.env = name, args, stdin, files or {}, env or {}
         self.tty, self.before, self.cwd, self.keep, self.steps, self.limit = tty, before, cwd, keep, steps, limit
@@ -37,7 +104,17 @@ def even(text, root):
     """Takes out what differs from one run to the next."""
     text = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>", text)
     text = re.sub(r"\b1[6-9]\d{8}(\d{3})?(\d{6})?\b", "<time>", text)
-    text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", "<date>", text)
+    text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)", "<date>", text)
+    text = re.sub(r"cheaphand -r [0-9a-f]{8}\b", "cheaphand -r <id>", text)
+    text = re.sub(r"(?m)^( *)(?!abc0|dead|1111)[0-9a-f]{8}(  |#)", r"\1<id>\2", text)
+    # The runtime counts tokens, and an id has now more of them and now fewer.
+    text = re.sub(r"context \d+ of", "context <n> of", text)
+    text = re.sub(r"\"context\":\d+", "\"context\":<n>", text)
+    # It says the title and the size of the context at the same time.
+    text = re.sub(r"((?:\{\"event\":\"usage\"[^\n]*\n)+)(\{\"event\":\"title\"[^\n]*\n)", r"\2\1", text)
+    # How long something took.
+    text = re.sub(r"\b\d+\.\ds\b", "<n>s", text)
+    text = re.sub(r"(\"(?:ms|took|duration|millis|elapsed)\\?\": ?)\d+", r"\1<n>", text)
     text = re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:<port>", text)
     text = re.sub(r"\bpid[ =:]+\d+", "pid <n>", text)
     return text
@@ -58,7 +135,8 @@ def tree(root, home):
                 out[rel] = "folder %o" % (st.st_mode & 0o7777)
             elif stat.S_ISREG(st.st_mode):
                 body = open(path, "rb").read()
-                if rel.startswith("home/.cheaphand/logs/") or "/.git/" in "/" + rel:
+                # What the runtime keeps is its own.
+                if rel.startswith(("home/.cheaphand/logs/", "home/.copilot/session-state/<uuid>/")) or "/.git/" in "/" + rel or "/snapshots/" in rel and rel.endswith("/index"):
                     body = b"(not compared)"
                 out[rel] = "file %o\n%s" % (st.st_mode & 0o7777, even(body.decode("utf-8", "replace"), root))
             else:
@@ -75,6 +153,8 @@ def prepare(root, case, runner):
         if real:
             os.symlink(real, os.path.join(root, "bin", tool))
     for n, (name, body) in enumerate(case.files.items()):
+        if name == "settings":
+            continue
         path = os.path.join(root, name)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
@@ -84,7 +164,9 @@ def prepare(root, case, runner):
     env = {"HOME": root + "/home", "PATH": root + "/bin", "TMPDIR": root + "/tmp", "LANG": "C.UTF-8", "TERM": "xterm", "USER": "you"}
     env.update({k: v.replace("ROOT", root) for k, v in case.env.items()})
     if runner:
-        env.update(runner)
+        with open(root + "/home/.cheaphand/config.json" if os.path.isdir(root + "/home/.cheaphand") else os.makedirs(root + "/home/.cheaphand", 0o700) or root + "/home/.cheaphand/config.json", "w") as f:
+            json.dump(runner, f)
+        env["SCRIPTED_KEY"] = "key"
     if case.before:
         case.before(root, env)
     return env
@@ -116,9 +198,24 @@ def run_tty(argv, env, cwd, limit):
     return out.decode("utf-8", "replace"), "", os.waitstatus_to_exitcode(how)
 
 
-def run_one(program, args, env, cwd, stdin, limit, tty=False):
+def run_one(program, args, env, cwd, stdin, limit, tty=False, signals=None, reads=None):
     if tty:
         return run_tty([program] + args, env, cwd, limit)
+    if signals or reads is not None:
+        # A signal once something was said, or a reader that has seen enough after so many bytes.
+        p = subprocess.Popen([program] + args, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        out = ""
+        if reads is not None:
+            out = p.stdout.read(reads).decode("utf-8", "replace")
+            p.stdout.close()
+        for wait, sig in signals or []:
+            time.sleep(wait)
+            if p.poll() is None:
+                p.send_signal(sig)
+        err = p.stderr.read()
+        if reads is None:
+            out = p.stdout.read().decode("utf-8", "replace")
+        return out, err.decode("utf-8", "replace"), p.wait(limit)
     p = subprocess.Popen([program] + args, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     try:
         out, err = p.communicate(stdin.encode() if isinstance(stdin, str) else stdin, timeout=limit)
@@ -130,17 +227,28 @@ def run_one(program, args, env, cwd, stdin, limit, tty=False):
     return out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), code
 
 
-def run_case(program, case, root, runner):
+def run_case(program, case, root, runtime):
+    model = Model(case.script) if case.script is not None else None
+    runner = None
+    if model:
+        provider = {"type": "openai", "base_url": model.url, "wire_api": "completions", "api_key_env": "SCRIPTED_KEY"}
+        runner = dict({"model": "scripted", "runtime": runtime, "provider": provider}, **case.files.pop("settings", {}))
+        case.files["settings"] = {k: v for k, v in runner.items() if k not in ("model", "runtime", "provider")}
     env = prepare(root, case, runner)
     parts = []
     for args, stdin in case.steps or [(case.args, case.stdin)]:
         args = [a.replace("ROOT", root) for a in args]
-        out, err, code = run_one(program, args, env, os.path.join(root, case.cwd), stdin, case.limit, case.tty)
+        out, err, code = run_one(program, args, env, os.path.join(root, case.cwd), stdin, case.limit, case.tty, case.signals, case.reads)
         parts.append({"args": args, "out": even(out, root), "err": even(err, root), "code": code})
     # A server that a command started ends, so that nothing is written after this.
     if case.keep:
         subprocess.run([program, "stop"], env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
-    return parts, tree(root, root + "/home")
+    left = tree(root, root + "/home")
+    if model:
+        model.close()
+        for n, one in enumerate(model.asked):
+            left["(request %d to the model)" % (n + 1)] = even(json.dumps(one, indent=1, ensure_ascii=False), root)
+    return parts, left
 
 
 def differ(a, b, name=""):
@@ -304,10 +412,44 @@ def servers():
     yield Case("a server", [], keep=True, steps=[(["intents"], ""), (["intents", "--json"], ""), (["todo"], ""), (["doctor"], ""), (["sessions"], ""), (["stop"], ""), (["stop"], "")])
 
 
+def tasks():
+    """Whole tasks with the real runtime."""
+    shape = [bash("echo one; echo two >&2"), say("It is done.", tokens=2000, cost=340)]
+    for form in [[], ["--output", "text"], ["--output", "json"], ["--output", "stream"], ["--json"]]:
+        yield Case("a task", ["-p", "do it", "--yolo"] + form, script=shape)
+        yield Case("a task that needs a yes", ["-p", "do it"] + form, script=[bash("touch made"), say("I can't.")])
+        yield Case("a task that fails", ["-p", "do it"] + form, script=[say("no such model", status=400)])
+        yield Case("a task with input", ["-p", "sum it up"] + form, stdin="a\nb\n", script=[say("Two lines.")])
+        yield Case("a task from input", ["-p", "-"] + form, stdin="what is this", script=[say("A question.")])
+        yield Case("a task with nothing to say", ["-p", "do it"] + form, script=[say("")])
+        yield Case("a goal", ["-p", "/goal ship it", "--max-turns", "2"] + form, script=[say("Working."), say("Still."), say("More."), say("Yet.")])
+    long = "".join("line %d\n" % i for i in range(400))
+    yield Case("a task with input", ["-p", "sum it up"], stdin=long, script=[say("Many lines.")])
+    yield Case("a task with input", ["-p", "sum it up"], stdin=b"\xff\xfe bytes \n", script=[say("Bytes.")])
+    yield Case("a task with options", ["-p", "do it", "--allow", "bash(touch:*)", "--deny", "bash(rm:*)", "--effort", "high", "--plan"], script=[bash("touch made"), say("Done.")])
+    yield Case("a task with options", ["-p", "do it", "--permissions", "nope"], script=[])
+    yield Case("a task with options", ["-p", "do it", "--profile", "lean", "-m", "other"], script=[bash("ls"), say("Done.")])
+    yield Case("a task with options", ["-p", "do it", "--agent", "nobody"], script=[])
+    yield Case("a task with options", ["-p", "do it", "--allow", "("], script=[])
+    yield Case("a task with options", ["-p", "do it", "--autopilot", "--max-turns", "1", "--yolo"], script=[bash("ls"), say("Half."), say("Done.")])
+    yield Case("a task with options", ["-p", "do it", "--add-dir", "../tmp", "-w", "side"], script=[say("Done.")])
+    yield Case("a task with a file", ["-p", "look", "--yolo"], files={"work/a.txt": "one\ntwo\n"}, script=[say("", ("read", {"path": "a.txt"})), say("", ("edit", {"path": "a.txt", "old": "one", "new": "1"})), say("", ("write", {"path": "b.txt", "content": "b"})), say("Done.")])
+    yield Case("a task with a command that fails", ["-p", "do it", "--yolo"], script=[bash("echo bad; exit 3"), say("It failed.")])
+    yield Case("a task with an agent", ["-p", "do it", "--yolo"], script=[say("", ("agent", {"description": "Look", "prompt": "Look around"})), bash("ls"), say("I looked."), say("Done.")])
+    yield Case("going on", [], script=[say("One."), say("Two."), say("Three.")], steps=[(["-p", "first"], ""), (["-p", "second", "-c"], ""), (["sessions"], ""), (["-p", "third", "-c", "--output", "json"], ""), (["sessions", "find", "second"], ""), (["sessions", "remove", "--older", "0"], ""), (["sessions"], "")])
+    yield Case("models", ["models"], script=[])
+    for sig in [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]:
+        for form in ["text", "json", "stream"]:
+            yield Case("a task that is stopped", ["-p", "do it", "--yolo", "--output", form], script=[bash("echo begun; sleep 30"), say("Done.")], signals=[(4, sig)])
+    yield Case("a task that is stopped twice", ["-p", "do it", "--yolo"], script=[bash("trap '' TERM INT; sleep 30"), say("Done.")], signals=[(4, signal.SIGINT), (0.3, signal.SIGINT)])
+    yield Case("a task that nobody reads", ["-p", "do it", "--yolo", "--output", "stream"], script=shape, reads=10)
+    yield Case("a task that nobody reads", ["-p", "do it", "--yolo"], script=shape, reads=0)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("rust"), p.add_argument("ours")
-    p.add_argument("--runtime", default=""), p.add_argument("--model", default="")
+    p.add_argument("--runtime", default="")
     p.add_argument("--random", type=int, default=300), p.add_argument("--seed", type=int, default=1)
     p.add_argument("-k", default=""), p.add_argument("-v", action="store_true"), p.add_argument("--keep-going", type=int, default=30)
     a = p.parse_args()
@@ -316,7 +458,7 @@ def main():
     # Both have the same name at the same place, since some of them say where they are.
     prog = os.path.join(base, "p", "cheaphand")
     os.makedirs(os.path.dirname(prog))
-    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), at_random(a.random, a.seed))
+    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), tasks() if a.runtime else [], at_random(a.random, a.seed))
     count, bad, kinds = 0, 0, {}
     for case in all_cases:
         if a.k and a.k not in case.name and a.k not in " ".join(case.args):
@@ -324,7 +466,7 @@ def main():
         got = []
         for which in [a.rust, a.ours]:
             shutil.copy2(which, prog)
-            got.append(run_case(prog, case, root, None))
+            got.append(run_case(prog, case, root, a.runtime))
         count += 1
         (rp, rt), (op, ot) = got
         said = []
