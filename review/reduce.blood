@@ -1,0 +1,816 @@
+/// What each action changes, and what it asks for.
+namespace review
+
+priv const FINDING: str = "Still finding where things are defined. One moment."
+
+pub fn reduce(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request>) {
+    step(mut s, move a, mut fx)
+    // The editor asks where things are defined once it shows. After a failure, only another go to
+    // definition asks again.
+    if s.view == .Editor && !s.symbols_failed { load_symbols(mut s, mut fx) }
+    load_names(mut s, mut fx)
+}
+
+priv fn load_detail(name: str, mut fx: tca.Effect<Action, Request>) { fx.run_as("detail", .Review { review: name.clone() }) }
+
+priv fn load_reviews(mut fx: tca.Effect<Action, Request>) { fx.run_as("reviews", .Reviews) }
+
+priv fn write(s: State, move write: Write, mut fx: tca.Effect<Action, Request>) {
+    if s.review is .Some(review) { fx.run(.Write { review: review.clone(), write: move write }) }
+}
+
+/// Reads what's missing of the files the panes show.
+priv fn read_shown(mut s: State, mut fx: tca.Effect<Action, Request>) {
+    let .Some(review) = s.review.clone() else { return }
+    let wanted: Vec<(str, str, bool, Option<Change>)> = []
+    {
+        let .Some(d) = s.read() else { return }
+        let shown: Vec<str> = []
+        for p in s.panes { if p.shown() is .Some(.File(path)) { shown.push(path.clone()) } }
+        // Files changed shows every file's diff, and the conversation the lines each thread is on.
+        if s.view == .Files { for c in d.files { shown.push(c.path.clone()) } }
+        if s.view == .Conversation { for c in d.comments { shown.push(c.path.clone()) } }
+        shown.sort()
+        shown.dedup()
+        for path in shown {
+            let change: Option<Change> = .None
+            if s.change(path) is .Some(c) { change = .Some(c.to_owned()) }
+            let hash = match change { .Some(c) => c.hash.clone(), .None => "" }
+            wanted.push((path.clone(), move hash, false, move change))
+        }
+    }
+    for (path, hash, _, change) in move wanted {
+        let t = s.texts.get(path) ?? Text {}
+        if t.hash != hash { t = Text { hash: hash.clone() } }
+        if t.head is .None {
+            if change is .Some(c) && c.status == .Deleted { t.head = .Some(.Ok("")) }
+            else { fx.run(.File { review: review.clone(), path: path.clone(), at: path.clone(), side: .Head, hash: hash.clone() }) }
+        }
+        // A file the review doesn't change has no base to read.
+        if t.base is .None && change is .Some(c) {
+            if c.status == .Added { t.base = .Some(.Ok("")) }
+            else { fx.run(.File { review: review.clone(), path: path.clone(), at: c.from.clone() ?? path.clone(), side: .Base, hash: hash.clone() }) }
+        }
+        s.texts.insert(path, move t)
+    }
+}
+
+/// Puts something into a list at a place, or at its end if it's shorter.
+priv fn put<T>(mut list: Vec<T>, at: u64, move one: T) { let _ = try list.insert(std.num.min(at, list.len()), move one) }
+
+priv fn remember(mut s: State) {
+    let .Some(tab) = s.shown() else { return }
+    let at = Open { pane: s.focused, tab }
+    s.recent.retain { r => r != at }
+    put(mut s.recent, 0, move at)
+}
+
+priv fn open(mut s: State, move tab: Tab, mut fx: tca.Effect<Action, Request>) {
+    if s.panes.is_empty() { s.panes.push(Pane {}) }
+    s.focused = std.num.min(s.focused, s.panes.len() - 1)
+    let f = s.focused
+    let there = s.panes[f].tabs.find_index { t => t == tab }
+    match there {
+        .Some(i) => { s.panes[f].active = i }
+        .None => {
+            let at = std.num.min(s.panes[f].active + 1, s.panes[f].tabs.len())
+            put(mut s.panes[f].tabs, at, tab.clone())
+            s.panes[f].active = at
+        }
+    }
+    if tab is .File(path) {
+        // Its folders open in the tree, as VS Code reveals a file.
+        for i in 0..path.len() { if path.byte(i) == '/' { s.open_folders.insert(path[0..i].clone()) } }
+    }
+    s.overlay = .None
+    remember(mut s)
+    read_shown(mut s, mut fx)
+}
+
+priv fn run(mut s: State, c: Command, mut fx: tca.Effect<Action, Request>) {
+    s.overlay = .None
+    match c {
+        .OpenFile => reduce(mut s, .ShowFiles, mut fx)
+        .About => reduce(mut s, .ShowAbout, mut fx)
+        .SplitRight => reduce(mut s, .SplitRight, mut fx)
+        .CloseEditor => reduce(mut s, .CloseEditor, mut fx)
+        .ToggleSidebar => reduce(mut s, .ToggleSidebar, mut fx)
+        .NextChange => reduce(mut s, .NextChange, mut fx)
+        .MarkSeen => if s.shown_path() is .Some(path) { reduce(mut s, .MarkSeen { paths: [path.clone()], undo: false }, mut fx) }
+        .MarkAllSeen => reduce(mut s, .MarkSeen { paths: [], undo: false }, mut fx)
+        .CopyPrompt => write(s, .Give, mut fx)
+        .Refresh => reduce(mut s, .Load, mut fx)
+        .Find => reduce(mut s, .ShowFind, mut fx)
+        .OpenAsPullRequest => reduce(mut s, .ShowView(.Conversation), mut fx)
+        .BackToCode => reduce(mut s, .ShowView(.Editor), mut fx)
+        .ToggleUh => { let on = s.uh_on(); reduce(mut s, .SetUh(!on), mut fx) }
+    }
+}
+
+/// What a go to definition finds.
+priv enum Looked {
+    /// It isn't known yet: the jump waits for what was asked.
+    Wait
+    Found { why: Why, places: Vec<Place> }
+    /// It's on the definition itself.
+    Itself
+}
+
+/// Reads where the names in the review's files are defined as soon as its code shows, so a jump
+/// needn't wait: all the changed files' at once, and any other file's when the editor opens it.
+priv fn load_names(mut s: State, mut fx: tca.Effect<Action, Request>) {
+    if !s.uh_extras || !(s.view is .Files | .Editor) || s.read() is .None { return }
+    let .Some(review) = s.review.clone() else { return }
+    let wanted: Vec<Slot> = [Slot { side: .Head }, Slot { side: .Base }]
+    if s.view == .Editor && s.shown_path() is .Some(path) && s.change(path) is .None { wanted.push(Slot { side: .Head, path: .Some(path.clone()) }) }
+    for slot in move wanted {
+        if s.names.contains(slot) { continue }
+        fx.run(.Names { review: review.clone(), slot: slot.clone(), version: s.names_version })
+        s.names.insert(move slot, .Waiting)
+    }
+}
+
+/// Asks where things are defined, in any view, unless it's known or on its way.
+priv fn load_symbols(mut s: State, mut fx: tca.Effect<Action, Request>) {
+    if !s.uh_extras || s.symbols is .Some(_) || s.symbols_loading || s.read() is .None { return }
+    let .Some(review) = s.review.clone() else { return }
+    s.symbols_loading = true
+    fx.run_as("symbols", .Symbols { review, side: .Head, uh: s.uh, version: s.symbols_version })
+}
+
+priv fn load_base_symbols(mut s: State, mut fx: tca.Effect<Action, Request>) {
+    if s.base_symbols is .Some(_) || s.base_symbols_loading { return }
+    let .Some(review) = s.review.clone() else { return }
+    s.base_symbols_loading = true
+    fx.run_as("base-symbols", .Symbols { review, side: .Base, uh: s.uh, version: s.symbols_version })
+}
+
+priv fn load_for(mut s: State, side: Side, mut fx: tca.Effect<Action, Request>) {
+    if side == .Base { load_base_symbols(mut s, mut fx) } else { load_symbols(mut s, mut fx) }
+}
+
+/// Where a definition is, for a word on that side.
+priv fn placed(s: State, word: Word, at: At) -> Place {
+    // At the base, a file the review doesn't change is the one there is now.
+    let there = match s.change(at.path) { .Some(c) => c.status != .Added, .None => false }
+    Place { side: if word.side == .Base && there { .Base } else { .Head }, name: at.name.clone(), path: at.path.clone(), line: at.line }
+}
+
+/// Finds what a word is defined by. The reading of the code comes first; uh, or a search by name,
+/// answers for files that aren't read.
+priv fn look_up(mut s: State, word: Word, peek: bool, mut fx: tca.Effect<Action, Request>) -> Looked {
+    match s.said_of(word) {
+        .Waiting => {
+            s.pending_def = .Some((word.clone(), peek))
+            s.pending_view = s.view
+            return .Wait
+        }
+        .Name { why, places } => {
+            if why == .Outside { return .Found { why: .Outside, places: [] } }
+            if why == .Sure {
+                let itself = true
+                for p in places { if !(p.path == word.path && p.line == word.line && word.col == .Some(p.col)) { itself = false } }
+                if itself { return .Itself }
+            } else {
+                // uh may know what this didn't work out.
+                let known: Option<Vec<Place>> = match (if word.side == .Base { s.base_symbols } else { s.symbols }) {
+                    .Some(k) if k.resolved(word.path, word.line, word.word) is .Some(_) => .Some(definitions(s, k, word))
+                    _ => .None
+                }
+                if known is .Some(found) { return .Found { why: .Sure, places: found.clone() } }
+            }
+            let found: Vec<Place> = []
+            for p in places { found.push(placed(s, word, p)) }
+            return .Found { why, places: found }
+        }
+        _ => {}
+    }
+    let found: Option<(bool, Vec<Place>)> = match (if word.side == .Base { s.base_symbols } else { s.symbols }) {
+        .Some(k) => .Some((k.resolved(word.path, word.line, word.word) is .Some(_), definitions(s, k, word)))
+        .None => .None
+    }
+    match move found {
+        .Some((resolved, places)) => .Found { why: if resolved { .Sure } else { .ByName }, places }
+        .None => {
+            s.pending_def = .Some((word.clone(), peek))
+            s.pending_view = s.view
+            load_for(mut s, word.side, mut fx)
+            .Wait
+        }
+    }
+}
+
+/// The definitions a word names, leaving out the one it's on when others are found. For a removed
+/// line, as they were at the base: a changed file's definition then sits in its base version.
+priv fn definitions(s: State, k: Symbols, word: Word) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for i in k.definition(word.path, word.line, word.word) {
+        let d = k.symbols[i]
+        let there = match s.change(d.file) { .Some(c) => c.status != .Added, .None => false }
+        out.push(Place {
+            name: if d.qualified.is_empty() { d.name.clone() } else { d.qualified.clone() }
+            path: d.file.clone(), line: d.line
+            side: if word.side == .Base && there { .Base } else { .Head }
+        })
+    }
+    out
+}
+
+/// Shows where the definition a word is on is used.
+priv fn show_uses(mut s: State, move word: Word, mut fx: tca.Effect<Action, Request>) {
+    let .Some(review) = s.review.clone() else { return }
+    let .Some(col) = word.col else { return }
+    s.def_peek = .Some(DefPeek { word: word.clone(), uses: .Some(.None) })
+    fx.run_as("uses", .Uses { review, word, col })
+}
+
+/// Has Files changed show a definition's lines, and the few above them, when the diff leaves them
+/// out. A long one shows its start.
+priv fn reveal(mut s: State, path: str, line: u32, end: u32) {
+    let from = std.num.max(line.saturating_sub(3), 1)
+    let to = std.num.clamp(end, line, line + 40)
+    let shown = s.revealed.get(path) ?? []
+    for (a, b) in shown { if a <= from && to <= b { return } }
+    shown.push((from, to))
+    s.revealed.insert(path.clone(), shown)
+}
+
+/// Opens a file in the focused editor and scrolls it to a line.
+priv fn go_to(mut s: State, path: str, line: u32, mut fx: tca.Effect<Action, Request>) {
+    s.peek = .None
+    s.at_base = false
+    s.jumps += 1
+    s.goto = .Some(Goto { path: path.clone(), line, jump: s.jumps })
+    s.landed = .Some(Spot { path: path.clone(), side: .Head, line })
+    open(mut s, .File(path.clone()), mut fx)
+}
+
+/// Forgets where things are defined, on both sides: what was read is no longer so, and an answer
+/// still on its way isn't either.
+priv fn forget_symbols(mut s: State) {
+    s.symbols_version += 1
+    s.symbols_failed = false
+    s.symbols = .None
+    s.symbols_loading = false
+    s.base_symbols = .None
+    s.base_symbols_loading = false
+}
+
+/// Forgets where names are defined, as the files they're in changed.
+priv fn forget_names(mut s: State) {
+    s.names_version += 1
+    s.names.clear()
+}
+
+/// Reading where things are defined failed. It isn't kept as an answer with nothing in it, so the
+/// next go to definition asks again.
+priv fn symbols_error(mut s: State, error: str) {
+    s.symbols_failed = true
+    if s.pending_def is .Some(_) {
+        s.pending_def = .None
+        let end = error.len()
+        while end > 0 && error.byte(end - 1) == '.' { end -= 1 }
+        s.notice = .Some("Couldn't read where things are defined: ${error[0..end]}. Try again.")
+    }
+}
+
+/// A go to definition or peek asked before the definitions came.
+priv fn run_pending(mut s: State, mut fx: tca.Effect<Action, Request>) {
+    // You went on to something else: don't pull the page back.
+    if s.view != s.pending_view { s.pending_def = .None }
+    let .Some((word, peek)) = s.pending_def.clone() else { return }
+    let ready = match s.said_of(word) {
+        .Waiting => false
+        .Name { .. } => true
+        // Asked again, the jump asks for the definitions itself.
+        _ => if word.side == .Base { s.base_symbols is .Some(_) || !s.base_symbols_loading } else { s.symbols is .Some(_) || !s.symbols_loading }
+    }
+    if !ready { return }
+    s.pending_def = .None
+    s.notice = .None
+    reduce(mut s, if peek { .PeekDefinition(word) } else { .GoToDefinition(word) }, mut fx)
+}
+
+/// Reads the file the peek's place is in.
+priv fn read_peek(mut s: State, mut fx: tca.Effect<Action, Request>) {
+    let .Some(review) = s.review.clone() else { return }
+    let place: Option<Place> = .None
+    if s.def_peek is .Some(p) && p.at < p.places.len() { place = .Some(p.places[p.at].clone()) }
+    let .Some(at) = place else { return }
+    if s.def_peek is .Some(p) { s.def_peek = .Some(DefPeek { text: .None, ..p.clone() }) }
+    fx.run(.PeekFile { review, path: at.path.clone(), side: at.side })
+}
+
+/// Where a line of a file's base version is now, if the change kept it.
+pub fn State.kept_line(s: State, path: str, line: u32) -> Option<u32> {
+    let .Some(t) = s.texts.get_view(path) else { return .None }
+    let .Some(.Ok(base)) = t.base.clone() else { return .None }
+    let .Some(.Ok(head)) = t.head.clone() else { return .None }
+    let at = line.to_u64().saturating_sub(1)
+    for o in text.similar.steps(text.similar.lines_of(base), text.similar.lines_of(head)) {
+        if o.tag == .Equal && at >= o.a && at < o.a + o.a_len { return .Some((o.b + at - o.a + 1).to_u32()) }
+    }
+    .None
+}
+
+/// Scrolls Files changed to a line of a file, as it is now or as it was at the base, with `below`
+/// lines after it, showing the file when a filter hides it.
+priv fn show_in_files(mut s: State, path: str, line: u32, side: Side, below: u32, mut fx: tca.Effect<Action, Request>) {
+    let hidden = false
+    if s.read() is .Some(d) {
+        hidden = true
+        for i in s.shown_files() { if d.files[i].path == path { hidden = false } }
+    }
+    if hidden {
+        s.file_filter = ""
+        s.hide_viewed = false
+        s.hidden_kinds.clear()
+        s.notice = .Some("Took the file filter off to show $path.")
+    }
+    let now = if side == .Head { Option<u32>.Some(line) } else { s.kept_line(path, line) }
+    if now is .Some(n) { reveal(mut s, path, n, n + below) }
+    reduce(mut s, .JumpTo { path: path.clone(), line: .Some(line) }, mut fx)
+    s.at_base = side == .Base
+    s.landed = .Some(Spot { path: path.clone(), side, line })
+}
+
+/// Goes to a definition, leaving Back to return to the word. In Files changed it scrolls there when
+/// the file is among the changes, and otherwise opens it in the editor.
+priv fn go_to_place(mut s: State, word: Word, place: Place, mut fx: tca.Effect<Action, Request>) {
+    s.def_peek = .None
+    s.back.push(Back { view: s.view, path: word.path.clone(), line: word.line, side: word.side })
+    if s.view == .Files && s.change(place.path) is .Some(_) { return show_in_files(mut s, place.path, place.line, place.side, 12, mut fx) }
+    if s.view != .Editor {
+        s.overlay = .None
+        s.view = .Editor
+        s.at_file = .None
+    }
+    // A definition as the base had it: the editor shows the file as it is now, so go to the one
+    // there with the same name.
+    let line = place.line
+    if place.side == .Base {
+        let now: Option<u32> = .None
+        if s.symbols is .Some(k) {
+            for d in k.symbols { if d.file == place.path && d.name == word.word { now = .Some(d.line); break } }
+        }
+        if now is .None { now = s.kept_line(place.path, place.line) }
+        match now {
+            .Some(n) => { line = n }
+            .None => {
+                s.notice = .Some("${word.word} isn't in ${place.path} any more; the peek shows it as it was.")
+                s.back.truncate(s.back.len() - 1)
+                return
+            }
+        }
+    }
+    go_to(mut s, place.path, line, mut fx)
+}
+
+priv fn flip(mut set: Set<str>, key: str) {
+    if set.contains(key) { let _ = set.remove(key) } else { let _ = set.insert(key.clone()) }
+}
+
+priv fn step(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request>) {
+    match move a {
+        .ShowView(view) => {
+            s.overlay = .None
+            s.menu = .None
+            if s.view == .Files && view == .Editor && s.at_file is .Some((file, _)) {
+                // Code goes back to the editor on the file it was at.
+                let path = file.clone()
+                s.view = view
+                return reduce(mut s, .OpenFile(path), mut fx)
+            }
+            // From the conversation it starts at the top, or where it was left.
+            if view == .Files && s.view == .Editor {
+                s.at_file = match s.shown_path() { .Some(p) => .Some((p, .None)), .None => .None }
+            }
+            if view != .Files { s.at_file = .None }
+            s.view = view
+            read_shown(mut s, mut fx)
+        }
+        .JumpTo { path, line } => {
+            s.landed = .None
+            s.menu = .None
+            s.jumps += 1
+            s.view = .Files
+            let _ = s.folded.remove(path)
+            s.at_base = false
+            s.at_file = .Some((path, line))
+            read_shown(mut s, mut fx)
+        }
+        .OpenInEditor(path) => {
+            s.overlay = .None
+            s.view = .Editor
+            s.at_file = .None
+            reduce(mut s, .OpenFile(path), mut fx)
+        }
+        .OpenPullMode => {
+            s.overlay = .None
+            s.menu = .None
+            // The file at hand: where Files changed is, the one shown, or the first change not
+            // seen yet.
+            let file: Option<str> = match s.at_file { .Some((f, _)) => .Some(f.clone()), .None => s.shown_path() }
+            if file is .None { file = first_change(s) }
+            s.view = .Editor
+            s.panel = .Pull
+            s.sidebar = true
+            s.at_file = .None
+            match move file { .Some(f) => reduce(mut s, .OpenFile(f), mut fx), .None => read_shown(mut s, mut fx) }
+        }
+        .ShowPanel(panel) => {
+            if s.sidebar && s.panel == panel { s.sidebar = false } else { s.sidebar = true; s.panel = panel }
+        }
+        .SetDiff(options) => { s.diff = options }
+        .TogglePullFolder(path) => flip(mut s.pull_closed, path)
+        .TogglePullFiles => { s.pull_files_shut = !s.pull_files_shut }
+        .CollapsePullFolders => {
+            let paths: Vec<str> = []
+            if s.read() is .Some(d) { for c in d.files { paths.push(c.path.clone()) } }
+            let folders: Set<str> = Set.new()
+            let all = true
+            for r in pull_rows(paths, Set.new(), false) {
+                if !r.folder { continue }
+                if !s.pull_closed.contains(r.path) { all = false }
+                folders.insert(r.path.clone())
+            }
+            if all { s.pull_closed.clear() } else { s.pull_closed = folders }
+        }
+        .SetPullList(list) => { s.pull_list = list }
+        .FoldFile(path) => flip(mut s.folded, path)
+        .ToggleFileTree => { s.file_tree = !s.file_tree }
+        .FilterFiles(words) => { s.file_filter = words }
+        .ToggleHideViewed => { s.hide_viewed = !s.hide_viewed }
+        .ToggleKind(k) => flip(mut s.hidden_kinds, k)
+        .ShowMenu(menu) => { s.menu = if s.menu == menu { .None } else { menu } }
+        .StartPullComment => { s.composer = .Some(Composer {}) }
+        .Finish => write(s, .Finish, mut fx)
+        .Load => {
+            load_reviews(mut fx)
+            if s.review is .Some(name) { load_detail(name, mut fx) }
+        }
+        .Loaded(reviews) => {
+            let first: Option<str> = .None
+            let gone = false
+            if reviews is .Ok(rows) {
+                if rows.len() > 0 { first = .Some(rows[0].name.clone()) }
+                if s.review is .Some(name) { gone = rows.find_index({ r => r.name == name }) is .None }
+            }
+            s.reviews = .Some(reviews)
+            if s.review is .None || gone {
+                if first is .Some(name) { return reduce(mut s, .OpenReview(name.clone()), mut fx) }
+                if gone {
+                    s.review = .None
+                    s.detail = .None
+                }
+            }
+        }
+        .Changed(name) => {
+            load_reviews(mut fx)
+            if !s.is_open(name) { return }
+            // Asked again once the review is read again.
+            forget_symbols(mut s)
+            forget_names(mut s)
+            let waits: Option<Side> = match s.pending_def { .Some((w, _)) => .Some(w.side), .None => .None }
+            if waits is .Some(side) { load_for(mut s, side, mut fx) }
+            load_detail(name, mut fx)
+        }
+        .OpenReview(name) => {
+            s.overlay = .None
+            if s.is_open(name) { return }
+            load_detail(name, mut fx)
+            s.review = .Some(name)
+            s.detail = .None
+            s.texts.clear()
+            s.panes = [Pane {}]
+            s.focused = 0
+            s.recent.clear()
+            s.composer = .None
+            s.open_folders.clear()
+            s.pull_closed.clear()
+            forget_symbols(mut s)
+            forget_names(mut s)
+            s.pending_def = .None
+            s.def_peek = .None
+            s.landed = .None
+            s.revealed.clear()
+            s.back.clear()
+            s.highlight = .None
+            s.peek = .None
+            s.goto = .None
+        }
+        .DetailLoaded { review, detail } => {
+            if !s.is_open(review) { return }
+            let first = s.detail is .None
+            s.detail = .Some(detail)
+            let empty = true
+            for p in s.panes { if !p.tabs.is_empty() { empty = false } }
+            if first && empty {
+                // A review opens on what it's about, then its first change.
+                let about = match s.read() { .Some(d) => !d.context.is_empty(), .None => false }
+                if first_change(s) is .Some(path) {
+                    open(mut s, .File(path.clone()), mut fx)
+                    if about {
+                        put(mut s.panes[0].tabs, 0, .Context)
+                        s.panes[0].active = 1
+                    }
+                    return
+                }
+                if about { return open(mut s, .Context, mut fx) }
+            }
+            read_shown(mut s, mut fx)
+        }
+        .TextLoaded { review, path, side, hash, text: got } => {
+            if !s.is_open(review) { return }
+            let t = s.texts.get(path) ?? return
+            if t.hash != hash { return }
+            if side == .Head { t.head = .Some(got) } else { t.base = .Some(got) }
+            s.texts.insert(path, move t)
+        }
+        .ToggleFolder(path) => flip(mut s.open_folders, path)
+        .OpenFile(path) => open(mut s, .File(path), mut fx)
+        .SymbolsLoaded { review, version, symbols } => {
+            if !s.is_open(review) || version != s.symbols_version { return }
+            s.symbols_loading = false
+            match move symbols {
+                .Ok(k) => {
+                    let failed = k.failed.clone()
+                    s.symbols = .Some(k)
+                    s.symbols_failed = false
+                    run_pending(mut s, mut fx)
+                    // After the jump, which takes older notices away.
+                    if !failed.is_empty() { s.notice = .Some("$failed, so go to definition guesses by name here.") }
+                }
+                .Err(e) => symbols_error(mut s, e)
+            }
+        }
+        .BaseSymbolsLoaded { review, version, symbols } => {
+            if !s.is_open(review) || version != s.symbols_version { return }
+            s.base_symbols_loading = false
+            match move symbols {
+                .Ok(k) => { s.base_symbols = .Some(k); run_pending(mut s, mut fx) }
+                .Err(e) => symbols_error(mut s, e)
+            }
+        }
+        .HighlightWord(word) => { s.landed = .None; s.highlight = word }
+        .GoToDefinition(word) => {
+            if !s.uh_extras { return }
+            s.highlight = .Some(word.clone())
+            match look_up(mut s, word, false, mut fx) {
+                .Wait => { s.notice = .Some(FINDING) }
+                .Itself => show_uses(mut s, word, mut fx)
+                .Found { why, places } => {
+                    let n = places.len()
+                    if n == 1 && why != .Guess { go_to_place(mut s, word, places[0], mut fx) }
+                    else if n <= 1 || s.view == .Files || why == .Guess { reduce(mut s, .PeekDefinition(word), mut fx) }
+                    else { s.peek = .Some(Peek { title: "$n definitions of ${word.word}", path: word.path.clone(), line: word.line, places }) }
+                }
+            }
+        }
+        .PeekDefinition(word) => {
+            if !s.uh_extras { return }
+            s.highlight = .Some(word.clone())
+            s.peek = .None
+            match look_up(mut s, word, true, mut fx) {
+                .Wait => { s.notice = .Some(FINDING) }
+                .Itself => show_uses(mut s, word, mut fx)
+                .Found { why, places } => {
+                    s.def_peek = .Some(DefPeek { word, places, why })
+                    read_peek(mut s, mut fx)
+                }
+            }
+        }
+        .NamesLoaded { slot, review, version, names } => {
+            if !s.is_open(review) || version != s.names_version { return }
+            let asked: Asked = match move names { .Ok(n) => if n.failed.is_empty() { .Here(n) } else { .Failed(n.failed.clone()) }, .Err(e) => .Failed(e) }
+            s.names.insert(slot, asked)
+            run_pending(mut s, mut fx)
+        }
+        .UsesLoaded { word, uses } => {
+            if s.def_peek is .Some(p) && p.word == word && p.uses is .Some(_) { s.def_peek = .Some(DefPeek { uses: .Some(.Some(uses)), ..p.clone() }) }
+        }
+        .GoToUse(i) => {
+            let .Some(p) = s.def_peek.clone() else { return }
+            let .Some(.Some(.Ok(uses))) = p.uses.clone() else { return }
+            if i >= uses.uses.len() { return }
+            let at = uses.uses[i].clone()
+            let there = match s.change(at.path) { .Some(c) => c.status != .Added, .None => false }
+            go_to_place(mut s, p.word, Place { name: p.word.word.clone(), path: at.path.clone(), line: at.line, side: if there { p.word.side } else { .Head } }, mut fx)
+        }
+        .DefPeekText { path, side, text: got } => {
+            if s.def_peek is .Some(p) && p.at < p.places.len() && p.places[p.at].path == path && p.places[p.at].side == side { s.def_peek = .Some(DefPeek { text: .Some(got), ..p.clone() }) }
+        }
+        .DefPeekPick(i) => {
+            let moved = false
+            if s.def_peek is .Some(p) && i < p.places.len() && i != p.at { moved = true; s.def_peek = .Some(DefPeek { at: i, ..p.clone() }) }
+            if moved { read_peek(mut s, mut fx) }
+        }
+        .DefPeekGo => {
+            let .Some(p) = s.def_peek.clone() else { return }
+            if p.at < p.places.len() { go_to_place(mut s, p.word, p.places[p.at], mut fx) }
+        }
+        .CloseDefPeek => { s.def_peek = .None }
+        .BackToFiles => {
+            while s.back.len() > 0 {
+                if s.back[s.back.len() - 1].view == .Files { return reduce(mut s, .GoBack, mut fx) }
+                s.back.truncate(s.back.len() - 1)
+            }
+            reduce(mut s, .ShowView(.Files), mut fx)
+        }
+        .GoBack => {
+            if s.back.is_empty() { s.notice = .Some("Nothing to go back to."); return }
+            let to = s.back[s.back.len() - 1].clone()
+            s.back.truncate(s.back.len() - 1)
+            s.def_peek = .None
+            if to.view == .Files { return show_in_files(mut s, to.path, to.line, to.side, 0, mut fx) }
+            if s.view != .Editor {
+                s.view = .Editor
+                s.at_file = .None
+            }
+            go_to(mut s, to.path, to.line, mut fx)
+        }
+        .SetUh(on) => {
+            if !s.uh_extras { return }
+            s.uh = .Some(on)
+            // Asked again, with uh or without, once the editor shows.
+            forget_symbols(mut s)
+            s.peek = .None
+            s.def_peek = .None
+            s.notice = .Some(if on { "uh is on: go to definition goes where uh resolves each name." } else { "uh is off: go to definition guesses by name." })
+        }
+        .Settings { uh, uh_extras } => {
+            s.uh_started = uh && uh_extras
+            s.uh_extras = uh_extras
+            if !uh_extras {
+                // What came before the answer goes too.
+                s.uh = .None
+                forget_symbols(mut s)
+                s.pending_def = .None
+                s.def_peek = .None
+                s.peek = .None
+                s.back.clear()
+            }
+        }
+        .GoToLine { path, line } => go_to(mut s, path, line, mut fx)
+        .ClosePeek => { s.peek = .None }
+        .Notice(words) => { s.notice = .Some(words) }
+        .ShowAbout => open(mut s, .Context, mut fx)
+        .ShowTab { pane, index } => {
+            if pane < s.panes.len() && index < s.panes[pane].tabs.len() {
+                s.panes[pane].active = index
+                s.focused = pane
+                remember(mut s)
+            }
+            read_shown(mut s, mut fx)
+        }
+        .CloseTab { pane, index } => {
+            if pane >= s.panes.len() || index >= s.panes[pane].tabs.len() { return }
+            let _ = try s.panes[pane].tabs.remove(index)
+            let left = s.panes[pane].tabs.len()
+            if s.panes[pane].active >= left || s.panes[pane].active > index { s.panes[pane].active = s.panes[pane].active.saturating_sub(1) }
+            if left == 0 && s.panes.len() > 1 {
+                let _ = try s.panes.remove(pane)
+                s.recent.retain { r => r.pane != pane }
+                for r in mut s.recent { if r.pane > pane { r.pane -= 1 } }
+                s.focused = std.num.min(s.focused, s.panes.len() - 1)
+            }
+            let panes = s.panes.clone()
+            s.recent.retain { r => r.pane < panes.len() && panes[r.pane].tabs.contains(r.tab) }
+            read_shown(mut s, mut fx)
+        }
+        .CloseEditor => {
+            let pane = s.focused
+            let index = if pane < s.panes.len() { s.panes[pane].active } else { 0 }
+            reduce(mut s, .CloseTab { pane, index }, mut fx)
+        }
+        .SplitRight => {
+            let .Some(tab) = s.shown() else { return }
+            let at = s.focused + 1
+            put(mut s.panes, at, Pane { tabs: [tab] })
+            for r in mut s.recent { if r.pane >= at { r.pane += 1 } }
+            s.focused = at
+            remember(mut s)
+        }
+        .FocusPane(pane) => if pane < s.panes.len() {
+            s.focused = pane
+            remember(mut s)
+        }
+        .ToggleSidebar => { s.sidebar = !s.sidebar }
+        .NextChange => {
+            let next: Option<str> = .None
+            if s.read() is .Some(d) && d.files.len() > 0 {
+                let i: u64 = 0
+                if s.shown_path() is .Some(p) && d.at(p) is .Some(n) { i = (n + 1) % d.files.len() }
+                next = .Some(d.files[i].path.clone())
+            }
+            if next is .Some(path) { open(mut s, .File(path.clone()), mut fx) }
+        }
+        .ShowCommands => { s.overlay = .Some(.Commands {}) }
+        .ShowFiles => { s.overlay = .Some(.Files {}) }
+        .ShowEditors => {
+            let count = std.num.max(s.editors().len(), 1)
+            let now: Option<u64> = match s.overlay { .Some(.Editors { selected }) => .Some(selected), _ => .None }
+            s.overlay = .Some(.Editors { selected: match now { .Some(i) => (i + 1) % count, .None => if count > 1 { 1 } else { 0 } } })
+        }
+        .Query(query) => match s.overlay {
+            .Some(.Commands { .. }) => { s.overlay = .Some(.Commands { query, selected: 0 }) }
+            .Some(.Files { .. }) => { s.overlay = .Some(.Files { query, selected: 0 }) }
+            _ => {}
+        }
+        .Move(by) => {
+            let count = s.rows().len().to_i64()
+            if count == 0 { return }
+            let to = (((s.selected().to_i64() + by) % count + count) % count).to_u64()
+            s.overlay = match s.overlay {
+                .Some(.Commands { query, .. }) => .Some(.Commands { query: query.clone(), selected: to })
+                .Some(.Files { query, .. }) => .Some(.Files { query: query.clone(), selected: to })
+                .Some(.Editors { .. }) => .Some(.Editors { selected: to })
+                .None => .None
+            }
+        }
+        .Choose => { let at = s.selected(); reduce(mut s, .ChooseRow(at), mut fx) }
+        .ChooseRow(at) => {
+            let rows = s.rows()
+            s.overlay = .None
+            if at >= rows.len() { return }
+            match rows[at].pick {
+                .Command(c) => run(mut s, c, mut fx)
+                .File(path) => open(mut s, .File(path.clone()), mut fx)
+                .Editor(o) => {
+                    if o.pane >= s.panes.len() { return }
+                    if s.panes[o.pane].tabs.find_index({ t => t == o.tab }) is .Some(index) { reduce(mut s, .ShowTab { pane: o.pane, index }, mut fx) }
+                }
+            }
+        }
+        .Run(c) => run(mut s, c, mut fx)
+        .Dismiss => {
+            if s.overlay is .Some(_) { s.overlay = .None }
+            else if s.composer is .Some(_) { s.composer = .None }
+            else if s.find is .Some(_) { s.find = .None }
+            else if s.peek is .Some(_) { s.peek = .None }
+            else if s.def_peek is .Some(_) { s.def_peek = .None }
+            else if s.highlight is .Some(_) { s.highlight = .None }
+            else { s.notice = .None }
+        }
+        .ShowFind => {
+            s.overlay = .None
+            if s.find is .None { s.find = .Some(Find {}) }
+        }
+        .FindQuery(query) => if s.find is .Some(f) && f.query != query { s.find = .Some(Find { query }) }
+        .FindMove(by) => if s.find is .Some(f) { s.find = .Some(Find { query: f.query.clone(), at: f.at + by }) }
+        .StartComment { path, side, from: first, line } => {
+            s.composer = .Some(Composer { path, side, from: std.num.min(first, line), line: std.num.max(line, first) })
+        }
+        .StartReply(id) => {
+            let found: Option<Composer> = .None
+            if s.read() is .Some(d) && d.comments.find_index({ c => c.id == id }) is .Some(i) {
+                let c = d.comments[i]
+                found = .Some(Composer { path: c.path.clone(), side: c.side, from: c.first(), line: c.line, reply_to: .Some(id) })
+            }
+            if found is .Some(_) { s.composer = found }
+        }
+        .Compose(words) => if s.composer is .Some(c) { s.composer = .Some(Composer { text: words, ..c.clone() }) }
+        .Send => {
+            let what: Option<Write> = .None
+            if s.composer is .Some(c) {
+                let body = text.trim(c.text).to_owned()
+                if body.is_empty() || c.sending { return }
+                what = .Some(match c.reply_to {
+                    .Some(id) => .Reply { id, body }
+                    .None => if c.path.is_empty() { .Remark { body } } else { .Comment { path: c.path.clone(), from: c.from, line: c.line, side: c.side, body } }
+                })
+            }
+            if move what is .Some(w) {
+                if s.composer is .Some(c) { s.composer = .Some(Composer { sending: true, ..c.clone() }) }
+                write(s, w, mut fx)
+            }
+        }
+        .Written(error) => {
+            match error {
+                .None => {
+                    if s.composer is .Some(c) && c.sending { s.composer = .None }
+                    s.notice = .None
+                }
+                .Some(e) => {
+                    if s.composer is .Some(c) { s.composer = .Some(Composer { sending: false, ..c.clone() }) }
+                    s.notice = .Some(e.clone())
+                }
+            }
+            if s.review is .Some(name) {
+                load_detail(name, mut fx)
+                load_reviews(mut fx)
+            }
+        }
+        .Resolve { id, resolved } => write(s, .Resolve { id, resolved }, mut fx)
+        .MarkSeen { paths, undo } => write(s, .Clear { paths, undo }, mut fx)
+        .Copy { text: words, notice } => fx.run(.Copy { text: words, notice })
+        .Copied(notice) => { s.notice = .Some(notice) }
+    }
+}
+
+/// The first change not seen yet, or the first.
+priv fn first_change(s: State) -> Option<str> {
+    let .Some(d) = s.read() else { return .None }
+    for c in d.files { if !c.seen { return .Some(c.path.clone()) } }
+    if d.files.len() > 0 { .Some(d.files[0].path.clone()) } else { .None }
+}

@@ -1,0 +1,585 @@
+namespace review.model_tests
+
+/// A page over a review in memory.
+priv struct Desk { store: tca.Store<review.State, review.Action, review.Request>, fake: review.fixture.Fake }
+
+/// Answers all that was asked, and what the answers ask for.
+priv fn Desk.settle(mut d: Desk) { while d.store.next_request(0) is .Some(r) { d.store.send(d.fake.answer(r)) } }
+
+/// Sends an action, and has all that it asks for answered.
+priv fn Desk.act(mut d: Desk, move a: review.Action) { d.store.send(move a); d.settle() }
+
+/// Answers all but where names are defined, whose requests come back.
+priv fn Desk.hold(mut d: Desk, held: |review.Request| -> bool) -> Vec<review.Request> {
+    let out: Vec<review.Request> = []
+    while d.store.next_request(0) is .Some(r) { if held(r) { out.push(r.clone()) } else { d.store.send(d.fake.answer(r)) } }
+    out
+}
+
+priv fn open_with(move fake: review.fixture.Fake) -> Desk {
+    let s = review.State.new("sync-42", .Editor, true)
+    s.uh_extras = true
+    let d = Desk { store: tca.Store.new(s, review.reduce), fake }
+    d.act(.Load)
+    d
+}
+
+priv fn open() -> Desk { open_with(review.fixture.Fake.new()) }
+
+/// In Files changed, with the definitions read.
+priv fn in_files() -> Desk {
+    let d = open()
+    d.act(.JumpTo { path: "src/sync.rs", line: .Some(9) })
+    d
+}
+
+priv fn titles(s: review.State, pane: u64) -> str {
+    let out: Vec<str> = []
+    for t in s.panes[pane].tabs { out.push(match t { .File(p) => p.clone(), .Context => "about" }) }
+    std.text.join(out, " ")
+}
+
+priv fn word(path: str, line: u32, name: str) -> review.Word { review.Word { path: path.clone(), line, word: name.clone() } }
+
+priv fn read(t: Option<review.Got<str>>) -> str { match t { .Some(.Ok(w)) => w.clone(), .Some(.Err(e)) => "failed: $e", .None => "none" } }
+
+test "a review opens on its context then its first change" {
+    let d = open()
+    let s = d.store.state
+    assert titles(s, 0) == "about src/lib.rs"
+    assert s.panes[0].active == 1
+    assert s.open_folders.contains("src")
+    let t = s.texts.get("src/lib.rs")?
+    assert read(t.head) == "pub mod retry;\npub mod sync;\n"
+    assert read(t.base) == "pub mod sync;\npub mod old;\n"
+}
+
+test "added and deleted files read only the side they have" {
+    let d = open()
+    d.act(.OpenFile("src/old.rs"))
+    d.act(.OpenFile("src/retry.rs"))
+    assert read(d.store.state.texts.get("src/old.rs")?.head) == ""
+    assert read(d.store.state.texts.get("src/retry.rs")?.base) == ""
+    for r in d.fake.asked {
+        if r is .File { path, side, .. } {
+            assert !(path == "src/old.rs" && side == .Head)
+            assert !(path == "src/retry.rs" && side == .Base)
+        }
+    }
+}
+
+test "a file the review leaves alone has no base" {
+    let d = open()
+    d.act(.OpenFile("README.md"))
+    let t = d.store.state.texts.get("README.md")?
+    assert t.head is .Some(_)
+    assert t.base is .None
+}
+
+test "opening an open file shows its tab" {
+    let d = open()
+    d.act(.OpenFile("src/sync.rs"))
+    d.act(.OpenFile("src/lib.rs"))
+    assert d.store.state.panes[0].active == 1
+    assert d.store.state.panes[0].tabs.len() == 3
+}
+
+test "split right copies the tab and closing its last tab closes the group" {
+    let d = open()
+    d.act(.SplitRight)
+    assert d.store.state.focused == 1
+    assert d.store.state.panes.len() == 2
+    assert titles(d.store.state, 1) == "src/lib.rs"
+    d.act(.CloseEditor)
+    assert d.store.state.focused == 0
+    assert d.store.state.panes.len() == 1
+}
+
+test "ctrl tab starts on the editor before this one" {
+    let d = open()
+    d.act(.OpenFile("src/sync.rs"))
+    d.act(.ShowEditors)
+    assert d.store.state.selected() == 1
+    // Tabs not shown yet come after the ones that were.
+    let rows = d.store.state.rows()
+    assert rows[0].detail == "src/sync.rs"
+    assert rows[1].detail == "src/lib.rs"
+    assert rows[2].label == "About this review"
+    // ⌃Tab again moves on; letting go of ⌃ picks.
+    d.act(.ShowEditors)
+    assert d.store.state.selected() == 2
+    d.act(.Choose)
+    assert d.store.state.overlay is .None
+    assert d.store.state.shown() == .Some(.Context)
+}
+
+test "quick open finds files by their letters" {
+    let d = open()
+    d.act(.ShowFiles)
+    d.act(.Query("rtry"))
+    assert d.store.state.rows()[0].pick == .File("src/retry.rs")
+    d.act(.Choose)
+    assert d.store.state.overlay is .None
+    assert d.store.state.shown_path() == .Some("src/retry.rs")
+}
+
+test "the command palette runs what it lists" {
+    let d = open()
+    d.act(.ShowCommands)
+    assert d.store.state.rows().len() == 13
+    d.act(.Query("toggle folders"))
+    assert d.store.state.rows()[0].pick == .Command(.ToggleSidebar)
+    d.act(.Choose)
+    assert d.store.state.overlay is .None
+    assert !d.store.state.sidebar
+}
+
+test "a comment on several lines goes with its range" {
+    let d = open()
+    d.act(.StartComment { path: "src/sync.rs", side: .Head, from: 9, line: 7 })
+    let c = d.store.state.composer.clone() ?? review.Composer {}
+    assert (c.from, c.line) == (7, 9)
+    d.act(.Compose("  "))
+    d.act(.Send)
+    // An empty comment isn't sent.
+    assert d.store.state.composer is .Some(c) && !c.sending
+    d.act(.Compose("Why **three**?"))
+    d.store.send(.Send)
+    assert d.store.state.composer is .Some(c) && c.sending
+    d.settle()
+    assert d.store.state.composer is .None
+    let .Some(now) = d.store.state.read() else { return }
+    let new = now.comments[now.comments.len() - 1].clone()
+    assert new.body == "Why **three**?"
+    assert (new.first(), new.line) == (7, 9)
+}
+
+test "replies and resolving go to the thread" {
+    let d = open()
+    d.act(.StartReply(1))
+    assert d.store.state.composer is .Some(c) && c.reply_to == .Some(1)
+    d.act(.Compose("Done, it doubles now."))
+    d.act(.Send)
+    assert d.store.state.composer is .None
+    assert d.store.state.read() is .Some(now) && now.comments[0].replies.len() == 2
+    d.act(.Resolve { id: 1, resolved: true })
+    assert d.store.state.open_comments() == 2
+}
+
+test "what couldn't be sent stays, and says why" {
+    let d = open()
+    d.act(.StartPullComment)
+    d.act(.Compose("All good."))
+    d.store.send(.Send)
+    let r = d.store.next_request(0) ?? review.Request.Reviews
+    assert r == .Write { review: "sync-42", write: .Remark { body: "All good." } }
+    d.act(.Written(.Some("The agent is gone.")))
+    assert d.store.state.composer is .Some(c) && !c.sending && c.text == "All good."
+    assert d.store.state.notice == .Some("The agent is gone.")
+}
+
+test "next change walks the changed files" {
+    let d = open()
+    d.act(.NextChange)
+    assert d.store.state.shown_path() == .Some("src/old.rs")
+}
+
+test "find opens moves and closes" {
+    let d = open()
+    d.act(.Run(.Find))
+    assert d.store.state.find == .Some(review.Find {})
+    d.act(.FindQuery("retry"))
+    d.act(.FindMove(1))
+    assert d.store.state.find == .Some(review.Find { query: "retry", at: 1 })
+    d.act(.FindMove(-2))
+    assert d.store.state.find == .Some(review.Find { query: "retry", at: -1 })
+    // A new query starts at its first match.
+    d.act(.FindQuery("retr"))
+    assert d.store.state.find == .Some(review.Find { query: "retr" })
+    // Opening it again keeps what it looks for.
+    d.act(.ShowFind)
+    assert d.store.state.find == .Some(review.Find { query: "retr" })
+    d.act(.Dismiss)
+    assert d.store.state.find is .None
+}
+
+test "scores prefer runs and word starts" {
+    assert (review.score("sync", "src/sync.rs") ?? 0) > (review.score("sync", "src/old/ysnc.rs") ?? 0)
+    assert review.score("xyz", "src/sync.rs") is .None
+    assert review.score("", "anything") == .Some(0)
+}
+
+test "files changed reads every file and code goes back to the one it was at" {
+    let d = open()
+    d.act(.Run(.OpenAsPullRequest))
+    assert d.store.state.view == .Conversation
+    d.act(.JumpTo { path: "src/sync.rs", line: .Some(9) })
+    assert d.store.state.view == .Files
+    if d.store.state.read() is .Some(now) {
+        for c in now.files {
+            let t = d.store.state.texts.get(c.path)?
+            assert t.head is .Some(_) && t.base is .Some(_)
+        }
+    }
+    d.act(.ShowView(.Editor))
+    assert d.store.state.view == .Editor
+    assert d.store.state.shown_path() == .Some("src/sync.rs")
+}
+
+test "dot opens the editor in pull request mode on the file at hand" {
+    let d = open()
+    d.act(.Run(.OpenAsPullRequest))
+    d.act(.JumpTo { path: "src/retry.rs", line: .Some(3) })
+    d.act(.OpenPullMode)
+    assert d.store.state.view == .Editor
+    assert d.store.state.panel == .Pull
+    assert d.store.state.sidebar
+    assert d.store.state.shown_path() == .Some("src/retry.rs")
+    // The activity bar's Pull Request button hides the side bar, then the explorer's button shows
+    // the folders.
+    d.act(.ShowPanel(.Pull))
+    assert !d.store.state.sidebar
+    d.act(.ShowPanel(.Explorer))
+    assert d.store.state.sidebar && d.store.state.panel == .Explorer
+}
+
+priv fn drawn(rows: Vec<review.TreeRow>) -> str {
+    let out: Vec<str> = []
+    for r in rows {
+        let pad = ""
+        for _ in 0..r.depth { pad.push("  ") }
+        out.push("$pad${r.name}${if r.folder { "/" } else { "" }}")
+    }
+    std.text.join(out, "\n")
+}
+
+test "the pull requests tree folds lone folders and closes on request" {
+    let paths: Vec<str> = ["src/lib.rs", "src/copy/retry.rs", "src/copy/sync.rs", "docs/guide/retry.md", "Cargo.toml"]
+    let closed: Set<str> = Set.new()
+    assert drawn(review.pull_rows(paths, closed, false)) == "docs/guide/\n  retry.md\nsrc/\n  copy/\n    retry.rs\n    sync.rs\n  lib.rs\nCargo.toml"
+    let _ = closed.insert("src/copy")
+    let _ = closed.insert("docs/guide")
+    assert drawn(review.pull_rows(paths, closed, false)) == "docs/guide/\nsrc/\n  copy/\n  lib.rs\nCargo.toml"
+    assert drawn(review.pull_rows(paths, closed, true)) == "Cargo.toml\ndocs/guide/retry.md\nsrc/copy/retry.rs\nsrc/copy/sync.rs\nsrc/lib.rs"
+}
+
+test "every folder closes, and opens again" {
+    let d = open()
+    d.act(.CollapsePullFolders)
+    assert d.store.state.pull_closed.contains("src")
+    d.act(.CollapsePullFolders)
+    assert d.store.state.pull_closed.is_empty()
+}
+
+test "the editor asks where things are defined once" {
+    let d = open()
+    d.act(.OpenFile("src/sync.rs"))
+    assert d.fake.asked.filter({ r => r is .Symbols { .. } }).len() == 1
+}
+
+test "go to definition opens the file at the line" {
+    let d = open()
+    d.act(.OpenFile("src/sync.rs"))
+    d.act(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.shown_path() == .Some("src/retry.rs")
+    assert d.store.state.goto is .Some(g) && g.path == "src/retry.rs" && g.line == 4
+    assert d.store.state.highlight is .Some(w) && w.word == "retry"
+    // In the same file too.
+    d.act(.GoToDefinition(word("src/sync.rs", 7, "scan")))
+    assert d.store.state.shown_path() == .Some("src/sync.rs")
+    assert d.store.state.goto is .Some(g) && g.line == 14
+    // A card under the line says why there is none.
+    d.act(.GoToDefinition(word("src/sync.rs", 7, "Duration")))
+    let p = d.store.state.def_peek.clone() ?? review.DefPeek { word: word("", 0, "") }
+    assert p.word.word == "Duration" && p.places.is_empty()
+    assert d.store.state.symbols is .Some(k) && review.not_found(p.word, k).starts_with("No definition found for Duration. uh is off")
+}
+
+test "files changed peeks goes to definitions and back" {
+    let d = in_files()
+    // ⌥-click on `retry`: it's read where things are defined, then shown.
+    d.act(.PeekDefinition(word("src/sync.rs", 9, "retry")))
+    let p = d.store.state.def_peek.clone() ?? review.DefPeek { word: word("", 0, "") }
+    assert p.places.len() == 1
+    assert p.places[0].path == "src/retry.rs" && p.places[0].line == 4
+    assert read(p.text).contains("pub fn retry")
+    // Go to definition from it: Files changed scrolls to it, with Back.
+    d.act(.DefPeekGo)
+    assert d.store.state.view == .Files
+    assert d.store.state.at_file == .Some(("src/retry.rs", .Some(4)))
+    assert d.store.state.def_peek is .None
+    assert d.store.state.back.len() == 1
+    d.act(.GoBack)
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(9)))
+    assert d.store.state.back.is_empty()
+    // A removed line's `copy` means the base's: its definitions are asked for as they were, and the
+    // place is in the base's file.
+    d.act(.PeekDefinition(review.Word { side: .Base, ..word("src/sync.rs", 7, "copy") }))
+    let was = d.store.state.def_peek.clone() ?? review.DefPeek { word: word("", 0, "") }
+    assert was.places[0].side == .Base && was.places[0].line == 16
+    assert read(was.text).contains("/// Copies what changed.\n")
+    assert d.fake.asked.filter({ r => r is .Symbols { side, .. } && side == .Base }).len() == 1
+    // A name from a library: nothing in the checkout, and the peek says why.
+    d.act(.GoToDefinition(word("src/sync.rs", 1, "Duration")))
+    assert d.store.state.def_peek is .Some(q) && q.places.is_empty()
+    d.act(.Dismiss)
+    assert d.store.state.def_peek is .None
+}
+
+/// Where a word starts in a line of sync.rs.
+priv fn clicked(side: review.Side, line: u32, name: str) -> review.Word {
+    let lines = (if side == .Base { review.fixture.SYNC_BASE } else { review.fixture.SYNC }).split("\n")
+    let at = lines[line.to_u64() - 1].find(name) ?? 0
+    review.Word { side, col: .Some(at.to_u32()), ..word("src/sync.rs", line, name) }
+}
+
+priv fn read_names(side: review.Side, of: Vec<(u32, str, u32, u32, review.How)>) -> review.Names {
+    let n = review.Names {}
+    let all: Vec<review.Name> = []
+    for (line, name, to, col, how) in of {
+        let w = clicked(side, line, name)
+        all.push(review.Name { line, col: w.col ?? 0, len: name.len().to_u32(), how, to: if how == .Outside { [] } else { [n.places.len()] } })
+        if how != .Outside { n.places.push(review.At { path: "src/sync.rs", line: to, col, kind: "function", name: name.clone() }) }
+    }
+    n.files.insert("src/sync.rs", all)
+    n
+}
+
+/// The names of sync.rs that the tests click on, as the reader of Rust finds them, for each side.
+priv fn names() -> (review.Names, review.Names) {
+    (
+        read_names(.Head, [(9, "Duration", 0, 0, .Outside), (9, "copy", 18, 3, .Read), (9, "change", 8, 8, .Read), (9, "to))", 6, 24, .Read), (18, "copy", 18, 3, .Read)]),
+        read_names(.Base, [(7, "copy", 16, 3, .Read)]),
+    )
+}
+
+/// The review in Files changed, with its names read.
+priv fn with_names() -> Desk {
+    let fake = review.fixture.Fake.new()
+    fake.names = .Some(names())
+    fake.uses = review.Uses { count: 2, uses: [
+        review.Use { path: "src/sync.rs", line: 9, col: 8, len: 5, text: "        retry(3, x)" }
+        review.Use { path: "src/sync.rs", line: 3, col: 18, len: 5, text: "use crate::retry::retry;" }
+    ] }
+    let s = review.State.new("sync-42", .Conversation, true)
+    s.uh_extras = true
+    let d = Desk { store: tca.Store.new(s, review.reduce), fake }
+    d.act(.Load)
+    d.act(.JumpTo { path: "src/sync.rs", line: .None })
+    d
+}
+
+test "a variable goes to where its bound" {
+    let d = with_names()
+    // `change` on line 9 is the loop's, on line 8; nothing else has that name, and by name alone
+    // nothing was found.
+    d.act(.GoToDefinition(clicked(.Head, 9, "change")))
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(8)))
+    // Without asking for a list of definitions, and marked until you go on.
+    assert d.store.state.symbols is .None
+    assert d.store.state.landed == .Some(review.Spot { path: "src/sync.rs", side: .Head, line: 8 })
+    d.act(.HighlightWord(.None))
+    assert d.store.state.landed is .None
+    // A parameter, and a parameter of the same name in another function.
+    d.act(.GoToDefinition(clicked(.Head, 9, "to))")))
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(6)))
+    // A removed line's names, as they were.
+    d.act(.GoToDefinition(clicked(.Base, 7, "copy")))
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(16)))
+    assert d.store.state.at_base
+}
+
+test "a name from outside says so" {
+    let d = with_names()
+    let duration = clicked(.Head, 9, "Duration")
+    // No link under the pointer.
+    assert d.store.state.leads(duration) == .Some(false)
+    d.act(.GoToDefinition(duration))
+    assert d.store.state.def_peek is .Some(p) && p.places.is_empty() && p.why == .Outside
+    // Nothing moved.
+    assert d.store.state.at_file == .Some(("src/sync.rs", .None))
+}
+
+test "a definition goes to its uses" {
+    let d = with_names()
+    d.store.send(.GoToDefinition(clicked(.Head, 18, "copy")))
+    // On their way.
+    assert d.store.state.def_peek is .Some(p) && p.uses == .Some(.None)
+    d.settle()
+    d.act(.GoToUse(1))
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(3)))
+    assert d.store.state.def_peek is .None
+    assert d.store.state.back[d.store.state.back.len() - 1].line == 18
+}
+
+test "a jump waits for the names" {
+    let d = with_names()
+    d.store.send(.Changed("sync-42"))
+    let held = d.hold { r => r is .Names { .. } }
+    assert d.store.state.names_version > 0 && held.len() == 2
+    d.store.send(.GoToDefinition(clicked(.Head, 9, "copy")))
+    assert d.store.state.pending_def is .Some(_)
+    assert (d.store.state.notice.clone() ?? "").starts_with("Still finding")
+    for r in held { d.act(d.fake.answer(r)) }
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(18)))
+}
+
+test "an answer from before uh was turned on isnt kept" {
+    let d = in_files()
+    let before = d.store.state.symbols_version
+    d.store.send(.SetUh(true))
+    assert d.store.state.symbols is .None
+    // What was asked with uh off arrives now.
+    d.store.send(.SymbolsLoaded { review: "sync-42", version: before, symbols: .Ok(review.Symbols.new("scan", [], [])) })
+    assert d.store.state.symbols is .None
+    let now = d.store.state.symbols_version
+    d.store.send(.SymbolsLoaded { review: "sync-42", version: now, symbols: .Ok(review.Symbols.new("uh", [], [])) })
+    assert d.store.state.symbols is .Some(k) && k.uh
+    // A change to the files lets both sides go.
+    d.store.send(.Changed("sync-42"))
+    assert d.store.state.symbols is .None && d.store.state.base_symbols is .None && d.store.state.symbols_version > now
+}
+
+test "a failed read is said and asked for again" {
+    let d = in_files()
+    d.act(.SetUh(true))
+    d.store.send(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.pending_def is .Some(_)
+    let _ = d.store.next_request(0)
+    let version = d.store.state.symbols_version
+    d.store.send(.SymbolsLoaded { review: "sync-42", version, symbols: .Err("rb web didn't answer.") })
+    // Not an answer with nothing in it.
+    assert d.store.state.symbols is .None && !d.store.state.symbols_loading
+    assert d.store.state.notice == .Some("Couldn't read where things are defined: rb web didn't answer. Try again.")
+    // The next try asks again, and goes there.
+    d.store.send(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.symbols_loading
+    d.settle()
+    assert d.store.state.at_file == .Some(("src/retry.rs", .Some(4)))
+}
+
+test "a removed lines name goes to the line it had and back" {
+    let d = in_files()
+    d.act(.GoToDefinition(review.Word { side: .Base, ..word("src/sync.rs", 7, "copy") }))
+    // Line 16 as it was, not the file's header.
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(16)))
+    assert d.store.state.at_base
+    d.act(.GoBack)
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(7)))
+    assert d.store.state.at_base
+    // Another review has its own, and nothing waits for the last one's.
+    d.store.send(.OpenReview("retry-7"))
+    assert d.store.state.base_symbols is .None && !d.store.state.base_symbols_loading && d.store.state.pending_def is .None
+}
+
+test "a definition a filter hides is shown" {
+    let d = in_files()
+    d.act(.FilterFiles("sync"))
+    assert d.store.state.shown_files().len() == 1
+    d.act(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.shown_files().len() == 4
+    assert d.store.state.at_file == .Some(("src/retry.rs", .Some(4)))
+    assert d.store.state.notice == .Some("Took the file filter off to show src/retry.rs.")
+}
+
+test "a jump you left doesnt pull you back" {
+    let d = in_files()
+    d.act(.SetUh(true))
+    d.store.send(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    d.act(.ShowView(.Conversation))
+    assert d.store.state.symbols is .Some(_)
+    assert d.store.state.view == .Conversation
+    assert d.store.state.pending_def is .None
+}
+
+test "uh giving up is said" {
+    let d = in_files()
+    d.act(.SetUh(true))
+    let version = d.store.state.symbols_version
+    let scan = review.Symbols.new("scan", [review.Symbol { name: "retry", qualified: "src/retry.rs::retry", kind: "function", file: "src/retry.rs", line: 4, end: 4 }], [])
+    scan.uh = true
+    scan.failed = "uh stopped on code it couldn't read"
+    d.store.send(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    d.store.send(.SymbolsLoaded { review: "sync-42", version, symbols: .Ok(scan) })
+    assert d.store.state.at_file == .Some(("src/retry.rs", .Some(4)))
+    assert (d.store.state.notice.clone() ?? "").contains("guesses by name")
+    d.store.send(.GoToDefinition(word("src/sync.rs", 1, "Duration")))
+    assert d.store.state.symbols is .Some(k) && review.not_found(word("src/sync.rs", 1, "Duration"), k).contains("uh stopped on code it couldn't read")
+}
+
+test "uh is off until turned on" {
+    let d = open()
+    // Off as it starts: definitions by name, none resolved.
+    assert !d.store.state.uh_on()
+    assert d.store.state.symbols is .Some(k) && !k.uh && k.refs.is_empty()
+    // By name only, `retry` still has its one definition.
+    d.act(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.goto is .Some(g) && g.path == "src/retry.rs" && g.line == 4
+    d.act(.Run(.ToggleUh))
+    assert d.store.state.uh == .Some(true) && d.store.state.uh_on()
+    assert d.store.state.symbols is .Some(k) && k.uh && !k.refs.is_empty()
+    d.act(.SetUh(false))
+    assert !d.store.state.uh_on()
+    assert d.store.state.symbols is .Some(k) && !k.uh
+}
+
+test "back to files goes to where the first jump left from" {
+    let d = in_files()
+    d.store.state.view = .Editor
+    d.store.state.back = [review.Back { view: .Files, path: "src/sync.rs", line: 9 }, review.Back { view: .Editor, path: "src/sync.rs", line: 3 }]
+    d.act(.BackToFiles)
+    assert d.store.state.view == .Files
+    assert d.store.state.at_file == .Some(("src/sync.rs", .Some(9)))
+    assert d.store.state.back.is_empty()
+}
+
+test "settings take uhs extras away" {
+    let d = open()
+    d.act(.ShowCommands)
+    assert d.store.state.rows().find_index({ r => r.pick == .Command(.ToggleUh) }) is .Some(_)
+    d.act(.SetUh(true))
+    assert d.store.state.uh_on()
+    let asked = d.fake.asked.len()
+    // Without them, uh can't be turned on, and a name goes nowhere.
+    d.act(.Settings { uh: true, uh_extras: false })
+    assert !d.store.state.uh_on()
+    assert d.store.state.rows().find_index({ r => r.pick == .Command(.ToggleUh) }) is .None
+    d.act(.SetUh(true))
+    assert !d.store.state.uh_on()
+    d.act(.GoToDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.goto is .None && d.store.state.peek is .None && d.store.state.def_peek is .None
+    d.act(.PeekDefinition(word("src/sync.rs", 9, "retry")))
+    assert d.store.state.def_peek is .None
+    assert d.fake.asked.len() == asked
+}
+
+priv fn def(name: str, file: str, line: u32) -> review.Symbol { review.Symbol { name: name.clone(), qualified: "$file::$name", kind: "function", file: file.clone(), line, end: line + 2 } }
+
+test "go to definition goes where uh resolved the name" {
+    let d = open()
+    // Two `copy`s: uh says line 9 of sync.rs calls the one in retry.rs, though the one in sync.rs
+    // is nearer.
+    let symbols = review.Symbols.new("uh", [def("copy", "src/sync.rs", 18), def("copy", "src/retry.rs", 12)], [review.Ref { file: "src/sync.rs", line: 9, name: "copy", to: [1] }])
+    let version = d.store.state.symbols_version
+    d.act(.SymbolsLoaded { review: "sync-42", version, symbols: .Ok(symbols) })
+    d.act(.GoToDefinition(word("src/sync.rs", 9, "copy")))
+    assert d.store.state.peek is .None
+    assert d.store.state.goto is .Some(g) && g.path == "src/retry.rs" && g.line == 12
+    // A use uh didn't resolve lists both, this file's first.
+    d.act(.GoToDefinition(word("src/sync.rs", 30, "copy")))
+    let p = d.store.state.peek.clone() ?? review.Peek { path: "", line: 0, title: "", places: [] }
+    assert p.title == "2 definitions of copy"
+    assert p.places[0].path == "src/sync.rs" && p.places[0].line == 18
+    assert p.places[1].path == "src/retry.rs" && p.places[1].line == 12
+    d.act(.GoToLine { path: "src/retry.rs", line: 12 })
+    assert d.store.state.peek is .None
+    assert d.store.state.shown_path() == .Some("src/retry.rs")
+}
+
+test "text goes to the clipboard and is said once it's there" {
+    let d = open()
+    d.store.send(.Copy { text: "retry", notice: "Copied." })
+    assert d.store.state.notice is .None
+    d.settle()
+    assert d.store.state.notice == .Some("Copied.")
+}
