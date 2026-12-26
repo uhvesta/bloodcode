@@ -17,3 +17,9 @@ It was done with a checkout with changes of every kind, a repository in it and f
 What both said was the same to the byte: the answers to `move.look` and `move.room`, the list at the end of the parcel with all ids of trees and commits and all lengths, `left.json`, the notes and the refusals. So were all files in the home directory that received them, their modes, and what Git says of each repository: status, index, branches, tags and settings. `agent/carry/from_rust` keeps a parcel of the Rust app, which `agent/carry/rust_tests.blood` lays out.
 
 Lines are compared as the crate `similar` does it: 20,000 pairs of random texts gave the same diffs, of which `text/similar_tests.txt` keeps 400.
+
+## What a command may do
+
+`testkit/verdicts.blood` and `scripts/verdicts.rs` say what each program makes of the commands in a file: how it reads them, whether they only look or only change files of the project, which keys they would show, what is dangerous in them, and what a rule could be. The head of each says how it is built. Both were given a project with files with keys, links that lead inside it, out of it, to nothing and to hooks, ignored files and a repository, and commands that were put together from those of the Rust tests by a program: words taken out, put in, exchanged and joined.
+
+Of 192,357 such commands and 30,006 more that copy and move folders with links in them, every line was the same at `afe19a6`. Where links lead in a circle, the order in which the disk names files shows, so there were none.
