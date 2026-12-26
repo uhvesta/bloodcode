@@ -1,6 +1,6 @@
 # Checklist
 
-Everything that the Rust app has at `afe19a6`, one thing on each line, so that nothing is forgotten. It was gathered from the code of that commit (`args.rs`, `commands.rs`, `slash.rs`, `settings.rs`, `keys.rs`, `tree.rs`, `shell.rs`, `desk.rs`, `aside.rs`, `hub.rs`, the types of `protocol`) and from its README and docs.
+Everything that the Rust app has at `95e387d`, one thing on each line, so that nothing is forgotten. It was gathered from the code of that commit (`args.rs`, `commands.rs`, `slash.rs`, `settings.rs`, `keys.rs`, `tree.rs`, `shell.rs`, `desk.rs`, `aside.rs`, `hub.rs`, the types of `protocol`) and from its README and docs.
 
 Each line has three marks:
 
@@ -78,6 +78,7 @@ Each line has three marks:
 | `skills` · also `skill`; `list`, `on NAME`, `off NAME`, `add SOURCE`, `update [NAME]`, `remove NAME` | x | x | x |
 | `plugin` · also `plugins`; `list`, `add SOURCE` (`install`), `update [NAME]`, `remove NAME` (`uninstall`), `on NAME` (`enable`), `off NAME` (`disable`) | x | x | x |
 | `mcp` · the servers that a session here starts | x | x | x |
+| `mcp list` · the same | x | x | x |
 | `mcp add NAME COMMAND...` · or an address; `-e`, `--env NAME=VALUE`, `-H`, `--header` | x | x | x |
 | `mcp remove NAME` | x | x | x |
 | `mcp on NAME` · also `enable`; `all` | x | x | x |
@@ -156,6 +157,7 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error. | x | ~ | ~ |
 | `notify_command` · text. A shell command to run as well for each notification. It gets CHEAPHAND_EVENT, CHEAPHAND_TITLE … | x | ~ | ~ |
 | `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | ~ | ~ |
+| `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent. | x | x | ~ |
 | `background` · text, by itself `cheaphand`. What is behind the text in the terminal: cheaphand (a dark blue grey, or white), or what your terminal has … | x | ~ | ~ |
 | `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | ~ | ~ |
 | `details` · text, by itself `folded`. How much shows of what a tool did: folded (one line, and a click opens it), some (also a few lines of the … | x | ~ | ~ |
@@ -321,6 +323,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/version`, `/env` · for `/status` | x | x | x |
 | `/pull`, `/pr-comments` · for `/pr` | x | x | x |
 | `/todo`, `/todos` · for `/intents` | x | x | x |
+| `/tree` · for `/intents` | x | x |  |
 | `/reasoning` · for `/effort` | x | x | x |
 | `/approvals`, `/allowed-tools`, `/reset-allowed-tools` · for `/permissions` | x | x | x |
 | `/compress` · for `/compact` | x | x | x |
@@ -487,6 +490,8 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | x | x |  |
 | `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | x | x |  |
 | `Ctrl-Shift-U` · marks the session as unread | x | x |  |
+| `PageUp`, `PageDown` · scroll the conversation, with Ctrl-Home and Ctrl-End to its ends | x | x |  |
+| `Ctrl +`, `Ctrl -` · everything larger, or smaller | x | x |  |
 | `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | x | x |  |
 | `Alt-Enter` · a new line | x | x |  |
 | `Alt-P` · the model | x | x |  |
@@ -626,7 +631,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `review.diff` · `diff`: all that a checkout changed since its branch left the main one, with what isn't committed and new files; the … | x | x | x |
 | `review.list` · `checkouts`: the Git checkout that the folder is in, or those up to three folders below it | x | x | x |
 | `review.read` · The same for a change that the session's agent sent for review, which is an attachment in `about`, of the `kind` … | x | x | x |
-| `code.names` · Where names in the code of a checkout are defined. `get` is `names`, for the names in the files `paths` with their … | x |  | x |
+| `code.names` · Where names in the code of a checkout are defined. `get` is `names`, for the names in the files `paths` with their … | x | x | x |
 | `notes.change` · The same. They are kept with the session, and nobody but its clients sees them until they are sent. A text that begins … | x | x | x |
 | `notes.list` · `threads`: the comments on lines of the changes, each where its line is now. A thread has `id`, `root` (its checkout … | x | x | x |
 | `notes.send` · The same. The agent gets one message with all that wasn't sent yet, at its next step if it works. What it answers comes … | x | x | x |
@@ -905,8 +910,8 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What | P | T | C |
 |---|---|---|---|
 | The tool `bash` · time limits, output that is cut and kept in a file, background, ending all that it started | x | x | ~ |
-| The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | x | x |  |
-| The tool `ask` · one question or several, choices, words | x | x |  |
+| The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | x | x | ~ |
+| The tool `ask` · one question or several, choices, words | x | x | ~ |
 | The tool `mcp` · one for all MCP servers, with a line for each; its tools looked up when they are needed, or each listed as it is | x | x | x |
 | The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
 | The tool `progress` · steps, a link, later, done: in a session with an intent | x | x |  |
@@ -915,8 +920,8 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Pictures · sent with a message, named in output as `image:PATH`, made smaller | x | x | ~ |
 | The prompt · built from the profile, the folder, skills, instructions, tools; what differs from session to session last | x | x | x |
 | Profiles · full, lean, side, intent, ask, by the model | x | x | x |
-| Instructions · `AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`, `@FILE`, `.github/instructions`, `.claude/rules`, long ones cut | x | x |  |
-| Skills, commands, named agents, hooks, MCP servers, plugins · from all the folders of the README, with what goes first | x | x |  |
+| Instructions · `AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`, `@FILE`, `.github/instructions`, `.claude/rules`, long ones cut | x | x | ~ |
+| Skills, commands, named agents, hooks, MCP servers, plugins · from all the folders of the README, with what goes first | x | x | ~ |
 | Skills after a slash anywhere in a message · each that is named is read | x | x | x |
 | Plugins and skills of Claude Code and Copilot CLI | x | x |  |
 | Marketplaces · `NAME@OWNER/REPO` | x | x |  |
@@ -928,16 +933,16 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Dangerous commands · asked about whatever is allowed | x | x | x |
 | Auto-approve · a second model judges | x | x | ~ |
 | The sandbox · bubblewrap and `sandbox-exec` | x | x |  |
-| Chat, plan, autopilot · with `plan_model`, the plan carried out in either | x | x |  |
-| Goals · checked after each turn, paused, resumed, limits | x | x |  |
-| Credit limit · with all sub-agents, wrapping up, stopping those that go on | x | x |  |
-| Steering and what waits · for the next step, for the end of the turn, held, taken back, sent now | x | x |  |
+| Chat, plan, autopilot · with `plan_model`, the plan carried out in either | x | x | ~ |
+| Goals · checked after each turn, paused, resumed, limits | x | x | ~ |
+| Credit limit · with all sub-agents, wrapping up, stopping those that go on | x | x | ~ |
+| Steering and what waits · for the next step, for the end of the turn, held, taken back, sent now | x | x | x |
 | What the user stopped of an answer · kept, told to the agent with the next message, there when the session is opened again | x | x | x |
 | What waited when a server ended at work · goes by itself, once | x | x | x |
-| Trying again · after a failure, with the ways that help | x | x |  |
-| Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | x |  |
-| Context that the model edits · the conversation as a file | x | x |  |
-| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more | x | x |  |
+| Trying again · after a failure, with the ways that help | x | x | ~ |
+| Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | x | x |
+| Context that the model edits · the conversation as a file | x | x | x |
+| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more | x | x | ~ |
 | Usage and credits · by turn, model, sub-agent, side chat; untold ones | x | x | ~ |
 | Sessions · new, resume, continue, rename, close, detach, archive, delete with what would be lost | x | ~ |  |
 | Sessions of Copilot CLI · listed, searched, gone on with in a copy; ours kept out of its list | x | x | x |
@@ -945,18 +950,18 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Copies of files · before each message, shared by sessions, limits, cleaned up | x | x | ~ |
 | Worktrees and spaces · `.worktreeinclude`, folders of their own, what is lost with them | x | x |  |
 | Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | x | x |  |
-| A runtime that dies · is replaced, and the turn goes on | x | x |  |
-| Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | x | x |  |
+| A runtime that dies · is replaced, and the turn goes on | x | x | ~ |
+| Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | x | x | ~ |
 | Intents worked on by agents · run, at once, order, steps, later, three kills, pauses by itself | x | ~ |  |
 | The inbox | x | ~ |  |
 | Messages between sessions · asked about, never the user's word | x | ~ |  |
 | Side chats, intent chats · what they know, what they may | x | ~ |  |
 | Reviews · with `rb` and without, sections, threads, answers, drafts, what was kept | x | ~ |  |
 | Pull requests · read, checked out, what is new, update, post | x | ~ |  |
-| Names in code · definitions and uses in Rust, Go, Python, TypeScript, JavaScript; by `rb` or by name in others | ~ | ~ |  |
+| Names in code · definitions and uses in Rust, Go, Python, TypeScript, JavaScript; by `rb` or by name in others | x | x | ~ |
 | What the agent writes, as it writes it | x | ~ |  |
 | Shells of the user's own · on a terminal, watched, slowed down, closed | x |  |  |
-| Scheduled messages | x | x |  |
+| Scheduled messages | x | x | ~ |
 | Searching other sessions · words, phrases, places, folders, days | x | x | x |
 | Export to Markdown | x | x |  |
 | Moving a session · look, room, pack, send, place, leave, settle, drop, back; a cut wire; what is asked | x | x | x |
