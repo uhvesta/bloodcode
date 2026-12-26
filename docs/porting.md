@@ -1,6 +1,6 @@
 # How the Rust app becomes the Blood app
 
-The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `afe19a6`. The Blood version does the same, to the letter: every text, key, setting, file on the disk and line on the wire. Whoever knows one of them finds their way in the other, so files, types and functions keep their names.
+The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `95e387d`. The Blood version does the same, to the letter: every text, key, setting, file on the disk and line on the wire. Whoever knows one of them finds their way in the other, so files, types and functions keep their names.
 
 ## Where things go
 

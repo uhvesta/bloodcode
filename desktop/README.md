@@ -130,42 +130,4 @@ It has the numbers of `tests/speed.rs` with its limits, and ends with 1 where on
 
 ## In the desktop app
 
-What it shows and does is the same as in the terminal, with the sessions as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a session at the right. Under the title stands the folder that the session works in: a click copies its path, opens it or picks another. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
-
-| Keys | What they do |
-| --- | --- |
-| **In the message box** |  |
-| Enter | Sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over |
-| Esc | Stops the turn, or closes what you opened, or goes back to the list that this one was opened from; twice it goes back to an earlier message. The first line of what is open stays at the top while you scroll in it. A click anywhere in it closes it too, and a drag marks text |
-| Up, Ctrl-R | Takes back what waits, then earlier messages, one by one; or searches them |
-| Alt-M | Sends what is typed and what waits right now, without waiting for the turn (Option-M on a Mac) |
-| Shift-Tab, Ctrl-Shift-P | Chat, plan or autopilot; what runs without asking |
-| Ctrl-Shift-M | The model |
-| Ctrl-F | Finds words in the conversation |
-| PageUp, PageDown | Scroll; Ctrl-Home and Ctrl-End go to the first line and the last |
-| Ctrl-Shift-B | Puts the command that runs into the background |
-| 1, 2, 3 | Answer a question, and so do Up, Down and Enter. Tab adds words, Left and Right say for how long it holds |
-| Tab, Space, Ctrl-D | Where the agent asks you something: the next question, with Shift-Tab back; ticks an answer; declines. Escape cancels |
-| Left, Right, Tab | In the list of models: how hard it thinks, and how much context it gets |
-| **Around** |  |
-| Ctrl-K | Goes to a session, a review, a command or a setting |
-| Ctrl-N, Ctrl-O | A new session, or one in another folder |
-| Ctrl-Tab, Ctrl-Shift-Tab | The next session and the one before |
-| Ctrl-Alt-Down, Ctrl-Alt-Up | The next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them |
-| Ctrl-Alt-Left | Back to where you were, and there again |
-| Tab | Goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back |
-| Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. With an intent, R is ready and D draft, and Alt with the arrows moves it |
-| Ctrl-B, Ctrl-Shift-I | Show or hide the sessions, and the panel of this one |
-| Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
-| Ctrl +, Ctrl - | Everything larger, or smaller |
-| Ctrl-W, Ctrl-Q | Close the window, and leave |
-| **Beside the conversation** |  |
-| Ctrl-Shift-R | All changes of the checkout |
-| F12 or Ctrl-click, Alt-F12, Alt-Left | In code: where a name is defined, the same without leaving the line, and back |
-| Ctrl-Shift-Enter | Sends your comments on the changes |
-| Ctrl-Shift-E | What the agent writes, as it writes it |
-| Ctrl-Shift-A | The sub-agents; Ctrl-[ and Ctrl-] go from one to the next |
-| Ctrl-<code>&#96;</code> | A terminal in the session's folder. In there, keys without Shift are for what runs in it, but for this one and Ctrl-Tab |
-| Ctrl-Shift-U | Marks the session as unread |
-
-On the page with the settings the arrows go from one to the next, Left and Right through what there is to pick, Enter takes it, and PageUp and PageDown scroll; what you type goes to the box at its top, which looks through all of them. `/help` shows all this in the window.
+Its keys are in [the README of all](../README.md#in-the-desktop-app), which a test holds against `keys.blood`.
