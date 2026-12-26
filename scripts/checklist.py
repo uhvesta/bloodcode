@@ -95,9 +95,12 @@ def ours():
     c.has('Keys in the desktop app', keys(c.read('desktop/keys.blood').split('\npub fn')[0]))
     c.has('Pages of the settings', re.findall(r'Group \{ name: "([^"]+)"', c.read('view/settings.blood')))
     c.screens('term')
-    for f in c.files('cli'):
-        t = f.read_text()
-        c.has('Command line', [f'--{n}' for n in re.findall(r'"--([a-z][a-z-]+)', t) + re.findall(r'long: "([a-z][a-z-]+)"', t)])
+    args = c.read('cli/args.blood')
+    c.has('Command line', [f'--{n}' for n in re.findall(r'\b(?:opt|flag)\("\w?", "([a-z-]+)"', args) + re.findall(r'\brule\("([a-z-]+)"', args)])
+    for of, start in (('sessions ', 'fn sessions()'), ('mcp ', 'fn servers()'), ('', 'fn changes('), ('', 'pub fn command(')):
+        # The first is the command that the others belong to.
+        verbs = re.findall(r'\bverb\("([a-z]+)"', between(args, start, '\n}\n'))
+        c.has('Command line', [of + v for v in verbs[1:]] + verbs[:1] if of else ['intents lay' if v == 'lay' else v for v in verbs])
     return c
 
 
