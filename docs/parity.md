@@ -93,7 +93,7 @@ At rest, both take no time that can be measured in 30 seconds. Ours is woken two
 
 It has 737 cases: `--help` of every command, at several widths, in a terminal and with the variables that say something about colors; the completions for 5 shells; 161 wrong lines; every setting, right and wrong; `sessions`, `skills`, `plugin`, `mcp`, `profiles`, `prompt`, `intents`, `review`, worktrees and `doctor` in an empty home, in a terminal and with a project; the server started, asked and stopped; and tasks with `-p` in the three formats: with tools, refusals, failures of the model, piped input, goals, limits, sub-agents, Ctrl-C once and twice, and a reader that is gone. The rest are lines at random, put together from all commands, options, words and mistakes.
 
-At `afe19a6` all of the 737 were the same but one, and so were 4,300 lines at random (seeds 1 and 77). The one is `models` without a sign-in: both programs end as soon as the runtime refuses, and the copy of the project that is begun at the same time is there by then in one and not in the other.
+At `afe19a6` all of the 737 were the same but one, and so were 4,300 lines at random (seeds 1 and 77). The one is `models` without a sign-in: both programs end as soon as the runtime refuses, and the copy of the project that is begun at the same time is there by then in one and not in the other. In about one run of 40 the record of a turn without changes (`turns.json`) is left by ours alone, after a task that is over before the first copy of its project is.
 
 Not compared are `login` and `setup`, which need the network, and `bridge` and `names`, which are for programs.
 
