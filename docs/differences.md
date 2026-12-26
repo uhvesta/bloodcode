@@ -27,3 +27,10 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - A search looks with four threads. The Rust app takes one for each core, up to eight.
 - Sessions that were used in the same millisecond are listed by their ids, and not as the disk happens to list them.
+
+## What a command may do
+
+- `testkit/verdicts.blood` and `scripts/verdicts.rs` print what each program makes of the commands in a file, for a comparison line by line.
+- A file or folder whose name isn't UTF-8, or that a link leads to over such a name, counts as one that nobody can tell. A command that would come to it is asked about, and a search leaves it out. The Rust app reads such names as they are.
+- Folders are read in the order of their names, there in the one that the system gives them. Where links lead in a circle, that can change which files are named as left out, though not whether a command is asked about.
+- Braces within braces in one word are followed for 1000 levels, and `!` and `(` in `find` for 500. What goes deeper is asked about. The Rust app runs out of stack on far more of them, and ends.
