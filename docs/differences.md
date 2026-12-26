@@ -99,3 +99,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - `Chat.copy` is `Chat.copy_text`, since the language keeps `copy` for itself.
 - The Rust app ends with a panic when a part of the conversation is folded into its pill while what stood there before the connection was lost still shows (`put_aside` in `chat/events.rs`, by the place that the entries had before). Here the pill stands at the end then.
+
+## A session
+
+- (From the Rust app) A message can be taken back while the runtime says that it can't have it. Where the model reads another one right after that, the message behind it is taken for read. If there is none behind it, the Rust app falls over (`reads` in `core/line.rs`); here the right one is taken.
+- What was said is kept open or pressed as in the Rust app, but whoever looks at it has to open it first.
