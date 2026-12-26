@@ -1,0 +1,138 @@
+/// When another program has the terminal for a while: the shell, or the user's editor.
+namespace term.app
+
+/// Gives the terminal to the shell until it lets this one go on.
+fn App.suspend(mut a: App) needs { term.Needs } {
+    a.let_go()
+    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP)
+    // The signal may take a moment to arrive.
+    std.sys.Clock.sleep(std.time.millis(50))
+    a.come_back()
+}
+
+/// Takes the terminal again, and draws everything anew.
+priv fn App.come_back(mut a: App) needs { term.Needs } {
+    if (try a.enter()) is .Err(e) { a.fails = .Some(.Terminal(rt.io_text(e))) }
+}
+
+/// Draws everything anew.
+fn App.repaint(mut a: App) needs { term.Needs } {
+    a.out.push_str(term.CLEAR)
+    let (w, h) = (try term.terminal_size()).ok() ?? (a.window.now.area.width, a.window.now.area.height)
+    a.window = term.Window.new(w, h, a.both.main.theme.is_plain())
+    a.put_out()
+}
+
+/// Lets the user go on with the message in their editor.
+fn App.edit(mut a: App) needs { term.Needs } {
+    let message = a.front().chat.message()
+    a.let_go()
+    let new = a.edited(message)
+    a.with_front({ mut s => take_edited(mut s, new) })
+    a.come_back()
+}
+
+priv fn take_edited(mut s: term.Screen, new: Result<str, str>) {
+    match new {
+        .Ok(t) => {
+            let end = t.len()
+            while t[0..end].ends_with("\n") { end -= 1 }
+            s.chat.fill_edited(t[0..end])
+            s.take_draft()
+        }
+        .Err(why) => s.chat.error("Nothing came back from your editor: $why.")
+    }
+}
+
+/// Lets the user write the prompt of a kind of chat in their editor.
+fn App.write_prompt(mut a: App, name: str) needs { term.Needs } {
+    let was = if a.both.front().chat.kind(name) is .Some(k) { text.trim(k.prompt).to_owned() } else { "" }
+    a.let_go()
+    let now = a.edited(was)
+    a.both.with_front<()>({ mut s => take_prompt(mut s.chat, name, was, now) })
+    a.come_back()
+}
+
+priv fn take_prompt(mut c: view.Chat, name: str, was: str, now: Result<str, str>) {
+    match now {
+        .Err(why) => c.error("Your editor can't be opened: $why.")
+        .Ok(t) => {
+            let new = text.trim(t).to_owned()
+            if new == was { return c.flash("It is as it was.") }
+            // Without any it is as it comes.
+            let value: Option<str> = if new == "" { .None } else { .Some(new) }
+            c.set_kind(name, "prompt", value, .Some(name.clone()))
+        }
+    }
+}
+
+/// Lets the user change `words` in the editor that the environment names.
+priv fn App.edited(mut a: App, words: str) -> Result<str, str> needs { term.Needs } {
+    let editor = "vi"
+    for n in ["EDITOR", "VISUAL"] { if a.env.lookup(n) is .Some(v) && v != "" { editor = v } }
+    let at = std.path.join(a.st.home, "message-${std.sys.Process.pid()}.md")
+    if (try written(at, words)) is .Err(e) { return .Err(rt.io_text(e)) }
+    // The variable may hold arguments, such as `code --wait`. The keys that end a program are for the
+    // editor, and reach this one too while it runs.
+    let ran = try run_here(["sh", "-c", "$editor \"$$1\"", "sh", at.clone()])
+    let gone = a.heed_only_ends()
+    let new = read_back(at)
+    let _ = try rt.remove_file(at)
+    if gone { a.leaving = .Some(.Detach) }
+    match ran {
+        .Err(e) => return .Err(rt.io_text(e))
+        .Ok(status) => if status != (std.sys.Exit.Code { code: 0 }) { return .Err("$editor ended with ${how(status)}") }
+    }
+    new
+}
+
+priv fn read_back(at: str) -> Result<str, str> needs { std.sys.Fs } {
+    let words = std.sys.Fs.read_text(at) catch {
+        std.Malformed { .. } => return .Err("stream did not contain valid UTF-8")
+        e => return .Err(rt.io_text(e))
+    }
+    .Ok(words)
+}
+
+/// Ctrl-C in the editor was for the editor. Whether the terminal went meanwhile, or this is to end.
+priv fn App.heed_only_ends(mut a: App) -> bool needs { term.Needs } {
+    let gone = false
+    while (try std.sys.Signals.try_recv(a.signals)) is .Ok(.Some(s)) {
+        if s is .Term { a.leaving = .Some(.Close) }
+        if s is .Hup { gone = true }
+    }
+    gone
+}
+
+priv fn how(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => "signal: $number"
+        .Unknown => "exit status: unknown"
+    }
+}
+
+priv fn written(at: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = rt.open_mode(at, .Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, words)?
+}
+
+/// Runs a program that has the terminal, and waits for it.
+priv fn run_here(args: Vec<str>) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.argv_command(args), std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    std.sys.IoChild.close(move child)?.status
+}
+
+fn App.picture(mut a: App) needs { term.Needs } {
+    let files = term.clipboard.files(a.env)
+    let none = term.clipboard.no_files(a.env)
+    a.with_front({ mut s => if files.is_empty() { s.chat.flash(none) } else { s.paste_files(files) } })
+}
+
+/// Where the keys go.
+priv fn App.front(a: App) -> view term.Screen { if a.tree.talks_now() { a.tree.talk[0].screen } else { a.both.front() } }
+
+priv fn App.with_front(mut a: App, how: (mut term.Screen) -> ()) {
+    if a.tree.talks_now() { how(mut a.tree.talk[0].screen) } else { a.both.with_front<()>(how) }
+}

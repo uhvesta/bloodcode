@@ -1,0 +1,341 @@
+/// What the screens want done, what is asked of the servers for them, and what comes back.
+namespace term.app
+
+priv const SENT: str = "Sent to the terminal, which may not allow copying."
+
+/// Does what the screen wants done.
+fn App.carry_out(mut a: App) needs { term.Needs } {
+    for w in move a.both.effects() { a.effect(w.who.clone(), w.what.clone()) }
+    for w in move a.tree.wants(mut a.both) {
+        match move w {
+            .Ask(to) => a.plan(to)
+            .Say(words, bad) => if bad { a.both.main.chat.error(words) } else { a.both.main.chat.flash(words) }
+            .Copy(words) => if !a.copies(words) { a.tree.say(SENT.clone()) }
+            .App { link, says } => {
+                let said = opens(link, says)
+                a.tree.noted(said)
+            }
+        }
+    }
+}
+
+/// Puts it on the clipboard. `false` where nobody knows whether it is there.
+priv fn App.copies(mut a: App, words: str) -> bool needs { term.Needs } {
+    match try term.clipboard.put(a.env, words) {
+        .Ok(sure) => sure
+        .Err(e) => {
+            a.fails = .Some(.Terminal(rt.io_text(e)))
+            true
+        }
+    }
+}
+
+/// What there is to say once a link was given to the desktop.
+priv fn opens(link: str, says: str) -> str needs { rt.World } { match try client.open_app(link) { .Ok(_) => says.clone(), .Err(e) => e.text() } }
+
+priv fn App.effect(mut a: App, who: Option<view.Side>, move e: view.Effect) needs { term.Needs } {
+    match move e {
+        .Ask(ask) => {
+            // The conversation that the tree shows goes on.
+            if ask is .Close(s) && a.tree.goes_on(s) { a.send(who, .Leave(s.clone())) } else { a.send(who, ask) }
+        }
+        .Copy(words) => if !a.copies(words) { a.both.main.chat.flash(SENT) }
+        .Notify(n) => {
+            a.notices += 1
+            let c = a.both.main.chat
+            if (try term.send_notice(mut a.launched, a.env, c.setting("notify_command").to_owned(), term.Whose.of(c), n, a.notices)) is .Err(e) { a.fails = .Some(.Terminal(rt.io_text(e))) }
+        }
+        // A history that can't be written is no reason to stop.
+        .Remember(words) => { let _ = try a.said.add(words) }
+        .Leave(how) => a.leaving = .Some(how)
+        .Elsewhere { host, session, cwd } => a.go(host, session, cwd)
+        .Machine(w) => a.with_machines(w)
+        .Carry(w) => a.carry(w)
+        .KindPrompt(name) => a.writes = .Some(name)
+        .Draft(_) | .Put { .. } | .Beside(_) | .Pull(_) | .PullChanges | .Review(_) | .Agent { .. } | .Pair => {}
+        .Intents(w) => {
+            let by = a.both.front().chat.session.clone()
+            a.tree.wish(w, by)
+        }
+        .Inbox => a.tree.open_inbox()
+        .App { link, says } => {
+            let said = opens(link, says)
+            a.both.main.chat.note(said)
+        }
+    }
+}
+
+/// Asks what the tree wants to know or have done.
+priv fn App.plan(mut a: App, move to: term.To) needs { rt.World } {
+    if !a.there { return a.wanted.push(to) }
+    let (method, params) = to.request()
+    let id = a.fleet.ask(a.on, method, params)
+    a.asked.push(Asked { id, of: a.on.clone(), by: .Tree(to) })
+}
+
+priv fn App.send(mut a: App, who: Option<view.Side>, move ask: view.Ask) needs { rt.World } {
+    if !a.there { return a.kept.push((who.clone(), ask)) }
+    let (method, params) = ask.request()
+    let id = a.fleet.ask(a.on, method, params)
+    if ask is .Sessions { .. } {
+        a.gathers.push(Gathers { id, of: a.on.clone(), who: who.clone(), ask, all: a.machines.gather(a.fleet, a.on) })
+    } else {
+        a.asked.push(Asked { id, of: a.on.clone(), by: .Screen(who.clone(), ask) })
+    }
+}
+
+// ------------------------------------------------------------ what comes back
+
+fn App.heard(mut a: App, move h: client.Heard) needs { term.Needs } {
+    match move h {
+        .Told { machine, news } => a.told(machine, news)
+        .Answer { id, result, .. } => a.answered(id, result)
+        .Weighed { result, .. } => {
+            let r: Result<protocol.Haul, str> = match move result { .Ok(x) => .Ok(x), .Err(e) => .Err(e.message) }
+            a.both.main.chat.weighed(r)
+        }
+        .Leg { leg, .. } => a.both.main.chat.leg(leg)
+        .Carried { id, result } => a.carried(id, result)
+    }
+}
+
+priv fn App.answered(mut a: App, id: u64, move result: Result<std.json.Value, protocol.RpcError>) needs { term.Needs } {
+    for i in 0..a.gathers.len() {
+        if a.gathers[i].id == id {
+            a.gathers[i].all.here = .Some(in_words(result))
+            return
+        }
+        if a.gathers[i].all.told(id, result) { return }
+    }
+    let i = a.asked.find_index({ q => q.id == id }) ?? return
+    let .Ok(q) = try a.asked.remove(i) else { return }
+    // The tree hears that the server is gone, and sees to it.
+    let gone = result is .Err(e) && e.code == protocol.RpcError.GONE
+    match move q.by {
+        // What an old connection didn't answer was asked again.
+        .Tree(to) => if !gone && a.there && q.of == a.on { a.tree.answered(to, in_words(result)) }
+        .Screen(who, ask) => a.give(q.of, who, ask, in_words(result))
+    }
+}
+
+priv fn in_words(r: Result<std.json.Value, protocol.RpcError>) -> Result<std.json.Value, str> { match r { .Ok(v) => .Ok(v.clone()), .Err(e) => .Err(e.message.clone()) } }
+
+/// Gives an answer to the chat that asked, unless the window is elsewhere by now.
+priv fn App.give(mut a: App, of: str, who: Option<view.Side>, move ask: view.Ask, move answer: Result<std.json.Value, str>) needs { rt.World } {
+    if !a.there || of != a.on { return }
+    if of == "" && ask is .Settings { .. } | .Set { .. } && answer is .Ok(v) { a.machines.follow(a.fleet, v, .None) }
+    a.both.answered(who, ask, answer)
+}
+
+/// The lists of sessions for which nobody is waited any more.
+fn App.end_gathers(mut a: App) needs { rt.World } {
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < a.gathers.len() {
+        if !a.gathers[i].all.is_done(now) {
+            i += 1
+            continue
+        }
+        let .Ok(g) = try a.gathers.remove(i) else { return }
+        a.give(g.of, g.who.clone(), g.ask.clone(), term.Gathering.end(g.all.clone()))
+    }
+}
+
+/// Takes in what a machine, or the way to it, has to tell.
+priv fn App.told(mut a: App, machine: str, move news: client.News) needs { term.Needs } {
+    a.machines.news(machine, news)
+    let says = std.mem.replace(mut a.machines.says, .None)
+    let came = std.mem.replace(mut a.machines.came, .None)
+    if machine != a.on {
+        if says is .Some(what) { a.both.main.chat.flash(what) }
+        if came is .Some(what) { a.both.main.chat.note(what) }
+        return
+    }
+    let first = a.on == name_of(a.st.place)
+    match move news {
+        .Up(home) => {
+            // One that the command line named has it from there.
+            if home != "" && !first { a.both.main.chat.home = home }
+            a.both.main.chat.cut = .None
+            a.there = true
+            a.was_there = true
+            for (who, ask) in move std.mem.replace(mut a.kept, []) { a.send(who, ask) }
+            for to in move std.mem.replace(mut a.wanted, []) { a.plan(to) }
+        }
+        .Happened(session, h) => if !a.tree.happened(session, h) { a.both.happened(session, h) }
+        .Cut(why, door) => {
+            a.both.main.chat.cut = if why is .Some(w) { .Some(if door { "$w /machine ${a.on} lets you sign in" } else { w }) } else { .None }
+        }
+        .Says(what) => a.both.main.chat.note(what)
+        .Lost => {
+            a.there = false
+            a.kept = []
+            a.wanted = []
+            a.both.renew()
+            a.tree.renew()
+        }
+        .Away(why) => a.away(why, first)
+        .Stuck(_, why) => a.away(why, first)
+        .Joining => {
+            if a.was_there && !a.there && a.on != "" && a.both.main.chat.cut is .None { a.both.main.chat.cut = .Some("") }
+        }
+        .Known(_) | .Doing(_) | .Asks(_) => {}
+    }
+}
+
+/// Without its first machine the window has nothing to show. Once it had one, a draft may be in it,
+/// and the machine is tried again.
+priv fn App.away(mut a: App, move why: str, first: bool) {
+    if !a.was_there && first {
+        a.fails = .Some(.Away(why))
+        return
+    }
+    a.there = false
+    a.both.main.chat.cut = .Some(why)
+}
+
+// ------------------------------------------------------------ other machines
+
+/// Goes to a session on another machine, or begins one there.
+fn App.go(mut a: App, host: str, session: str, cwd: str) needs { rt.World } {
+    let to = if host == view.HERE { "" } else { host.clone() }
+    if !a.fleet.has(to) { return a.both.main.chat.flash("${term.short(to)} isn't on the list of machines any more.") }
+    if a.both.main.chat.session != "" && a.there {
+        // Without anybody watching it finishes its turn.
+        let _ = a.fleet.ask(a.on, "session.leave", serde.obj([("session", serde.string(a.both.main.chat.session))]))
+    }
+    let home = a.st.user_home.clone()
+    if to != "" && a.machines.home(to) is .Some(h) { home = h }
+    let opening = protocol.OpenSession {}
+    if to == "" { opening.env = a.st.opening.env.clone() }
+    a.tree = term.Planner.new(opening.env.clone())
+    a.wanted = []
+    let chat = view.Chat.new(cwd, home, opening)
+    chat.host = term.short(to)
+    chat.now = a.both.main.chat.now
+    chat.settings = a.both.main.chat.settings.clone()
+    chat.clock = a.both.main.chat.clock
+    let mac = a.both.main.mac
+    chat.keys_help = term.keys.help(mac)
+    a.said = history_of(a.st.home, mut chat)
+    chat.go_on_telling(mut a.both.main.chat)
+    chat.open(session)
+    a.on = to.clone()
+    let why = a.machines.why(to)
+    a.there = a.fleet.is_up(to) && why is .None
+    a.was_there = true
+    a.kept = []
+    if !a.there { chat.cut = .Some(why ?? "") }
+    let message = a.both.main.chat.message()
+    let theme = a.both.main.theme
+    a.both = term.Both.new(term.Screen.new(chat, theme, mac))
+    a.both.main.fill(message)
+}
+
+/// The window is for one other machine alone, and says how to have more.
+priv fn App.is_alone(mut a: App, how: str) -> bool {
+    if a.st.place is .Here { .. } { return false }
+    a.both.main.chat.note("This window is for ${a.st.place.name()} alone. Start cheaphand without --host to have several machines in it$how")
+    true
+}
+
+/// Moves a session, or finds out what that would mean.
+priv fn App.carry(mut a: App, move w: view.CarryWish) needs { rt.World } {
+    if a.is_alone(", and move the session there.") { return }
+    match move w {
+        .Where { session, words } => a.both.main.chat.targets_are(session, words, a.machines.targets(a.on))
+        .Weigh { take, to } => { let _ = a.fleet.weigh(a.on, to, take) }
+        .Go(h) => a.trek = .Some((a.fleet.carry(h.clone()), h))
+        .Stop => if a.trek is .Some(t) { a.fleet.stop(t.0) }
+    }
+}
+
+priv fn App.carried(mut a: App, id: u64, move result: Result<client.Arrived, client.NotMoved>) needs { rt.World } {
+    let .Some(t) = a.trek else { return }
+    if t.0 != id { return }
+    let h = t.1.clone()
+    a.trek = .None
+    let cwd = ""
+    let r: Result<Vec<str>, Option<str>> = match move result {
+        .Ok(x) => {
+            cwd = x.cwd.clone()
+            .Ok(x.notes.clone())
+        }
+        .Err(.Stopped) => .Err(.None)
+        .Err(.Failed(why)) => .Err(.Some(why))
+    }
+    if a.both.main.chat.carried(r) is .Some(said) {
+        // Whoever was in it goes along.
+        a.go(if h.to == "" { view.HERE } else { h.to }, h.take.session, cwd)
+        a.both.main.chat.say_later(said)
+    }
+}
+
+/// Does what is wanted of the other machines.
+priv fn App.with_machines(mut a: App, move w: view.MachineWish) needs { rt.World } {
+    if a.is_alone(".") { return }
+    match move w {
+        .Show(n) => {
+            if n == "" { a.both.main.chat.menu = .Some(a.machines.menu(a.on, a.st.user_home)) }
+            else if a.machines.has(n) { if a.machines.menu_of(n) is .Some(m) { a.both.main.chat.menu = .Some(m) } }
+            else { a.add_machine(n) }
+        }
+        .Add(n) => a.add_machine(n)
+        .Remove(n) => {
+            if n == a.on { a.go(view.HERE, "", "") }
+            a.change_list(n, false)
+        }
+        .Rename(n) => {
+            if n == a.on { a.go(view.HERE, "", "") }
+            a.change_list(n, false)
+            a.both.main.fill("/machine $n")
+        }
+        .Begin(n) => a.go(n, "", if n == view.HERE { a.st.cwd.clone() } else { "" })
+        .Reach(n) => {
+            a.machines.want(n)
+            a.fleet.again(n)
+        }
+        .Mend(n) => {
+            a.machines.want(n)
+            a.fleet.mend(n)
+        }
+    }
+}
+
+priv fn App.add_machine(mut a: App, n: str) needs { rt.World } {
+    if (try client.Host.parse(n)) is .Err(_) || n.contains(",") || n.contains(" ") {
+        return a.both.main.chat.error("${text.quoted(n)} names no machine. Write it as ssh takes it, such as user@box.")
+    }
+    a.change_list(n, true)
+    a.both.main.chat.flash("Connecting to ${term.short(n)}\u{2026}")
+}
+
+priv fn App.change_list(mut a: App, name: str, on: bool) needs { rt.World } {
+    let change = a.machines.list_with(name, on)
+    // It holds at once, so that ssh may ask now for the one that is new.
+    let new: Option<str> = if on { .Some(name.clone()) } else { .None }
+    a.machines.follow(a.fleet, serde.obj([("settings", serde.list([change.clone()]))]), new)
+    let _ = a.fleet.ask("", "settings.set", change)
+}
+
+/// Takes on the colors that the settings name by now.
+fn App.recolor(mut a: App) needs { term.Needs } {
+    let c = a.both.main.chat
+    let name = c.setting("theme").to_owned()
+    let colorblind = c.setting("colorblind") == "true"
+    let own = c.setting("background") != "terminal"
+    if name == "" || name == a.st.theme && own == a.st.own_ground && colorblind == a.st.colorblind { return }
+    // Where the terminal wasn't asked, the colors stay as they are.
+    if name == "auto" && a.background is .None && a.st.theme != "auto" { a.background = .Some(term.Backdrop.usual(a.st.theme == "light")) }
+    a.st.theme = name.clone()
+    a.st.colorblind = colorblind
+    a.st.own_ground = own
+    let theme = term.theme_of(a.env, name, own, colorblind, a.background)
+    // One that takes no other colors has the ones it had.
+    if theme.backdrop() != a.given {
+        a.given = theme.backdrop()
+        if a.tty is .Some(t) { t.give(a.given) }
+    }
+    a.both.recolor(theme)
+    a.tree.recolor(theme)
+}

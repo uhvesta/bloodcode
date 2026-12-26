@@ -1,6 +1,52 @@
 /// Runs the window: waits for keys, for the server and for the clock, and draws what changed.
 namespace term.app
 
+/// What the window begins with.
+pub struct term.Start {
+    /// The folder of cheaphand's settings and sessions, and the user's home directory.
+    home: str
+    user_home: str
+    /// Where the server is.
+    place: client.Place
+    /// The file that takes the server's complaints, or nothing.
+    log: str = ""
+    cwd: str
+    /// What the command line asks of the session.
+    opening: protocol.OpenSession = protocol.OpenSession {}
+    /// The session to go on with, or empty.
+    resume: str = ""
+    /// Show all sessions first, to go on with one of them.
+    lists: bool = false
+    /// The first message, or empty. It may be a slash command.
+    message: str = ""
+    /// How far the time on this machine is ahead of UTC, in milliseconds.
+    ahead: i64 = 0
+    /// `dark` or `light`; anything else goes by the terminal's background.
+    theme: str = ""
+    /// It has a background of its own, and not the terminal's.
+    own_ground: bool = true
+    /// Blue and orange in place of green and red.
+    colorblind: bool = false
+}
+
+@derive(Eq, Show)
+pub enum term.CantShow {
+    /// There is no server, and why.
+    Away(str)
+    Terminal(str)
+}
+
+pub fn term.CantShow.text(c: term.CantShow) -> str {
+    match c {
+        .Away(why) => why.clone()
+        .Terminal(why) => "The terminal can't be used: $why."
+    }
+}
+
+/// A session to go on with, and the machine that it is on; this one has no name.
+@derive(Eq, Show)
+pub struct term.Left { machine: str, session: str }
+
 /// Whatever comes to the window, in the order in which it came.
 @derive(Eq)
 pub enum term.Letter {
@@ -10,6 +56,8 @@ pub enum term.Letter {
     Heard(client.Heard)
     /// The line that the user's own command says.
     Status(Option<str>)
+    /// A signal came, which the watcher has.
+    Signal
 }
 
 impl term.TtyMail for term.Letter { fn of_tty(move said: term.FromTty) -> term.Letter { .Tty(said) } }
@@ -17,4 +65,379 @@ impl term.StatusMail for term.Letter { fn of_status(move line: Option<str>) -> t
 impl client.Hears for term.Letter {
     fn hears(move h: client.Heard) -> term.Letter { .Heard(h) }
     fn unheard(move _x: term.Letter) {}
+}
+
+/// The eye needs no more pictures than this.
+priv const FRAME: u64 = 16 * rt.MILLI
+/// Of the time, drawing takes at most one part in this many while no key is pressed: a code block
+/// of thousands of lines is laid out anew with each piece of it.
+priv const SHARE: u64 = 5
+/// How often what moves is drawn while nothing happens.
+priv const TICK: u64 = 120 * rt.MILLI
+
+/// Who waits for an answer.
+@derive(Eq)
+enum Asker {
+    /// The session or the chat beside it.
+    Screen(Option<view.Side>, view.Ask)
+    Tree(term.To)
+}
+
+/// A question that the machine `of` was asked under the number `id`.
+struct Asked { id: u64, of: str, by: Asker }
+
+/// A list of sessions that is put together from several machines.
+struct Gathers { id: u64, of: str, who: Option<view.Side>, ask: view.Ask, all: term.Gathering }
+
+/// What the window needs besides its screen.
+linear struct App {
+    st: term.Start
+    env: Map<str, str>
+    both: term.Both
+    /// The tree of sessions and the inbox, which come before the conversation while they are open.
+    tree: term.Planner
+    window: term.Window
+    out: std.bytes.Bytes
+    said: client.Said
+    from: u64
+    /// Everything comes through here.
+    mail: rt.Mail<term.Letter>
+    /// The connections, and the machine that the window is on; this one has no name.
+    fleet: client.Fleet<term.Letter>
+    on: str
+    machines: term.Machines
+    /// Whether the machine that the window is on can be asked, and ever could.
+    there: bool = false
+    was_there: bool = false
+    /// Requests that wait for the connection.
+    kept: Vec<(Option<view.Side>, view.Ask)> = []
+    wanted: Vec<term.To> = []
+    /// Those that were sent.
+    asked: Vec<Asked> = []
+    gathers: Vec<Gathers> = []
+    /// The session that is on its way to another machine, and its number.
+    trek: Option<(u64, protocol.Haul)> = .None
+    notices: u64 = 0
+    titled: str = ""
+    leaving: Option<view.Leaving> = .None
+    /// Why there is nothing to show.
+    fails: Option<term.CantShow> = .None
+    /// The kind of chat whose prompt is to be written in the user's editor.
+    writes: Option<str> = .None
+    status: term.Status
+    /// The terminal's own colors, where it was asked and told them.
+    background: Option<term.Backdrop>
+    /// The colors that it is given while the window is open.
+    given: Option<term.Backdrop>
+    /// The terminal while it is the window's, and the thread that reads from it.
+    tty: Option<term.Held> = .None
+    keys: Option<term.Reader> = .None
+    signals: std.sys.SignalWatcher
+    watch: Option<term.Reader> = .None
+    crew: rt.Crew
+    launched: term.Launched
+}
+
+/// What all of this needs.
+pub bundle term.Needs = { rt.World, std.os.Libc, std.sys.Unix, std.sys.Signals, std.sys.Stdio }
+
+/// The background and the color of text that the terminal has, or those that go without asking it.
+/// `own` says that the window has a background of its own, where the terminal can show one.
+pub fn term.theme_of(env: Map<str, str>, name: str, own: bool, colorblind: bool, background: Option<term.Backdrop>) -> term.Theme {
+    if term.is_set(env, "NO_COLOR") { return term.Theme.plain() }
+    let depth = env.lookup("COLORTERM") ?? ""
+    let exact = depth.contains("truecolor") || depth.contains("24bit")
+    let light = if name == "light" { true } else if name == "dark" { false } else if background is .Some(b) { b.is_light() } else { false }
+    let theme = if light { term.Theme.light(exact) } else { term.Theme.dark(exact) }
+    if own && (exact || background is .Some(_) || name == "dark" || name == "light") {
+        // One that shows few colors and didn't say what it has may not take another.
+        theme = theme.own(light, exact)
+    } else if background is .Some(b) && b.is_light() == light {
+        // Colors that were picked by hand may be for another background than the one that was told.
+        theme = theme.over(b, exact)
+    }
+    if colorblind { theme.without_red_and_green(light, exact) } else { theme }
+}
+
+/// The name that the first machine has among the others.
+fn name_of(p: client.Place) -> str { if p is .Host(h) { h.text() } else { p.name() } }
+
+/// Each folder has its own history, also one of the same path on another machine.
+fn history_of(home: str, mut chat: view.Chat) -> client.Said needs { std.sys.Fs } {
+    let whose = if chat.host == "" { chat.cwd.clone() } else { "${chat.host}:${chat.cwd}" }
+    let (said, history) = client.Said.open(home, whose)
+    chat.history = view.History.new(history)
+    said
+}
+
+/// Shows the window until the user leaves. Gives the session if it is worth going on with. `link` is
+/// the connection to the server if there is one already, and `own` has the settings of this machine
+/// for a session on another one.
+pub fn term.run(st: term.Start, move link: Option<client.Client>, move own: Option<client.Own>) -> Option<term.Left> needs { term.Needs } fails { term.CantShow } { show(st, move link, move own)? }
+
+fn show(st: term.Start, move link: Option<client.Client>, move own: Option<client.Own>) -> Option<term.Left> needs { term.Needs } fails { term.CantShow } {
+    // Before there is any other thread, so that none of them gets one.
+    let signals = match try std.sys.Signals.open([.Hup, .Term, .Int, .Quit]) {
+        .Ok(w) => move w
+        .Err(e) => {
+            if move link is .Some(c) { client.Client.end(move c) }
+            if move own is .Some(o) { client.Own.release(move o) }
+            fail .Terminal(rt.io_text(e))
+        }
+    }
+    let env = rt.Own.env()
+    let plain = term.is_set(env, "NO_COLOR")
+    let known = plain || st.own_ground && (st.theme == "dark" || st.theme == "light")
+    let background = if known { Option<term.Backdrop>.None } else { term.ask_colors(env.lookup("TERM"), 300) }
+    let theme = term.theme_of(env, st.theme, st.own_ground, st.colorblind, background)
+    let mac = term.on_a_mac(env)
+    let chat = view.Chat.new(st.cwd, st.user_home, st.opening.clone())
+    chat.host = st.place.name()
+    chat.clock = .Some(wall(st.ahead))
+    let said = history_of(st.home, mut chat)
+    chat.keys_help = term.keys.help(mac)
+    chat.open(st.resume)
+    if st.lists { chat.list_sessions() }
+    if st.message != "" {
+        let _ = chat.typed(st.message, st.message.len())
+        chat.submit(false)
+    }
+    let on = name_of(st.place)
+    let program = if st.place is .Here { program, .. } { program.clone() } else { std.sys.Process.self_path() ?? "" }
+    let mail = rt.Mail.new<term.Letter>()
+    let fleet = client.Fleet.new(st.home, program, move own, st.log, mail.sink())
+    fleet.join(on, st.place, move link, false)
+    let a = App {
+        st: st.clone(), both: term.Both.new(term.Screen.new(chat, theme, mac)), tree: term.Planner.new(st.opening.env.clone())
+        window: term.Window.new(0, 0, plain), out: std.bytes.Bytes.with_capacity(64 << 10), said
+        from: std.sys.Clock.now(), mail: move mail, fleet: move fleet, on, machines: term.Machines.new()
+        status: term.Status.new(), background, given: theme.backdrop(), env, signals: move signals
+        crew: rt.Crew.new(), launched: term.Launched.new()
+    }
+    if (try a.enter()) is .Err(e) { a.fails = .Some(.Terminal(rt.io_text(e))) } else { a.turn() }
+    a.end()?
+}
+
+fn wall(ahead: i64) -> view.Wall needs { std.sys.Clock } { view.Wall { now: (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64(), ahead } }
+
+/// Lets go of all there is, and says what the user was in.
+priv fn App.end(move a: App) -> Option<term.Left> needs { term.Needs } fails { term.CantShow } {
+    if a.leaving == .Some(.Close) && a.fails is .None {
+        let session = a.both.main.chat.session.clone()
+        if session != "" && a.fleet.is_up(a.on) {
+            // The server ends it whether or not this waits, but it has to hear of it.
+            let most: u64 = if a.fleet.is_far(a.on) { 2000 } else { 500 }
+            let _ = try a.fleet.call(a.on, "session.close", serde.obj([("session", serde.string(session))]), .Some(most * rt.MILLI))
+        }
+    }
+    a.let_go()
+    let App {
+        both, on, fails, mail, fleet, signals, crew, launched, tty, keys, watch
+        st: _, env: _, tree: _, window: _, out: _, said: _, from: _, machines: _, there: _, was_there: _, kept: _, wanted: _, asked: _
+        gathers: _, trek: _, notices: _, titled: _, leaving: _, writes: _, status: _, background: _, given: _
+    } = move a
+    // These are gone by now.
+    if move tty is .Some(t) { term.Held.leave(move t) }
+    if move keys is .Some(r) { term.Reader.stop(move r) }
+    if move watch is .Some(r) { term.Reader.stop(move r) }
+    client.Fleet.end(move fleet)
+    let _ = rt.Mail.close(move mail)
+    term.Launched.leave(move launched)
+    rt.Crew.end(move crew)
+    let _ = try std.sys.Signals.close(move signals)
+    if fails is .Some(why) { fail why }
+    let c = both.main.chat
+    if c.has_talk() && c.session != "" { .Some(term.Left { machine: on, session: c.session.clone() }) } else { .None }
+}
+
+/// Makes the terminal the window's, and hears its keys.
+fn App.enter(mut a: App) needs { term.Needs } fails { std.sys.IoError } {
+    let held = term.Held.enter(a.given)?
+    match try held.read(a.mail.sink()) {
+        .Ok(r) => if move std.mem.replace(mut a.keys, .Some(move r)) is .Some(old) { term.Reader.stop(move old) }
+        .Err(e) => {
+            term.Held.leave(move held)
+            fail e
+        }
+    }
+    if move std.mem.replace(mut a.tty, .Some(move held)) is .Some(old) { term.Held.leave(move old) }
+    a.watch_signals()
+    let (w, h) = term.terminal_size()?
+    a.window = term.Window.new(w, h, a.both.main.theme.is_plain())
+}
+
+/// Gives the terminal back as it was. Nothing reads the keys any more.
+fn App.let_go(mut a: App) needs { term.Needs } {
+    if move std.mem.replace(mut a.keys, .None) is .Some(r) { term.Reader.stop(move r) }
+    if move std.mem.replace(mut a.watch, .None) is .Some(r) { term.Reader.stop(move r) }
+    if move std.mem.replace(mut a.tty, .None) is .Some(t) { term.Held.leave(move t) }
+}
+
+priv fn App.watch_signals(mut a: App) needs { term.Needs } {
+    let fd = if std.sys.Signals.poll_fd(a.signals) is .Some(f) { f.raw_fd() } else { return }
+    if (try term.tell_once(fd, a.mail.sink(), .Signal)) is .Ok(r) {
+        if move std.mem.replace(mut a.watch, .Some(move r)) is .Some(old) { term.Reader.stop(move old) }
+    }
+}
+
+/// Which signals came. The user's program ends with the session, or leaves it be where the terminal is
+/// gone.
+fn App.heed_signals(mut a: App) -> bool needs { term.Needs } {
+    let gone = false
+    while (try std.sys.Signals.try_recv(a.signals)) is .Ok(.Some(s)) {
+        match s {
+            .Term | .Int => a.leaving = .Some(.Close)
+            _ => gone = true
+        }
+    }
+    gone
+}
+
+/// Waits, does what came, and draws, until there is a reason to leave.
+priv fn App.turn(mut a: App) needs { term.Needs } {
+    let dirty = true
+    let drawn: u64 = 0
+    let pace = FRAME
+    // A key was pressed, and what came right after it.
+    let pressed = false
+    let early: Option<term.Letter> = .None
+    while a.fails is .None {
+        a.set_now()
+        a.carry_out()
+        a.look_at_status()
+        a.recolor()
+        if a.leaving is .Some(_) { return }
+        if std.mem.replace(mut a.writes, .None) is .Some(name) { a.write_prompt(name) }
+        // An answer to a key shows at once. Of keys that come faster than the eye sees, as in a paste
+        // that the terminal doesn't mark as one, not each gets a picture.
+        if pressed && early is .None { early = a.mail.ready() }
+        let more = early is .Some(.Tty(_))
+        let now = std.sys.Clock.now()
+        if dirty && (pressed && !more || now >= drawn + pace) {
+            a.draw()
+            a.carry_out()
+            drawn = std.sys.Clock.now()
+            pace = std.num.max(FRAME, (drawn - now) * (SHARE - 1))
+            dirty = false
+            pressed = false
+        }
+        let wake: Option<u64> = if dirty { .Some(drawn + pace) } else if a.next_tick() is .Some(t) { .Some(drawn + t) } else { .None }
+        for g in a.gathers { if g.all.here is .Some(_) { wake = .Some(std.num.min(wake ?? g.all.until, g.all.until)) } }
+        let next = if early is .Some(_) { std.mem.replace(mut early, .None) } else { a.mail.next(wake) }
+        a.set_now()
+        if next is .Some(l) {
+            if l is .Tty(.Closed) { return }
+            if l is .Signal && a.heed_signals() { return }
+            if l is .Tty(_) { pressed = true }
+            let heard = l is .Heard(_)
+            a.take(l)
+            // Much comes at once while an answer is written.
+            while heard && a.fails is .None {
+                early = a.mail.ready()
+                let .Some(.Heard(h)) = early else { break }
+                a.take(.Heard(h.clone()))
+                early = .None
+            }
+        }
+        a.end_gathers()
+        dirty = true
+    }
+}
+
+fn App.set_now(mut a: App) needs { std.sys.Clock } {
+    let now = (std.sys.Clock.now() - a.from) / rt.MILLI
+    a.both.set_clock(wall(a.st.ahead))
+    a.both.set_now(now)
+    a.tree.set_now(now)
+}
+
+priv fn App.look_at_status(mut a: App) needs { term.Needs } {
+    let command = a.both.main.chat.setting("status_command").to_owned()
+    let to = a.mail.sink()
+    // Its thread has a share of its own.
+    a.status.look(command, term.State.of(a.both.main.chat), a.both.main.chat.busy, a.both.main.chat.ready, to, mut a.crew)
+    std.sync.Sink.release(move to)
+}
+
+/// Does what a letter asks for.
+priv fn App.take(mut a: App, move l: term.Letter) needs { term.Needs } {
+    match move l {
+        .Tty(.Event(e)) => a.typed(e)
+        .Tty(.Closed) | .Signal => {}
+        .Status(line) => a.both.main.status = a.status.done(line)
+        .Heard(h) => a.heard(h)
+    }
+}
+
+priv fn App.typed(mut a: App, move e: term.Event) needs { term.Needs } {
+    if e is .Resize(w, h) {
+        a.out.clear()
+        a.window.fit(w, h, mut a.out)
+        a.put_out()
+        return
+    }
+    let act = a.input(e)
+    // Nothing else may read the keys while another program has the terminal.
+    if act is .Suspend { return a.suspend() }
+    if act is .Edit { return a.edit() }
+    if act is .Picture { return a.picture() }
+    if act is .Repaint { a.repaint() }
+}
+
+priv fn App.input(mut a: App, move e: term.Event) -> term.Act needs { term.Needs } {
+    if a.machines.asks() {
+        if e is .Key(k) { a.machines.key(a.fleet, k) }
+        if e is .Paste(t) { a.machines.paste(t) }
+        return .Nothing
+    }
+    let of_tree = a.tree.is_open()
+    match e {
+        .Key(k) => return if of_tree { a.tree.key(k) } else { a.both.key(k) }
+        .Mouse(m) => if of_tree { a.tree.mouse(m) } else { a.both.mouse(m) }
+        .Paste(t) => {
+            if of_tree { a.tree.paste(t) }
+            // All that some terminals send for Command-V where a picture was copied.
+            else if t == "" { return .Picture }
+            else { a.both.with_front<()>({ mut s => s.paste(t) }) }
+        }
+        .FocusGained => a.both.main.chat.look(true)
+        .FocusLost => a.both.main.chat.look(false)
+        .Resize(_, _) => {}
+    }
+    .Nothing
+}
+
+/// How soon the window changes by itself, if it does.
+priv fn App.next_tick(a: App) -> Option<u64> {
+    let c = a.both.main.chat
+    if a.both.main.creeping() { return .Some(60 * rt.MILLI) }
+    let starts = !c.ready && !c.ended && c.session != ""
+    let moves = a.both.is_moving() || a.tree.is_moving() || c.busy || starts || c.compacting || c.runs_own()
+    if moves || c.flashed() is .Some(_) || c.warned() { .Some(TICK) } else { .None }
+}
+
+/// Writes what there is for the terminal. One that is gone says so itself.
+fn App.put_out(mut a: App) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(a.out)) is .Err(e) { a.fails = .Some(.Terminal(rt.io_text(e))) }
+    a.out.clear()
+}
+
+fn App.draw(mut a: App) needs { std.sys.Stdio } {
+    let folder = a.both.main.chat.folder_name()
+    let title = if a.both.main.chat.title == "" { "cheaphand: $folder" } else { "${text.one_line(a.both.main.chat.title)} ($folder)" }
+    a.out.clear()
+    a.out.push_str(term.BEGIN_FRAME)
+    if title != a.titled {
+        let shown = ""
+        for c in title.chars() { if c >= 32 && (c < 127 || c > 159) { shown.push_char(c) } }
+        a.out.push_str(term.title_code(shown))
+        a.titled = title
+    }
+    a.both.main.waiting = a.tree.waiting()
+    let at = if a.tree.is_open() { a.tree.draw(mut a.window.now, a.both.main.theme) } else { a.both.draw(mut a.window.now) }
+    if a.machines.asks() { at = a.machines.draw(mut a.window.now, a.both.main.theme) }
+    a.both.main.theme.fill(mut a.window.now)
+    a.window.finish(at, mut a.out)
+    a.out.push_str(term.END_FRAME)
+    a.put_out()
 }

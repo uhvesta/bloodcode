@@ -39,6 +39,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - When the program ends by a trap, what the trap says is printed before the window is left, so that some terminals don't keep it. The Rust app leaves the window first.
 - A program that is started for a notice, or for the user's own command there, and still runs when the app ends, is let go. In the Rust app a thread of its own waits for each.
+- The list of all machines' sessions waits 1.5 seconds for the slowest of them, counted from when it was asked for, on the window's own clock. The Rust app has a task for each question.
+- SIGQUIT leaves the window as SIGHUP does, and gives the terminal back. It ends the Rust app at once.
 - (From the Rust app) `Menu.set_size` turns forever where two lines of a list stand for the same thing. No list has two such lines.
 
 ## The runtime
