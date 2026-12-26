@@ -1,0 +1,117 @@
+namespace client
+
+/// A server that takes one connection. It answers each line that comes, until the other end is gone.
+priv linear struct Stub { listener: std.os.Fd, says: str, protocol: u64, heard: std.sync.Sink<str> }
+
+priv fn stub(at: str, says: str, protocol: u64, heard: std.sync.Sink<str>) -> std.sys.Thread<()> needs { rt.World } fails { std.sys.IoError } {
+    let listener = rt.Sockets.listen(at, 0o600)?
+    match std.sys.Thread.spawn(Stub { listener: move listener, says: says.clone(), protocol, heard: heard.share() }, rt.named("stub"), { move s => serve(move s) }) {
+        .Ok(t) => move t
+        .Err(e) => { Stub.end(rt.arg_of(move e)); fail std.sys.io(.WouldBlock, at) }
+    }
+}
+
+priv fn Stub.end(move s: Stub) needs { rt.World } {
+    let Stub { listener, says: _, protocol: _, heard } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Sink.release(move heard)
+}
+
+/// With `says` it says only that, to the first that comes, and is gone.
+priv fn serve(move s: Stub) needs { rt.World } {
+    if (try rt.Sockets.accept(s.listener)) is .Ok(fd) {
+        let lines = protocol.Lines.new()
+        let some = std.bytes.Bytes.new()
+        loop {
+            some.clear()
+            let n = std.sys.Net.recv_upto(fd, mut some, 65536) ?? 0
+            if n == 0 { break }
+            if s.protocol == 0 { let _ = try std.sys.Net.send(fd, s.says); break }
+            lines.feed(some.view_of())
+            for l in lines.take() {
+                let v = serde.parse(l) ?? .Null
+                let method = text_at(v, "method").to_owned()
+                let _ = s.heard.send(method.clone())
+                let answer = if method == "server.info" { serde.obj([("version", serde.string("9")), ("build", serde.string("x")), ("protocol", serde.num(s.protocol))]) } else { serde.obj([("stopped", serde.flag(false))]) }
+                let _ = try std.sys.Net.send(fd, protocol.reply_line(v.get("id") ?? .Null, answer))
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    Stub.end(move s)
+}
+
+/// What a client says to a server that answers its first line with this.
+priv fn met(answer: str) -> str needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move m) }
+    let heard = m.sink()
+    defer std.sync.Sink.release(move heard)
+    let at = t.join("s") ?? ""
+    let server = stub(at, answer, 0, heard)?
+    defer std.sys.Thread.join(move server)
+    match try join(.Socket(at.clone()), .None, false, "") {
+        .Ok(c) => { Client.end(move c); "" }
+        .Err(e) => e.text().replace(at, "THERE")
+    }
+}
+
+/// What comes of asking a server of this generation, which won't stop.
+priv fn found(generation: u64, again: bool) -> str needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move m) }
+    let heard = m.sink()
+    defer std.sync.Sink.release(move heard)
+    let server = stub(protocol.socket_path(t.path()), "", generation, heard)?
+    defer std.sys.Thread.join(move server)
+    match try reach_as(t.path(), "/nowhere", "", again, { => false }) {
+        .Ok(c) => { let says = c.says() ?? ""; Client.end(move c); "taken: $says" }
+        .Err(e) => e.text()
+    }
+}
+
+test "a window leaves the server of a later one" {
+    provide { rt.Real } {
+        // A new window wants its own, which has to wait for what is at work.
+        assert found(protocol.PROTOCOL, false)?.contains("cheaphand 9 has a session at work here")
+        // One that was there before goes on with it, if the two understand each other.
+        assert found(protocol.PROTOCOL, true)?.starts_with("taken: cheaphand 9 runs the sessions here now")
+        assert found(protocol.PROTOCOL + 1, true)?.contains("start it anew")
+    }
+}
+
+// A server that can't start is told of in its own words, and long before it is given up.
+test "a server that ends says why" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let program = t.join("cheaphand")?
+        rt.write_into(program, "#!/bin/sh\necho 'cheaphand: config.json: it is broken at line 3.' >&2\nexit 1\n")?
+        rt.set_mode(program, 0o700)?
+        let from = std.sys.Clock.now()
+        let why = match try reach(t.path(), program, t.join("log")?) {
+            .Ok(c) => { Client.end(move c); "there is no server" }
+            .Err(e) => e.text()
+        }
+        assert std.sys.Clock.now() - from < START / 2
+        assert why == "The server doesn't start: config.json: it is broken at line 3."
+    }
+}
+
+priv fn made(generation: u64, runtime: bool) -> str { protocol.link.link_line(protocol.link.MADE, protocol.link.Made { version: "0.1.0", protocol: generation, runtime }) }
+
+test "two versions that dont understand each other" {
+    provide { rt.Real } {
+        let older = met(made(protocol.PROTOCOL - 1, true))?
+        assert older.starts_with("cheaphand is 0.1.0 on THERE and") && older.ends_with("Update the one on THERE to that of this machine.")
+        assert met(made(protocol.PROTOCOL + 1, true))?.ends_with("Update the one on this machine to that of THERE.")
+        assert met(made(protocol.PROTOCOL, true))? == ""
+        assert met(made(protocol.PROTOCOL, false))?.contains("runtime isn't on THERE yet")
+        assert met("HTTP/1.1 400 Bad Request\n")? == "What answers there isn't cheaphand's server."
+        assert met("")? == "The connection was closed."
+    }
+}

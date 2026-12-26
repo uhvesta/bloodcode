@@ -1,6 +1,32 @@
 /// Servers on other machines: behind `ssh`, or behind a port or socket that was forwarded by hand.
 namespace client
 
+/// The first line of `cheaphand bridge`, which carries the connection on the other machine.
+pub const BRIDGE: str = "bridge"
+/// How much a machine may say by itself when one signs in, before that line.
+const MOST_GREETING: u64 = 1 << 20
+/// How long `ssh` may take when it has nobody to ask.
+const PATIENCE: u64 = 30 * rt.SECOND
+/// The largest picture that is sent along.
+const MOST_PICTURE: u64 = 30 << 20
+
+/// Whom `ssh` may ask.
+linear enum Asks {
+    Nobody
+    /// The user, on the terminal.
+    Terminal
+    /// The user, in a window.
+    Window(Asker)
+}
+
+fn Asks.release(move a: Asks) { match move a { .Window(a) => Asker.release(move a), .Nobody => {}, .Terminal => {} } }
+
+/// Whether somebody is thinking about an answer.
+priv fn Asks.waits(a: Asks) -> bool { if a is .Window(a) { a.waits() } else { false } }
+
+/// Where what `ssh` says besides goes.
+priv fn Asks.says(a: Asks) -> std.sys.Stream { if a is .Terminal { .Inherit } else { .Null } }
+
 /// A machine as `ssh` knows it, and a folder there.
 @derive(Eq, Show)
 pub struct Host {
@@ -9,6 +35,261 @@ pub struct Host {
     pub port: Option<u16> = .None
     /// Empty for none; one that doesn't begin with `/` counts from the home directory.
     pub folder: str = ""
+}
+
+/// It names no machine; [[NoHost.text]] says so.
+@derive(Eq, Show)
+pub struct NoHost { pub named: str }
+
+pub fn NoHost.text(e: NoHost) -> str { "${text.quoted(e.named)} names no machine; write user@box, or user@box:FOLDER" }
+
+/// `user@box`, `user@box:FOLDER` or `ssh://user@box:PORT/FOLDER`.
+pub fn Host.parse(s: str) -> Host fails { NoHost } {
+    let bad = NoHost { named: s.clone() }
+    let h = Host {}
+    if text.strip_prefix(s, "ssh://") is .Some(rest) {
+        let at = rest.find("/") ?? rest.len()
+        let folder = rest[at..].clone()
+        let to = rest[0..at].clone()
+        // An address of version 6 has colons of its own, and stands in brackets.
+        if text.rsplit_once(to, ":") is .Some((name, port)) && !port.ends_with("]") {
+            let n = rt.whole(port) catch { _ => fail bad }
+            if n > 65535 { fail bad }
+            h.port = .Some(n.to_u16())
+            h.to = name.to_owned()
+        } else { h.to = to }
+        // `/~/x` is the way to say a folder in the home directory.
+        h.folder = (text.strip_prefix(folder, "/~/") ?? folder).to_owned()
+        h.to = h.to.replace("[", "").replace("]", "")
+    } else if text.split_once(s, ":") is .Some((to, folder)) {
+        h.to = to.to_owned()
+        h.folder = folder.to_owned()
+    } else { h.to = s.clone() }
+    // What begins like an option would be one to `ssh`.
+    if h.to == "" || h.to.starts_with("-") || text.has_space(h.to) { fail bad }
+    h
+}
+
+/// As it is written, without the folder.
+pub fn Host.text(h: Host) -> str { if h.port is .Some(p) { "ssh://${h.to}:$p" } else { h.to.clone() } }
+
+/// What a person calls the machine.
+pub fn Host.name(h: Host) -> str { if text.rsplit_once(h.to, "@") is .Some((_, name)) { name.to_owned() } else { h.to.clone() } }
+
+/// Puts this machine's cheaphand, the program at `path`, onto that one, for whoever signs in
+/// there. Both have to be of one kind, or it says that they aren't.
+pub fn Host.copy_program(h: Host, path: str) needs { rt.World } fails { protocol.No } { h.put_program(path, .Terminal)? }
+
+fn Host.put_program(h: Host, path: str, move asks: Asks) needs { rt.World } fails { protocol.No } {
+    defer Asks.release(move asks)
+    let name = h.name()
+    let (_, kind) = h.run_there("uname -sm", asks, .None, .Capture) catch { e => fail protocol.No { why: "ssh can't be started: ${rt.io_text(e)}." } }
+    let kind = text.lower(text.trim(kind).to_owned())
+    let lines = text.lines(kind)
+    let last = if lines.is_empty() { "" } else { lines[lines.len() - 1].to_owned() }
+    let here = kind_here()
+    // Something in the profile may have written half a line before.
+    if !last.ends_with(here) {
+        fail protocol.No { why: "$name is of another kind ($last, and this is $here), so it needs a cheaphand built for it, in ~/.local/bin." }
+    }
+    std.sys.Fs.close_quiet(std.sys.Fs.open(path, .Read) catch { e => fail protocol.No { why: "${rt.io_text(e)}." } })
+    let put = "mkdir -p $$HOME/.local/bin && cat > $$HOME/.local/bin/cheaphand.new && chmod 755 $$HOME/.local/bin/cheaphand.new && mv $$HOME/.local/bin/cheaphand.new $$HOME/.local/bin/cheaphand"
+    let (ran, _) = h.run_there(put, asks, .Some(path.clone()), .Null) catch { e => fail protocol.No { why: "ssh can't be started: ${rt.io_text(e)}." } }
+    if !(ran is .Code { code: 0 }) { fail protocol.No { why: "It can't be copied to $name: ssh ended with ${exit_text(ran)}." } }
+}
+
+/// The kind of this machine, as `uname -sm` says it in small letters.
+priv fn kind_here() -> str {
+    let arch = if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" }
+    if std.os.target() is .MacOs { if arch == "aarch64" { "darwin arm64" } else { "darwin $arch" } } else { "linux $arch" }
+}
+
+/// How a program ended, as Rust says it.
+pub fn exit_text(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "exit status: $code"
+        .Signal { number } => "signal: $number${signal_name(number)}"
+        .Unknown => "unrecognised wait status: ffff"
+    }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => " (SIGHUP)", 2 => " (SIGINT)", 3 => " (SIGQUIT)", 6 => " (SIGABRT)", 9 => " (SIGKILL)", 11 => " (SIGSEGV)", 13 => " (SIGPIPE)", 14 => " (SIGALRM)", 15 => " (SIGTERM)", _ => ""
+    }
+}
+
+/// The command of the user's that does the same there as `command` does here.
+pub fn Host.by_hand(h: Host, command: str) -> str { "ssh ${if h.port is .Some(p) { "-p $p " } else { "" }}${h.to} $command" }
+
+/// Runs `script` there for the user at the terminal, who sees and types everything, and is asked by
+/// `ssh` if need be. Gives how it ended.
+pub fn Host.there(h: Host, script: str) -> std.sys.Exit needs { rt.World } fails { std.sys.IoError } {
+    let asks = Asks.Terminal
+    let cmd = h.command(script, asks)
+    Asks.release(move asks)
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    std.sys.IoChild.wait(move c)?
+}
+
+/// Runs `script` there to its end, with a file as its input or with none.
+priv fn Host.run_there(h: Host, script: str, asks: Asks, input: Option<str>, move out: std.sys.Stream) -> (std.sys.Exit, str) needs { rt.World } fails { std.sys.IoError } {
+    let c = std.sys.spawn_io(h.command(script, asks), std.sys.SpawnOptions {
+        stdin: if input is .Some { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null },
+        stdout: out, stderr: asks.says(), own_group: !(asks is .Terminal), reset_sigpipe: true,
+    })?
+    if input is .Some(path) { let _ = try feed(mut c, path) }
+    let done = std.sys.IoChild.close(move c)?
+    (done.status, done.stdout)
+}
+
+/// All of a file for a program. That it doesn't read it is no failure.
+priv fn feed(mut c: std.sys.IoChild, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let some = std.bytes.Bytes.with_capacity(1 << 20)
+    while true {
+        some.clear()
+        if std.sys.Fs.read_some_max(fd, mut some, 1 << 20)? == 0 { return }
+        c.write_all(some)?
+    }
+}
+
+/// The command that runs `script` there, with the environment that signing in gives. It can have
+/// neither quotes nor backslashes. `asks` lets `ssh` put questions to the user, for a password or
+/// about a machine that is new.
+fn Host.command(h: Host, script: str, asks: Asks) -> std.sys.Command needs { rt.World } {
+    // The shells take one pair of quotes away each. The user's own reads its profile, so that
+    // PATH is what they are used to, and `sh` does the rest, whichever that one is.
+    let script = script.replace("$$", "\\$$")
+    let there = "exec \"$$SHELL\" -lc \"exec sh -c 'PATH=\\$$PATH:\\$$HOME/.local/bin; export PATH; $script'\""
+    let env = rt.Own.env()
+    let own = env.lookup("CHEAPHAND_SSH") ?? ""
+    // It may have options of its own, as with Git's.
+    let args = if own == "" { "ssh".split(" ") } else { let l: Vec<str> = ["sh", "-c", "exec $own \"$$@\"", "ssh"]; l }
+    for a in ["-T", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=12", "-o", "Compression=yes"] { args.push(a.clone()) }
+    match asks {
+        .Terminal => {}
+        .Nobody => for a in ["-o", "BatchMode=yes"] { args.push(a.clone()) }
+        .Window(a) => a.attend(mut env)
+    }
+    // What stops this program from the keyboard isn't meant for it, so it has a group of its own.
+    if !(asks is .Terminal) { for a in ["-o", "ConnectTimeout=20"] { args.push(a.clone()) } }
+    if h.port is .Some(p) { args.push("-p"); args.push("$p") }
+    args.push("--")
+    args.push(h.to.clone())
+    args.push(there)
+    let cmd = std.sys.argv_command(args)
+    cmd.env = .Some(rt.env_list(env))
+    cmd
+}
+
+/// A wire through `ssh` to the bridge there, which has said its first line.
+priv fn Host.wire(h: Host, mut ear: Ear, asks: Asks, halts: || -> bool) -> Wire needs { rt.World } fails { Lost } {
+    let wire = h.begin(mut ear, asks) catch { e => fail .Refused("ssh can't be started: ${rt.io_text(e)}.") }
+    let r = try h.hello(mut wire, mut ear, asks) { => halts() }
+    match r {
+        .Ok(_) => move wire
+        .Err(e) => { Wire.close(move wire, mut ear); fail e }
+    }
+}
+
+priv fn Host.begin(h: Host, mut ear: Ear, asks: Asks) -> Wire needs { rt.World } fails { std.sys.IoError } {
+    let (from, out) = rt.pipe()?
+    defer std.sys.Fs.close_quiet(move out)
+    errdefer std.sys.Fs.close_quiet(move from)
+    let (errs, err) = rt.pipe()?
+    defer std.sys.Fs.close_quiet(move err)
+    errdefer std.sys.Fs.close_quiet(move errs)
+    let src = ear.slot.io(from.borrow(), std.sys.Interest.of(.Readable))?
+    let err_src = ear.slot.io(errs.borrow(), std.sys.Interest.of(.Readable))?
+    let c = std.sys.spawn_io(h.command("exec cheaphand bridge", asks), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: rt.stream_to(out), stderr: rt.stream_to(err), own_group: !(asks is .Terminal), reset_sigpipe: true,
+    })?
+    Wire { from: move from, src, carrier: .Some(move c), errs: .Some(move errs), err_src }
+}
+
+/// Waits for the first line of the bridge.
+priv fn Host.hello(h: Host, mut wire: Wire, mut ear: Ear, asks: Asks, halts: || -> bool) needs { rt.World } fails { Lost } {
+    let seen: u64 = 0
+    let quiet = std.sync.wait_clock_ns()
+    loop {
+        // Nothing follows the one that is looked for until the client says something.
+        for l in wire.lines.take() {
+            seen += l.len()
+            if (try protocol.read_frame(l)) is .Ok(.Request { method, params, .. }) && method == BRIDGE {
+                let why = text_at(params, "error").to_owned()
+                if why != "" { fail .Refused("On ${h.name()}: $why") }
+                return
+            }
+        }
+        if halts() { fail .Cut("") }
+        // The time that a person takes to answer doesn't count.
+        let now = std.sync.wait_clock_ns()
+        if asks.waits() { quiet = now }
+        if !(asks is .Terminal) && now - quiet >= PATIENCE { fail .Cut("${h.name()} doesn't answer.") }
+        if seen > MOST_GREETING || !wire.wait(mut ear, LOOK) { break }
+    }
+    // What it said may still be on its way.
+    let until = std.sync.wait_clock_ns() + rt.SECOND
+    while wire.errs is .Some && std.sync.wait_clock_ns() < until {
+        let ready = (try std.sync.wait_any(mut ear.slot, [wire.err_src], .Some(until))).ok() ?? .None
+        if ready is .None { break }
+        wire.hear(mut ear)
+    }
+    let ended = wire.ended(rt.SECOND)
+    let code: Option<u8> = if ended is .Some(.Code { code }) { .Some(code) } else { .None }
+    fail h.why(code, wire.said)
+}
+
+/// Why there is no connection, from how `ssh` ended and what it said.
+fn Host.why(h: Host, code: Option<u8>, said: str) -> Lost {
+    let name = h.name()
+    let last = ""
+    for l in text.lines(said) { if !text.is_blank(l) { last = text.trim(l).to_owned() } }
+    let last = text.one_line(last)
+    // 255 is ssh's own; everything else comes from the other machine.
+    if code == .Some(255) || code is .None {
+        if said.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+            return .Changed("$name shows another key than the one ssh knows it by. It may have been set up anew, or somebody may be in between. If you know that it is all right, take the old key away in a shell with ssh-keygen -R $name, and sign in again.")
+        }
+        if said.contains("Could not resolve hostname") {
+            return .NoName("ssh finds no machine called $name. Check how that is written, and that this computer is online.")
+        }
+        for d in DOOR { if said.contains(d) { return .Door("$name doesn't let you in: ${without_dots(last)}.") } }
+        return .Cut("$name can't be reached: ${if last == "" { "ssh ended" } else { without_dots(last) }}.")
+    }
+    // 126 is also what a shell says that may not look into each folder of the PATH.
+    if code == .Some(126) || code == .Some(127) { return .NoProgram }
+    .Refused("cheaphand on $name can't take the connection, perhaps as it is another version than ${protocol.VERSION}: $last")
+}
+
+priv fn without_dots(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '.' { end -= 1 }
+    s[0..end].clone()
+}
+
+/// What `ssh` says when a person could help.
+priv const DOOR: [str; 4] = ["Permission denied", "Host key verification failed", "Too many authentication failures", "No more authentication methods"]
+
+/// Why there is no connection.
+@derive(Eq, Show)
+enum Lost {
+    /// The machine wants its user to sign in, or `ssh` to be told that it is the right one.
+    Door(str)
+    /// It isn't the machine that `ssh` knows, or doesn't look like it.
+    Changed(str)
+    /// Another version, of there if `older`, which can't be talked with.
+    Version { older: bool, why: str }
+    /// It may be there again in a while.
+    Cut(str)
+    /// Nothing is called that, as far as can be seen from here.
+    NoName(str)
+    /// Trying again brings the same.
+    Refused(str)
+    /// cheaphand isn't there.
+    NoProgram
 }
 
 /// Where a server is.
@@ -24,13 +305,78 @@ pub enum Place {
     Socket(str)
 }
 
-/// The other machine, as its server says.
-@derive(Eq, Show)
-pub struct Far {
-    /// What a person calls it.
-    pub name: str
-    pub made: protocol.link.Made
+/// What a person calls the machine that sessions run on. Empty for this one.
+pub fn Place.name(p: Place) -> str {
+    match p {
+        .Here { .. } => ""
+        .Host(h) => h.name()
+        .Port { port, .. } => "localhost:$port"
+        .Socket(at) => at.clone()
+    }
 }
+
+/// Where the user puts the address of a connection that was forwarded by hand: a port, or the
+/// path of a socket.
+pub fn Place.by_hand(at: str, token: str) -> Place fails { protocol.No } {
+    if at.contains("/") { return .Socket(at.clone()) }
+    let (host, port) = if text.rsplit_once(at, ":") is .Some((h, p)) { (h.to_owned(), p.to_owned()) } else { ("localhost", at.clone()) }
+    let n = rt.whole(port) ?? 65536
+    if n > 65535 { fail protocol.No { why: "${text.quoted(at)} is no port of this machine and no path of a socket" } }
+    if host != "localhost" && host != "127.0.0.1" {
+        fail protocol.No { why: "cheaphand connects to ports of this machine only. Use --host $host, or forward the port: ssh -L $n:localhost:$n $host" }
+    }
+    if token == "" { fail protocol.No { why: "The server at the port wants its token: put what is in ~/.cheaphand/token there into $$CHEAPHAND_TOKEN" } }
+    .Port { port: n.to_u16(), token: token.clone() }
+}
+
+/// A new wire to a server that isn't here, for `line`. `halts` says that nobody wants it any more.
+fn Place.wire(p: Place, line: Line, mut ear: Ear, asks: Asks, halts: || -> bool) -> (Wire, protocol.link.Made) needs { rt.World } fails { Lost } {
+    let token = if p is .Port { token, .. } { token.clone() } else { "" }
+    let wire = p.open(mut ear, asks) { => halts() }?
+    match try line.begin(mut wire, mut ear, token, { => halts() }) {
+        .Ok(made) => if made.protocol == protocol.PROTOCOL { (move wire, made) } else {
+            Wire.close(move wire, mut ear)
+            fail p.other(made)
+        }
+        .Err(e) => { Wire.close(move wire, mut ear); fail e }
+    }
+}
+
+priv fn Place.open(p: Place, mut ear: Ear, asks: Asks, halts: || -> bool) -> Wire needs { rt.World } fails { Lost } {
+    match p {
+        .Here { .. } => fail .Refused("It is here.")
+        .Host(h) => h.wire(mut ear, asks) { => halts() }?
+        .Port { port, .. } => {
+            let port = port
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { e => fail .Cut("Port $port can't be reached: ${rt.io_text(e)}.") }
+            Wire.socket(move fd, mut ear) catch { e => fail .Cut("Port $port can't be reached: ${rt.io_text(e)}.") }
+        }
+        .Socket(at) => {
+            let at = at.clone()
+            let fd = rt.Sockets.connect(at) catch { e => fail .Cut("$at can't be reached: ${rt.io_text(e)}.") }
+            Wire.socket(move fd, mut ear) catch { e => fail .Cut("$at can't be reached: ${rt.io_text(e)}.") }
+        }
+    }
+}
+
+/// The two don't understand each other.
+priv fn Place.other(p: Place, made: protocol.link.Made) -> Lost {
+    let older = made.protocol < protocol.PROTOCOL
+    let there = p.name()
+    let (old, new) = if older { (there.clone(), "this machine") } else { ("this machine", there.clone()) }
+    .Version { older, why: "cheaphand is ${made.version} on $there and ${protocol.VERSION} here, and the two don't understand each other. Update the one on $old to that of $new." }
+}
+
+// ── What stays on this machine ─────────────────────────────────────────────────────────────
+
+/// Settings that belong to who looks at the window, so they come from this machine wherever the
+/// session runs.
+pub const OWN_SETTINGS: [str; 13] = [
+    "machines", "move_sessions", "details", "theme", "background", "colorblind", "editor_mode", "paste_pill",
+    "show_credits", "notify", "notify_on", "notify_command", "status_command",
+]
+
+fn is_own(key: str) -> bool { for k in OWN_SETTINGS { if k == key { return true } }; false }
 
 /// The settings of this machine, for sessions on others: the way to a thread that has them.
 pub linear struct Own { priv to: std.sync.Sink<OwnAsk> }
@@ -39,4 +385,163 @@ pub linear struct Own { priv to: std.sync.Sink<OwnAsk> }
 pub linear struct OwnAsk { pub set: Option<(str, str)>, pub back: std.sync.Sink<Result<protocol.SettingsView, str>> }
 
 pub fn Own.new(move to: std.sync.Sink<OwnAsk>) -> Own { Own { to: move to } }
+
+pub fn Own.share(o: Own) -> Own { Own { to: o.to.share() } }
+
 pub fn Own.release(move o: Own) { let Own { to } = move o; std.sync.Sink.release(move to) }
+
+pub fn OwnAsk.release(move a: OwnAsk) { let OwnAsk { set: _, back } = move a; std.sync.Sink.release(move back) }
+
+/// Sets one, or none, and gives all.
+fn Own.ask(o: Own, set: Option<(str, str)>) -> Result<protocol.SettingsView, str> {
+    let ch: std.sync.Channel<Result<protocol.SettingsView, str>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ch)
+    match o.to.send(OwnAsk { set: set.clone(), back: ch.sink() }) {
+        .Ok(_) => (try ch.recv()).ok() ?? .Err("The settings of this machine aren't known.")
+        .Err(e) => {
+            match move e { .Full { item } => OwnAsk.release(move item), .Closed { item } => OwnAsk.release(move item) }
+            .Err("The settings of this machine aren't known.")
+        }
+    }
+}
+
+/// The other machine, as its server says.
+@derive(Eq, Show)
+pub struct Far {
+    /// What a person calls it.
+    pub name: str
+    pub made: protocol.link.Made
+}
+
+/// What is to be done with an answer.
+@derive(Eq, Show)
+enum After {
+    Nothing
+    /// Put the settings of this machine in.
+    Settings
+    /// Write the text into this file.
+    Export(str)
+}
+
+/// A request as it goes out, with what has to go before it.
+struct Changed { before: Vec<str> = [], method: str, params: std.json.Value, after: After = .Nothing }
+
+/// The full path there of a folder that the user names.
+pub fn Far.folder(f: Far, named: str) -> str {
+    let home = f.made.home.clone()
+    while home.ends_with("/") { let end = home.len() - 1; home = home[0..end].clone() }
+    if named == "" || named == "~" || named == "~/" { return home }
+    if named.starts_with("/") { return named.clone() }
+    if text.strip_prefix(named, "~/") is .Some(rest) { return "$home/$rest" }
+    "$home/$named"
+}
+
+/// What of a request is about this machine is taken care of here.
+fn Far.change(f: Far, own: Option<Own>, method: str, params: std.json.Value) -> Changed needs { rt.World } fails { protocol.RpcError } {
+    let c = Changed { method: method.clone(), params: params.clone() }
+    if method == "settings.get" { c.after = .Settings }
+    else if method == "settings.set" {
+        c.after = .Settings
+        let key = text_at(params, "key").to_owned()
+        if own is .Some(o) && is_own(key) {
+            if o.ask(.Some((key, text_at(params, "value").to_owned()))) is .Err(why) { fail protocol.RpcError.bad(why) }
+            c.method = "settings.get"
+            c.params = serde.none()
+        }
+    } else if method == "session.open" {
+        // The variables of this machine mean nothing there.
+        serde.drop_key(mut c.params, "env")
+    } else if method == "session.export" {
+        c.after = .Export(text_at(params, "path").to_owned())
+        serde.put_key(mut c.params, "inline", serde.flag(true))
+    } else if method == "session.prompt" {
+        let (words, puts) = f.send_pictures(text_at(params, "text").to_owned())?
+        serde.put_key(mut c.params, "text", serde.string(words))
+        c.before = puts
+    }
+    c
+}
+
+/// Sends the pictures of this machine that a message names, and names them as they are there.
+/// Only a full path means one here: others are of the project, which is there.
+priv fn Far.send_pictures(f: Far, words: str) -> (str, Vec<str>) needs { rt.World } fails { protocol.RpcError } {
+    let out = words.clone()
+    let puts: Vec<str> = []
+    for named in text.images_in(words) {
+        let at = if text.strip_prefix(named, "~/") is .Some(rest) { std.path.join(rt.Own.env().lookup("HOME") ?? "", rest.to_owned()) } else { named.clone() }
+        if !at.starts_with("/") { continue }
+        let .Ok(st) = try rt.stat(at) else { continue }
+        if !(st.kind is .File) { continue }
+        if st.len > MOST_PICTURE { fail protocol.RpcError.bad("$named is larger than 30 MB, so the message wasn't sent.") }
+        let data = std.sys.Fs.read(at) catch { e => fail protocol.RpcError.bad("$named can't be read: ${rt.io_text(e)}.") }
+        let own = ""
+        for c in (std.path.file_name_view(at) ?? "").chars() {
+            if text.is_word(c) || c == '-' || c == '_' || c == '.' { own.push_char(std.text.Char(c)) } else { own.push("-") }
+        }
+        // The end has what kind of picture it is.
+        let (n, skip) = (own.char_count(), 0u64)
+        while n > 60 { skip += std.text.decode_char(own, skip).len; n -= 1 }
+        let id = new_word()
+        let name = "${id[0..8]}-${own[skip..]}"
+        let there = text.image_word("${f.made.folder}/received/$name")
+        for word in ["@\"$named\"", "@$named"] { out = out.replace(word, there) }
+        // Without a number there is no answer. That a picture isn't there is said anyway.
+        let line = protocol.request_line(0, "file.put", serde.obj([("name", serde.string(name)), ("data", serde.string(std.enc.base64_str(data, .Standard)))]))
+        let i = line.find("\"id\":0,") ?? 0
+        puts.push("${line[0..i]}${line[i + 7..]}")
+    }
+    (out, puts)
+}
+
+fn Far.finish(_f: Far, own: Option<Own>, after: After, move v: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    match after {
+        .Nothing => v
+        .Settings => {
+            let mine: Vec<protocol.SettingView> = if own is .Some(o) && o.ask(.None) is .Ok(all) { all.settings } else { [] }
+            let all = v.get("settings") ?? .Null
+            if !all.is_array() { return v }
+            let out: Vec<std.json.Value> = []
+            for i in 0..all.len() {
+                let s = (all.at_view(i) ?? continue).to_owned()
+                let key = text_at(s, "key").to_owned()
+                if is_own(key) {
+                    if mine.find_index({ m => m.key == key }) is .Some(at) { s = serde.to_value(mine[at]) }
+                    // Some of these are commands that would run here.
+                    else { serde.put_key(mut s, "value", serde.string("")) }
+                }
+                out.push(s)
+            }
+            serde.put_key(mut v, "settings", serde.list(out))
+            v
+        }
+        .Export(path) => {
+            let path = if path == "" { export_name(text_at(v, "name").to_owned()) } else { path.clone() }
+            let at = std.path.join(rt.canonical(".") ?? "", path)
+            write_new(at, text_at(v, "text"))?
+            serde.obj([("path", serde.string(at))])
+        }
+    }
+}
+
+/// The name that the other machine gives a conversation, unless it would put it elsewhere than in
+/// this folder, or make it a file that something reads by itself.
+fn export_name(theirs: str) -> str {
+    let stem = (text.strip_suffix(theirs, ".md") ?? "").to_owned()
+    let plain = stem != ""
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        if !(b == '-' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z') { plain = false }
+    }
+    let low = text.lower(stem)
+    if !plain || low == "agents" || low == "claude" || low == "gemini" { "conversation.md" } else { theirs.clone() }
+}
+
+priv fn write_new(at: str, words: str) needs { std.sys.Fs } fails { protocol.RpcError } {
+    try {
+        let fd = std.sys.Fs.open(at, .CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, words)?
+    } catch {
+        e => fail protocol.RpcError.bad(if e.kind is .Exists { "There is a file $at already. Give another name." } else { "$at can't be written: ${rt.io_text(e)}." })
+    }
+}

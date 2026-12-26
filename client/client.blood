@@ -87,11 +87,43 @@ pub fn NoServer.text(e: NoServer) -> str {
     }
 }
 
-/// A connection to a server. It is one thread's, or several's by [[Client.share]].
-pub linear struct Client {}
+/// A connection to a server.
+pub linear struct Client {
+    way: Way
+    says: Option<str>
+    thread: std.sys.Thread<()>
+}
+
+/// How long one that leaves may take to say the last things.
+const LAST_WORDS: u64 = 4 * rt.SECOND
+/// How long a server may take to start, and the pause between looks.
+const START: u64 = 8 * rt.SECOND
+/// How long one that runs may take to say who it is.
+pub const WHO: u64 = 10 * rt.SECOND
 
 /// Connects if a server is there.
-pub fn connect(home: str) -> Client needs { rt.World } fails { std.sys.IoError } { fail std.sys.io(.NotFound, home) } // TODO(port)
+pub fn connect(home: str) -> Client needs { rt.World } fails { std.sys.IoError } {
+    let fd = rt.Sockets.connect(protocol.socket_path(home))?
+    let ear = Ear.new()
+    match try Wire.socket(move fd, mut ear) {
+        .Ok(wire) => begin(move ear, move wire, .None, .None, .None)?
+        .Err(e) => { Ear.close(move ear); fail e }
+    }
+}
+
+/// The thread of a connection that is made.
+priv fn begin(move ear: Ear, move wire: Wire, way: Option<(Place, Line)>, far: Option<Far>, move own: Option<Own>) -> Client needs { rt.World } fails { std.sys.IoError } {
+    let common = std.sync.Shared.new_mutex(State.new(far is .Some, ear.ring(), move own))
+    let trip = Trip { common: common.share(), ear: move ear, wire: move wire, far: way.clone() }
+    match std.sys.Thread.spawn(move trip, rt.named("client"), { move t => run(move t) }) {
+        .Ok(thread) => Client { way: Way { common: move common, far: far.clone() }, says: .None, thread: move thread }
+        .Err(e) => {
+            Trip.end(rt.arg_of(move e))
+            let_go(move common)
+            fail std.sys.io(.WouldBlock, "a thread")
+        }
+    }
+}
 
 /// Connects to the server at `place`, and starts it where none runs. One on another machine is told
 /// apart by [[Client.far]]: what a session does happens there, while pictures that a message names,
@@ -99,18 +131,383 @@ pub fn connect(home: str) -> Client needs { rt.World } fails { std.sys.IoError }
 /// When the wire to it is cut, the client connects again by itself and nothing is lost. `asks` lets
 /// `ssh` ask the user on the terminal, for a password or about a machine it doesn't know. `log` is
 /// the file that takes what a server that is started here says, or nothing.
-pub fn join(place: Place, move own: Option<Own>, asks: bool, log: str) -> Client needs { rt.World } fails { NoServer } { if move own is .Some(o) { Own.release(move o) }; fail .Silent } // TODO(port)
+pub fn join(place: Place, move own: Option<Own>, asks: bool, log: str) -> Client needs { rt.World } fails { NoServer } {
+    let asks = if asks { Asks.Terminal } else { Asks.Nobody }
+    defer Asks.release(move asks)
+    join_with(place, move own, asks, log, false) { => false }?
+}
 
-/// Sends a request and waits for the answer. An error with the code `GONE` says that the server is.
-pub fn Client.call(c: Client, method: str, params: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } { fail gone() } // TODO(port)
+/// `again` says that the window had a server here before, and `halts` that nobody wants one any more.
+fn join_with(place: Place, move own: Option<Own>, asks: Asks, log: str, again: bool, halts: || -> bool) -> Client needs { rt.World } fails { NoServer } {
+    if place is .Here { home, program } {
+        if move own is .Some(o) { Own.release(move o) }
+        return reach_as(home.clone(), program.clone(), log, again) { => halts() }?
+    }
+    let line = Line { name: (std.Uuid.v4() catch { _ => std.Uuid.nil() }).text() }
+    let ear = Ear.new()
+    match try place.wire(line, mut ear, asks, { => halts() }) {
+        .Ok(p) => {
+            let (wire, made) = move p
+            if !made.runtime {
+                Wire.close(move wire, mut ear)
+                Ear.close(move ear)
+                if move own is .Some(o) { Own.release(move o) }
+                fail .NoRuntime(place.name())
+            }
+            begin(move ear, move wire, .Some((place.clone(), line)), .Some(Far { name: place.name(), made }), move own) catch { e => fail .Spawn(rt.io_text(e)) }
+        }
+        .Err(l) => {
+            Ear.close(move ear)
+            if move own is .Some(o) { Own.release(move o) }
+            let why: NoServer = match l {
+                .Refused(why) => NoServer.Far(why)
+                .Cut(why) => .Away(why)
+                .NoName(why) => .NoName(why)
+                .Door(why) => .Door(why)
+                .Changed(why) => .Changed(why)
+                .Version { older, why } => .Version { older, why }
+                .NoProgram => NoServer.NoProgram(place.name())
+            }
+            fail why
+        }
+    }
+}
+
+/// The process that listens for this cheaphand folder, for when it says nothing itself.
+pub fn server_pid(home: str) -> Option<i32> needs { rt.World } {
+    let .Ok(fd) = try rt.Sockets.connect(protocol.socket_path(home)) else { return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    rt.Sockets.pid(fd)
+}
+
+/// Tells one build of the program at `path` from another, also when the version is the same.
+pub fn build_of(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(st) = try rt.stat(path) else { return "" }
+    "${st.len}-${std.num.max(st.modified.ns, 0)}"
+}
+
+/// Connects to the server of this cheaphand folder. Where none runs, starts `program serve` in the
+/// background; it leaves by itself once nobody needs it. A server of another build is asked to
+/// make way, which it does unless a session is at work there. `log` takes what the server says.
+pub fn reach(home: str, program: str, log: str) -> Client needs { rt.World } fails { NoServer } { reach_as(home, program, log, false) { => false }? }
+
+/// A window that had a server before (`again`) doesn't put its own in the place of one that
+/// another window has started since: two windows of different builds would do so in turns.
+fn reach_as(home: str, program: str, log: str, again: bool, halts: || -> bool) -> Client needs { rt.World } fails { NoServer } {
+    let says: Option<str> = .None
+    if (try connect(home)) is .Ok(client) {
+        let known = try client.way.call_for<protocol.ServerInfo>("server.info", serde.none(), .Some(WHO))
+        if known is .Err(e) && e.message == LATE { Client.end(move client); fail .Deaf }
+        let info = match known { .Ok(i) => i, .Err(_) => protocol.ServerInfo {} }
+        let fits = info.protocol == protocol.PROTOCOL
+        if fits && (again || info.build == build_of(program)) {
+            client.says = other_version(info.version, true)
+            return move client
+        }
+        if again && info.version != "" { Client.end(move client); fail .Replaced }
+        let made_way = client.stop(false) ?? true
+        Client.end(move client)
+        if !made_way { if info.version == "" || info.version == protocol.VERSION { fail .BusyBuild }; fail .Busy(info.version.clone()) }
+        says = other_version(info.version, false)
+    }
+    let nest = Nest { program: program.clone(), log: log.clone(), child: .None }
+    match try nest.wait(home, again, says, { => halts() }) {
+        .Ok(client) => { Nest.leave(move nest); move client }
+        .Err(e) => { Nest.leave(move nest); fail e }
+    }
+}
+
+/// A server that is started here. It goes on when this is gone.
+priv linear struct Nest {
+    program: str
+    log: str
+    child: Option<std.sys.IoChild>
+    /// How long the log was before.
+    said: u64 = 0
+}
+
+priv fn Nest.start(mut n: Nest) needs { rt.World } fails { std.sys.IoError } {
+    let env = rt.Own.env()
+    // It runs for days and holds long conversations only for a moment. Without these the C
+    // library of Linux keeps ten times the memory that is in use. Sessions don't get them.
+    for (name, value) in [("MALLOC_ARENA_MAX", "2"), ("MALLOC_TRIM_THRESHOLD_", "262144")] { if !env.contains(name) { env.insert(name.clone(), value.clone()) } }
+    let cmd = std.sys.argv_command([n.program.clone(), "serve", "--leave"])
+    cmd.env = .Some(rt.env_list(env))
+    n.said = if (try rt.stat(n.log)) is .Ok(st) { st.len } else { 0 }
+    let errors: std.sys.Stream = if n.log == "" { .Null } else { .File { path: n.log.clone(), append: true } }
+    let new = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: errors, own_group: false, reset_sigpipe: true })?
+    if std.mem.replace(mut n.child, .Some(move new)) is .Some(old) { let_run(move old) }
+}
+
+priv fn let_run(move c: std.sys.IoChild) needs { std.sys.Process } {
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+
+priv fn Nest.leave(move n: Nest) needs { std.sys.Process } {
+    let Nest { child, program: _, log: _, said: _ } = move n
+    if move child is .Some(c) { let_run(move c) }
+}
+
+/// How it ended, if it did. That is told once.
+priv fn Nest.ended(mut n: Nest) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    let .Some(c) = std.mem.replace(mut n.child, .None) else { return .None }
+    let e = (try c.try_wait()).ok() ?? .None
+    if e is .Some { let_run(move c) } else { put_back(mut n.child, move c) }
+    e
+}
+
+/// Puts a program where there is none.
+fn put_back(mut into: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut into, .Some(move c)) is .Some(x) { let_run(move x) }
+}
+
+/// The last line that a server wrote into its log after it began, without its own name before it.
+priv fn Nest.last_words(n: Nest) -> Option<str> needs { std.sys.Fs } {
+    if n.log == "" { return .None }
+    let .Ok(fd) = try std.sys.Fs.open(n.log, .Read) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let some = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, n.said, 4096, mut some) catch { _ => return .None }
+    let whole = std.text.from_utf8_lossy(some.view_of())
+    let last: Option<str> = .None
+    for l in text.lines(whole) { if !text.is_blank(l) { last = .Some(text.trim(l).to_owned()) } }
+    let last = last?
+    .Some((text.strip_prefix(last, "cheaphand: ") ?? last).to_owned())
+}
+
+/// Starts it and waits until it can be talked to.
+priv fn Nest.wait(mut n: Nest, home: str, again: bool, says: Option<str>, halts: || -> bool) -> Client needs { rt.World } fails { NoServer } {
+    let from = std.sync.wait_clock_ns()
+    let started: Option<u64> = .None
+    let why = ""
+    while std.sync.wait_clock_ns() - from < START {
+        if halts() { fail .Silent }
+        // An old server may still be on its way out, holding the lock, so start again now and then.
+        let now = std.sync.wait_clock_ns()
+        if started is .None || now - (started ?? 0) > 500 * rt.MILLI {
+            n.start() catch { e => fail .Spawn(rt.io_text(e)) }
+            started = .Some(now)
+        }
+        if (try connect(home)) is .Ok(client) {
+            // Another window may have been faster with its own.
+            match try client.info() {
+                .Ok(i) => {
+                    if i.protocol == protocol.PROTOCOL {
+                        client.says = if i.version == protocol.VERSION { says.clone() } else { other_version(i.version, true) }
+                        return move client
+                    }
+                    Client.end(move client)
+                    if again { fail .Replaced }
+                    fail .Back(i.version.clone())
+                }
+                .Err(_) => Client.end(move client)
+            }
+        }
+        if n.ended() is .Some(end) {
+            // One that ends because another still runs is only too early.
+            if n.last_words() is .Some(words) && !(end is .Code { code: 0 }) && !words.contains("running already") {
+                if why == words { fail .Refused(why) }
+                why = words
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail .Silent
+}
 
 /// The machine that the server is on, if it isn't this one.
-pub fn Client.far(c: Client) -> Option<Far> { .None } // TODO(port)
+pub fn Client.far(c: Client) -> Option<Far> { c.way.far.clone() }
 
 /// What the user should know of the server that was found, such as that it was of another version.
-pub fn Client.says(c: Client) -> Option<str> { .None } // TODO(port)
+pub fn Client.says(c: Client) -> Option<str> { c.says.clone() }
 
-/// Leaves, after all that was asked for is said.
-pub fn Client.end(move c: Client) needs { rt.World } { let Client {} = move c } // TODO(port)
+/// Leaves, after all that was asked for is said, which this waits for, 4 seconds at most.
+pub fn Client.end(move c: Client) {
+    let Client { way, thread, says: _ } = move c
+    leave(way.common, LAST_WORDS)
+    std.sys.Thread.join(move thread)
+    Way.release(move way)
+}
+
+/// Sends a request and waits for the answer. An error with the code `GONE` says that the server is.
+pub fn Client.call(c: Client, method: str, params: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } { c.way.call(method, params, .None)? }
+
+/// The same for so many nanoseconds at most.
+pub fn Client.call_within(c: Client, method: str, params: std.json.Value, within: u64) -> std.json.Value needs { rt.World } fails { protocol.RpcError } { c.way.call(method, params, .Some(within))? }
+
+/// Gives a session a command. What comes of it arrives as events.
+pub fn Client.command(c: Client, session: str, what: protocol.Command) needs { rt.World } fails { protocol.RpcError } {
+    let (name, params) = what.to_params()
+    serde.put_key(mut params, "session", serde.string(session))
+    let _ = c.call("session.$name", params)?
+}
+
+pub fn Client.info(c: Client) -> protocol.ServerInfo needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.ServerInfo>("server.info", serde.none(), .None)? }
+
+/// Asks the server to end. Without `force` it stays while a session is at work, and this is
+/// `false`.
+pub fn Client.stop(c: Client, force: bool) -> bool needs { rt.World } fails { protocol.RpcError } {
+    let v = c.call("server.stop", serde.obj([("force", serde.flag(force))]))?
+    if v.get_view("stopped") is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+pub fn Client.open(c: Client, o: protocol.OpenSession) -> protocol.Opened needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.Opened>("session.open", serde.to_value(o), .None)? }
+
+/// Stops this client's events. A session that nobody watches finishes its turn and is closed.
+pub fn Client.leave(c: Client, session: str) needs { rt.World } fails { protocol.RpcError } { let _ = c.call("session.leave", of_session(session))? }
+
+/// Closes the session, with what it does, unless another window has it open.
+pub fn Client.close(c: Client, session: str) needs { rt.World } fails { protocol.RpcError } { let _ = c.call("session.close", of_session(session))? }
+
+fn of_session(session: str) -> std.json.Value { serde.obj([("session", serde.string(session))]) }
+
+fn of_folder(cwd: str) -> std.json.Value { serde.obj([("cwd", serde.string(cwd))]) }
+
+/// The saved sessions of one folder, or of all with an empty `cwd`.
+pub fn Client.sessions(c: Client, cwd: str) -> protocol.SessionList needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.SessionList>("session.list", of_folder(cwd), .None)? }
+
+/// Writes the conversation to a file, and gives its path.
+pub fn Client.export(c: Client, session: str, path: str) -> str needs { rt.World } fails { protocol.RpcError } {
+    let v = c.call("session.export", serde.obj([("session", serde.string(session)), ("path", serde.string(path))]))?
+    text_at(v, "path").to_owned()
+}
+
+pub fn Client.folder(c: Client, cwd: str) -> protocol.FolderInfo needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.FolderInfo>("folder.info", of_folder(cwd), .None)? }
+
+pub fn Client.trust(c: Client, cwd: str) -> protocol.FolderInfo needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.FolderInfo>("folder.trust", of_folder(cwd), .None)? }
+
+pub fn Client.files(c: Client, cwd: str) -> protocol.FolderFiles needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.FolderFiles>("folder.files", of_folder(cwd), .None)? }
+
+pub fn Client.settings(c: Client) -> protocol.SettingsView needs { rt.World } fails { protocol.RpcError } { c.way.call_for<protocol.SettingsView>("settings.get", serde.none(), .None)? }
+
+pub fn Client.set(c: Client, key: str, value: str) -> protocol.SettingsView needs { rt.World } fails { protocol.RpcError } {
+    c.way.call_for<protocol.SettingsView>("settings.set", serde.obj([("key", serde.string(key)), ("value", serde.string(value))]), .None)?
+}
+
+// ── Asking ─────────────────────────────────────────────────────────────────────────────────
+
+/// A share of a connection, by which any thread can ask for something.
+linear struct Way { common: std.sync.Shared<std.sync.Mutex<State>>, far: Option<Far> }
+
+fn Way.share(w: Way) -> Way { Way { common: w.common.share(), far: w.far.clone() } }
+
+fn Way.release(move w: Way) { let Way { common, far: _ } = move w; let_go(move common) }
+
+/// The settings of this machine, for a server far away.
+fn Way.own(w: Way) -> Option<Own> { w.common.with_mutex { mut s => if s.own is .Some(o) { .Some(o.share()) } else { .None } } }
+
+/// The request as it goes out, once what has to go before it does.
+priv fn Way.changed(w: Way, method: str, params: std.json.Value) -> Changed needs { rt.World } fails { protocol.RpcError } {
+    let .Some(f) = w.far else { return Changed { method: method.clone(), params: params.clone() } }
+    let own = w.own()
+    let r = try f.change(own, method, params)
+    if move own is .Some(o) { Own.release(move o) }
+    let c = r?
+    for l in c.before { put_line(w.common, l.clone()) }
+    c
+}
+
+/// Sends a request, whose answer comes to whoever listens. It is on its way before this returns, so
+/// requests keep their order.
+fn Way.ask(w: Way, method: str, params: std.json.Value, of: Sent) needs { rt.World } {
+    match try w.changed(method, params) {
+        .Ok(c) => { let _ = put_request(w.common, c.method, c.params, .Port(Sent { after: c.after.clone(), ..of })) }
+        .Err(e) => w.common.with_mutex { mut s => s.tell_out(.Answer { of: of.clone(), result: .Err(e.clone()) }) }
+    }
+}
+
+/// A request that is on its way, and whose answer somebody will wait for.
+linear struct Waited { ch: std.sync.Channel<Result<std.json.Value, protocol.RpcError>>, id: u64, after: After }
+
+fn Way.begin(w: Way, method: str, params: std.json.Value) -> Waited needs { rt.World } {
+    let ch: std.sync.Channel<Result<std.json.Value, protocol.RpcError>> = std.sync.Channel.new(1)
+    match try w.changed(method, params) {
+        .Ok(c) => {
+            let id = put_request(w.common, c.method, c.params, .Wait(ch.sink()))
+            Waited { ch: move ch, id, after: c.after.clone() }
+        }
+        .Err(e) => {
+            let k = ch.sink()
+            let _ = k.send(.Err(e.clone()))
+            std.sync.Sink.release(move k)
+            Waited { ch: move ch, id: 0, after: .Nothing }
+        }
+    }
+}
+
+/// What a call says that took too long.
+const LATE: str = "it takes too long"
+
+/// Waits for it, until `until` at most, a time of `std.sync.wait_clock_ns`.
+fn Way.end(w: Way, move a: Waited, until: Option<u64>) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let Waited { ch, id, after } = move a
+    defer std.sync.Channel.release(move ch)
+    let r: Option<Result<std.json.Value, protocol.RpcError>> = match until {
+        .None => (try ch.recv()).ok()
+        .Some(t) => {
+            let now = std.sync.wait_clock_ns()
+            ch.recv_timeout(if t > now { t - now } else { 0 }).ok()
+        }
+    }
+    if r is .None {
+        give_up(w.common, id)
+        if until is .None { fail gone() }
+        fail protocol.RpcError.failed(LATE.clone())
+    }
+    let v = match r { .Some(.Ok(v)) => v, .Some(.Err(e)) => fail e, .None => fail gone() }
+    w.finish(after, v)?
+}
+
+/// Does what is to be done with an answer on this machine.
+fn Way.finish(w: Way, after: After, move v: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let .Some(f) = w.far else { return v }
+    if after is .Nothing { return v }
+    let own = w.own()
+    let r = try f.finish(own, after, v)
+    if move own is .Some(o) { Own.release(move o) }
+    r?
+}
+
+fn Way.call(w: Way, method: str, params: std.json.Value, within: Option<u64>) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let until: Option<u64> = if within is .Some(ns) { .Some(std.sync.wait_clock_ns() + ns) } else { .None }
+    w.end(w.begin(method, params), until)?
+}
+
+fn Way.call_for<T: serde.Json>(w: Way, method: str, params: std.json.Value, within: Option<u64>) -> T needs { rt.World } fails { protocol.RpcError } { read_as<T>(w.call(method, params, within)?)? }
+
+fn read_as<T: serde.Json>(v: std.json.Value) -> T fails { protocol.RpcError } {
+    serde.from_value<T>(v) catch { e => fail protocol.RpcError.failed("The server's answer can't be read: ${serde.text(e)}.") }
+}
 
 fn gone() -> protocol.RpcError { protocol.RpcError { code: protocol.RpcError.GONE, message: "The server is gone." } }
+
+/// What JSON has under a key, or nothing.
+fn text_at(v: std.json.Value, key: str) -> view str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str_view() ?? ""
+}
+
+fn num_at(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 } }
+
+/// `fs::read_to_string(..).ok()`.
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read_text(path)?) } catch { std.Malformed { .. } => .None, _ => .None } }
+
+/// The folder that something is in, or nothing.
+fn up_of(path: str) -> str { std.path.parent(path) ?? "" }
+
+/// Tells a front end something, if it is still there.
+fn say<M: ?Discard + std.Portable + Hears>(to: std.sync.Sink<M>, move h: Heard) {
+    match to.send(Hears.hears(move h)) {
+        .Ok(_) => {}
+        .Err(e) => match move e { .Full { item } => Hears.unheard(move item), .Closed { item } => Hears.unheard(move item) }
+    }
+}
+
+/// Thirty-two digits that nobody has thought of yet: a UUID without its lines.
+fn new_word() -> str needs { std.sys.Random } {
+    let u = std.Uuid.v4() catch { _ => std.Uuid.nil() }
+    u.text().replace("-", "")
+}

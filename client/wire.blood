@@ -1,0 +1,586 @@
+/// The connection itself: lines out, frames in. One to a server far away is taken up again when
+/// its wire is cut, without losing a line or giving one twice.
+///
+/// One thread has the wire ([[run_here]], [[run_far]]) and does all the reading and writing. What
+/// it shares with those who ask is a [[State]] behind a mutex that nobody holds for long, and a bell
+/// that they ring when there is something in it.
+namespace client
+
+/// How often a client far away says how many lines it has.
+const PINGS: u64 = 5 * rt.SECOND
+/// After this long with nothing coming or going, though pings are answered, the wire is cut.
+const SILENCE: u64 = 20 * rt.SECOND
+/// What is on its way may lie in some buffer on a slow wire, and the answer to a ping behind it.
+/// Even the slowest carries this many bytes a second, and nothing takes longer than the most.
+const SLOWEST: u64 = 8 << 10
+const MOST_SILENCE: u64 = 300 * rt.SECOND
+/// How much may come before its receipt is told ahead of time.
+const UNTOLD: u64 = 1 << 20
+/// How much is written at once, so that a long line on a slow wire shows that it moves.
+const PIECE: u64 = 16 << 10
+/// How much is read at once.
+const GULP: u64 = 65_536
+/// How long to wait before a wire that was full is tried again.
+const FULL: u64 = 2 * rt.MILLI
+/// The longest pause between two tries.
+const LONGEST_PAUSE: u64 = 15 * rt.SECOND
+/// That after a try that ended at the door.
+const DOOR_PAUSE: u64 = 300 * rt.SECOND
+/// How long the server may take to answer the first line.
+const HELLO: u64 = 20 * rt.SECOND
+/// How long it may take to let go of a client that leaves.
+const GOODBYE: u64 = 3 * rt.SECOND
+/// How often somebody who waits looks whether it is worth it.
+const LOOK: u64 = 250 * rt.MILLI
+
+/// What comes on a connection, for the one who listens to it.
+enum Word {
+    Event { session: str, happened: protocol.Happened }
+    /// To a request that was sent for a port ([[To.Port]]).
+    Answer { of: Sent, result: Result<std.json.Value, protocol.RpcError> }
+    /// The wire is cut, and why, or is there again; with `door` the user has to sign in.
+    Cut { why: Option<str>, door: bool }
+    /// The server is gone, or has forgotten this client. Nothing comes after it.
+    Over
+    /// Whoever keeps up the connection is to look at what is wanted. No connection says it.
+    Knock
+}
+
+/// What a request was, for whoever does something with its answer.
+@derive(Eq, Show)
+struct Sent {
+    id: u64 = 0
+    after: After = .Nothing
+    /// It asked for all the sessions there are.
+    lists: bool = false
+    /// It read or changed the settings of this machine.
+    sets: bool = false
+}
+
+/// Who waits for an answer.
+linear enum To {
+    /// Somebody who is held up.
+    Wait(std.sync.Sink<Result<std.json.Value, protocol.RpcError>>)
+    /// Whoever listens.
+    Port(Sent)
+}
+
+priv linear struct Waiting { id: u64, to: To }
+
+/// What passes between those who ask and the thread that has the wire.
+linear struct State {
+    out: protocol.link.Outbox
+    /// The client leaves once all is said, and at this time in any case.
+    leaves: bool = false
+    leaves_by: Option<u64> = .None
+    /// Tell the server at once how much is here.
+    tell: bool = false
+    /// Something came or went since the last look.
+    moved: bool = false
+    /// Who waits for the answer to which request.
+    waiting: Vec<Waiting>
+    last: u64 = 0
+    /// The server is gone.
+    over: bool = false
+    bell: std.sync.InboxSignal
+    /// Whom `ssh` may ask at the next try, and whether the last one ended at the door.
+    asker: Option<Asker> = .None
+    door: bool = false
+    /// Who listens, and what came before anybody did.
+    to: Option<std.sync.Sink<Word>> = .None
+    held: Vec<Word> = []
+    /// The settings of this machine, for one far away.
+    own: Option<Own>
+}
+
+fn State.new(far: bool, move bell: std.sync.InboxSignal, move own: Option<Own>) -> State {
+    State { out: protocol.link.Outbox.new(far), bell: move bell, own: move own, waiting: Vec.new_linear<Waiting>() }
+}
+
+fn State.end(move s: State) {
+    let State { bell, asker, to, own, waiting, held: _, out: _, leaves: _, leaves_by: _, tell: _, moved: _, last: _, over: _, door: _ } = move s
+    std.sync.InboxSignal.release(move bell)
+    if move asker is .Some(a) { Asker.release(move a) }
+    if move to is .Some(t) { std.sync.Sink.release(move t) }
+    if move own is .Some(o) { Own.release(move o) }
+    waiting.drain_with { move w => let Waiting { id: _, to } = move w; To.drop(move to) }
+}
+
+
+fn To.drop(move t: To) { match move t { .Wait(s) => std.sync.Sink.release(move s), .Port(_) => {} } }
+
+fn let_go(move c: std.sync.Shared<std.sync.Mutex<State>>) { std.sync.Shared.release_mutex_with(move c) { move s => State.end(move s) } }
+
+fn State.tell_out(mut s: State, move w: Word) {
+    if s.to is .Some(t) { let _ = t.send(move w) } else { s.held.push(w) }
+}
+
+/// From now on what comes goes there, and first what came so far.
+fn listen(c: std.sync.Shared<std.sync.Mutex<State>>, move to: std.sync.Sink<Word>) {
+    c.with_mutex { mut s =>
+        if std.mem.replace(mut s.to, .Some(move to)) is .Some(t) { std.sync.Sink.release(move t) }
+        let held: Vec<Word> = []
+        std.mem.swap(mut held, mut s.held)
+        for w in move held { s.tell_out(w) }
+    }
+}
+
+priv fn State.answer(mut s: State, move to: To, move result: Result<std.json.Value, protocol.RpcError>) {
+    match move to {
+        .Wait(k) => { let _ = k.send(move result); std.sync.Sink.release(move k) }
+        .Port(of) => s.tell_out(.Answer { of, result })
+    }
+}
+
+/// Puts a line without an answer on its way.
+fn put_line(c: std.sync.Shared<std.sync.Mutex<State>>, move line: str) {
+    c.with_mutex { mut s =>
+        if s.over { return }
+        s.out.push(line)
+        let _ = s.bell.signal()
+    }
+}
+
+/// Puts a request on its way, with who waits for the answer. Where the server is gone, that is the
+/// answer.
+fn put_request(c: std.sync.Shared<std.sync.Mutex<State>>, method: str, params: std.json.Value, move to: To) -> u64 {
+    c.with_mutex { mut s =>
+        if s.over { s.answer(move to, .Err(gone())); return 0 }
+        s.last += 1
+        let id = s.last
+        s.out.push(protocol.request_line(id, method, params))
+        s.waiting.push_linear(Waiting { id, to: move to })
+        let _ = s.bell.signal()
+        id
+    }
+}
+
+/// Nobody waits for this answer any more.
+fn give_up(c: std.sync.Shared<std.sync.Mutex<State>>, id: u64) { c.with_mutex { mut s => if s.waiter(id) is .Some(to) { To.drop(move to) } } }
+
+priv fn State.waiter(mut s: State, id: u64) -> Option<To> {
+    for i in 0..s.waiting.len_linear() {
+        if s.waiting[i].id != id { continue }
+        let .Ok(w) = try s.waiting.swap_remove(i) else { return .None }
+        let Waiting { id: _, to } = move w
+        return .Some(move to)
+    }
+    .None
+}
+
+/// The client leaves, after all that was asked for is said, and in so many nanoseconds anyway.
+fn leave(c: std.sync.Shared<std.sync.Mutex<State>>, within: u64) {
+    let by = std.sync.wait_clock_ns() + within
+    c.with_mutex { mut s =>
+        s.leaves = true
+        s.leaves_by = .Some(by)
+        let _ = s.bell.signal()
+    }
+}
+
+/// Has a wire that is cut taken up again now.
+fn knock(c: std.sync.Shared<std.sync.Mutex<State>>, move asker: Option<Asker>) {
+    let old = c.with_mutex { mut s =>
+        let _ = s.bell.signal()
+        std.mem.replace(mut s.asker, move asker)
+    }
+    if move old is .Some(a) { Asker.release(move a) }
+}
+
+/// Nobody gets an answer any more.
+priv fn over(c: std.sync.Shared<std.sync.Mutex<State>>) {
+    c.with_mutex { mut s =>
+        s.over = true
+        let all = std.mem.replace(mut s.waiting, Vec.new_linear<Waiting>())
+        all.drain_with { move w => let Waiting { id: _, to } = move w; s.answer(move to, .Err(gone())) }
+        s.tell_out(.Over)
+    }
+}
+
+priv fn take_in(c: std.sync.Shared<std.sync.Mutex<State>>, move f: protocol.Frame) {
+    c.with_mutex { mut s =>
+        match move f {
+            .Event { session, happened } => s.tell_out(.Event { session, happened })
+            .Reply { id, result } => if s.waiter(id) is .Some(to) { s.answer(move to, .Ok(result)) }
+            .Fault { id, error } => if s.waiter(id) is .Some(to) { s.answer(move to, .Err(error)) }
+            .Request { .. } | .Other => {}
+        }
+    }
+}
+
+// ── The wire ───────────────────────────────────────────────────────────────────────────────
+
+/// What the thread of a connection waits with: its bell, and whatever wire there is.
+linear struct Ear { slot: std.sync.IoSlot, bell: std.sync.WaitSource }
+
+fn Ear.new() -> Ear {
+    let slot = std.sync.IoSlot.new()
+    let bell = slot.inbox()
+    Ear { slot: move slot, bell }
+}
+
+fn Ear.ring(e: Ear) -> std.sync.InboxSignal {
+    loop { if e.slot.inbox_signal(e.bell) is .Some(s) { break move s } }
+}
+
+fn Ear.close(move e: Ear) needs { std.sys.Poll } {
+    let Ear { slot, bell: _ } = move e
+    let _ = try std.sync.IoSlot.close(move slot)
+}
+
+/// The two ends of a wire: a socket, or the program that carries it.
+linear struct Wire {
+    /// What comes from the other end. A socket is written to as well.
+    from: std.os.Fd
+    src: std.sync.WaitSource
+    carrier: Option<std.sys.IoChild> = .None
+    /// What the program says besides, and the beginning of that.
+    errs: Option<std.os.Fd> = .None
+    err_src: std.sync.WaitSource = std.sync.WaitSource.none()
+    said: str = ""
+    lines: protocol.Lines = protocol.Lines.new()
+    /// What isn't out yet, from `at` on.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+}
+
+/// A wire over a socket, which is closed where that fails.
+fn Wire.socket(move fd: std.os.Fd, mut ear: Ear) -> Wire needs { rt.World } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let src = ear.slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+    Wire { from: move fd, src }
+}
+
+fn Wire.close(move w: Wire, mut ear: Ear) needs { rt.World } {
+    let Wire { from, src, carrier, errs, err_src, said: _, lines: _, rest: _, at: _ } = move w
+    let _ = try ear.slot.remove(src)
+    if err_src.is_valid() { let _ = try ear.slot.remove(err_src) }
+    if move errs is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if move carrier is .Some(c) {
+        std.sys.Fs.close_quiet(move from)
+        std.sys.IoChild.abort(move c)
+    } else { std.sys.Net.close_quiet(move from) }
+}
+
+/// Reads what there is. `false` once the wire is cut.
+priv fn Wire.read(mut w: Wire) -> bool needs { rt.World } {
+    let got = std.bytes.Bytes.with_capacity(GULP)
+    let n = try { if w.carrier is .Some { std.sys.Fs.read_some_max(w.from, mut got, GULP)? } else { std.sys.Net.recv_upto(w.from, mut got, GULP)? } } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return true
+        _ => return false
+    }
+    if n == 0 { return false }
+    w.lines.feed(got.view_of())
+    true
+}
+
+/// Reads what the program that carries it says besides.
+fn Wire.hear(mut w: Wire, mut ear: Ear) needs { rt.World } {
+    let got = std.bytes.Bytes.new()
+    let n = if w.errs is .Some(fd) { std.sys.Fs.read_some_max(fd, mut got, 4096) ?? 0 } else { 0 }
+    if n == 0 {
+        let _ = try ear.slot.remove(w.err_src)
+        w.err_src = std.sync.WaitSource.none()
+        if std.mem.replace(mut w.errs, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        return
+    }
+    if w.said.len() < 16 << 10 { w.said.push(std.text.from_utf8_lossy(got.view_of())) }
+}
+
+/// Writes once, as much as there is room for.
+priv fn Wire.put(mut w: Wire, most: u64) -> u64 needs { rt.World } fails { std.sys.IoError } {
+    if w.carrier is .None { return std.sys.Net.send_from(w.from, w.rest, w.at)? }
+    let .Some(c) = std.mem.replace(mut w.carrier, .None) else { return 0 }
+    let r = try c.write_some(w.rest.view_of()[w.at..std.num.min(w.rest.len(), w.at + most)])
+    put_back(mut w.carrier, move c)
+    r?
+}
+
+/// How the program that carries it ended, if it does within so long.
+fn Wire.ended(mut w: Wire, within: u64) -> Option<std.sys.Exit> needs { rt.World } {
+    let .Some(c) = std.mem.replace(mut w.carrier, .None) else { return .None }
+    let r = (try c.wait_within(within)).ok() ?? .None
+    put_back(mut w.carrier, move c)
+    r
+}
+
+/// Writes what the wire has room for. `false` once it is cut.
+priv fn Wire.flush(mut w: Wire, common: std.sync.Shared<std.sync.Mutex<State>>, counts: bool) -> bool needs { rt.World } {
+    let moved = false
+    let alive = true
+    while w.at < w.rest.len() {
+        let n = w.put(PIECE) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            _ => { alive = false; break }
+        }
+        w.at += n
+        moved = true
+    }
+    if w.at == w.rest.len() { w.rest.clear(); w.at = 0 }
+    // A ping always finds room somewhere on the way, so that it went says nothing.
+    if moved && counts { common.with_mutex { mut s => s.moved = true } }
+    alive
+}
+
+/// Tells the other end that nothing more comes.
+priv fn Wire.shut(mut w: Wire) needs { rt.World } {
+    let .Some(c) = std.mem.replace(mut w.carrier, .None) else { let _ = try std.sys.Net.shutdown_write(w.from); return }
+    c.close_stdin()
+    put_back(mut w.carrier, move c)
+}
+
+/// Waits until something comes, for so long at most. `false` once the wire is cut.
+fn Wire.wait(mut w: Wire, mut ear: Ear, within: u64) -> bool needs { rt.World } {
+    let until = std.sync.wait_clock_ns() + within
+    let ready = std.sync.wait_any(mut ear.slot, [w.src, w.err_src], .Some(until)) catch { _ => return false }
+    match ready { .Some(0) => w.read(), .Some(_) => { w.hear(mut ear); true }, .None => true }
+}
+
+// ── The first words ────────────────────────────────────────────────────────────────────────
+
+/// A connection to a server far away: its name, the same on every wire, and how many lines came.
+struct Line { name: str, got: u64 = 0 }
+
+/// Introduces the client. What came behind the answer stays in the wire. `halts` says that nobody
+/// wants it any more.
+fn Line.begin(l: Line, mut wire: Wire, mut ear: Ear, token: str, halts: || -> bool) -> protocol.link.Made needs { rt.World } fails { Lost } {
+    let cut = Lost.Cut("The connection was closed.")
+    wire.rest.push_str(protocol.link.link_line(protocol.link.BEGIN, protocol.link.Begin { link: l.name.clone(), got: l.got, token: token.clone() }))
+    let until = std.sync.wait_clock_ns() + HELLO
+    let first = loop {
+        // It has room for a line that nothing went before.
+        if !wire.send_now() { fail cut }
+        let lines = wire.lines.take()
+        if !lines.is_empty() {
+            // The rest belongs to what follows.
+            let rest = std.bytes.Bytes.new()
+            for i in 1..lines.len() { rest.push_str(lines[i]); rest.push_byte('\n') }
+            let more = std.mem.replace(mut wire.lines, protocol.Lines.new())
+            rest.push_bytes(protocol.Lines.into_rest(move more))
+            wire.lines.feed(rest.view_of())
+            break lines[0].clone()
+        }
+        if halts() { fail cut }
+        let now = std.sync.wait_clock_ns()
+        if now >= until { fail .Cut("The server doesn't answer.") }
+        if !wire.wait(mut ear, std.num.min(until - now, LOOK)) { fail cut }
+    }
+    match protocol.read_frame(first) catch { _ => protocol.Frame.Other } {
+        .Request { method, params, .. } if method == protocol.link.MADE => serde.from_value<protocol.link.Made>(params) catch { _ => fail cut }
+        .Fault { error, .. } => fail .Refused(error.message.clone())
+        _ => fail .Refused("What answers there isn't cheaphand's server.")
+    }
+}
+
+priv fn Wire.send_now(mut w: Wire) -> bool needs { rt.World } {
+    while w.at < w.rest.len() {
+        let n = w.put(PIECE) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return true
+            _ => return false
+        }
+        w.at += n
+    }
+    w.rest.clear()
+    w.at = 0
+    true
+}
+
+// ── The time on a wire ─────────────────────────────────────────────────────────────────────
+
+/// How the time on a wire ended.
+@derive(Copy, Eq)
+priv enum End { Cut, Left }
+
+/// Whether the other end is still there, as far as can be told by what comes and goes. The machine
+/// may also have slept, and no wire outlives that for long.
+priv struct Watch { next: u64 = 0, moved: u64, clock: u64, wall: i64 }
+
+priv fn Watch.new() -> Watch needs { std.sys.Clock } {
+    let now = std.sync.wait_clock_ns()
+    Watch { moved: now, clock: now, wall: std.sys.Clock.wall().ns }
+}
+
+/// Asks now and then. `false` when it isn't there.
+priv fn Watch.look(mut w: Watch, c: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Clock } {
+    let now = std.sync.wait_clock_ns()
+    if now < w.next { return true }
+    w.next = now + PINGS
+    let wall = std.sys.Clock.wall().ns
+    let slept = wall - w.wall - (now - w.clock).to_i64()
+    w.clock = now
+    w.wall = wall
+    c.with_mutex { mut s =>
+        if s.moved { s.moved = false; w.moved = now }
+        let most = SILENCE + s.out.held() / SLOWEST * rt.SECOND
+        if slept > SILENCE.to_i64() || now - w.moved > std.num.min(most, MOST_SILENCE) { return false }
+        s.tell = true
+        true
+    }
+}
+
+/// Reads and writes until the wire is cut or the client has left.
+priv fn on(c: std.sync.Shared<std.sync.Mutex<State>>, mut line: Option<Line>, mut ear: Ear, mut wire: Wire) -> End needs { rt.World } {
+    let far = line is .Some
+    let watch = Watch.new()
+    let untold: u64 = 0
+    // Of what is on its way out something counts as moving.
+    let counts = false
+    let left_at: Option<u64> = .None
+    loop {
+        for t in wire.lines.take() {
+            let .Ok(f) = try protocol.read_frame(t) else { continue }
+            if far && f is .Request { method, params, .. } && method.starts_with("link.") {
+                if method == protocol.link.PONG {
+                    let g = serde.from_value<protocol.link.Got>(params) ?? protocol.link.Got {}
+                    c.with_mutex { mut s => s.out.got(g.got) }
+                }
+                continue
+            }
+            if line is .Some(l) { line = .Some(Line { got: l.got + 1, ..l }) }
+            take_in(c, f)
+        }
+        if far && !watch.look(c) { return .Cut }
+
+        if left_at is .None {
+            while wire.rest.is_empty() {
+                let got: u64 = if line is .Some(l) { l.got } else { 0 }
+                let last = false
+                counts = false
+                c.with_mutex { mut s =>
+                    if s.tell && far { wire.rest.push_str(protocol.link.link_line(protocol.link.PING, protocol.link.Got { got })) }
+                    s.tell = false
+                    // Several go in one piece.
+                    while wire.rest.len() < PIECE {
+                        let .Some(l) = s.out.take() else { break }
+                        wire.rest.push_str(l)
+                        counts = true
+                    }
+                    last = s.leaves && !counts
+                }
+                if last && far { wire.rest.push_str(protocol.link.link_line(protocol.link.END, protocol.link.Got {})) }
+                if wire.rest.is_empty() && !last { break }
+                if !wire.flush(c, counts) { return .Cut }
+                if last {
+                    // Once the server has let go of the client, it has read all that was said.
+                    if wire.rest.is_empty() { wire.shut() }
+                    left_at = .Some(std.sync.wait_clock_ns() + GOODBYE)
+                    break
+                }
+            }
+        }
+        if !wire.rest.is_empty() {
+            if !wire.flush(c, counts) { return if left_at is .Some { .Left } else { .Cut } }
+            if left_at is .Some && wire.rest.is_empty() { wire.shut() }
+        }
+
+        let now = std.sync.wait_clock_ns()
+        let by = c.with_mutex { mut s => s.leaves_by }
+        if left_at is .Some(t) && t <= now { return .Left }
+        if by is .Some(t) && t <= now { return .Left }
+        let due: Option<u64> = if far { .Some(watch.next) } else { .None }
+        if !wire.rest.is_empty() { due = sooner(due, now + FULL) }
+
+        if left_at is .Some(t) { due = sooner(due, t) }
+        if by is .Some(t) { due = sooner(due, t) }
+        let ready = std.sync.wait_any(mut ear.slot, [wire.src, wire.err_src, ear.bell], due) catch { _ => return .Cut }
+        if ready == .Some(0) {
+            let before = wire.lines.len()
+            if !wire.read() { return if left_at is .Some { .Left } else { .Cut } }
+            untold += wire.lines.len() - before
+            c.with_mutex { mut s =>
+                s.moved = true
+                if untold > UNTOLD { s.tell = true }
+            }
+            if untold > UNTOLD { untold = 0 }
+        } else if ready == .Some(1) { wire.hear(mut ear) }
+    }
+}
+
+priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(if a is .Some(a) { std.num.min(a, b) } else { b }) }
+
+/// What the thread of a connection is given.
+linear struct Trip {
+    common: std.sync.Shared<std.sync.Mutex<State>>
+    ear: Ear
+    wire: Wire
+    /// Where the server is that is far away, and which connection it is.
+    far: Option<(Place, Line)>
+}
+
+fn Trip.end(move t: Trip) needs { rt.World } {
+    let Trip { common, ear, wire, far: _ } = move t
+    over(common)
+    Wire.close(move wire, mut ear)
+    Ear.close(move ear)
+    let_go(move common)
+}
+
+fn run(move t: Trip) needs { rt.World } {
+    let Trip { common, ear, wire, far } = move t
+    match far {
+        .None => {
+            // The one wire it has.
+            let none: Option<Line> = .None
+            let _ = on(common, mut none, mut ear, mut wire)
+            Wire.close(move wire, mut ear)
+        }
+        .Some((place, line)) => run_far(common, place.clone(), line.clone(), mut ear, move wire)
+    }
+    over(common)
+    Ear.close(move ear)
+    let_go(move common)
+}
+
+/// Runs a connection on one wire after another, until the client leaves or the server has
+/// forgotten it. Whoever listens hears why there is none at the moment.
+priv fn run_far(c: std.sync.Shared<std.sync.Mutex<State>>, place: Place, line: Line, mut ear: Ear, move wire: Wire) needs { rt.World } {
+    let line: Option<Line> = .Some(line.clone())
+    let wire = Option.Some(move wire)
+    loop {
+        let .Some(w) = move wire else { return }
+        let end = on(c, mut line, mut ear, mut w)
+        Wire.close(move w, mut ear)
+        wire = if end == .Left { .None } else { again(c, place, line ?? Line { name: "" }, mut ear) }
+    }
+}
+
+/// Another wire, or nothing where the client leaves or everything would begin anew.
+priv fn again(c: std.sync.Shared<std.sync.Mutex<State>>, place: Place, line: Line, mut ear: Ear) -> Option<Wire> needs { rt.World } {
+    say_cut(c, .Some(""))
+    let pause: u64 = 0
+    loop {
+        if c.with_mutex({ mut s => s.leaves }) { return .None }
+        // Someone who does something wants it to be there again.
+        if pause > 0 { let _ = std.sync.wait_any(mut ear.slot, [ear.bell], .Some(std.sync.wait_clock_ns() + pause)) catch { _ => .None } }
+        if c.with_mutex({ mut s => s.leaves }) { return .None }
+        pause = std.num.clamp(pause * 2, rt.SECOND, LONGEST_PAUSE)
+        let asker = c.with_mutex { mut s => std.mem.replace(mut s.asker, .None) }
+        let asks: Asks = if move asker is .Some(a) { .Window(move a) } else { .Nobody }
+        let taken = try place.wire(line, mut ear, asks) { => c.with_mutex { mut s => s.leaves } }
+        Asks.release(move asks)
+        let door = taken is .Err(e) && (e is .Door | .Changed)
+        c.with_mutex { mut s => s.door = door }
+        match move taken {
+            .Ok(p) => {
+                let (wire, made) = move p
+                if made.known && c.with_mutex({ mut s => s.out.resume(made.got) }) {
+                    say_cut(c, .None)
+                    return .Some(move wire)
+                }
+                Wire.close(move wire, mut ear)
+                return .None
+            }
+            .Err(.Cut(why)) => say_cut(c, .Some(why))
+            .Err(.NoName(why)) => say_cut(c, .Some(why))
+            .Err(.Door(why)) | .Err(.Changed(why)) => {
+                say_cut(c, .Some(why))
+                // Nobody likes who knocks again and again with the wrong key.
+                pause = DOOR_PAUSE
+            }
+            .Err(_) => return .None
+        }
+    }
+}
+
+priv fn say_cut(c: std.sync.Shared<std.sync.Mutex<State>>, move why: Option<str>) { c.with_mutex { mut s => s.tell_out(.Cut { why, door: s.door }) } }

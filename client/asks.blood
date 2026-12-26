@@ -34,3 +34,240 @@ pub enum Asking {
     /// Nobody waits for the answer to this one any more.
     Settled(u64)
 }
+
+/// Where the program that `ssh` starts finds the window.
+pub const ASKS: str = "CHEAPHAND_ASKS"
+
+/// The longest question that is passed on.
+const LONGEST: u64 = 32 << 10
+
+/// Takes the questions of `ssh` for as long as somebody has a share of it. A thread of its own
+/// listens ([[ask_loop]]).
+linear struct Asker {
+    state: std.sync.Shared<std.sync.Mutex<AskState>>
+    dir: str
+    program: str
+}
+
+/// What the thread that listens shares with those who answer.
+linear struct AskState {
+    /// How many have a share. Without any it is over.
+    holds: u64 = 1
+    /// The questions that wait for an answer.
+    waits: Vec<u64> = []
+    answers: Vec<(u64, Option<Hush>)> = []
+    bell: std.sync.InboxSignal
+}
+
+fn AskState.end(move s: AskState) {
+    let AskState { bell, holds: _, waits: _, answers: _ } = move s
+    std.sync.InboxSignal.release(move bell)
+}
+
+/// What the thread has to do its work with.
+linear struct AskJob<M> {
+    machine: str
+    dir: str
+    to: std.sync.Sink<M>
+    /// Questions of all machines are told apart by their numbers.
+    numbers: std.sync.Shared<std.sync.Mutex<u64>>
+    state: std.sync.Shared<std.sync.Mutex<AskState>>
+    slot: std.sync.IoSlot
+    bell: std.sync.WaitSource
+    listener: std.os.Fd
+}
+
+/// Listens in a folder of its own. The questions go to `to` as news of `machine`. The thread is to be
+/// kept by a crew; it ends soon after the last share is gone.
+fn Asker.begin<M: ?Discard + std.Portable + Hears>(program: str, machine: str, numbers: std.sync.Shared<std.sync.Mutex<u64>>, to: std.sync.Sink<M>) -> (Asker, std.sys.Thread<()>) needs { rt.World } fails { std.sys.IoError } {
+    // The path of a socket has to be short, and $TMPDIR may be long.
+    let temp = rt.Own.env().lookup("TMPDIR") ?? ""
+    if temp == "" || temp.len() > 70 { temp = "/tmp" }
+    let dir = std.path.join(temp, "cheaphand-${new_word()[0..12]}")
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    let listener = rt.Sockets.listen(std.path.join(dir, "s"), 0o600)?
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let slot = std.sync.IoSlot.new()
+    let bell = slot.inbox()
+    let ring = slot.inbox_signal(bell)
+    let .Some(ring) = move ring else {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sync.IoSlot.close(move slot)
+        fail std.sys.io(.Invalid, dir)
+    }
+    let state = std.sync.Shared.new_mutex(AskState { bell: move ring })
+    let job = AskJob<M> { machine: machine.clone(), dir: dir.clone(), to: to.share(), numbers: numbers.share(), state: state.share(), slot: move slot, bell, listener: move listener }
+    let asker = Asker { state: move state, dir, program: program.clone() }
+    match std.sys.Thread.spawn(move job, rt.named("asks"), { move j => ask_loop<M>(move j) }) {
+        .Ok(t) => (move asker, move t)
+        .Err(e) => {
+            AskJob.end(rt.arg_of(move e))
+            Asker.release(move asker)
+            fail std.sys.io(.WouldBlock, "a thread")
+        }
+    }
+}
+
+fn AskJob.end<M: ?Discard + std.Portable + Hears>(move j: AskJob<M>) needs { rt.World } {
+    let AskJob { machine: _, dir, to, numbers, state, slot, bell: _, listener } = move j
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Sink.release(move to)
+    std.sync.Shared.release_mutex(move numbers)
+    std.sync.Shared.release_mutex_with(move state) { move s => AskState.end(move s) }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+fn Asker.share(a: Asker) -> Asker {
+    a.state.with_mutex { mut s => s.holds += 1 }
+    Asker { state: a.state.share(), dir: a.dir.clone(), program: a.program.clone() }
+}
+
+/// With the last share whoever still asks hears that there is no answer.
+fn Asker.release(move a: Asker) {
+    let Asker { state, dir: _, program: _ } = move a
+    state.with_mutex { mut s =>
+        s.holds -= 1
+        if s.holds == 0 { let _ = s.bell.signal() }
+    }
+    std.sync.Shared.release_mutex_with(move state) { move s => AskState.end(move s) }
+}
+
+/// Has `ssh` ask here.
+fn Asker.attend(a: Asker, mut env: Map<str, str>) {
+    env.insert(ASKS.clone(), std.path.join(a.dir, "s"))
+    env.insert("SSH_ASKPASS", a.program.clone())
+    env.insert("SSH_ASKPASS_REQUIRE", "force")
+    // An older one only asks this way where there is a display.
+    if !env.contains("DISPLAY") { env.insert("DISPLAY", "none:0") }
+}
+
+/// Gives the answer, or that there is none. `false` if this isn't one of its questions.
+fn Asker.answer(a: Asker, id: u64, says: Option<Hush>) -> bool {
+    a.state.with_mutex { mut s =>
+        let at = s.waits.find_index { w => w == id }
+        let .Some(i) = at else { return false }
+        let _ = try s.waits.swap_remove(i)
+        s.answers.push((id, says.clone()))
+        let _ = s.bell.signal()
+        true
+    }
+}
+
+/// Whether somebody is being asked.
+fn Asker.waits(a: Asker) -> bool { a.state.with_mutex { mut s => !s.waits.is_empty() } }
+
+/// One program that `ssh` started, with its question.
+priv linear struct Asks1 { fd: std.os.Fd, src: std.sync.WaitSource, bytes: std.bytes.Bytes, id: u64 = 0 }
+
+priv fn ask_loop<M: ?Discard + std.Portable + Hears>(move j: AskJob<M>) needs { rt.World } {
+    let all = Vec.new_linear<Asks1>()
+    if (try j.slot.io(j.listener.borrow(), std.sys.Interest.of(.Readable))) is .Ok(comes) {
+        loop {
+            let sources: Vec<std.sync.WaitSource> = [j.bell, comes]
+            for i in 0..all.len_linear() { sources.push(all[i].src) }
+            let ready = std.sync.wait_any(mut j.slot, sources, .None) catch { _ => break }
+            let .Some(ready) = ready else { break }
+            if ready == 0 {
+                let done = false
+                let answers: Vec<(u64, Option<Hush>)> = j.state.with_mutex { mut s =>
+                    done = s.holds == 0
+                    std.mem.replace(mut s.answers, [])
+                }
+                if done { break }
+                for (id, says) in answers { j.settle(mut all, id, says) }
+            } else if ready == 1 {
+                if (try rt.Sockets.accept(j.listener)) is .Ok(fd) { take_caller(mut j, mut all, move fd) }
+            } else { j.hear(mut all, ready.to_u64() - 2) }
+        }
+        let _ = try j.slot.remove(comes)
+    }
+    all.drain_with { move a =>
+        let Asks1 { fd, src, bytes: _, id: _ } = move a
+        let _ = try j.slot.remove(src)
+        std.sys.Net.close_quiet(move fd)
+    }
+    AskJob.end(move j)
+}
+
+priv fn take_caller<M: ?Discard + std.Portable + Hears>(mut j: AskJob<M>, mut all: Vec<Asks1>, move fd: std.os.Fd) needs { rt.World } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    match try j.slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(src) => all.push_linear(Asks1 { fd: move fd, src, bytes: std.bytes.Bytes.new() })
+        .Err(_) => std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Something comes from one of them: its question, or that it is gone. `ssh` may give up, or have
+/// what it needs, before anyone answers.
+priv fn AskJob.hear<M: ?Discard + std.Portable + Hears>(mut j: AskJob<M>, mut all: Vec<Asks1>, at: u64) needs { rt.World } {
+    let got = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(all[at].fd, mut got, LONGEST) catch { std.sys.IoError { kind: .WouldBlock, .. } => return, _ => 0 }
+    all[at].bytes.push_bytes(got.view_of())
+    if all[at].id != 0 {
+        let id = all[at].id
+        j.state.with_mutex { mut s => s.waits.retain { w => w != id } }
+        return j.settle(mut all, id, .None)
+    }
+    let whole = std.text.from_utf8_lossy(all[at].bytes.view_of())
+    let end = whole.find("\n") ?? if n == 0 || whole.len() >= LONGEST { whole.len() } else { return }
+    if end == 0 && n == 0 { return j.hang_up(mut all, at) }
+    let q = question_in(whole[0..end].clone())
+    q.id = j.numbers.with_mutex { mut n => n += 1; n }
+    all[at].id = q.id
+    j.state.with_mutex { mut s => s.waits.push(q.id) }
+    j.tell(.Asks(q))
+}
+
+priv fn question_in(line: str) -> Question {
+    let v = serde.parse(line) ?? .Null
+    // What it shows comes from the other machine in part.
+    let shown = ""
+    for c in text_at(v, "text").chars() { if c == '\n' || c >= 32 && (c < 127 || c > 159) { shown.push_char(std.text.Char(c)) } }
+    let shown = text.trim(shown).to_owned()
+    let kind: Asked = match text_at(v, "hint").to_owned() {
+        "none" => .Notice
+        "confirm" => .YesOrNo
+        _ => if shown.contains("(yes/no") { .YesOrNo } else { .Secret }
+    }
+    Question { id: 0, text: shown, kind }
+}
+
+priv fn AskJob.settle<M: ?Discard + std.Portable + Hears>(mut j: AskJob<M>, mut all: Vec<Asks1>, id: u64, says: Option<Hush>) needs { rt.World } {
+    let at: Option<u64> = .None
+    for i in 0..all.len_linear() { if all[i].id == id { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    j.tell(.Settled(id))
+    if says is .Some(h) { let _ = try std.sys.Net.send(all[i].fd, "${std.json.encode(serde.string(h.says))}\n") }
+    j.hang_up(mut all, i)
+}
+
+priv fn AskJob.hang_up<M: ?Discard + std.Portable + Hears>(mut j: AskJob<M>, mut all: Vec<Asks1>, at: u64) needs { rt.World } {
+    let .Ok(a) = try all.swap_remove(at) else { return }
+    let Asks1 { fd, src, bytes: _, id: _ } = move a
+    let _ = try j.slot.remove(src)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn AskJob.tell<M: ?Discard + std.Portable + Hears>(j: AskJob<M>, move a: Asking) { say<M>(j.to, .Told { machine: j.machine.clone(), news: .Asks(a) }) }
+
+/// The part of the program that `ssh` starts: passes `words` on to the window behind `socket`, and
+/// gives its answer.
+pub fn pass_on(socket: str, words: str) -> Option<Hush> needs { rt.World } {
+    let .Ok(fd) = try rt.Sockets.connect(socket) else { return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let hint = rt.Own.env().lookup("SSH_ASKPASS_PROMPT") ?? ""
+    let end = std.num.min(words.len(), LONGEST / 4)
+    while !words.is_char_boundary(end) { end -= 1 }
+    let line = serde.obj([("text", serde.string(words[0..end].clone())), ("hint", serde.string(hint))])
+    if (try std.sys.Net.send(fd, "${std.json.encode(line)}\n")) is .Err(_) { return .None }
+    let answer = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut answer, LONGEST) catch { _ => return .None }
+        let whole = std.text.from_utf8_lossy(answer.view_of())
+        if n == 0 || whole.contains("\n") {
+            let .Ok(v) = try serde.parse(whole[0..whole.find("\n") ?? whole.len()]) else { return .None }
+            return match v { .Str(s) => .Some(Hush { says: s.clone() }), _ => .None }
+        }
+    }
+}
