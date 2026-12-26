@@ -94,3 +94,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - Where `uh` is installed it is asked, as in the Rust app. Otherwise [langserve](https://github.com/uhvesta/langserve) reads the code, and not the crate `rb-names`, which has readers of its own over tree-sitter. Both go by the same rules (a name leads to its definition, or to all of that name where nobody knows whose member it is), but not by the same code, so in odd places one finds what the other doesn't.
 - Go, Python and Rust are read by both. Java and Starlark are read name by name here; there they are only searched for what looks like a definition. TypeScript and JavaScript are searched like that here, and read name by name there.
 - langserve makes the program about 1.7 MB larger.
+
+## A chat
+
+- `Chat.copy` is `Chat.copy_text`, since the language keeps `copy` for itself.
+- The Rust app ends with a panic when a part of the conversation is folded into its pill while what stood there before the connection was lost still shows (`put_aside` in `chat/events.rs`, by the place that the entries had before). Here the pill stands at the end then.
