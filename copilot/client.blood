@@ -416,6 +416,8 @@ priv struct Pending {
     id: u64
     method: str
     session: str
+    /// Which of that name, as another one of ours can take its place meanwhile.
+    token: u64
     to: To
     then: Then = .Done
 }
@@ -514,8 +516,15 @@ priv fn State.ask<M: ?Discard + std.Portable + Hears>(mut s: State<M>, method: s
     s.calls += 1
     let id = s.calls
     s.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${serde.encode(serde.string(method))},\"params\":$params}")
-    s.pending.push(Pending { id, method: method.clone(), session: session.clone(), to, then })
+    let token = if s.route_of(session) is .Some(i) { s.routes[i].token } else { 0 }
+    s.pending.push(Pending { id, method: method.clone(), session: session.clone(), token, to, then })
     id
+}
+
+/// The next step for this very session.
+priv fn State.ask_on<M: ?Discard + std.Portable + Hears>(mut s: State<M>, method: str, params: str, session: str, token: u64, move to: To, move then: Then) {
+    let _ = s.ask(method, params, session, to, then)
+    s.pending[s.pending.len() - 1].token = token
 }
 
 // ── Who hears what ─────────────────────────────────────────────────────────────────────────
@@ -578,6 +587,9 @@ priv fn State.register<M: ?Discard + std.Portable + Hears>(mut s: State<M>, who:
     Session { id: who.clone(), token }
 }
 
+/// The same for this very session, and not for one that took its place.
+priv fn State.unroute_this<M: ?Discard + std.Portable + Hears>(mut s: State<M>, who: str, token: u64) { if s.at(who, token) is .Some { s.unroute(who) } }
+
 /// Nothing more is heard of it.
 priv fn State.unroute<M: ?Discard + std.Portable + Hears>(mut s: State<M>, who: str) {
     let .Some(i) = s.route_of(who) else { return }
@@ -621,7 +633,7 @@ priv fn State.give_up<M: ?Discard + std.Portable + Hears>(mut s: State<M>, is_it
         if p.method == "session.sendAndWait" || p.method == "session.resume" {
             s.push("{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancelRequest\",\"params\":{\"id\":${p.id}}}")
         }
-        if p.then is .Listed || p.then is .Opened || p.then is .Settled { s.unroute(p.session) }
+        if p.then is .Listed || p.then is .Opened || p.then is .Settled { s.unroute_this(p.session, p.token) }
         return
     }
 }
@@ -666,45 +678,45 @@ fn State.fail_all<M: ?Discard + std.Portable + Hears>(mut s: State<M>, why: Erro
 
 /// Goes on where a call was answered.
 priv fn State.settle<M: ?Discard + std.Portable + Hears>(mut s: State<M>, move p: Pending, move r: Result<std.json.Value, Error>) {
-    let Pending { session, to, then, id: _, method: _ } = move p
+    let Pending { session, token, to, then, id: _, method: _ } = move p
     let me = serde.encode(serde.string(session))
     match move then {
         .Done => s.answer(to, move r)
         .Listed { names, method, params } => {
-            let .Ok(v) = r else { s.unroute(session); return s.answer(to, move r) }
+            let .Ok(v) = r else { s.unroute_this(session, token); return s.answer(to, move r) }
             let missing: Option<str> = .None
             for n in names { if missing is .None && !names_tool(v, n) { missing = .Some(n.clone()) } }
             if missing is .Some(n) {
-                s.unroute(session)
+                s.unroute_this(session, token)
                 return s.answer(to, .Err(Error { code: NO_SUCH_TOOL, message: n.clone() }))
             }
-            let _ = s.ask(method, params, session, to, .Opened)
+            s.ask_on(method, params, session, token, to, .Opened)
         }
         .Opened => {
-            let .Ok(v) = r else { s.unroute(session); return s.answer(to, move r) }
+            let .Ok(v) = r else { s.unroute_this(session, token); return s.answer(to, move r) }
             let got = text_of(v, "sessionId")
             if got != session {
-                s.unroute(session)
+                s.unroute_this(session, token)
                 return s.answer(to, .Err(wrong("CLI returned session ID $got after SDK registered $session")))
             }
-            let _ = s.ask("session.options.update", serde.encode(defaults_of(session)), session, to, .Settled)
+            s.ask_on("session.options.update", serde.encode(defaults_of(session)), session, token, to, .Settled)
         }
         .Settled => {
             if r is .Err(e) {
-                let _ = s.ask("session.detach", "{\"sessionId\":$me}", session, to, .Undone(e.clone()))
+                s.ask_on("session.detach", "{\"sessionId\":$me}", session, token, to, .Undone(e.clone()))
                 return
             }
             let port: u64 = if to is .Port { nr, .. } { nr } else { 0 }
             s.answer(to, .Ok(.Null))
-            if port != 0 { s.flow(session, port) }
+            if port != 0 && s.at(session, token) is .Some { s.flow(session, port) }
         }
         .Undone(why) => {
-            s.unroute(session)
+            s.unroute_this(session, token)
             s.answer(to, .Err(why))
         }
         .Detached => {
             if r is .Ok(v) {
-                if v.get_view("success") is .Some(.Bool(true)) { s.unroute(session) }
+                if v.get_view("success") is .Some(.Bool(true)) { s.unroute_this(session, token) }
                 else { return s.answer(to, .Err(wrong(if v.get_view("error") is .Some(e) { e.as_str() ?? "unknown error" } else { "unknown error" }))) }
             }
             s.answer(to, move r)
