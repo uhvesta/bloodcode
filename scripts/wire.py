@@ -379,7 +379,8 @@ class Mask:
             return key.upper()
         if isinstance(v, str):
             return self.text(v)
-        if isinstance(v, (int, float)) and not isinstance(v, bool) and key in TIMES and v > 0:
+        # `ago` is 0 where it was in this very millisecond.
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and key in TIMES and (v > 0 or key == "ago"):
             return "TIME"
         if isinstance(v, int) and not isinstance(v, bool) and key in COUNTS and v > 0:
             self.tokens.append(v)
