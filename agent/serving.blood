@@ -1,0 +1,195 @@
+/// MCP servers at work. Each runs in a session of the runtime that is there for it alone and says
+/// nothing to a model. So several sessions of the user's can share one, and one that never answers
+/// holds up no other, which the runtime would start after it. A server starts there when a tool of it
+/// is called, and the runtime makes the call as it does those of a model, so hooks, permissions and
+/// questions know the tool as they always did. What it asks about goes to the session whose call it
+/// is, which can rest meanwhile and loses nothing.
+///
+///     engines ── Order ──► [[Keeper]] ◄── events, questions, answers ── the runtimes
+///        ▲                     │
+///        └── News, Served, Serves, Replied ──┘
+///
+/// One thread, the [[Keeper]], looks after all servers of a program. It never waits for any of them:
+/// it asks the runtime, notes what for, and goes on when the answer comes. It begins with the first
+/// session that has a server, and ends with the [[Shared]] that all sessions have a share of.
+namespace agent.serving
+
+/// What the model hears of a server that nobody is signed in to.
+const SIGN_IN: str = "It needs a sign-in, which only the user can make, with /mcp login."
+
+/// And of one that doesn't take the key that is set for it, which no sign-in would change.
+const REFUSED: str = "it refused the Authorization set in its headers."
+
+/// How long the servers of a session that is closed may take to end.
+const GOODBYE: u64 = 3 * rt.SECOND
+
+/// How long a server may take to start before the user hears that it does.
+const SLOW: u64 = rt.SECOND
+
+/// How long a call of a server's tool may go on once its turn was stopped, before the user hears.
+const LATE: u64 = 2 * rt.SECOND
+
+/// What the engine hears of a server.
+@derive(Eq, Show)
+pub enum News {
+    /// How it is, as the runtime says it.
+    Is(std.json.Value)
+    /// It, with the tools that it has.
+    Has(agent.Served)
+    /// What this call waits for.
+    Waits { call: str, text: str }
+    /// What is asked for a call of the session's.
+    Event(copilot.SessionEvent)
+}
+
+/// What a call of a tool gave: how it went, in the runtime's words, the text, and the pictures.
+@derive(Eq, Show)
+pub struct Given { pub how: str, pub text: str, pub pictures: Vec<std.json.Value> = [] }
+
+pub fn Given.failed(why: str) -> Given { Given { how: "failure", text: why[0..].clone() } }
+pub fn Given.told(what: str) -> Given { Given { how: "success", text: what[0..].clone() } }
+
+/// What a session that is there for servers is made of.
+@derive(Eq, Show)
+pub struct Home { pub on: agent.Needs, pub setup: agent.SessionSetup }
+
+/// What a session does with a question that came for one of its calls.
+@derive(Eq, Show)
+pub enum Reply { Permit(copilot.PermissionResult), Form(copilot.ElicitationResult), Dismiss }
+
+/// What the engines want of the [[Keeper]]. `who` is a session, the user's or that of a sub-agent.
+@derive(Eq, Show)
+pub enum Want {
+    /// Starts one before it is called.
+    Begin { who: str, name: str }
+    /// Sees what those have that never ran, but for those that are off.
+    Look { who: str, off: agent.ServersOff }
+    /// Where the user signs in to a server. The answer comes as one to `ask`.
+    Login { who: str, name: str, ask: agent.Ask }
+    /// Makes a call of a tool, or says what there is.
+    Make { who: str, call: str, wish: agent.Wish }
+    Answer { ask: copilot.Ask, reply: Reply }
+    /// Ends those that the user turned off, but for what others have a share in.
+    Off { who: str, off: agent.ServersOff }
+    /// Calls off all calls of the session, of which it waits for these.
+    CallOff { who: str, calls: Vec<str> }
+}
+
+/// All that reaches the [[Keeper]] from others than the runtimes.
+pub linear enum Order {
+    Want(Want)
+    /// Has these servers at hand for a session from now on. News of them go to `to`.
+    Has { who: str, servers: Vec<agent.Served>, home: Home, to: std.sync.Sink<agent.engine.Said> }
+    /// Those for a sub-agent, which run where the session `above` has them.
+    Below { who: str, above: str, servers: Vec<agent.Served>, to: std.sync.Sink<agent.engine.Said> }
+    /// Writes down what a server has that the runtime brought to session `who` by itself.
+    Keep { client: copilot.Client<agent.engine.Said>, who: str, server: agent.Served }
+    /// These sessions are closed, and with them the servers that no other has. Says so once all are.
+    End { all: Vec<str>, done: Option<std.sync.Sink<bool>> }
+    /// The program ends.
+    Stop
+}
+
+pub fn Order.of(move w: Want) -> Order { .Want(w) }
+pub fn Order.has(who: str, servers: Vec<agent.Served>, move home: Home, move to: std.sync.Sink<agent.engine.Said>) -> Order { .Has { who: who.clone(), servers: servers.clone(), home, to: move to } }
+pub fn Order.below(who: str, above: str, servers: Vec<agent.Served>, move to: std.sync.Sink<agent.engine.Said>) -> Order { .Below { who: who.clone(), above: above.clone(), servers: servers.clone(), to: move to } }
+pub fn Order.keep(move client: copilot.Client<agent.engine.Said>, who: str, move server: agent.Served) -> Order { .Keep { client: move client, who: who.clone(), server } }
+pub fn Order.end(move all: Vec<str>, move done: Option<std.sync.Sink<bool>>) -> Order { .End { all, done: move done } }
+
+/// Nobody takes it any more.
+pub fn Order.drop(move o: Order) {
+    match move o {
+        .Has { to, .. } => std.sync.Sink.release(move to)
+        .Below { to, .. } => std.sync.Sink.release(move to)
+        .Keep { client, .. } => copilot.Client.release(move client)
+        .End { done, .. } => if move done is .Some(d) { std.sync.Sink.release(move d) }
+        .Want(_) | .Stop => {}
+    }
+}
+
+priv linear struct AtWork { to: std.sync.Sink<agent.engine.Said>, thread: std.sys.Thread<()> }
+priv linear struct Kept { at_work: Option<AtWork> }
+
+/// The servers of the sessions of a program. Copies are the same ones.
+pub linear struct Shared { priv kept: std.sync.Shared<std.sync.Mutex<Kept>> }
+
+pub fn Shared.new() -> Shared { Shared { kept: std.sync.Shared.new_mutex(Kept { at_work: .None }) } }
+
+pub fn Shared.share(s: Shared) -> Shared { Shared { kept: s.kept.share() } }
+
+/// Hands on an order. False where nobody can take it: there is no room for one more thread.
+pub fn Shared.tell(s: Shared, runtimes: agent.Runtimes<agent.engine.Said>, move o: Order) -> bool needs { rt.World } {
+    let left: Option<Order> = .Some(move o)
+    s.kept.with_mutex { mut k =>
+        if k.at_work is .None && move std.mem.replace(mut k.at_work, begin(runtimes)) is .Some(w) { end(move w) }
+        if k.at_work is .Some(w) && move std.mem.replace(mut left, .None) is .Some(o) { agent.engine.say(w.to, agent.engine.Said.order(move o)) }
+    }
+    match move left { .Some(o) => { Order.drop(move o); false }, .None => true }
+}
+
+priv fn begin(runtimes: agent.Runtimes<agent.engine.Said>) -> Option<AtWork> needs { rt.World } {
+    let k = Keeper.new(runtimes.share())
+    let to = k.sink()
+    match std.sys.Thread.spawn(move k, rt.named("servers"), { move k => Keeper.run(move k) }) {
+        .Ok(t) => .Some(AtWork { to: move to, thread: move t })
+        .Err(e) => {
+            std.sync.Sink.release(move to)
+            Keeper.close(rt.arg_of(move e))
+            .None
+        }
+    }
+}
+
+/// Ends all that run, for a program that is about to end.
+pub fn Shared.end(s: Shared) {
+    let was: Option<AtWork> = .None
+    s.kept.with_mutex { mut k => std.mem.swap(mut was, mut k.at_work) }
+    if move was is .Some(w) { end(move w) }
+}
+
+priv fn end(move w: AtWork) {
+    let AtWork { to, thread } = move w
+    agent.engine.say(to, agent.engine.Said.order(.Stop))
+    std.sync.Sink.release(move to)
+    std.sys.Thread.join(move thread)
+}
+
+pub fn Shared.release(move s: Shared) {
+    let Shared { kept } = move s
+    std.sync.Shared.release_mutex_with(move kept) { move k =>
+        let Kept { at_work } = move k
+        if move at_work is .Some(w) { end(move w) }
+    }
+}
+
+// ── What is said ───────────────────────────────────────────────────────────────────────────
+
+fn connected(name: str) -> std.json.Value { how_it_is(name, "connected", "") }
+
+fn how_it_is(name: str, status: str, error: str) -> std.json.Value {
+    serde.obj([("serverName", serde.string(name)), ("status", serde.string(status)), ("error", serde.string(error))])
+}
+
+/// How one is that doesn't work, and why.
+fn is_not(name: str, why: str) -> std.json.Value { if why == SIGN_IN { how_it_is(name, "needs-auth", "") } else { how_it_is(name, "failed", why) } }
+
+/// What one says that lets nobody in: the user can sign in, but not where a key is set.
+fn signs_in_to(s: agent.Served) -> str {
+    for (k, _) in s.setup.members("headers") { if k.eq_ignore_ascii_case("authorization") { return REFUSED } }
+    SIGN_IN
+}
+
+/// The runtime says it with every layer that it went through.
+fn unreached(why: str) -> str {
+    let .Some((_, at)) = text.split_once(why, "error sending request for url (") else { return why[0..].clone() }
+    let at = at.to_owned()
+    while at.ends_with(")") { at = at[..at.len() - 1].clone() }
+    "nothing answers at $at."
+}
+
+/// Whether to make the call again is up to the model.
+fn broke_off(why: str) -> str { "The server ended in the middle of the call, and nobody knows how far that came. It starts again with the next one. ($why)" }
+
+fn no_tool(s: agent.Served, tool: str) -> str { "${s.name} has no tool ${text.quoted(tool)}. It has:\n${s.told()}" }
+
+fn no_such(all: Vec<agent.Served>, name: str) -> str { "There is no server ${text.quoted(name)}. There are: ${std.text.join(all.map({ s => s.name.clone() }), ", ")}." }
