@@ -1,0 +1,136 @@
+/// Runs sessions as the lines say that come in, one JSON object in each, and says what they tell, a
+/// line for each. `scripts/drive.rs` is the same with the Rust app's core, and `scripts/sessions.py`
+/// has both do the same and compares what they send to the runtime, to the model and to the user.
+///
+///     {"open": "a", "start": {"cwd": "/work", "resume": "", ..}}   begins a session, called `a` here
+///     {"to": "a", "tell": "prompt", "params": {"text": "Hello"}}   gives it a command
+///     {"to": "a", "word": "release", "text": "ID"}                 tells it something of others
+///     {"leave": "a"}                                               ends it
+///     {"end": true}                                                ends all, and this program
+///
+/// What it says is `{"of": "a", "event": {..}}`, `{"of": "a", "wants": "gone", "session": ID}`,
+/// `{"of": "a", "ended": true}`, and `{"of": "a", "cant": WHY}` for one that can't start.
+namespace testkit.drive
+
+priv struct Named { name: str, id: str }
+
+priv fn say(out: std.os.Fd, v: std.json.Value) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_all(out, "${serde.encode(v)}\n") }
+
+priv linear struct Teller { mail: rt.Mail<agent.Report>, names: std.sync.Shared<std.sync.Mutex<Vec<Named>>> }
+
+/// The name of the session with this id. One that is resumed has the name of the last that had it.
+priv fn name_of(names: std.sync.Shared<std.sync.Mutex<Vec<Named>>>, id: str) -> str {
+    names.with_mutex { mut all =>
+        let i = all.len()
+        while i > 0 {
+            i -= 1
+            if all[i].id == id { return all[i].name.clone() }
+        }
+        id.clone()
+    }
+}
+
+/// Says what the sessions tell, until nobody is left who could.
+priv fn tells(move t: Teller) needs { std.sys.Fs, std.sys.Clock } {
+    let Teller { mail, names } = move t
+    let out = std.sys.Fs.open("/dev/stdout", .WriteOnly) catch { _ => agent.never("no output") }
+    while mail.next(.None) is .Some(r) {
+        match r {
+            .Happened { session, h } => say(out, serde.obj([("of", serde.string(name_of(names, session))), ("event", h.to_params())]))
+            .Wants { session, want } => {
+                let of = ("of", serde.string(name_of(names, session)))
+                match want {
+                    .Gone { session: s } => say(out, serde.obj([of, ("wants", serde.string("gone")), ("session", serde.string(s))]))
+                    .Bounds(b) => say(out, serde.obj([of, ("wants", serde.string("bounds")), ("permissions", serde.to_value(b.permissions)), ("plan", serde.flag(b.plan)), ("rules", serde.to_value(b.rules))]))
+                    .Errand(e) => say(out, serde.obj([of, ("wants", serde.string("errand")), ("call", serde.string(e.call)), ("to", serde.string(e.to)), ("text", serde.string(e.text)), ("progress", e.progress.clone() ?? std.json.Value.Null)]))
+                }
+            }
+            .Ended { session } => say(out, serde.obj([("of", serde.string(name_of(names, session))), ("ended", serde.flag(true))]))
+        }
+    }
+    std.sync.Shared.release_mutex(move names)
+    let _ = rt.Mail.close(move mail)
+    std.sys.Fs.close_quiet(move out)
+}
+
+priv fn at(v: std.json.Value, key: str) -> str { (v.get(key) ?? .Null).as_str() ?? "" }
+priv fn yes(v: std.json.Value, key: str) -> bool { (v.get(key) ?? .Null) == serde.flag(true) }
+
+priv fn list_at(v: std.json.Value, key: str) -> Vec<str> {
+    let list = v.get(key) ?? .Null
+    let out: Vec<str> = []
+    if list.is_array() { for i in 0..list.len() { out.push((list.at(i) ?? .Null).as_str() ?? "") } }
+    out
+}
+
+priv fn start_of(v: std.json.Value) -> agent.Start needs { rt.Own } {
+    let env = rt.Own.env()
+    if (v.get("env") ?? .Null) is .Object { keys, .. } { for i in 0..keys.len() { env.insert(keys[i].clone(), at(v.get("env") ?? .Null, keys[i])) } }
+    agent.Start {
+        env, cwd: at(v, "cwd"), resume: at(v, "resume"), model: at(v, "model"), effort: at(v, "effort"), agent: at(v, "agent"), profile: at(v, "profile"), maker: at(v, "maker")
+        side: at(v, "side"), title: at(v, "title"), hears: at(v, "hears"), about: at(v, "about"), allow: list_at(v, "allow"), ask: list_at(v, "ask"), deny: list_at(v, "deny")
+        dirs: list_at(v, "dirs"), sessions: yes(v, "sessions"), intent: yes(v, "intent"), unattended: yes(v, "unattended"), brief: yes(v, "brief")
+        mode: (try serde.from_value<protocol.AgentMode>(v.get("mode") ?? .Null)).ok(), permissions: (try serde.from_value<protocol.Permissions>(v.get("permissions") ?? .Null)).ok()
+        most_turns: (v.get("most_turns") ?? .Null).as_u64(), most_credits: (v.get("most_credits") ?? .Null).as_u64()
+        rests: if (v.get("rests") ?? .Null).as_u64() is .Some(ms) { .Some(ms * rt.MILLI) } else { .None }
+    }
+}
+
+priv fn word_of(v: std.json.Value) -> agent.Word {
+    match at(v, "word") {
+        "release" => .Release { session: at(v, "text") }
+        "heard" => .Heard { text: at(v, "text") }
+        "came" => .Came { text: at(v, "text") }
+        "says" => .Says { text: at(v, "text") }
+        "told" => .Told { session: at(v, "session"), title: at(v, "title"), text: at(v, "text") }
+        _ => .Servers
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    provide { rt.Real } {
+        let args = std.os.args()
+        let stays = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 0 } else { 0 }
+        let common = agent.Common.staying(stays * rt.MILLI)
+        let mail: rt.Mail<agent.Report> = rt.Mail.new()
+        let to = mail.sink()
+        let names: std.sync.Shared<std.sync.Mutex<Vec<Named>>> = std.sync.Shared.new_mutex([])
+        let crew = rt.Crew.new()
+        match std.sys.Thread.spawn(Teller { mail: move mail, names: names.share() }, rt.named("tells"), { move t => tells(move t) }) {
+            .Ok(t) => crew.keep(move t)
+            .Err(e) => tells(rt.arg_of(move e))
+        }
+        let all: Vec<agent.Agent> = Vec.new_linear()
+        let from = std.io.StdinLineReader.new(.{})
+        while true {
+            let .Some(line) = from.next_line() ?? .None else { break }
+            let v = serde.parse(line) ?? .Null
+            if yes(v, "end") { break }
+            if at(v, "open") != "" {
+                match try agent.start(start_of(v.get("start") ?? .Null), common, to.share()) {
+                    .Ok(a) => {
+                        names.with_mutex { mut n => n.push(Named { name: at(v, "open"), id: a.id.clone() }) }
+                        std.sys.Stdio.write_out("${serde.encode(serde.obj([("of", serde.string(at(v, "open"))), ("id", serde.string(a.id))]))}\n") ?? ()
+                        all.push_linear(move a)
+                    }
+                    .Err(e) => std.sys.Stdio.write_out("${serde.encode(serde.obj([("of", serde.string(at(v, "open"))), ("cant", serde.string(e.why))]))}\n") ?? ()
+                }
+                continue
+            }
+            let who = if at(v, "leave") != "" { at(v, "leave") } else { at(v, "to") }
+            for a in all {
+                if a.is_over() || name_of(names, a.id) != who { continue }
+                if at(v, "leave") != "" { a.leave() }
+                else if at(v, "word") != "" { let _ = a.word(word_of(v)) }
+                else if (try protocol.Command.from_params(at(v, "tell"), v.get("params") ?? .Null)) is .Ok(c) { let _ = a.command(c) }
+            }
+        }
+        for a in all { a.leave() }
+        Vec.drain_with(move all) { move a => agent.Agent.close(move a) }
+        agent.Common.end(move common)
+        std.sync.Sink.release(move to)
+        rt.Crew.end(move crew)
+        std.sync.Shared.release_mutex(move names)
+    }
+    0
+}
