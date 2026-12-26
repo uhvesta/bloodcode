@@ -188,18 +188,10 @@ fn run_hub(move b: Begins) needs { rt.World } {
     let token = if port is .Some(p) { p.token.clone() } else { "" }
     let h = Hub.new(s, env, token, inbox)
     let slot = std.sync.IoSlot.new()
-    inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => h.serve(mut slot, notes, reports, listener, port) } }
-    // From here on nobody is taken in. One that knocks meanwhile, such as a client that was just let
-    // go of, would wait for an answer, and not every system tells it when the door is taken away.
+    let doors = Doors { listener: .Some(move listener), port: move port }
+    inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => h.run(mut slot, notes, reports, mut doors) } }
+    Doors.end(move doors)
     let _ = try std.sync.IoSlot.close(move slot)
-    std.sys.Net.close_quiet(move listener)
-    if move port is .Some(p) { Port.close(move p) }
-    h.stopping = true
-    h.intents.ends()
-    for i in 0..h.live.len_linear() { h.live[i].close() }
-    let bye = std.sync.IoSlot.new()
-    inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => h.last(mut bye, notes, reports) } }
-    let _ = try std.sync.IoSlot.close(move bye)
     Hub.end(move h)
     Inbox.end(move inbox)
     let _ = try std.sys.Fs.remove(protocol.socket_path(s.home))
@@ -213,16 +205,43 @@ priv fn Port.close(move p: Port) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move listener)
 }
 
-priv fn sooner(a: Option<u64>, b: u64) -> Option<u64> { .Some(std.num.min(a ?? b, b)) }
+/// The ways in.
+linear struct Doors { listener: Option<std.os.Fd>, port: Option<Port> }
 
-priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>, listener: std.os.Fd, port: Option<Port>) needs { rt.World } {
+priv fn Doors.end(move d: Doors) needs { std.sys.Net } {
+    d.close()
+    let Doors { listener, port } = move d
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move port is .Some(p) { Port.close(move p) }
+}
+
+priv fn Doors.close(mut d: Doors) needs { std.sys.Net } {
+    if std.mem.replace(mut d.listener, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if std.mem.replace(mut d.port, .None) is .Some(p) { Port.close(move p) }
+}
+
+priv fn Hub.run(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>, mut doors: Doors) needs { rt.World } {
     let said = slot.chan<Note>(notes)
-    defer { let _ = slot.remove_chan<Note>(move said) }
     let happened = slot.chan<agent.Report>(reports)
-    defer { let _ = slot.remove_chan<agent.Report>(move happened) }
-    let door = slot.io(listener.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }
-    let sources: Vec<std.sync.WaitSource> = [said.source(), happened.source(), door]
-    if port is .Some(p) { sources.push(slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }) }
+    let ways: Vec<std.sync.WaitSource> = []
+    if doors.listener is .Some(fd) { if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) { ways.push(src) } }
+    if doors.port is .Some(p) { if (try slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) { ways.push(src) } }
+    h.serve(mut slot, said, happened, ways, doors)
+    // From here on nobody is taken in. One that knocks meanwhile, such as a client that was just let
+    // go of, would wait for an answer, and not every system tells it when the door is taken away.
+    for src in ways { let _ = try slot.remove(src) }
+    doors.close()
+    h.stopping = true
+    h.intents.ends()
+    for i in 0..h.live.len_linear() { h.live[i].close() }
+    h.last(mut slot, said, happened)
+    let _ = slot.remove_chan<Note>(move said)
+    let _ = slot.remove_chan<agent.Report>(move happened)
+}
+
+priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>, ways: Vec<std.sync.WaitSource>, doors: Doors) needs { rt.World } {
+    let sources: Vec<std.sync.WaitSource> = [said.source(), happened.source()]
+    for src in ways { sources.push(src) }
     let alone = std.sys.Clock.now()
     let rounds = alone
     let sweep_files = alone
@@ -275,17 +294,13 @@ priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receive
         let now = std.sys.Clock.now()
         let until = std.sync.wait_clock_ns() + if due > now { due - now } else { 0 }
         let ready = std.sync.wait_any(mut slot, sources, .Some(until)) catch { _ => break }
-        if ready == .Some(2) { if (try rt.Sockets.accept(listener)) is .Ok(fd) { h.welcome(move fd, false) } }
-        if ready == .Some(3) { if port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) { h.welcome(move fd, true) } } }
+        if ready == .Some(2) { if doors.listener is .Some(l) { if (try rt.Sockets.accept(l)) is .Ok(fd) { h.welcome(move fd, false) } } }
+        if ready == .Some(3) { if doors.port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) { h.welcome(move fd, true) } } }
     }
 }
 
 /// The sessions write their files and end, but nobody waits for them any longer than that takes.
-priv fn Hub.last(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>) needs { rt.World } {
-    let said = slot.chan<Note>(notes)
-    defer { let _ = slot.remove_chan<Note>(move said) }
-    let happened = slot.chan<agent.Report>(reports)
-    defer { let _ = slot.remove_chan<agent.Report>(move happened) }
+priv fn Hub.last(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>) needs { rt.World } {
     let until = std.sync.wait_clock_ns() + GOODBYE
     while h.live.len_linear() > 0 {
         let some = false

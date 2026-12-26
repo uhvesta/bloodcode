@@ -1,0 +1,945 @@
+#!/usr/bin/env python3
+"""Holds what our server sends against what the Rust app's sends, line by line.
+
+It starts both in fresh homes, with the real Copilot runtime and a scripted model as provider, has
+clients say the same things to each over its socket, and compares every line that comes back. Ids,
+times and the folder that all is in are masked first; nothing else is.
+
+    blood build server.alone.main -o build/server
+    export CHEAPHAND_TEST_RUNTIME=.../copilot-runtime
+    scripts/wire.py RUST_CHEAPHAND build/server [NAME...]
+
+Each scene below is run on both. With names only those scenes run. `-v` shows all lines.
+"""
+import base64, http.server, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+
+VERBOSE = "-v" in sys.argv
+ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
+RUNTIME = os.environ.get("CHEAPHAND_TEST_RUNTIME", "")
+PATIENCE = 40
+# `build/server` has no `cheaphand names`; the whole program has.
+NO_NAMES = "-n" in sys.argv
+
+
+# ---------------------------------------------------------------- the model
+
+def words(text):
+    return re.findall(r"\S+\s*", text) or ([text] if text else [])
+
+
+class Model:
+    """Says what the last message of the user has as `{"steps": [...]}`: a text, or a tool with its
+    arguments. Without that it says `ok`."""
+
+    def __init__(self):
+        me = self
+        self.asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                me.asked.append(body)
+                step = me.step(body)
+                time.sleep(step.get("wait", 0))
+                if "status" in step:
+                    data = json.dumps({"error": {"message": step["say"], "type": "error"}}).encode()
+                    self.send_response(step["status"])
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                n = "c%d" % len(me.asked)
+
+                def send(v):
+                    self.wfile.write(b"data: " + json.dumps(v).encode() + b"\n\n")
+                    self.wfile.flush()
+
+                def piece(delta, finish=None):
+                    send({"id": n, "object": "chat.completion.chunk", "created": 1, "model": "scripted",
+                          "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
+                piece({"role": "assistant", "content": ""})
+                for w in words(step.get("say", "")):
+                    piece({"content": w})
+                calls = step.get("calls", [])
+                for i, (tool, args) in enumerate(calls):
+                    # The number of the request would tell in which order two sessions asked.
+                    call = "call_%s_%d" % (re.sub(r"\W", "", json.dumps(args))[:24], i)
+                    piece({"tool_calls": [{"index": i, "id": call, "type": "function",
+                                           "function": {"name": tool, "arguments": json.dumps(args)}}]})
+                piece({}, "tool_calls" if calls else "stop")
+                t = step.get("tokens", 100)
+                send({"id": n, "object": "chat.completion.chunk", "created": 1, "model": "scripted", "choices": [],
+                      "usage": {"prompt_tokens": t, "completion_tokens": 10, "total_tokens": t + 10,
+                                "prompt_tokens_details": {"cached_tokens": 0}}})
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.url = "http://127.0.0.1:%d/v1" % self.server.server_port
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def step(self, body):
+        said, since = "", 0
+        for m in body.get("messages", []):
+            if m["role"] == "user":
+                c = m["content"]
+                said, since = c if isinstance(c, str) else "".join(p.get("text", "") for p in c), 0
+            elif m["role"] == "assistant":
+                since += 1
+        at = said.find('{"steps"')
+        if at < 0:
+            return {"say": "ok"}
+        steps = json.JSONDecoder().raw_decode(said[at:])[0]["steps"]
+        s = steps[since] if since < len(steps) else "done"
+        if isinstance(s, str):
+            return {"say": s}
+        if "bash" in s:
+            return {**s, "calls": [("bash", {"command": s["bash"]})]}
+        if "tool" in s:
+            return {**s, "calls": [(s["tool"], s["args"])]}
+        return s
+
+
+def steps(*all):
+    return "go " + json.dumps({"steps": list(all)})
+
+
+# ---------------------------------------------------------------- a server and its clients
+
+class Side:
+    def __init__(self, name, program, config):
+        self.name = name
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="w", dir="/tmp"))
+        self.home = self.dir + "/home"
+        self.work = self.dir + "/work"
+        os.makedirs(self.home)
+        os.makedirs(self.work + "/.git")
+        self.model = Model()
+        self.config = {
+            "model": "scripted", "runtime": RUNTIME, "permissions": "all",
+            "provider": {"type": "openai", "base_url": self.model.url, "wire_api": "completions", "api_key_env": "SCRIPTED_KEY"},
+            **config,
+        }
+        self.write("home/config.json", json.dumps(self.config))
+        self.env = {
+            "HOME": self.dir, "CHEAPHAND_HOME": self.home, "COPILOT_HOME": self.dir + "/copilot", "SCRIPTED_KEY": "none",
+            "PATH": os.environ["PATH"], "LANG": "C.UTF-8", "SHELL": "/bin/sh", "PS1": "$ ", "ENV": "", "USER": os.environ.get("USER", "root"),
+            "CHEAPHAND_RESTS_AFTER": "600",
+        }
+        self.program = program
+        self.clients = []
+        self.start()
+
+    def start(self, *more):
+        self.process = subprocess.Popen([self.program, "serve", *more], env=self.env, cwd=self.dir, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL, stderr=open(self.dir + "/errors", "ab"))
+        for _ in range(1000):
+            if os.path.exists(self.home + "/server.sock"):
+                return
+            if self.process.poll() is not None:
+                break
+            time.sleep(0.01)
+        raise SystemExit("%s doesn't start: %s" % (self.name, open(self.dir + "/errors").read()))
+
+    def write(self, name, text, mode=0o644):
+        at = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(at), exist_ok=True)
+        with open(at, "w") as f:
+            f.write(text)
+        os.chmod(at, mode)
+
+    def run(self, command, cwd=None):
+        env = {**self.env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
+               "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}
+        subprocess.run(command, shell=True, check=True, cwd=cwd or self.work, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def client(self):
+        c = Client(self, "client %d" % (len(self.clients) + 1))
+        self.clients.append(c)
+        return c
+
+    def watcher(self):
+        """One that looks again and again until something is so. What it gets isn't compared."""
+        return Client(self, "watcher")
+
+    def end(self):
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGTERM)
+            try:
+                self.process.wait(20)
+            except subprocess.TimeoutExpired:
+                if "-k" in sys.argv:
+                    raise SystemExit("%s doesn't end: %d" % (self.name, self.process.pid))
+                self.process.kill()
+                self.process.wait()
+                shutil.rmtree(self.dir, ignore_errors=True)
+                return "doesn't end"
+        left = "left its socket behind" if os.path.exists(self.home + "/server.sock") else ""
+        shutil.rmtree(self.dir, ignore_errors=True)
+        return left
+
+
+class Client:
+    def __init__(self, side, name):
+        self.side, self.name = side, name
+        self.s = socket.socket(socket.AF_UNIX)
+        self.s.connect(side.home + "/server.sock")
+        self.lines, self.over, self.last = [], False, 0
+        self.more = threading.Condition()
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        held = b""
+        while True:
+            try:
+                b = self.s.recv(1 << 16)
+            except OSError:
+                b = b""
+            with self.more:
+                held += b
+                *whole, held = held.split(b"\n")
+                self.lines += [l.decode() for l in whole]
+                self.over |= not b
+                self.more.notify_all()
+            if not b:
+                return
+
+    def raw(self, line):
+        self.s.sendall(line.encode() + b"\n")
+
+    def wait(self, fits, what):
+        """The first line that fits, from the ones that nobody waited for yet."""
+        until, at = time.time() + PATIENCE, getattr(self, "at", 0)
+        with self.more:
+            while True:
+                while at < len(self.lines):
+                    v = json.loads(self.lines[at])
+                    at += 1
+                    if fits(v):
+                        self.at = at
+                        return v
+                if self.over or time.time() > until:
+                    raise Missing("%s, %s: %s never came. The last lines: %s" % (self.side.name, self.name, what, "\n".join(self.lines[-6:])))
+                self.more.wait(1)
+
+    def send(self, method, **params):
+        self.last += 1
+        self.raw(json.dumps({"jsonrpc": "2.0", "id": self.last, "method": method, "params": params}))
+        return self.last
+
+    def ask(self, method, **params):
+        """Sends it and waits for the answer, wherever it stands."""
+        n = self.send(method, **params)
+        return self.answer(n, method)
+
+    def answer(self, n, method="it"):
+        until = time.time() + PATIENCE
+        with self.more:
+            while True:
+                for l in self.lines:
+                    v = json.loads(l)
+                    if v.get("id") == n and "method" not in v:
+                        return v
+                if self.over or time.time() > until:
+                    raise Missing("%s, %s: no answer to %s. The last lines: %s" % (self.side.name, self.name, method, "\n".join(self.lines[-6:])))
+                self.more.wait(1)
+
+    def event(self, name, session=None, **has):
+        def fits(v):
+            p = v.get("params", {})
+            return v.get("method") == "event" and p.get("event") == name and (session is None or p["session"] == session) and all(p.get(k) == x for k, x in has.items())
+        return self.wait(fits, "the event " + name)["params"]
+
+    def idle(self, session=None):
+        return self.wait(lambda v: v.get("method") == "event" and v["params"]["event"] == "idle" and "agent" not in v["params"]
+                         and session in (None, v["params"]["session"]), "the end of the turn")
+
+    def open(self, **params):
+        r = self.ask("session.open", **params)
+        return r["result"]["session"] if "result" in r else r
+
+    def new(self, **params):
+        s = self.open(cwd=self.side.work, **params)
+        self.event("ready", s)
+        return s
+
+    def say(self, session, text, queue=False):
+        return self.ask("session.prompt", session=session, text=text, queue=queue)
+
+    def turn(self, session, *all):
+        self.say(session, steps(*all) if all else "hello")
+        self.idle(session)
+
+    def close(self):
+        self.s.close()
+
+
+class Missing(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- comparing
+
+ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# Times, and what goes by them; numbers of processes and ports.
+TIMES = {"at", "used", "ago", "created", "ms", "works", "made", "ended", "unread", "sent", "resets", "due", "next", "pid", "last"}
+
+
+COUNTS = {"context", "before", "after", "tokens"}
+
+
+class Mask:
+    def __init__(self, side):
+        self.side, self.ids, self.tokens = side, {}, []
+
+    def text(self, s):
+        s = s.replace(self.side.dir, "DIR").replace(self.side.model.url, "MODEL")
+        s = ID.sub(lambda m: self.ids.setdefault(m[0], "ID%d" % (len(self.ids) + 1)), s)
+        s = re.sub(r"shell-\d+-", "shell-PID-", s)
+        s = re.sub(r"\b\d+\.\ds\b", "SECONDS", s)
+        s = re.sub(r"(/spaces/)[0-9a-z-]+", r"\1NAME", s)
+        # An id makes more tokens or fewer, and so does the name of the folder. How many there are is
+        # compared apart.
+        def tokens(m):
+            self.tokens.append(int(m[2]))
+            return m[1] + "TOKENS"
+        s = re.sub(r"(; context )(\d+)(?= of)", tokens, s)
+        return re.sub(r"\b1[78]\d{11}\b", "TIME", s)
+
+    def value(self, v, key=""):
+        if isinstance(v, dict):
+            return {self.text(k): self.value(x, k) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self.value(x, key) for x in v]
+        if key in ("build", "sum", "bytes"):
+            return key.upper()
+        if isinstance(v, str):
+            return self.text(v)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and key in TIMES and v > 0:
+            return "TIME"
+        if isinstance(v, int) and not isinstance(v, bool) and key in COUNTS and v > 0:
+            self.tokens.append(v)
+            return "TOKENS"
+        return v
+
+
+def of(line):
+    v = json.loads(line)
+    if v.get("method") == "event":
+        return ("event", v["params"]["session"])
+    return ("answer", json.dumps(v.get("id")))
+
+
+def masked(mask, line):
+    """The line with its members in their order: that counts too."""
+    return json.dumps(mask.value(json.loads(line)), ensure_ascii=False, separators=(",", ":"))
+
+
+def grown(lines):
+    """Pieces that came one after the other are one: how the runtime cuts them is a matter of time.
+    So is how often it is told that a list changed."""
+    out = []
+    for l in lines:
+        v = json.loads(l)
+        p = v.get("params", {})
+        e = p.get("event")
+        if e in ("sessions", "intents", "settings") and p.get("session") == "":
+            continue
+        # A command that is over at once may have its output only in its end.
+        if e == "tool_output":
+            continue
+        if e in ("delta", "thinking") and out:
+            was = json.loads(out[-1])["params"] if "params" in out[-1] else {}
+            if was.get("event") == e and was.get("session") == p.get("session") and was.get("id") == p.get("id") and was.get("agent") == p.get("agent"):
+                was["text"] += p["text"]
+                v["params"] = was
+                out[-1] = json.dumps(v)
+                continue
+        out.append(l)
+    return out
+
+
+def raw_of(line):
+    """`line` as whoever writes no spaces would: what isn't so is a difference in itself."""
+    return json.dumps(json.loads(line), ensure_ascii=False, separators=(",", ":"))
+
+
+def compare(name, rust, ours):
+    """How many lines there were, and what differs."""
+    wrong, n = [], 0
+    masks = [Mask(rust), Mask(ours)]
+    for a, b in zip(rust.clients, ours.clients):
+        lines = []
+        for c, m in ((a, masks[0]), (b, masks[1])):
+            got = list(c.lines)
+            n += len(got) if c is a else 0
+            for l in got:
+                if raw_of(l) != l and len(wrong) < 20 and c is b:
+                    wrong.append("%s: written otherwise than serde does: %s" % (c.name, l[:300]))
+            lines.append([masked(m, l) for l in grown(got)])
+        if VERBOSE:
+            for who, x in zip(("Rust", "ours"), lines):
+                print("\n".join("  %s, %s | %s" % (who, a.name, l[:400]) for l in x))
+        if lines[0] == lines[1]:
+            continue
+        # What goes on at the same time in two sessions, or in one and in a helper, comes in any order.
+        kinds = []
+        for x in lines:
+            k = {}
+            for l in x:
+                k.setdefault(of(l), []).append(l)
+            kinds.append(k)
+        before = len(wrong)
+        for k in list(kinds[0]) + [k for k in kinds[1] if k not in kinds[0]]:
+            x, y = kinds[0].get(k, []), kinds[1].get(k, [])
+            if x == y:
+                continue
+            if sorted(x) == sorted(y):
+                at = next(i for i in range(len(x)) if x[i] != y[i])
+                order.append("%s, %s, %s: Rust has %s where ours has %s" % (name, a.name, k, x[at][:160], y[at][:160]))
+                continue
+            left = list(y)
+            only = [l for l in x if not (l in left and not left.remove(l))]
+            for i in range(max(len(only), len(left))):
+                p, q = (only[i] if i < len(only) else "nothing"), (left[i] if i < len(left) else "nothing")
+                at = next((j for j in range(min(len(p), len(q))) if p[j] != q[j]), 0)
+                cut = lambda s: s if len(s) < 700 else s[:60] + " ... " + s[max(0, at - 200):at + 400]
+                wrong.append("%s, %s, only there:\n      Rust %s\n      ours %s" % (a.name, k, cut(p), cut(q)))
+        if len(wrong) == before and all(kinds[0].get(k) == kinds[1].get(k) for k in kinds[0]):
+            between.append("%s, %s" % (name, a.name))
+    x, y = masks[0].tokens, masks[1].tokens
+    if x and y and abs(sum(x) / len(x) - sum(y) / len(y)) > 0.05 * sum(x) / len(x):
+        wrong.append("tokens: %d and %d on average" % (sum(x) / len(x), sum(y) / len(y)))
+    return n, wrong
+
+
+order, between = [], []
+SCENES = []
+
+
+def scene(f=None, **config):
+    if f is None:
+        return lambda g: scene(g, **config)
+    SCENES.append((f.__name__, f, config))
+    return f
+
+
+# ---------------------------------------------------------------- the scenes
+
+@scene
+def wrong_requests(s):
+    """Lines that aren't requests, and every method with parameters that are wrong."""
+    c = s.client()
+    for l in ["{", "[]", "1", '"a"', '{"id":1}', '{"jsonrpc":"2.0","id":"x","method":"nothing"}', '{"jsonrpc":"2.0","id":[1],"method":"server.nothing"}',
+              '{"jsonrpc":"2.0","id":2.5,"method":"session.nothing","params":{"session":"a"}}', '{"jsonrpc":"2.0","method":"server.info"}',
+              '{"jsonrpc":"2.0","id":3,"method":"session.nothing","params":[]}', '{"jsonrpc":"2.0","id":4,"method":5}', '{"id":7,"result":{}}', '{"a":1,"a":2,"id":8}',
+              '{"jsonrpc":"2.0","id":null,"method":"session.list"}', "", "tru", '{"id":9,"method":"server.info","params":null}', '{"id":1,"method":"a"} x', '{"id":1,}', '"\\ud800"', "\t{\"id\":12,\"method\":\"b\"}"]:
+        c.raw(l)
+    for i, m in enumerate(METHODS):
+        for j, p in enumerate(PARAMS):
+            if m in ("server.stop", "server.info") or m == "code.names" and NO_NAMES or m == "session.open" and j in (0, 2, 5) or m.startswith("pull.list"):
+                continue
+            c.raw(json.dumps({"jsonrpc": "2.0", "id": "%s/%d" % (m, j), "method": m, "params": p}))
+            c.answer("%s/%d" % (m, j), m)
+    c.ask("server.info")
+
+
+METHODS = """server.info server.stop file.put folder.github folder.info folder.files settings.get settings.set kinds.get kinds.set kinds.add kinds.remove
+folder.worktree folder.trust session.pair file.read file.write shell.open shell.list shell.watch shell.write shell.size shell.got shell.close plugin.list plugin.add
+plugin.update plugin.remove plugin.switch skill.list skill.switch intents.get intents.add intents.change intents.run intents.start intents.stop intents.laid intents.undo intents.nothing
+move.look move.room move.pack move.begin move.read move.write move.place move.leave move.settle move.drop move.back move.nothing session.list session.find session.delete
+session.losses session.archive about.change session.look pull.read pull.list pull.look pull.update pull.post review.list code.names review.diff review.read
+notes.list notes.change notes.send notes.nothing session.export session.open session.leave session.close session.prompt session.unqueue session.take_back session.later session.done session.force
+session.run session.answer session.reply session.abort session.wrap_up session.shell session.background session.kill session.mode session.permissions session.yolo session.rule
+session.rules session.goal session.intent session.resume session.retry session.btw session.schedule session.unschedule session.models session.quota session.usage session.model
+session.compact session.read_pill session.checkpoints session.uncompact session.context session.rename session.points session.stir session.fork session.plan session.rewind session.diff
+session.add_dir session.mcp session.mcp_login session.mcp_switch session.login session.report session.say session.halt session.within""".split()
+
+PARAMS = [
+    {}, {"session": "3a4088d6-0000-4000-8000-000000000000", "cwd": "/nowhere", "root": "/nowhere", "path": "x", "name": "x", "id": 1, "on": True, "url": "x"},
+    {"session": 5, "cwd": 5, "sessions": 5, "change": 5, "name": 5, "data": 5, "url": 5, "take": 5, "room": 5, "parcel": 5, "going": 5, "on": 5},
+    {"session": "a", "cwd": "relative", "sessions": ["a", 1], "change": {"do": "nothing"}, "name": "../x", "data": "%%%", "url": "owner/repo", "take": {}, "room": {}, "parcel": {"id": "../x"}, "going": {}, "text": "a", "shell": "a", "key": "nothing", "value": "a", "on": "yes"},
+    {"session": "a", "cwd": "/usr/share", "sessions": ["a"], "change": {}, "name": "", "data": "QUJ", "source": "nowhere", "at": -1, "id": "a", "root": "", "path": "", "take": {"session": "a"}, "room": {}, "mode": "nothing", "decision": "nothing"},
+    {"session": "", "change": {"do": "add"}, "resume": 1},
+]
+
+
+@scene
+def files_and_settings(s):
+    s.write("work/a.txt", "one\ntwo\n")
+    s.write("work/b/c.md", "# Hi\n")
+    s.write("work/.gitignore", "ignored\n")
+    s.write("work/ignored", "x")
+    s.write("work/bytes", "\x00\x01")
+    s.write("work/AGENTS.md", "Be brief.\n")
+    s.write("work/.github/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\n---\nTidy.\n")
+    s.write("home/skills/own/SKILL.md", "---\nname: own\ndescription: \"Of the \\\"user\\\"\"\n---\nOwn.\n")
+    s.run("rm -rf .git; git init -q -b main; git add -A; git commit -qm first; git remote add origin https://github.com/some/thing.git")
+    c, w = s.client(), s.work
+    c.ask("server.info")
+    for m in ("folder.info", "folder.files", "folder.github", "folder.trust", "folder.info", "plugin.list", "skill.list", "review.list", "kinds.get"):
+        c.ask(m, cwd=w)
+    c.ask("folder.info", cwd=w + "/b/..")
+    r = c.ask("file.read", cwd=w, path="a.txt")
+    c.ask("file.read", cwd=w, path="none.txt")
+    c.ask("file.read", cwd=w, path="b")
+    c.ask("file.read", cwd=w, path="bytes")
+    c.ask("file.read", cwd="", path=w + "/a.txt")
+    stamp = r["result"].get("stamp", "")
+    c.ask("file.write", cwd=w, path="a.txt", text="three\n", stamp=stamp)
+    c.ask("file.write", cwd=w, path="a.txt", text="four\n", stamp=stamp)
+    c.ask("file.write", cwd=w, path="new.txt", text="new\n", stamp="")
+    c.ask("file.write", cwd=w, path="no/such/new.txt", text="new\n", stamp="")
+    c.ask("review.diff", root=w)
+    c.ask("file.put", name="picture one.png", data=base64.b64encode(b"abc").decode())
+    c.ask("file.put", name="picture one.png", data="YWJj\n")
+    c.ask("file.put", name="x", data="YWJ=")
+    c.ask("file.put", name="x", data="YW=j")
+    c.ask("file.put", name="ä.png", data="")
+    c.ask("settings.get")
+    c.ask("settings.set", key="theme", value="light")
+    c.ask("settings.set", key="most_credits", value="12")
+    c.ask("settings.set", key="most_credits", value="a lot")
+    c.ask("settings.set", key="provider", value="x")
+    c.ask("settings.set", key="most_credits", value="")
+    c.ask("session.list")
+    c.ask("settings.set", key="theme", value="default")
+    c.event("settings")
+    c.ask("skill.switch", name="own", on=False)
+    c.ask("skill.list", cwd=w)
+    c.ask("skill.switch", name="own", on=True)
+    c.ask("skill.switch", name="none", on=True)
+    c.ask("folder.worktree", cwd=w, name="branch")
+    c.ask("folder.worktree", cwd=w, name="branch")
+    c.ask("folder.worktree", cwd=w, name="bad..name")
+    c.ask("review.list", cwd=w)
+    c.ask("folder.worktree", cwd=s.dir, name="branch")
+    c.ask("session.find", text="nothing")
+    s.write("home/config.json", "{ broken")
+    c.ask("settings.get")
+    c.ask("settings.set", key="theme", value="light")
+    c.ask("folder.info", cwd=w)
+    c.ask("session.open", cwd=w)
+
+
+@scene
+def kinds(s):
+    c, w = s.client(), s.work
+    c.ask("kinds.get", cwd=w)
+    c.ask("kinds.add", cwd=w, name="critic", of="side", models="")
+    c.ask("kinds.add", cwd=w, name="critic", of="side", models="")
+    c.ask("kinds.add", cwd=w, name="Bad Name", of="side", models="")
+    c.ask("kinds.add", cwd=w, name="x", of="none", models="")
+    c.ask("kinds.set", cwd=w, name="critic", key="description", value="Finds fault")
+    c.ask("kinds.set", cwd=w, name="critic", key="tools", value="view, grep")
+    c.ask("kinds.set", cwd=w, name="critic", key="tools", value="nothing")
+    c.ask("kinds.set", cwd=w, name="critic", key="prompt", value="Be hard: {{tools}}")
+    c.ask("kinds.set", cwd=w, name="critic", key="prompt", value="Be hard.")
+    c.ask("kinds.set", cwd=w, name="critic", key="offered", value="sometimes")
+    c.ask("kinds.set", cwd=w, name="critic", key="description")
+    c.ask("kinds.remove", cwd=w, name="critic")
+    c.ask("kinds.remove", cwd=w, name="critic")
+    c.ask("kinds.remove", cwd=w, name="side")
+
+
+@scene
+def a_session(s):
+    c = s.client()
+    c.ask("session.list")
+    a = c.new()
+    c.turn(a)
+    c.turn(a, {"bash": "echo hi; echo there"}, "It said *hi*.")
+    c.turn(a, {"bash": "echo x > made.txt; exit 3"}, "Made it.")
+    c.ask("session.list")
+    c.ask("session.list", cwd=s.work, near=s.work, elsewhere=True)
+    c.ask("session.find", text="*hi*")
+    c.ask("session.rename", session=a, title="A title")
+    c.event("title", a)
+    for m, p in [("rules", {}), ("context", {}), ("usage", {}), ("points", {}), ("mcp", {}), ("checkpoints", {}), ("models", {})]:
+        c.ask("session." + m, session=a, **p)
+        c.event({"usage": "spending"}.get(m, m), a)
+    c.ask("session.mode", session=a, mode="plan")
+    c.event("mode", a)
+    c.ask("session.permissions", session=a, mode="ask")
+    c.event("mode", a)
+    c.ask("session.yolo", session=a, on=True)
+    c.event("mode", a)
+    c.ask("session.rule", session=a, verdict="deny", rule="bash(rm:*)", keep="session")
+    c.event("rules", a)
+    c.ask("session.export", session=a, inline=True)
+    c.ask("session.export", session=a)
+    c.ask("session.export", session=a, path="made.txt")
+    c.ask("session.shell", session=a, command="echo mine", share=False)
+    c.event("tool_end", a)
+    c.ask("session.goal", session=a, text="")
+    c.event("goal", a)
+    d = s.client()
+    d.ask("session.open", resume=a)
+    d.ask("session.list")
+    c.turn(a)
+    d.idle(a)
+    c.ask("session.close", session=a)
+    # It goes on in the other window.
+    c.say(a, "not too late")
+    d.idle(a)
+    d.ask("session.close", session=a)
+    d.event("stopped", a)
+    w = s.watcher()
+    while any(x["open"] for x in w.ask("session.list")["result"]["sessions"]):
+        time.sleep(0.1)
+    w.close()
+    d.ask("session.list")
+    d.ask("session.open", resume=a)
+    d.event("ready", a)
+    d.turn(a)
+    d.ask("session.list", cwd=s.work)
+
+
+@scene
+def questions(s):
+    """What asks, and what two windows do at the same time."""
+    c, d = s.client(), s.client()
+    a = c.new(permissions="ask")
+    d.ask("session.open", resume=a)
+    c.say(a, steps({"bash": "touch one"}, {"bash": "touch two"}, {"bash": "touch three"}, "All asked."))
+    p = c.event("permission", a)
+    c.ask("session.list")
+    d.event("permission", a)
+    d.ask("session.answer", session=a, id=p["id"], decision="once")
+    p = c.event("permission", a)
+    c.ask("session.answer", session=a, id=p["id"], decision="deny", feedback="Not that one.")
+    p = c.event("permission", a)
+    c.ask("session.answer", session=a, id=p["id"], decision="always", rule="bash(touch:*)", keep="session")
+    c.ask("session.answer", session=a, id="none", decision="once")
+    c.idle(a)
+    d.idle(a)
+    c.turn(a, {"tool": "ask_user", "args": {"question": "Red or blue?", "choices": ["Red", "Blue"]}}, "It is.") if False else None
+    c.say(a, steps({"bash": "sleep 1"}, "Slept."))
+    c.event("tool_start", a)
+    c.say(a, "first of two")
+    d.say(a, "second of two", queue=True)
+    q = d.event("queue", a)
+    d.ask("session.unqueue", session=a, id=q["list"][-1]["id"])
+    c.idle(a)
+    c.idle(a)
+    c.say(a, steps({"bash": "sleep 30"}, "Slept."))
+    c.event("tool_start", a)
+    c.ask("session.leave", session=a)
+    d.ask("session.abort", session=a)
+    d.idle(a)
+    d.ask("session.close", session=a)
+    d.event("stopped", a)
+
+
+@scene
+def beside(s):
+    c = s.client()
+    a = c.new()
+    c.turn(a, "The answer is 42.")
+    b = c.open(beside=a)
+    c.event("ready", b)
+    c.turn(b, "A side answer.")
+    c.ask("session.list", beside=a)
+    c.ask("session.open", beside=a)
+    c.ask("session.open", beside=a, side="ask")
+    c.ask("session.open", beside=b)
+    c.ask("session.open", beside="none")
+    c.ask("session.open", beside=a, resume=a)
+    c.ask("session.open", beside=a, anew=True, side="side")
+    c.ask("session.list")
+    c.ask("session.losses", sessions=[a])
+    c.ask("session.delete", sessions=[a])
+
+
+@scene
+def the_tree(s):
+    c, w = s.client(), s.client()
+    c.ask("session.list")
+    a = c.new()
+    c.turn(a, "One.")
+    b = c.open(parent=a)
+    c.event("ready", b)
+    c.turn(b, "Two.")
+    own = c.open()
+    c.event("ready", own)
+    c.turn(own, {"bash": "echo kept > file; pwd"}, "Three.")
+    c.ask("session.list")
+    for change in [{"do": "stand", "standing": "done"}, {"do": "stand", "standing": "nowhere"}, {"do": "pin", "on": True}, {"do": "unread", "on": True}, {"do": "tag", "tag": "red", "on": True},
+                   {"do": "tag", "tag": "", "on": True}, {"do": "link", "session": b, "label": "see"}, {"do": "link", "session": "none", "label": ""}, {"do": "unlink", "session": b},
+                   {"do": "attach", "target": "https://example.com/a"}, {"do": "attach", "target": s.work}, {"do": "attach", "target": "nowhere"}, {"do": "detach", "id": 1}, {"do": "detach", "id": 9},
+                   {"do": "prompt", "text": "Be brief."}, {"do": "move", "parent": b}, {"do": "move", "parent": ""}]:
+        c.ask("about.change", session=a, change=change)
+    c.ask("about.change", session=b, change={"do": "move", "parent": own})
+    c.ask("about.change", session="none", change={"do": "pin", "on": True})
+    c.ask("session.list")
+    c.ask("session.look", session=a, on=True)
+    c.ask("session.look", session=a, on=False)
+    w.ask("session.losses", sessions=[own])
+    w.ask("session.archive", session=own)
+    w.ask("session.archive", session=own, on=False)
+    w.ask("session.delete", sessions=[own])
+    w.ask("session.delete", sessions=[own], force=True)
+    c.ask("session.close", session=own)
+    c.event("stopped", own)
+    w.ask("session.delete", sessions=[own])
+    w.ask("session.delete", sessions=[own], force=True)
+    w.ask("session.list")
+
+
+@scene
+def intents(s):
+    c = s.client()
+    c.ask("intents.get")
+    a = c.ask("intents.add", title="Build it", text="", open="What color?")["result"]["session"]
+    b = c.ask("intents.add", title="", text="What: The door\nDone when: It opens", open="", parent=a)["result"]["session"]
+    d = c.ask("intents.add", title="Paint it", text="Done when: It is red", open="", parent=a)["result"]["session"]
+    c.ask("intents.add", title="", text="", open="")
+    c.ask("intents.add", title="x", parent="none")
+    c.ask("intents.get")
+    for x, change in [(a, {"do": "title", "text": "Build the house"}), (a, {"do": "ready"}), (a, {"do": "text", "text": "What: A house\nDone when: It stands"}), (d, {"do": "move", "parent": a, "before": b}),
+                      (d, {"do": "move", "parent": "none"}), (d, {"do": "agree"}), (d, {"do": "not_yet", "text": "x"}), (d, {"do": "reopen"}), (d, {"do": "draft"}), ("none", {"do": "draft"})]:
+        c.ask("intents.change", session=x, change=change)
+    c.ask("intents.start", session=b)
+    c.ask("intents.run", at_once=2)
+    c.ask("intents.get")
+    c.ask("session.list")
+    c.ask("intents.change", session=a, change={"do": "ready", "under": True})
+    c.ask("intents.start", session=a)
+    c.ask("intents.start", session=b)
+    # Its model says `ok` twice, and then it needs its user.
+    w = s.watcher()
+    until = time.time() + PATIENCE
+    while time.time() < until:
+        t = w.ask("intents.get")["result"]
+        if next(i for i in t["intents"] if i["id"] == b)["stage"] == "needs_you":
+            break
+        time.sleep(0.1)
+    w.close()
+    c.ask("intents.get")
+    c.ask("intents.stop", session=b)
+    c.ask("intents.change", session=b, change={"do": "agree"})
+    c.ask("intents.undo", session=a)
+    c.ask("intents.laid", session=a, name="none")
+    c.ask("intents.get")
+    c.ask("session.open", resume=b)
+    c.ask("session.intent", session=b, to="pin", text="What: Another door")
+    c.ask("intents.get")
+
+
+@scene
+def comments(s):
+    s.write("work/a.rs", "fn a() {}\nfn b() {}\nfn c() {}\n")
+    s.run("rm -rf .git; git init -q -b main; git add -A; git commit -qm first")
+    c = s.client()
+    a = c.new()
+    c.turn(a, "Ready.")
+    at = {"file": "a.rs", "side": "new", "line": 2}
+    c.ask("notes.list", session=a)
+    c.ask("notes.change", session=a, change={"do": "add", "root": s.work, "at": at, "code": "fn b() {}", "text": "why? " + steps("[#1] Because.\n\nThat is all.")})
+    c.ask("notes.change", session=a, change={"do": "add", "root": s.work, "at": at, "code": "fn b() {}", "text": "  "})
+    c.ask("notes.change", session=a, change={"do": "add", "root": s.work, "at": at, "code": "fn b() {}", "text": "@nobody what"})
+    c.ask("notes.change", session=a, change={"do": "add", "root": s.work, "at": at, "code": "fn b() {}", "text": "@! nobody what"})
+    c.ask("notes.change", session=a, change={"do": "remove", "id": 9})
+    c.ask("notes.change", session=a, change={"do": "remove", "id": 2})
+    c.ask("notes.send", session=a)
+    c.idle(a)
+    c.ask("notes.list", session=a)
+    c.ask("notes.send", session=a)
+    c.ask("notes.send", session=a, only=7)
+    c.ask("notes.change", session=a, change={"do": "reply", "id": 1, "text": "@ask is it?"})
+    c.wait(lambda v: v.get("method") == "event" and v["params"]["event"] == "notes" and v["params"]["threads"][0]["said"][-1].get("agent"), "an answer")
+    s.write("work/a.rs", "// new\nfn a() {}\nfn b() {}\nfn c() {}\n")
+    c.ask("review.diff", root=s.work)
+    c.ask("notes.list", session=a)
+    c.ask("notes.change", session=a, change={"do": "reply", "id": 1, "text": "@ask /clear"})
+    c.ask("notes.change", session=a, change={"do": "reply", "id": 1, "text": "@ask /nothing"})
+    c.ask("notes.change", session=a, change={"do": "resolve", "id": 1, "on": True})
+    c.ask("session.open", resume=a)
+
+
+@scene
+def shells(s):
+    c, d = s.client(), s.client()
+    r = c.ask("shell.open", cwd=s.work, cols=60, rows=10)
+    t = r["result"]["id"]
+    d.ask("shell.list")
+    out = lambda c: b"".join(base64.b64decode(json.loads(l)["params"]["data"]) for l in c.lines if '"shell_output"' in l)
+    def until(c, text):
+        end = time.time() + PATIENCE
+        while text not in out(c):
+            if time.time() > end:
+                raise Missing("%s: the shell never said %r: %r" % (s.name, text, out(c)))
+            time.sleep(0.02)
+    until(c, b"$ ")
+    c.ask("shell.write", shell=t, data=base64.b64encode(b"stty size; echo $TERM $COLORTERM $TERM_PROGRAM $PWD | wc -w; tty >/dev/null && echo yes\n").decode())
+    until(c, b"yes\r\n$ ")
+    c.ask("shell.size", shell=t, cols=100, rows=30)
+    c.ask("shell.write", shell=t, data=base64.b64encode(b"stty size; sleep 5\n").decode())
+    until(c, b"30 100")
+    time.sleep(0.2)
+    d.ask("shell.list")
+    c.ask("shell.write", shell=t, data=base64.b64encode(b"\x03").decode())
+    until(c, b"^C")
+    d.ask("shell.watch", shell=t)
+    c.ask("shell.got", shell=t, at=5)
+    c.ask("shell.write", shell=t, data="%")
+    c.ask("shell.write", shell=t, data=base64.b64encode(b"exit\n").decode())
+    c.event("shell_ended")
+    d.event("shell_ended")
+    c.ask("shell.list")
+    c.ask("shell.close", shell=t)
+    t = c.ask("shell.open", cwd=s.work)["result"]["id"]
+    until(c, b"$ ")
+    c.ask("shell.close", shell=t)
+    c.ask("shell.list")
+    c.ask("shell.open", cwd="/nowhere")
+    # It would be a matter of time how its pieces are cut.
+    for x in (c, d):
+        x.lines = [l for l in x.lines if '"shell_output"' not in l]
+
+
+@scene
+def links(s):
+    """A connection that outlives its wire."""
+    c = s.client()
+    c.raw('{"jsonrpc":"2.0","method":"link.begin","params":{"link":"one","got":0}}')
+    c.wait(lambda v: v.get("method") == "link.made", "link.made")
+    c.ask("session.list")
+    a = c.new()
+    c.raw('{"jsonrpc":"2.0","method":"link.ping","params":{"got":2}}')
+    c.wait(lambda v: v.get("method") == "link.pong", "link.pong")
+    c.turn(a)
+    n = sum(1 for l in c.lines if '"method":"link.' not in l)
+    c.close()
+    time.sleep(0.2)
+    d = s.client()
+    d.last = c.last
+    d.raw(json.dumps({"jsonrpc": "2.0", "method": "link.begin", "params": {"link": "one", "got": n}}))
+    d.wait(lambda v: v.get("method") == "link.made", "link.made")
+    d.turn(a)
+    e = s.client()
+    e.raw('{"jsonrpc":"2.0","method":"link.begin","params":{"link":"one","got":0}}')
+    e.wait(lambda v: v.get("method") == "link.made", "link.made")
+    f = s.client()
+    f.raw('{"jsonrpc":"2.0","method":"link.begin","params":{}}')
+    f.wait(lambda v: "error" in v, "a refusal")
+
+
+@scene
+def agents(s):
+    """A sub-agent, and a session that another one starts."""
+    c = s.client()
+    c.ask("session.list")
+    a = c.new()
+    c.turn(a, {"tool": "agent", "args": {"task": steps({"bash": "echo from below"}, "It says so.")}}, "Done with it.")
+    l = c.ask("session.list")["result"]["sessions"]
+    child = next(x["id"] for x in l if x.get("how") == "handed")
+    c.ask("session.report", session=child)
+    c.idle(a)
+    d = s.client()
+    d.ask("session.open", resume=child)
+    d.event("ready", child)
+    d.turn(child, "Gone on with.")
+    d.ask("session.list")
+
+
+@scene
+def going_back(s):
+    c = s.client()
+    a = c.new()
+    c.turn(a, {"bash": "echo 1 > one.txt"}, "First.")
+    c.turn(a, {"bash": "echo 2 > two.txt"}, "Second.")
+    c.ask("session.points", session=a)
+    p = c.event("points", a)["list"]
+    c.ask("session.plan", session=a, at=p[-1]["id"])
+    c.event("plan", a)
+    c.ask("session.diff", session=a, turn=p[-1]["id"])
+    c.event("diff", a)
+    c.ask("session.fork", session=a)
+    c.event("moved", a)
+    c.ask("session.rewind", session=a, at=p[-1]["id"], talk=True, files=True)
+    m = c.event("moved", a)
+    c.ask("session.open", resume=m["to"])
+    c.event("ready", m["to"])
+    c.turn(m["to"])
+    c.ask("session.list")
+
+
+@scene(move_sessions=True)
+def moving(s):
+    c = s.client()
+    a = c.new()
+    c.turn(a, "Here.")
+    g = c.ask("move.look", session=a)["result"]
+    c.ask("move.look", session="none")
+    c.ask("move.room", going=g)
+    take = {"session": a}
+    room = c.ask("move.room", going=g)["result"]
+    p = c.ask("move.pack", sessions=[a], take=take, room=room)
+    c.ask("move.back", session=a)
+    c.ask("move.drop", session=a)
+    c.ask("move.read", id="none", at=0)
+
+
+# ---------------------------------------------------------------- running
+
+def main():
+    rust, ours, *names = ARGS
+    total, bad = 0, 0
+    for name, f, config in SCENES:
+        if names and name not in names:
+            continue
+        sides, broke = [], []
+        for who, program in (("Rust", rust), ("ours", ours)):
+            s = Side(who, os.path.abspath(program), config)
+            sides.append(s)
+        def go(s):
+            try:
+                f(s)
+            except Missing as e:
+                broke.append(str(e))
+            except (KeyError, StopIteration, TypeError) as e:
+                broke.append("%s: %r at line %d" % (s.name, e, e.__traceback__.tb_next.tb_lineno))
+        threads = [threading.Thread(target=go, args=(s,)) for s in sides]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        time.sleep(0.3)
+        n, wrong = compare(name, *sides)
+        for s in sides:
+            for c in s.clients:
+                c.close()
+            left = s.end()
+            if left:
+                wrong.append("%s %s" % (s.name, left))
+        total += n
+        bad += len(wrong) + len(broke)
+        print("%-22s %5d lines %s" % (name, n, "the same" if not wrong and not broke else "%d DIFFERENCES" % (len(wrong) + len(broke))), flush=True)
+        for w in broke + wrong[:25]:
+            print("    " + w)
+    if order:
+        print("In another order within one session:\n    " + "\n    ".join(order))
+    if between:
+        print("In another order between sessions, or an event and an answer: " + "; ".join(between))
+    print("%d lines, %d differences" % (total, bad))
+    sys.exit(bad > 0)
+
+
+if __name__ == "__main__":
+    main()

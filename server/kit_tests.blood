@@ -1,0 +1,252 @@
+/// A server with real sessions, for the other tests: the Copilot runtime and a scripted model.
+namespace server.tests
+
+linear struct Rig { w: testkit.World, server: server.Server }
+
+/// `None` where there is no runtime to test with.
+fn rig(script: testkit.Script) -> Option<Rig> needs { rt.World, std.sys.Env } { rig_with(script, .None) { mut _ => } }
+
+/// The same with a port, and with settings that `set` makes before it starts.
+fn rig_with(script: testkit.Script, port: Option<u16>, set: (mut testkit.World) -> ()) -> Option<Rig> needs { rt.World, std.sys.Env } {
+    let w = match (testkit.World.new(script) catch { e => testkit.stop(rt.io_text(e)) }) { .Some(w) => w, .None => return .None }
+    set(mut w)
+    let s = server.start(server.Serving { home: w.path("home"), port, build: "test" }, w.env()) catch { e => testkit.stop(e.text()) }
+    .Some(Rig { w: move w, server: move s })
+}
+
+/// How long a test waits for what is to come.
+const PATIENCE: u64 = 40 * rt.SECOND
+
+/// A client and what it has seen.
+linear struct Front {
+    fd: std.os.Fd
+    lines: protocol.Lines
+    last: u64 = 0
+    /// What came and nobody looked at yet.
+    events: std.VecDeque<(str, protocol.Happened)> = std.VecDeque.new()
+    seen: Vec<(str, protocol.Happened)> = []
+    /// The answers that came before somebody asked for them.
+    answers: Map<u64, Result<std.json.Value, protocol.RpcError>> = Map.new()
+    over: bool = false
+}
+
+fn front_at(home: str) -> Front needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while std.sys.Clock.now() < until {
+        if (try rt.Sockets.connect(protocol.socket_path(home))) is .Ok(fd) { return Front { fd: move fd, lines: protocol.Lines.new() } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    testkit.stop("the server doesn't answer")
+}
+
+fn Rig.front(r: Rig) -> Front needs { rt.World } { front_at(r.w.path("home")) }
+
+priv fn env_of(r: Rig) -> std.BTreeMap<str, str> needs { rt.Own } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let env = r.w.env()
+    for k in env.keys() { out.insert(k.clone(), env.lookup(k) ?? "") }
+    out
+}
+
+fn Rig.new_session(r: Rig) -> protocol.OpenSession needs { rt.Own } { protocol.OpenSession { cwd: r.w.path("work"), env: env_of(r) } }
+fn Rig.again(r: Rig, id: str) -> protocol.OpenSession needs { rt.Own } { protocol.OpenSession { resume: id.clone(), env: env_of(r) } }
+/// One without a folder.
+fn Rig.nowhere(r: Rig) -> protocol.OpenSession needs { rt.Own } { protocol.OpenSession { env: env_of(r) } }
+/// The chat beside a session, as a front end asks for it.
+fn Rig.beside(r: Rig, main: str, side: str) -> protocol.OpenSession needs { rt.Own } { protocol.OpenSession { beside: main.clone(), side: side.clone(), env: env_of(r) } }
+
+/// Stops the server as a client does, and waits until it is gone.
+fn Rig.end(move r: Rig, move f: Front) needs { rt.World } {
+    let done = f.ok("server.stop", serde.obj([("force", serde.flag(true))]))
+    testkit.check(done.flag("stopped"), "it doesn't stop")
+    f.drop()
+    let Rig { w, server: s } = move r
+    let from = std.sys.Clock.now()
+    server.Server.wait(move s)
+    testkit.check(std.sys.Clock.now() < from + 15 * rt.SECOND, "it took long to end")
+    testkit.check(!rt.exists(protocol.socket_path(w.path("home"))), "the socket is still there")
+    testkit.World.end(move w)
+}
+
+fn Front.drop(move f: Front) needs { rt.World } {
+    let Front { fd, .. } = move f
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Takes in what comes until then. False where nothing did.
+priv fn Front.listen(mut f: Front, until: u64) -> bool needs { rt.World } {
+    if f.over { return false }
+    let slot = std.sync.IoSlot.new()
+    let now = std.sys.Clock.now()
+    let left = if until > now { until - now } else { 0 }
+    let there = match try slot.io(f.fd.borrow(), std.sys.Interest.of(.Readable)) {
+        .Ok(src) => ((try std.sync.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + left))).ok() ?? .None) is .Some(_)
+        .Err(_) => false
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    if !there { return false }
+    let r#buf = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(f.fd, mut r#buf, 65_536) catch { _ => 0 }
+    if n == 0 { f.over = true; return false }
+    f.lines.feed(r#buf)
+    for l in f.lines.take() {
+        match try protocol.read_frame(l) {
+            .Ok(.Event { session, happened }) => f.events.push_back((session, happened))
+            .Ok(.Reply { id, result }) => f.answers.insert(id, .Ok(result))
+            .Ok(.Fault { id, error }) => f.answers.insert(id, .Err(error))
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Asks for something, and doesn't wait for what comes of it.
+fn Front.send(mut f: Front, method: str, params: std.json.Value) -> u64 needs { rt.World } {
+    f.last += 1
+    let _ = try std.sys.Net.send(f.fd, protocol.request_line(f.last, method, params))
+    f.last
+}
+
+fn Front.answer(mut f: Front, id: u64) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while true {
+        if f.answers.remove(id) is .Some(r) { return r? }
+        if !f.listen(until) { fail protocol.RpcError { code: protocol.RpcError.GONE, message: "The server is gone." } }
+    }
+    .Null
+}
+
+fn Front.call(mut f: Front, method: str, params: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let id = f.send(method, params)
+    f.answer(id)?
+}
+
+/// The answer to one that has to go well.
+fn Front.ok(mut f: Front, method: str, params: std.json.Value) -> std.json.Value needs { rt.World } {
+    f.call(method, params) catch { e => testkit.stop("$method: ${e.message}") }
+}
+
+/// Why it can't be done.
+fn Front.no(mut f: Front, method: str, params: std.json.Value) -> str needs { rt.World } {
+    if (try f.call(method, params)) is .Err(e) { return e.message.clone() }
+    testkit.stop("$method: it can be done")
+}
+
+fn Front.open_as(mut f: Front, o: protocol.OpenSession) -> protocol.Opened needs { rt.World } {
+    serde.from_value<protocol.Opened>(f.ok("session.open", serde.to_value(o))) catch { e => testkit.stop(serde.text(e)) }
+}
+
+fn Front.open(mut f: Front, o: protocol.OpenSession) -> str needs { rt.World } { f.open_as(o).session }
+
+/// Opens it and waits until it is ready.
+fn Front.begin(mut f: Front, o: protocol.OpenSession) -> str needs { rt.World } {
+    let id = f.open(o)
+    f.ready()
+    id
+}
+
+fn Front.command(mut f: Front, session: str, c: protocol.Command) needs { rt.World } {
+    let p = c.to_params()
+    serde.put_key(mut p.1, "session", serde.string(session))
+    let _ = f.ok("session.${p.0}", p.1)
+}
+
+fn of_session(id: str) -> std.json.Value { serde.obj([("session", serde.string(id))]) }
+
+fn Front.leave(mut f: Front, session: str) needs { rt.World } { let _ = f.ok("session.leave", of_session(session)) }
+fn Front.close(mut f: Front, session: str) needs { rt.World } { let _ = f.ok("session.close", of_session(session)) }
+
+fn Front.sessions(mut f: Front) -> Vec<protocol.SessionEntry> needs { rt.World } { f.listed(serde.obj([("cwd", serde.string(""))])) }
+
+fn Front.listed(mut f: Front, p: std.json.Value) -> Vec<protocol.SessionEntry> needs { rt.World } {
+    (serde.from_value<protocol.SessionList>(f.ok("session.list", p)) catch { e => testkit.stop<protocol.SessionList>(serde.text(e)) }).sessions
+}
+
+/// The chats beside a session.
+fn Front.chats(mut f: Front, main: str) -> Vec<protocol.SessionEntry> needs { rt.World } { f.listed(serde.obj([("beside", serde.string(main))])) }
+
+fn Front.entry(mut f: Front, id: str) -> protocol.SessionEntry needs { rt.World } {
+    for s in f.sessions() { if s.id == id { return s.clone() } }
+    testkit.stop("it isn't listed")
+}
+
+fn Front.info(mut f: Front) -> protocol.ServerInfo needs { rt.World } { serde.from_value<protocol.ServerInfo>(f.ok("server.info", serde.none())) ?? protocol.ServerInfo {} }
+
+/// The next event, or nothing where none comes for so long.
+fn Front.next(mut f: Front, within: u64) -> Option<(str, protocol.Happened)> needs { rt.World } {
+    let until = std.sys.Clock.now() + within
+    while f.events.is_empty() { if !f.listen(until) { return .None } }
+    let e = f.events.pop_front()?
+    f.seen.push(e.clone())
+    .Some(e)
+}
+
+fn Front.told(f: Front) -> str {
+    let out = ""
+    for (s, h) in f.seen { out.push("  $s ${serde.encode(h.to_params())}\n") }
+    out
+}
+
+/// Waits for an event that fits, of any session.
+fn Front.until(mut f: Front, fits: protocol.Event -> bool) -> (str, protocol.Event) needs { rt.World } {
+    let (s, h) = f.until_one { _, h => fits(h.event) }
+    (s, h.event)
+}
+
+fn Front.until_one(mut f: Front, fits: (str, protocol.Happened) -> bool) -> (str, protocol.Happened) needs { rt.World } {
+    while f.next(PATIENCE) is .Some((s, h)) { if fits(s, h) { return (s, h) } }
+    testkit.stop("it never came. What did:\n${f.told()}")
+}
+
+fn Front.ready(mut f: Front) needs { rt.World } { let _ = f.until { e => e is .Ready } }
+
+/// Waits for the end of a session's own turn, and says whose.
+fn Front.idle(mut f: Front) -> str needs { rt.World } { f.until_one({ _, h => h.agent is .None && h.event is .Idle }).0 }
+
+fn Front.say(mut f: Front, session: str, text: str) needs { rt.World } { f.command(session, .Prompt { text: text.clone(), queue: false }) }
+
+/// A turn: says something and waits for its end.
+fn Front.turn(mut f: Front, session: str, text: str) needs { rt.World } {
+    f.say(session, text)
+    let of = f.idle()
+    testkit.check(of == session, "the turn of another session ended")
+}
+
+/// Opens one and has a turn there.
+fn Front.talked(mut f: Front, o: protocol.OpenSession, text: str) -> str needs { rt.World } {
+    let id = f.begin(o)
+    f.turn(id, text)
+    id
+}
+
+fn Front.saw(f: Front, fits: protocol.Event -> bool) -> bool { f.seen.any { s => fits(s.1.event) } }
+
+fn Front.count(f: Front, fits: (str, protocol.Event) -> bool) -> u64 {
+    let n: u64 = 0
+    for (s, h) in f.seen { if fits(s, h.event) { n += 1 } }
+    n
+}
+
+/// Waits until something is so, looking now and then.
+fn wait_for(what: str, is: || -> bool) needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while !is() {
+        if std.sys.Clock.now() > until { testkit.stop<()>("$what: it never was so") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+fn once(id: str, decision: protocol.Decision) -> protocol.Command { .Answer { id: id.clone(), decision, feedback: "", rule: "", keep: .Session } }
+
+/// The question that comes next: its id, its tool, its detail and why it is asked.
+fn Front.asked(mut f: Front) -> (str, str, str, str) needs { rt.World } {
+    let (_, e) = f.until { e => e is .Permission }
+    if e is .Permission { id, tool, detail, why, .. } { (id, tool, detail, why) } else { ("", "", "", "") }
+}
+
+fn with(o: protocol.OpenSession, p: protocol.Permissions) -> protocol.OpenSession { protocol.OpenSession { permissions: .Some(p), ..o.clone() } }
+
+/// A parameter object of texts.
+fn params(all: Vec<(str, str)>) -> std.json.Value { serde.obj([(k.clone(), serde.string(v)) for (k, v) in all]) }
+
+fn json(s: str) -> std.json.Value { serde.parse(s) ?? .Null }
