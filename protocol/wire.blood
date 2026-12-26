@@ -1,0 +1,172 @@
+/// JSON-RPC 2.0, one object on each line, both ways.
+namespace protocol
+
+/// The generation of the methods and events. It changes when an older client would misread them.
+pub const PROTOCOL: u64 = 3
+
+/// Where the server of this cheaphand folder listens.
+pub fn socket_path(home: str) -> str { std.path.join(home, "server.sock") }
+
+/// A request that can't be done. `code` is JSON-RPC's: -32700 not JSON, -32601 no such method,
+/// -32602 bad parameters, and 1 for everything else.
+@derive(Eq, Show)
+pub struct RpcError { pub code: i64, pub message: str }
+
+pub const RpcError.NOT_JSON: i64 = -32700
+pub const RpcError.NO_METHOD: i64 = -32601
+pub const RpcError.BAD_PARAMS: i64 = -32602
+pub const RpcError.FAILED: i64 = 1
+/// Whoever would have to answer isn't there. A client says it to itself.
+pub const RpcError.GONE: i64 = 2
+/// Its user hasn't turned that on.
+pub const RpcError.OFF: i64 = 3
+
+pub fn RpcError.text(e: RpcError) -> str { e.message.clone() }
+
+pub fn RpcError.failed(move message: str) -> RpcError { RpcError { code: RpcError.FAILED, message } }
+
+pub fn RpcError.bad(move message: str) -> RpcError { RpcError { code: RpcError.BAD_PARAMS, message } }
+
+@derive(Eq, Show)
+pub enum Frame {
+    Request { id: std.json.Value, method: str, params: std.json.Value }
+    Reply { id: u64, result: std.json.Value }
+    Fault { id: u64, error: RpcError }
+    /// What happened in a session.
+    Event { session: str, happened: Happened }
+    /// Something a newer program may know, such as an event of a later version.
+    Other
+}
+
+/// A line that begins with the version.
+priv fn opened() -> std.json.Writer {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w
+}
+
+priv fn closed(move w: std.json.Writer) -> str {
+    w.end_object()
+    let s = std.json.Writer.finish(move w)
+    s.push("\n")
+    s
+}
+
+pub fn request_line(id: u64, method: str, params: std.json.Value) -> str {
+    let w = opened()
+    w.field_u64("id", id)
+    w.field_str("method", method)
+    w.field("params", params)
+    closed(move w)
+}
+
+pub fn reply_line(id: std.json.Value, result: std.json.Value) -> str { reply_text(id, std.json.encode(result)) }
+
+/// The same for a result that is JSON already.
+pub fn reply_text(id: std.json.Value, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${std.json.encode(id)},\"result\":$result}\n" }
+
+pub fn fault_line(id: std.json.Value, e: RpcError) -> str {
+    let w = opened()
+    w.field("id", id)
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", e.code)
+    w.field_str("message", e.message)
+    w.end_object()
+    closed(move w)
+}
+
+pub fn event_line(session: str, h: Happened) -> str {
+    let w = opened()
+    w.field_str("method", "event")
+    w.key("params")
+    w.begin_object()
+    w.field_str("session", session)
+    h.put_inside(mut w)
+    w.end_object()
+    closed(move w)
+}
+
+/// Takes the value of a key out, or `null` where there is none.
+priv fn taken(mut v: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = std.mem.replace(mut v, .Null) else { return .Null }
+    let out: std.json.Value = .Null
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            // The null at the end changes places with it.
+            values.push(.Null)
+            values.swap(i, values.len() - 1)
+            out = values.pop()
+            break
+        }
+    }
+    v = .Object { keys, values }
+    out
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// Reads one line from either side.
+pub fn read_frame(text: str) -> Frame fails { RpcError } {
+    let v = serde.parse(text) catch { e => fail RpcError { code: RpcError.NOT_JSON, message: "This line isn't JSON: ${serde.text(e)}." } }
+    let method = text_at(v, "method")
+    if method == "event" {
+        let .Some(params) = v.get_view("params") else { return .Other }
+        let session = text_at(params, "session")
+        return match Happened.from_params(params) { .Some(happened) => .Event { session, happened }, .None => .Other }
+    }
+    if method != "" { return .Request { id: taken(mut v, "id"), method, params: taken(mut v, "params") } }
+    let id: u64 = 0
+    if v.get_view("id") is .Some(x) { id = x.as_u64() ?? 0 }
+    if v.get_view("error") is .Some(e) {
+        let code = RpcError.FAILED
+        if e.get_view("code") is .Some(c) { code = c.as_i64() ?? RpcError.FAILED }
+        return .Fault { id, error: RpcError { code, message: text_at(e, "message") } }
+    }
+    if v.get_view("result") is .Some(_) { return .Reply { id, result: taken(mut v, "result") } }
+    fail RpcError { code: -32600, message: "This isn't a JSON-RPC request." }
+}
+
+/// Bytes on their way in, handed out line by line.
+pub struct Lines {
+    priv held: Vec<u8> = []
+    /// How much of `held` is known to have no line end.
+    priv searched: u64 = 0
+}
+
+pub fn Lines.new() -> Lines { Lines {} }
+
+pub fn Lines.feed(mut l: Lines, bytes: [u8]) { l.held.push_bytes(bytes) }
+
+/// How much is held that isn't a whole line yet, once [[Lines.take]] has nothing more.
+pub fn Lines.len(l: Lines) -> u64 { l.held.len() }
+
+pub fn Lines.is_empty(l: Lines) -> bool { l.held.is_empty() }
+
+/// What isn't a whole line yet.
+pub fn Lines.into_rest(move l: Lines) -> Vec<u8> {
+    let Lines { held, .. } = move l
+    held
+}
+
+/// Every whole line there is.
+pub fn Lines.take(mut l: Lines) -> Vec<str> {
+    let n = l.held.len()
+    let last = n
+    while last > l.searched && l.held[last - 1] != '\n' { last -= 1 }
+    if last == l.searched {
+        l.searched = n
+        return []
+    }
+    let rest: Vec<u8> = l.held.view_of()[last..n].to_vec()
+    let whole = std.mem.replace(mut l.held, move rest)
+    l.searched = l.held.len()
+    whole.truncate(last)
+    let out: Vec<str> = []
+    for line in text.lines(std.text.from_utf8_lossy(whole)) { if !text.is_blank(line) { out.push(line.to_owned()) } }
+    out
+}
