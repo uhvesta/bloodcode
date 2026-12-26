@@ -1,0 +1,425 @@
+/// Settings: `config.json` in cheaphand's own folder (`$$CHEAPHAND_HOME`, or `~/.cheaphand`).
+///
+/// The environment that a session's settings and sign-in come from is that of whoever started it: a
+/// plain `Map<str, str>`, where the Rust app has its `Env`. `rt.Own.env()` is that of this process.
+namespace agent
+
+/// When a file was changed last, and which it was.
+@derive(Copy, Eq, Show)
+pub struct Stamp { pub inode: u64, pub len: u64, pub changed: i64 }
+
+/// The settings could not be read or written; `why` says what to fix.
+@derive(Eq, Show)
+pub enum ConfigError {
+    Bad { path: str, why: str }
+    Write { path: str, source: std.sys.IoError }
+}
+
+pub fn ConfigError.text(e: ConfigError) -> str {
+    match e {
+        .Bad { path, why } => "$path: $why"
+        .Write { path, source } => "$path can't be written: ${rt.io_text(source)}"
+    }
+}
+
+pub struct Config {
+    /// cheaphand's folder, and the user's.
+    pub home: str
+    pub user_home: str
+    /// The model to use; empty takes the account's default.
+    pub model: str
+    pub effort: str
+    pub mode: protocol.AgentMode
+    pub permissions: protocol.Permissions
+    pub allow: Vec<str>
+    pub ask: Vec<str>
+    pub deny: Vec<str>
+    /// How often autopilot goes on by itself without the user, 0 for no limit.
+    pub autopilot_turns: u64
+    pub goal_turns: u64
+    /// How many AI credits autopilot or a goal may use, 0 for no limit.
+    pub most_credits: u64
+    /// The model for plan mode; empty takes the session's.
+    pub plan_model: str
+    /// The model that judges commands; empty takes the session's.
+    pub judge_model: str
+    /// Let the model put questions with choices to the user.
+    pub questions: bool
+    /// Keep commands from writing outside the project.
+    pub sandbox: bool
+    /// Whether sessions go to other machines, and come from them.
+    pub move_sessions: bool
+    pub sandbox_network: bool
+    /// Seconds a command may run when the model names no limit.
+    pub bash_timeout: u64
+    /// Most bytes of a command's output the model is given.
+    pub output_limit: u64
+    /// Summarize a conversation that gets long, and when.
+    pub compact: bool
+    pub compact_rules: CompactRules
+    /// What every summary has to keep.
+    pub compact_keep: str
+    /// Offer the model the `agent` tool, with which it hands tasks to sub-agents.
+    pub agents: bool
+    /// How many levels of sub-agents there may be. 1 keeps them from starting their own.
+    pub agent_depth: u64
+    /// Built-in Copilot tools to offer besides `bash`, by name.
+    pub tools: Vec<str>
+    pub skill_dirs: Vec<str>
+    /// Plugins, or folders of them, besides those in `plugins/` of cheaphand's own folder.
+    pub plugins: Vec<str>
+    /// The names of plugins and skills that are switched off.
+    pub plugins_off: Vec<str>
+    pub skills_off: Vec<str>
+    /// Folders whose instructions, skills and MCP servers may be loaded.
+    pub trusted: Vec<str>
+    /// MCP servers by name.
+    pub mcp: std.json.Value
+    /// And which of them the user turned off.
+    pub servers_off: ServersOff
+    /// A model provider with its own key, in place of GitHub Copilot.
+    pub provider: std.json.Value
+    /// The path of the `copilot-runtime` program; empty looks for it.
+    pub runtime: str
+    /// A file whose text replaces the built-in system prompt.
+    pub prompt_file: str
+    /// The profile of new sessions, or `auto`, and those of some models by name.
+    pub profile: str
+    pub profile_rules: Vec<(str, str)>
+    /// Remember the project's files before each message.
+    pub snapshots: bool
+    /// The file as it was read.
+    pub raw: std.json.Value
+    /// What the user should know about the file, such as a setting that isn't one.
+    pub notes: Vec<str>
+}
+
+/// What a project's own file may set, once its folder is trusted. Nothing that would run a
+/// program, send data elsewhere or ask less than the user wants.
+priv const OF_PROJECTS: [str; 13] = [
+    "model", "profile", "profile_rules", "plan_model", "effort", "allow", "ask", "deny", "compact_at", "compact_rules",
+    "compact_keep", "bash_timeout", "agents",
+]
+
+/// Most levels of sub-agents.
+pub const DEEPEST: u64 = 5
+
+/// A variable, unless it is missing or empty.
+pub fn var_of(env: Map<str, str>, name: str) -> Option<str> {
+    let v = env.lookup(name) ?? ""
+    if v == "" { .None } else { .Some(v) }
+}
+
+pub fn home_dir(env: Map<str, str>) -> str {
+    if var_of(env, "CHEAPHAND_HOME") is .Some(h) { return h }
+    std.path.join(env.lookup("HOME") ?? "/", ".cheaphand")
+}
+
+pub fn Config.path(c: Config) -> str { std.path.join(c.home, "config.json") }
+
+pub fn Config.load(env: Map<str, str>) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let home = home_dir(env)
+    let path = std.path.join(home, "config.json")
+    let raw = read_object(path)? ?? serde.none()
+    of_values(home, env.lookup("HOME") ?? "", raw, path)?
+}
+
+/// What tells the file from one that was changed.
+pub fn Config.stamp(c: Config) -> Option<Stamp> needs { std.sys.Fs } {
+    let .Ok(st) = try rt.stat(c.path()) else { return .None }
+    .Some(Stamp { inode: st.inode, len: st.len, changed: st.modified.ns })
+}
+
+/// The settings as they are in the file by now. Fails if it can't be read as settings.
+pub fn Config.read_again(c: Config) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let path = c.path()
+    let raw = read_object(path)? ?? serde.none()
+    of_values(c.home, c.user_home, raw, path)?
+}
+
+/// The settings as they hold in a project: its own `.cheaphand/config.json` adds to the user's.
+/// A file that can't be used is left out with a note, because the user may not be its author.
+pub fn Config.in_project(c: Config, root: str) -> Config needs { std.sys.Fs } {
+    let path = std.path.join(root, ".cheaphand/config.json")
+    let left_out = c.clone()
+    let theirs = read_object(path) catch { e => {
+        left_out.notes.push("${e.text()}, so this project's settings are left out.")
+        return left_out
+    } }
+    let .Some(.Object { keys, values }) = theirs else { return left_out }
+    let all = c.raw.clone()
+    let notes: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let v = values.get(i)
+        if !is_one_of(key, OF_PROJECTS) {
+            notes.push("$path sets ${text.quoted(key)}, which only your own settings may.")
+        } else if is_one_of(key, ["allow", "ask", "deny", "compact_rules", "profile_rules"]) {
+            let list: Vec<std.json.Value> = []
+            for own in [v.clone(), c.raw.under(key)] { if own.is_array() { for k in 0..own.len() { list.push(own.at(k) ?? continue) } } }
+            serde.put_key(mut all, key.clone(), serde.list(list))
+        } else if all.get_view(key) is .None {
+            serde.put_key(mut all, key.clone(), v.clone())
+        }
+    }
+    let out = of_values(c.home, c.user_home, all, path) catch { e => {
+        left_out.notes.push("${e.text()}, so this project's settings are left out.")
+        return left_out
+    } }
+    out.raw = c.raw.clone()
+    out.notes = left_out.notes
+    out.notes.append_move(notes)
+    out
+}
+
+pub fn is_one_of(s: str, all: [str]) -> bool {
+    for a in all { if a == s { return true } }
+    false
+}
+
+/// A number of the settings, or else what it is by itself, within bounds.
+priv fn number_in(v: std.json.Value, key: str, low: u64, high: u64) -> u64 {
+    let own = v.get_view(key)
+    let n = if own is .Some(x) && !x.is_null() { v.num(key) } else { std.num.parse_u64(default_of(key)) ?? 0 }
+    std.num.clamp(n, low, high)
+}
+
+priv fn flag_in(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return default_of(key) == "true" }
+    x.as_bool() ?? (default_of(key) == "true")
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> str {
+    let own = v.text(key)
+    if own == "" { default_of(key) } else { own.to_owned() }
+}
+
+priv fn default_of(key: str) -> str { match find_setting(key) { .Some(s) => s.default, .None => "" } }
+
+priv fn of_values(home: str, user_home: str, raw: std.json.Value, path: str) -> Config fails { ConfigError } {
+    let notes: Vec<str> = []
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            // The name that `permissions` had once.
+            if key == "yolo" { continue }
+            let .Some(s) = find_setting(key) else {
+                // A newer cheaphand may know it, so it is no reason not to start.
+                notes.push("There is no setting ${text.quoted(key)}, so that line of $path does nothing.")
+                continue
+            }
+            let v = values.get(i)
+            if !v.is_null() { s.check(v) catch { e => fail bad(path, e.text()) } }
+        }
+    }
+    let name = raw.text("permissions").to_owned()
+    let permissions: protocol.Permissions = if name != "" {
+        protocol.Permissions.parse(name) catch { e => fail bad(path, "\"permissions\": ${e.text()}") }
+    } else if raw.flag("yolo") { .All } else { .Ask }
+    let mode = protocol.AgentMode.parse(text_in(raw, "mode")) catch { e => fail bad(path, "\"mode\": ${e.text()}") }
+    let compact_rules = CompactRules.read(raw.text("compact_at"), raw.texts("compact_rules")) catch { e => fail bad(path, e.text()) }
+    let profile_rules = read_rules(raw.texts("profile_rules")) catch { e => fail bad(path, e.text) }
+    Config {
+        model: text_in(raw, "model")
+        effort: text_in(raw, "effort")
+        mode, permissions
+        allow: raw.texts("allow")
+        ask: raw.texts("ask")
+        deny: raw.texts("deny")
+        autopilot_turns: number_in(raw, "autopilot_turns", 0, 10_000)
+        goal_turns: number_in(raw, "goal_turns", 0, 10_000)
+        most_credits: number_in(raw, "most_credits", 0, 1_000_000)
+        plan_model: text_in(raw, "plan_model")
+        judge_model: text_in(raw, "judge_model")
+        questions: flag_in(raw, "questions")
+        sandbox: flag_in(raw, "sandbox")
+        move_sessions: flag_in(raw, "move_sessions")
+        sandbox_network: flag_in(raw, "sandbox_network")
+        bash_timeout: number_in(raw, "bash_timeout", 1, 86_400)
+        output_limit: number_in(raw, "output_limit", 1000, 1_000_000)
+        compact: flag_in(raw, "compact")
+        compact_rules
+        compact_keep: text_in(raw, "compact_keep")
+        agents: flag_in(raw, "agents")
+        agent_depth: number_in(raw, "agent_depth", 1, DEEPEST)
+        tools: raw.texts("tools")
+        skill_dirs: raw.texts("skill_dirs").map { d => expand_home(d, user_home) }
+        plugins: raw.texts("plugins").map { d => expand_home(d, user_home) }
+        plugins_off: raw.texts("plugins_off")
+        skills_off: raw.texts("skills_off")
+        trusted: raw.texts("trusted")
+        mcp: raw.under("mcp_servers")
+        servers_off: ServersOff.read(raw)
+        provider: raw.under("provider")
+        runtime: expand_home(raw.text("runtime").to_owned(), user_home)
+        prompt_file: expand_home(raw.text("prompt_file").to_owned(), user_home)
+        profile: text_in(raw, "profile")
+        profile_rules
+        snapshots: flag_in(raw, "snapshots")
+        notes
+        home: home.clone()
+        user_home: user_home.clone()
+        raw: raw.clone()
+    }
+}
+
+/// Whether `dir`, or a folder above it, is trusted, by whatever path either is named. A link in
+/// a trusted folder that leads out of it isn't.
+pub fn Config.trusts(c: Config, dir: str) -> bool needs { std.sys.Fs } {
+    let there = real_path(dir)
+    for t in c.trusted { if rt.is_in(there, real_path(t)) { return true } }
+    false
+}
+
+/// The path without links, or as it is where nothing is there.
+pub fn real_path(p: str) -> str needs { std.sys.Fs } { rt.canonical(p) ?? p.clone() }
+
+/// Trusts `dir` from now on, keeping everything else in the file.
+pub fn Config.trust(mut c: Config, dir: str) needs { rt.Disk } fails { ConfigError } {
+    if c.trusts(dir) { return }
+    c.trusted.push(dir.clone())
+    c.change_key("trusted", { now => {
+        let list: Vec<std.json.Value> = []
+        if now.is_array() { for i in 0..now.len() { list.push(now.at(i) ?? continue) } }
+        list.push(serde.string(dir))
+        serde.list(list)
+    } })?
+}
+
+/// Writes one setting into the file, or takes it out when `value` is null, leaving the others
+/// as they are. A file that can't be read as settings is left alone.
+pub fn Config.save_key(c: Config, key: str, value: std.json.Value) needs { rt.Disk } fails { ConfigError } { c.change_key(key, { _ => value.clone() })? }
+
+/// Makes one setting what `change` makes of its value in the file, which is null for none.
+/// Others who change the file wait until this is done.
+pub fn Config.change_key(c: Config, key: str, change: std.json.Value -> std.json.Value) needs { rt.Disk } fails { ConfigError } {
+    make_home(c.home)
+    let held = hold(c.home)
+    defer let_go(move held)
+    // The file may be a link into a folder of dotfiles, which has to stay one.
+    let path = real_path(c.path())
+    let all = read_object(path)? ?? serde.none()
+    let value = change(all.under(key))
+    if value.is_null() { serde.drop_key(mut all, key) } else { serde.put_key(mut all, key.clone(), value) }
+    write_whole(path, "${pretty(all)}\n") catch { e => fail .Write { path, source: e } }
+}
+
+/// As `serde_json::to_string_pretty` has it.
+pub fn pretty(v: std.json.Value) -> str { std.json.format_pretty(v.encode()) ?? "" }
+
+/// The key of the provider, read from the variable that `api_key_env` names.
+pub fn Config.provider_key(c: Config, env: Map<str, str>) -> Option<str> fails { ConfigError } {
+    let name = c.provider.text("api_key_env")
+    if name == "" { return .None }
+    .Some(env.lookup(name) ?? fail bad(c.path(), "the environment variable $name, which holds the provider's key, isn't set"))
+}
+
+priv fn bad(path: str, why: str) -> ConfigError { .Bad { path: path.clone(), why: why.clone() } }
+
+/// The JSON object in a file, or nothing when there is no such file.
+pub fn read_object(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { ConfigError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { kind, path: at } => {
+            if kind is .NotFound { return .None }
+            fail bad(path, "it can't be read: ${rt.io_text(std.sys.IoError { kind, path: at })}")
+        }
+    }
+    let all = std.text.from_utf8_slice(bytes) catch { _ => fail bad(path, "it isn't UTF-8 text") }
+    let v = serde.parse(all) catch { e => fail bad(path, "it isn't valid JSON: ${serde.text(e)}") }
+    if !v.is_object() { fail bad(path, "it has to be a JSON object") }
+    .Some(v)
+}
+
+/// Keeps others from changing the settings and the kept rules until [[let_go]]. Two sessions may do
+/// so at once, and neither may lose what the other wrote.
+pub fn hold(home: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let .Ok(fd) = try rt.open_mode(std.path.join(home, "settings.lock"), .Truncate, 0o666) else { return .None }
+    if (try std.sys.Fs.lock(fd, .Exclusive)).is_err() {
+        std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+pub fn let_go(move held: Option<std.os.Fd>) needs { std.sys.Fs } { if move held is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+
+/// Writes a file of cheaphand's own, so that a crash leaves either the old text or the new. Only
+/// its user may read it, unless it is there already and they had it otherwise.
+pub fn write_whole(path: str, text: str) needs { rt.Disk } fails { std.sys.IoError } { let _ = put_whole(path, text, 0o600, { => true })? }
+
+/// Writes a file of the user's in the same way, unless `still` says at the last moment that it
+/// isn't what it was. Then it stays, and the answer is `false`.
+pub fn replace_file(path: str, text: str, still: () -> bool) -> bool needs { rt.Disk } fails { std.sys.IoError } { put_whole(path, text, 0o666, still)? }
+
+priv fn put_whole(path: str, text: str, mode: u32, still: () -> bool) -> bool needs { rt.Disk } fails { std.sys.IoError } {
+    // A link goes on leading to it.
+    let path = real_path(path)
+    let was = (try rt.stat(path)).ok()
+    if was.is_some() {
+        // One that may not be written to stays.
+        std.sys.Fs.close(std.sys.Fs.open(path, .WriteOnly)?)?
+    }
+    let (near, new) = open_near(path, if was.is_some() { 0o600 } else { mode })
+    // Another file under its name can't be what a second name, or another user, has of it. Nor can
+    // there be one where the folder takes none.
+    let same = was is .Some(st) && st.kind is .File && st.nlink == 1 && new.is_ok() && rt.Owner.of(near) == rt.Owner.of(path)
+    if rt.is_link(path) || was.is_some() && !same {
+        if move new is .Ok(fd) {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove(near)
+        }
+        if !still() { return false }
+        rt.write_into(path, text)?
+        return true
+    }
+    let fd = move new?
+    let wrote = try fill(move fd, text, was)
+    if wrote.is_ok() && still() {
+        let moved = try std.sys.Fs.rename(near, path)
+        if moved.is_ok() { return true }
+        let _ = try std.sys.Fs.remove(near)
+        moved?
+    }
+    let _ = try std.sys.Fs.remove(near)
+    wrote?
+    false
+}
+
+priv fn fill(move fd: std.os.Fd, text: str, was: Option<std.sys.Stat>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+    if was is .Some(st) { std.sys.set_file_mode(fd, st.mode.to_u32() & 0o7777)? }
+}
+
+/// A new file beside `path`, by a name that nobody else has.
+priv fn open_near(path: str, mode: u32) -> (str, Result<std.os.Fd, std.sys.IoError>) needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(path)
+    for i in 0..64 {
+        let near = "$path.$pid.${seed % 1_000_000_000 + i}.new"
+        match move (try rt.open_mode(near, .CreateNew, mode)) {
+            .Ok(fd) => return (near, .Ok(move fd))
+            .Err(e) => if !(e.kind is .Exists) { return (near, .Err(e)) }
+        }
+    }
+    (path.clone(), .Err(std.sys.io(.Exists, path)))
+}
+
+pub fn expand_home(p: str, home: str) -> str {
+    if p == "~" { return home.clone() }
+    if p.starts_with("~/") { std.path.join(home, p[2..].clone()) } else { p.clone() }
+}
+
+/// The folders in cheaphand's own with conversations, their files and what commands printed.
+priv const PRIVATE: [str; 5] = ["sessions", "pulls", "received", "snapshots", "logs"]
+
+/// Makes cheaphand's folder, which only its user may read: it holds conversations and output.
+pub fn make_home(home: str) needs { std.sys.Fs } {
+    // One that can't be made shows when it is used. One that is there keeps its mode, but not the
+    // folders in it that are cheaphand's own.
+    let _ = try rt.make_dirs(home, 0o700)
+    let _ = try rt.make_dirs(std.path.join(home, "sessions"), 0o700)
+    for d in PRIVATE {
+        let dir = std.path.join(home, d)
+        if (try std.sys.Fs.stat(dir)) is .Ok(st) && st.kind is .Dir && st.mode.to_u32() & 0o077 != 0 { let _ = try rt.set_mode(dir, 0o700) }
+    }
+}
