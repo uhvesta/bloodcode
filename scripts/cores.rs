@@ -82,6 +82,12 @@ fn forbidden(c: &Core, tool: &str) -> Option<String> {
     c.forbids_served(&Wish { server: server.into(), tool: tool.into(), args: None })
 }
 
+fn servers_of(c: &Core) -> Vec<Event> {
+    let mut fx = Fx::default();
+    c.tell_servers(&mut fx);
+    fx.events
+}
+
 /// All that the model is told of its tools, as a number.
 fn tools_of(c: &Core) -> u64 {
     let one = |t: copilot_sdk::types::Tool| format!("{}\n{}\n{}\n", t.name, t.description, serde_json::to_string(&t.parameters).unwrap());
@@ -119,7 +125,7 @@ fn stands(c: &Core) -> Value {
         "intent": c.intent,
         "summing": c.summing,
         "parts_owed": c.parts_owed(),
-        "servers": [json!(c.servers.there), json!(c.servers.told.iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect::<Vec<_>>()), json!(c.lacks_a_server()),
+        "servers": [json!(servers_of(c)), json!(c.lacks_a_server()),
             json!(c.tools.lists("a")), json!(c.tools.has_all_servers()), json!(["a/add", "b/find", "own/x"].map(|t| forbidden(c, t)))],
         "tools": tools_of(c),
         "loaded": c.loaded(),
