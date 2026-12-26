@@ -8,6 +8,29 @@ A program that writes down all that passes stood between the Rust app and the ru
 
 All 62 messages were the same to the byte, with their numbers and their order: `connect`, `session.create`, `session.options.update`, `session.send`, `session.permissions.handlePendingPermissionRequest`, `session.tools.handlePendingToolCall`, `session.ui.handlePendingElicitation`, `session.sendAndWait`, `session.delete`, `session.abort`, `session.model.switchTo`, `session.history.compact`, `session.history.truncate`, `session.history.importConversation`, `session.getMessages`, `session.detach`, `session.resume` and the lists that the app asks for. So were the arguments that the runtime is started with. The parameters of calls that the engine makes came from the recording; those of opening a session, and all answers, were made anew. `copilot/types_tests.blood` keeps the messages that open a session.
 
+## Whole conversations through the engine
+
+`scripts/sessions.py` has both engines run the same conversations with the real runtime: `testkit/drive.blood` with `agent`, and `scripts/drive.rs` with the Rust app's core. Both do what lines of JSON tell them, and say what their sessions tell. Each has a model of its own that says the same, a home that has the same path for both, and between it and its runtime a program that writes down every frame. Compared is what the app sends to the runtime, in its order and with its numbers, what the runtime then sends to the model, and all that the user is told. The head of the script says how both are built.
+
+Its 15 scenes are a talk with pictures, a question beside it, other models and the user's own commands; permissions given, refused with a reason and judged by a second model; sub-agents by themselves, side by side, in each other, in the background and named; one that was handed on and let go of; a goal, and autopilot; commands in the background, killed, stopped and with a limit; summaries by themselves and by hand, with checkpoints, put aside, taken back, and then a rewind and a fork; requests that keep a cache warm; a session that rests between any two things; MCP servers with a form, off and on; the chats beside a session with an intent; a runtime that is killed; the small profile with files, tools and hooks of a plugin; a model that fails; and messages that wait or are forced. A scene that is a number is a conversation thought up from that: 6 to 12 turns, each with its own replies, commands, pictures, sub-agents and failures, and in between summaries, pills, rewinds with and without files, forks, sessions closed and opened again, rests, plan mode, intents and lists.
+
+At `afe19a6` the 15 scenes and the conversations 1 to 88 came to 5,752 frames, 1,696 requests to the model and 18,141 events. Every frame and every request was the same but for ids, times and sizes, which are masked. So was everything that was told, but for one thing: whether the end of a command that was stopped is told, and with which words, is chance in both. Of 40 runs of the scene `waiting`, 8 of 20 in the Rust app and 5 of 20 here never told it. Where several are at work at once, such as two sub-agents, who comes first is chance as well, and then only the lines were compared and not their order.
+
+The same comparison found that a runtime's late answer to a session that was closed while it opened could take the events from the next one that opened it. That is put right, with a test in `copilot/client_tests.blood`.
+
+A hundred sessions in one program, each with one turn, on the same machine, both built as a release is (the whole of it, and what is only its own):
+
+| | The Rust app's engine | Ours |
+|---|---|---|
+| Before the first | 4.3 MB, 0.5 MB | 3.8 MB, 0.2 MB |
+| All have answered, after | 3.0 s | 3.1 s |
+| Memory then | 32.9 MB, 20.5 MB | 36.3 MB, 29.9 MB |
+| Memory once all rest | 30.1 MB, 17.6 MB | 26.1 MB, 19.7 MB |
+| Processor time in 5 s of rest | none | none |
+| An answer from one that rested, on a new runtime | 0.18 s | 0.13 s |
+
+`testkit/leftovers_tests.blood` opens and closes a hundred sessions one after another, some in the middle of their work, and finds as many threads, open files and child processes after the last as after the fifth, and after the end of all as before the first.
+
 ## A session that goes to another machine
 
 Two small programs, one linked with the Rust core and one with `agent`, each do one step of a move: look, say how there is room, pack, lay out, let go, take up, drop. A script made the same two home directories for each run and had the session go from one to the other and back, in all four pairings of the two programs as the one that sends and the one that receives. Steps in between were done by the other program than the one before, on the same folder of `moves` and the same copies in `snapshots`: whether all is still as it was packed, whether the parcel of the other is as good, and putting back what was laid out.

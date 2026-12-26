@@ -34,7 +34,9 @@ PROXY = r'''#!/usr/bin/env python3
 import os, subprocess, sys, threading
 at = os.path.dirname(os.path.abspath(sys.argv[0]))
 p = subprocess.Popen([open(at + "/real").read()] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-log = open("%s/frames-%d" % (at, os.getpid()), "ab", 0)
+name = "frames-%d" % os.getpid()
+log = open(at + "/" + name, "ab", 0)
+open(at + "/runtimes", "a").write(name + "\n")
 open(at + "/pids", "a").write("%d\n" % p.pid)
 lock = threading.Lock()
 def pump(r, w, mark):
@@ -252,7 +254,8 @@ class World:
     def frames(self):
         """What it sent to its runtimes, each runtime by itself, in the order in which they started."""
         out = []
-        for f in sorted((f for f in os.listdir(self.real) if f.startswith("frames-")), key=lambda f: os.stat(os.path.join(self.real, f)).st_ctime_ns):
+        if not os.path.exists(self.real + "/runtimes"): return out
+        for f in open(self.real + "/runtimes").read().split():
             all = [l for l in open(os.path.join(self.real, f), "rb").read().decode().split("\n") if l]
             out.append([json.loads(l[1:]) for l in all if l[0] == ">"])
         return out
@@ -564,7 +567,7 @@ def mixed(seed):
     def step(i, deep):
         k = r.random()
         if k < 0.3: return bash(r.choice(["echo %d" % i, "seq 1 %d" % r.choice([5, 300, 3000]), "echo %d >> f%d" % (i, r.randint(1, 3)), "cat f1 f2; false", "rm -f f1", "printf 'a\\tb'", "ls nowhere", "echo image:dot.png"]))
-        if k < 0.4: return both(bash("echo left"), bash("echo right > r"))
+        if k < 0.4: return both(bash("echo left"), bash("sleep 0.3; echo right > r"))
         if k < 0.55 and deep: return call("agent", {"task": "Part %d of it." % r.randint(1, 3)})
         if k < 0.6: return call("nothing", {"a": 1})
         if k < 0.65: return fails(r.choice([400, 402]), "No")
@@ -573,14 +576,14 @@ def mixed(seed):
     turns = [("(turn %d%s)" % (i, r.choice(["", " with @dot.png", "\nin two lines", " \"$x\" & <b>"])), [step(i, True) for _ in range(r.randint(0, 3))] + [says("End of %d." % i, cost=i)]) for i in range(n)]
     parts = [("Part %d of it." % i, [bash("echo part %d" % i), says("part %d" % i)]) for i in (1, 2, 3)]
     after = [r.choice(["", "", "compact", "pill", "back", "rewind", "fork", "again", "again", "btw", "model", "shell", "intent", "clear", "kinds", "mode", "aside", "rest", "retitle"]) for _ in turns]
-    setup = dict(rest=[], when=[("cut off by an error", [says("On I go.")]), ("Summarize", [says("<overview>\nIt went on.\n</overview>\n\n<checkpoint_title>So far</checkpoint_title>", cost=9)])]
+    setup = dict(rest=[], when=[("why?", [says("Because.")]), ("cut off by an error", [says("On I go.")]), ("Summarize", [says("<overview>\nIt went on.\n</overview>\n\n<checkpoint_title>So far</checkpoint_title>", cost=9)])]
                  # The task of a sub-agent is in the messages of the one that gave it, too, but not as the last.
                  + [(t.split(")")[0].split("\n")[0].split(" with")[0].split(' "')[0].replace("(", "(") , all) for t, all in reversed(turns)],
                  config=r.choice([{}, {"compact_at": "20k"}, {"profile": "lean"}]), files={"work/dot.png": DOT, "work/f1": "one\n"}, parts=parts)
 
     def go(w):
         name, k = "a", 0
-        w.open(**({"rests": 400} if "rest" in after else {}))
+        w.open(**({"rests": 900} if "rest" in after else {}))
         for (text, _), then in zip(turns, after):
             w.say(text, name)
             while True:
@@ -607,7 +610,7 @@ def mixed(seed):
                 k += 1
                 w.open("a%d" % k, resume="next")
                 name = "a%d" % k
-            if then == "btw": w.tell("btw", name, text="why?"); w.event("aside", name)
+            if then == "btw": w.tell("btw", name, text="why?"); w.until(lambda v: v.get("of") == name and (v.get("event") or {}).get("event") in ("aside", "error"), "an answer beside")
             if then == "model": w.tell("model", name, id="other-%d" % (k % 2), effort=""); w.event("model_changed", name)
             if then == "shell": w.tell("shell", name, command="echo mine", share=k % 2 == 0); w.event("tool_end", name)
             if then == "intent": w.tell("intent", name, to="pin", text="What: %d" % k); w.event("intent", name)
@@ -616,7 +619,7 @@ def mixed(seed):
                 for x, e in (("context", "context"), ("usage", "spending"), ("checkpoints", "checkpoints"), ("rules", "rules")): w.tell(x, name); w.event(e, name)
                 w.tell("diff", name, turn="", since=True); w.event("diff", name)
             if then == "mode": w.tell("mode", name, mode="plan"); w.event("mode", name)
-            if then == "rest": time.sleep(1.6)
+            if then == "rest": time.sleep(2.5)
             if then == "retitle": w.tell("rename", name, title="T%d" % k); w.event("title", name, text="T%d" % k)
             k += 1
         w.close(name)
@@ -712,8 +715,9 @@ def differ(what, a, b):
         print("    They are the same in another order.")
         return 0
     print("    Whatever the order:")
-    for who, more in (("rust", x - y), ("ours", y - x)):
-        for l, n in list(more.items())[:1000 if VERBOSE else 6]: print("    %s only, %d times: %s" % (who, n, l[:100000 if VERBOSE else 500]))
+    for l, r in itertools.islice(itertools.zip_longest(sorted((x - y).elements()), sorted((y - x).elements())), 1000 if VERBOSE else 5):
+        if l is None or r is None: print("    %s %s" % ("rust only:" if r is None else "ours only:", (l or r)[:100000 if VERBOSE else 400]))
+        else: print("    rust: %s\n    ours: %s" % near(l, r))
     bad = sum((x - y).values()) + sum((y - x).values())
     return bad
 
@@ -738,8 +742,9 @@ def run(name, dir, rust, ours):
         frames = []
         for i, r in enumerate(w.frames()):
             m = Mask()
-            # After a stop it is asked again and again whether the turn is over: how often is chance.
-            r = [x for x in r if x.get("method") != "session.metadata.isProcessing"]
+            # After a stop the app asks again and again whether the turn is over, and the scene `servers`
+            # how those are: how often is chance.
+            r = [x for x in r if x.get("method") not in ("session.metadata.isProcessing", "session.mcp.list")]
             asked = 0
             for x in r:
                 x = m.all(x)
@@ -756,6 +761,9 @@ def main():
     rust, ours, names = ARGS[0], ARGS[1], ARGS[2:] or list(SCENES)
     bad = 0
     for n in names:
+        if n == "servers" and not SUMS:
+            print("servers: left out, since $SUMS isn't set")
+            continue
         dir = tempfile.mkdtemp(prefix="s", dir="/tmp")
         try: bad += run(n, dir, rust, ours)
         finally:

@@ -107,6 +107,15 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - (From the Rust app) A message can be taken back while the runtime says that it can't have it. Where the model reads another one right after that, the message behind it is taken for read. If there is none behind it, the Rust app falls over (`reads` in `core/line.rs`); here the right one is taken.
 - What was said is kept open or pressed as in the Rust app, but whoever looks at it has to open it first.
 
+- A copy of a session, as a fork or a rewind makes it, is written down before anybody hears of it. The Rust app says it first, so whoever opens it at that very moment can be told that there is none.
+- (From the Rust app) A command that `Command.Force` stops may end without a word (`tool_end`) where the turn goes on at the same moment, about one time in three.
+- (From the Rust app) Work on a file that is stopped or put into the background before its turn came is left out and never answered (`work_on_files` in `engine/jobs.rs`).
+- (From the Rust app) If the runtime is killed right after it told of a message, a moment before it writes that down, twice in a row, the message is gone, though it is said that what was said is kept.
+- What reaches a session comes in one queue, in the order in which it happened: commands, words of other sessions, what the runtime says and what helpers found. The Rust app has three, and takes any of them first that has something.
+- What a session started for itself, such as the second model or a request that keeps a cache warm, ends with it. The Rust app lets that run to its end, which nobody hears any more.
+- A session is one thread while it sleeps and two while it works. Memory that is free goes back to the system each time it falls asleep, and not a second later for all together.
+- An error of `cache.toml` that no TOML could have is told in the words of Blood's reader. That a field is wrong is told as in the Rust app.
+
 ## The server
 
 - One thread, the hub, owns every connection and every session, as one task does in the Rust app. What takes long is done by helpers, which send what came of it back to the hub, and the hub answers. In the Rust app such a helper answers the client itself. So an answer never overtakes what the hub said before.
