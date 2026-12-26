@@ -75,6 +75,31 @@ pub struct Usage {
     pub more: bool = false
 }
 
+/// What there is to fill until something happens: a summary, or else the end.
+priv fn Usage.full(u: Usage) -> u64 { if u.compact_at > 0 { u.compact_at } else { u.limit } }
+
+/// How full the context is, in as few characters as there can be.
+pub fn Usage.brief(u: Usage) -> str { "${text.count(u.context)}/${text.count(u.full())}" }
+
+/// The same with what the second number is.
+pub fn Usage.told(u: Usage) -> str {
+    if u.compact_at > 0 { "${u.brief()} until it compacts" } else { "${text.count(u.context)} of ${text.count(u.limit)}" }
+}
+
+/// Whether it is worth knowing how full it is.
+pub fn Usage.near(u: Usage) -> bool { u.full() > 0 && u.context.saturating_mul(10) >= u.full().saturating_mul(9) }
+
+/// What `/context` begins with.
+pub fn in_use(used: u64, limit: u64, compact_at: u64) -> str {
+    let share = if limit == 0 { 0 } else { used.saturating_mul(100) / limit }
+    let head = "${text.count(used)} of ${text.count(limit)} tokens in use, $share%."
+    if compact_at > 0 && compact_at < limit {
+        let of = compact_at.saturating_mul(100) / limit
+        return "$head It compacts at ${text.count(compact_at)}, $of% of that."
+    }
+    head
+}
+
 @derive(Eq, Show)
 pub struct Goal {
     pub text: str
@@ -85,6 +110,9 @@ pub struct Goal {
 
 /// The title of the list of what was sent before.
 const EARLIER: str = "Earlier messages"
+/// What the clock of a program shows as it starts, in milliseconds: so long ago can something have
+/// begun that is at work in a session which is opened now.
+pub const EPOCH: u64 = 2_592_000_000
 /// How long a word at the edge of the window stays, in milliseconds.
 const FLASH: u64 = 3000
 /// How long after a first Escape or Ctrl-C a second one counts with it.
@@ -205,6 +233,7 @@ pub struct Chat {
     held: str = ""
 
     pub menu: Option<Menu> = .None
+    trail: Trail = Trail {}
     pub folder: protocol.FolderInfo = protocol.FolderInfo { trusted: true }
     pub settings: protocol.SettingsView = protocol.SettingsView { path: "", settings: [] }
     /// The kinds of chats, once somebody asked for them, and which was shown last.
@@ -273,6 +302,8 @@ pub struct Chat {
     /// What came before it was known which session is this one.
     early: Vec<(str, protocol.Happened)> = []
     opens: bool = false
+    /// The sessions that are being opened, and whether the user went on to another one meanwhile.
+    openings: Vec<(protocol.OpenSession, bool)> = []
     /// This front end asked to go on in another session.
     moving: bool = false
     trip: Option<Trip> = .None
@@ -343,6 +374,7 @@ pub fn Chat.new(cwd: str, home: str, move opening: protocol.OpenSession) -> Chat
 pub fn Chat.effects(mut c: Chat) -> Vec<Effect> {
     c.is_it_done()
     c.look_up()
+    c.mind_trail()
     let all = std.mem.replace(mut c.effects, [])
     for e in all { if e is .Ask(a) { if a.changes() { c.on_way.push(a.clone()) } } }
     all
@@ -479,11 +511,13 @@ fn Chat.like(c: Chat, move opening: protocol.OpenSession) -> Chat {
 pub fn Chat.open(mut c: Chat, resume: str) {
     if c.session != "" && c.session != resume && c.has_talk() { c.before = .Some(c.session.clone()) }
     c.then = .None
-    c.close()
+    c.part_with(resume)
     c.clear()
     c.opens = true
     c.catches_up = resume != ""
     if resume == "" && !c.is_beside() { let _ = c.add(.Hello) }
+    // What was meant for the one that is still being opened isn't for this one.
+    if resume != "" && !c.openings.is_empty() { c.first = .None }
     // What the command line names is for the first session.
     let o = c.first.clone() ?? c.opening.clone()
     if resume == "" {
@@ -501,7 +535,23 @@ pub fn Chat.open(mut c: Chat, resume: str) {
         }
     }
     c.look_around()
+    for i in 0..c.openings.len() { c.openings[i].1 = true }
+    c.openings.push((o.clone(), false))
     c.ask(.Open(o))
+}
+
+/// Goes from the session that was here to `next`. What it does goes on without a window, with
+/// its sub-agents and what waits. Only the same one is closed, to be opened anew.
+fn Chat.part_with(mut c: Chat, next: str) {
+    if c.session == next { return c.close() }
+    let works = c.does_something()
+    c.leave_session()
+    if works && !c.is_beside() { c.flash("The session before goes on. /go - goes back to it.") }
+}
+
+/// Whether the session, a sub-agent or a command of it is at work, or waits for its user.
+fn Chat.does_something(c: Chat) -> bool {
+    !c.ended && (c.busy || c.compacting || !c.questions.is_empty() || !c.tasks.is_empty() || c.agents_at_work() > 0)
 }
 
 /// Leaves nothing of the session that was here.
@@ -570,6 +620,7 @@ pub fn Chat.reconnect(mut c: Chat) {
         }
     }
     c.gone = false
+    c.openings.clear()
     c.session = ""
     let cut_off = std.mem.replace(mut c.cut_off, CutOff {})
     let shown = std.mem.replace(mut c.entries, [])
@@ -747,6 +798,7 @@ pub fn Chat.typed(mut c: Chat, new: str, caret: u64) -> Option<(str, u64)> {
     let changed = c.draft != now
     c.caret = to
     if changed {
+        c.leave_trail()
         c.calm()
         c.draft = now
         c.history.rest()
@@ -803,7 +855,10 @@ fn Chat.change_menu(mut c: Chat, which: Menu -> bool, how: (mut Menu) -> ()) -> 
 
 /// Sends what is in the message box, or does what it says. With `queue` a message waits for
 /// the end of the turn.
-pub fn Chat.submit(mut c: Chat, queue: bool) { c.send_box(queue, false) }
+pub fn Chat.submit(mut c: Chat, queue: bool) {
+    c.leave_trail()
+    c.send_box(queue, false)
+}
 
 /// The same. With `now` it is no answer to a question.
 fn Chat.send_box(mut c: Chat, queue: bool, now: bool) {
@@ -873,15 +928,10 @@ fn Chat.came_late(mut c: Chat, session: str, command: protocol.Command) -> bool 
 
 // ------------------------------------------------------------ leaving things
 
-/// Leaves the list, else stops the turn. Twice with nothing else to leave offers the earlier
+/// Leaves the list for the one before it, else stops the turn. Twice with nothing else to leave offers the earlier
 /// messages to go back to.
 pub fn Chat.escape(mut c: Chat) {
-    if std.mem.replace(mut c.menu, .None) is .Some(m) {
-        if !m.back { return }
-        // The models can be picked for a kind of chat too.
-        if m.has_model() { if c.chooses_for() is .Some(k) { return c.offer_kind(k) } }
-        return c.offer_settings()
-    }
+    if c.back_a_list() { return }
     if c.close_paste() { return }
     if c.finds() { return c.emptied() }
     if c.unamend() || c.cancel_question() { return }
@@ -1042,7 +1092,9 @@ fn Chat.shown_by(c: Chat, usual: Shown, at: u64, turned: bool) -> Shown {
     // What the user ran is there to be read.
     let own = if e.body is .Call(k) { k.tool == "!" } else { false }
     let least: Shown = if own || usual == .Some { .Some } else { .Line }
-    let open = (usual == .All) != turned
+    // What it found wrong may stand anywhere in it.
+    let doctor = if e.body is .Call(k) { k.tool == "!" && k.args == DOCTOR } else { false }
+    let open = doctor || (usual == .All) != turned
     if e.body is .Thinking(_) { open = c.thoughts ?? open }
     open = e.open ?? open
     if open { .All } else { least }
@@ -1101,6 +1153,7 @@ pub fn Chat.shared_line(c: Chat, at: u64, n: u64) -> Brief {
 /// apart first.
 pub fn Chat.fold(mut c: Chat, at: u64, turned: bool) {
     if at >= c.entries.len() || !c.entries[at].folds() { return }
+    if c.entries[at].body is .Pill(_) { return c.read_on(at) }
     let n = c.sharing(at, turned)
     if n > 1 {
         for i in at..at + n { c.entries[i].apart = true }
@@ -1109,10 +1162,7 @@ pub fn Chat.fold(mut c: Chat, at: u64, turned: bool) {
     let open = c.shown(at, turned) != .All
     c.entries[at].open = .Some(open)
     c.opens(c.entries[at].key, open)
-    if open {
-        c.want_diff(at)
-        c.want_pill(at)
-    }
+    if open { c.want_diff(at) }
 }
 
 fn Chat.opens(mut c: Chat, key: u64, open: bool) {
@@ -1144,40 +1194,27 @@ priv fn Chat.unfolded_in(c: Chat, from: u64, to: u64) -> Option<(u64, u64)> {
     while i > 0 {
         i -= 1
         let key = c.unfolded[i]
-        for at in from..std.num.min(to, c.entries.len()) { if c.entries[at].has(key) { return .Some((key, at)) } }
+        for at in from..std.num.min(to, c.entries.len()) { if c.entries[at].key == key { return .Some((key, at)) } }
     }
     .None
 }
 
-/// Asks for what the pill at `at` holds, unless that is known.
-fn Chat.want_pill(mut c: Chat, at: u64) {
-    let .Pill(p) = c.entries[at].body else { return }
-    if p.inner is .Some(_) { return }
-    let id = p.id.clone()
+/// The user scrolls up with these entries in view: what was said before the first of them that
+/// is only a line by now comes in its place.
+pub fn Chat.scrolls_up(mut c: Chat, seen: text.Span) {
+    for at in seen.from..std.num.min(seen.to, c.entries.len()) { if c.entries[at].body is .Pill(_) { return c.read_on(at) } }
+}
+
+/// Asks for what the pill at `at` holds.
+priv fn Chat.read_on(mut c: Chat, at: u64) {
+    let id = ""
+    let _ = c.entries[at].pill({ p => if !p.asked {
+        p.asked = true
+        id = p.id.clone()
+    } })
+    if id == "" { return }
+    c.entries[at].rev += 1
     c.tell(.ReadPill { id })
-}
-
-/// Opens or folds something in a pill, which goes by its key alone.
-pub fn Chat.fold_inside(mut c: Chat, key: u64) {
-    let wants = ""
-    let opens: Option<bool> = .None
-    for i in 0..c.entries.len() {
-        if !(c.entries[i].body is .Pill(_)) || c.entries[i].key == key { continue }
-        if !fold_in(mut c.entries[i], key, mut wants, mut opens) { continue }
-        c.entries[i].rev += 1
-        break
-    }
-    if opens is .Some(open) { c.opens(key, open) }
-    if wants != "" { c.tell(.ReadPill { id: wants }) }
-}
-
-priv fn fold_in(mut e: Entry, key: u64, mut wants: str, mut opens: Option<bool>) -> bool {
-    e.change(key, { inner =>
-        let open = inner.open != Option.Some(true)
-        inner.open = .Some(open)
-        opens = .Some(open)
-        if open { if inner.body is .Pill(p) { if p.inner is .None { wants = p.id.clone() } } }
-    })
 }
 
 /// Opens every thought, or folds them all again.
