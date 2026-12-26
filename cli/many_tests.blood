@@ -3,6 +3,9 @@
 /// more. `$CHEAPHAND_TEST_NUMBERS` names a file for the numbers.
 namespace cli.many.tests
 
+/// How many there are.
+priv fn how_many() -> u64 needs { rt.Own } { cli.gauge.from_env("SESSIONS") ?? (if cli.gauge.slower() > 1 { 30 } else { 100 }) }
+
 priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
 
 priv const RUNTIME: str = "copilot-runtime"
@@ -235,7 +238,7 @@ test "many sessions take next to nothing" {
         defer testkit.World.end(move w)
         let one = cli.gauge.alone()
         defer std.sys.Fs.close_quiet(move one)
-        let n = cli.gauge.from_env("SESSIONS") ?? (if cli.gauge.slower() > 1 { 30 } else { 100 })
+        let n = how_many()
         let r = cli.gauge.Report {}
         let m = Many.start(w, "1")
         let server = m.server
@@ -419,4 +422,109 @@ test "many windows take next to nothing" {
         Vec.drain_with(move quiet) { move t => cli.pty.Window.close(move t) }
         r.close()
     }
+}
+
+/// An MCP server with one tool, which writes down that it was started.
+priv const SERVER: str = r#"echo $$ >> "$1"
+while read -r l; do
+    case $l in
+        *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+        *'"tools/list"'*) r='{"tools":[{"name":"add","description":"Adds what it has.","inputSchema":{"type":"object","properties":{}}}]}' ;;
+        *'"tools/call"'*) r='{"content":[{"type":"text","text":"five"}]}' ;;
+        *'"id"'*) r='{}' ;;
+        *) continue ;;
+    esac
+    id=${l#*\"id\":}
+    echo "{\"jsonrpc\":\"2.0\",\"id\":${id%%[,\}]*},\"result\":$r}"
+done"#
+
+/// How often a server was started, and how many of it run.
+priv fn ran(w: testkit.World, name: str) -> (u64, u64) needs { rt.World } {
+    let started = [p.to_owned() for p in text.lines(w.read(name))]
+    let runs: u64 = 0
+    for pid in started {
+        let r = (rt.Program { args: ["ps", "-o", "stat=", "-p", pid.clone()] }).run() catch { e => testkit.stop("ps: ${rt.io_text(e)}") }
+        // Nobody may have asked how one ended whose parent was killed.
+        if r.out != "" && !r.out.starts_with("Z") { runs += 1 }
+    }
+    (started.len(), runs)
+}
+
+priv fn has_run(w: testkit.World, name: str, want: (u64, u64)) needs { rt.World } {
+    let is = ran(w, name)
+    check(is == want, "$name was started ${is.0} times and ${is.1} run, not ${want.0} and ${want.1}")
+}
+
+/// How many sessions the runtime has. It keeps its locks there too.
+priv fn kept(w: testkit.World) -> u64 needs { rt.World } {
+    let n: u64 = 0
+    for f in std.sys.Fs.list(w.path("copilot/session-state")) ?? [] { if !f.name.starts_with(".") { n += 1 } }
+    n
+}
+
+/// None runs before it is used, however many sessions have it, and one that they share is there
+/// once. Nothing is left of them when what they run in is killed.
+@timeout(ms: 3000000)
+test "servers cost nothing until they are used" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.by(.Crowd))? else { return }
+        defer testkit.World.end(move w)
+        let alone = cli.gauge.alone()
+        defer std.sys.Fs.close_quiet(move alone)
+        let n = how_many()
+        w.write("server", SERVER)
+        let one = server_at(w, "one")
+        serde.put_key(mut one, "runs", serde.string("shared"))
+        w.set("mcp_servers", serde.obj([("own", server_at(w, "own")), ("one", one)]))
+        let r = cli.gauge.Report {}
+        let m = Many.start(w, "1")
+        let server = m.server
+        let none: Vec<str> = []
+        for _ in 0..n { none.push("") }
+        r.time("opening all of them at once", m.open(w, none) / n, 60)
+        let _ = m.turn { _ => "hello" }
+        m.rested()
+        // Each ran once to show what it has.
+        has_run(w, "own", (1, 0))
+        has_run(w, "one", (1, 0))
+        r.size("the server's memory then", cli.gauge.own(server), 15 + n * 3 / 10)
+
+        r.time("a call to one that they share", m.turn({ _ => "use one" }) / n, 100)
+        check(w.model.last("tool").contains("five"), w.model.last("tool"))
+        has_run(w, "one", (2, 1))
+        let ids = m.ids.clone()
+        m.ids = ids[0..std.num.min(5, n)].to_vec()
+        let few = m.ids.len()
+        let _ = m.turn { _ => "use own" }
+        check(w.model.last("tool").contains("five"), w.model.last("tool"))
+        let _ = m.turn { _ => "use own" }
+        has_run(w, "own", (few + 1, few))
+        m.ids = ids
+
+        cli.gauge.kill(m.runtimes())
+        let _ = m.turn { _ => "use one" }
+        has_run(w, "one", (3, 1))
+
+        cli.gauge.kill([server])
+        Many.end(move m)
+        let from = std.sys.Clock.now()
+        while ran(w, "one").1 + ran(w, "own").1 > 0 {
+            check(std.sys.Clock.now() < from + 10 * cli.gauge.slower() * rt.SECOND, "some are left")
+            cli.kit.wait(50)
+        }
+        // The next one deletes the sessions that they ran in.
+        check(kept(w) > n, "${kept(w)}")
+        let m = Many.start(w, "1")
+        while kept(w) > n {
+            check(std.sys.Clock.now() < from + 20 * cli.gauge.slower() * rt.SECOND, "${kept(w) - n} are left")
+            cli.kit.wait(50)
+        }
+        cli.gauge.tell("$n sessions with two MCP servers")
+        Many.end(move m)
+        r.close()
+    }
+}
+
+priv fn server_at(w: testkit.World, name: str) -> std.json.Value {
+    serde.obj([("command", serde.string("sh")), ("args", serde.texts([w.path("server"), w.path(name)]))])
 }
