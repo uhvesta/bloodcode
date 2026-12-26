@@ -106,3 +106,13 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - (From the Rust app) A message can be taken back while the runtime says that it can't have it. Where the model reads another one right after that, the message behind it is taken for read. If there is none behind it, the Rust app falls over (`reads` in `core/line.rs`); here the right one is taken.
 - What was said is kept open or pressed as in the Rust app, but whoever looks at it has to open it first.
+
+## The server
+
+- One thread, the hub, owns every connection and every session, as one task does in the Rust app. What takes long is done by helpers, which send what came of it back to the hub, and the hub answers. In the Rust app such a helper answers the client itself. So an answer never overtakes what the hub said before.
+- A server that starts while another is on its way out looks for its lock a thousand times a second, for a second at most. The Rust app waits in line for it in a thread that it leaves behind.
+- The locks that keep two from writing the same record at once are of one server here, and of the whole program in the Rust app. It only makes a difference in tests, which have several servers in one program.
+- A shell of the user's own has one thread, which reads and writes. In the Rust app it has two.
+- A session that goes to another machine is packed by another compressor, so its parcel has another length and another sum. Either app unpacks what the other packed.
+- `docs/parity.md` says which lines may come in another order: those of two sessions, or an answer and what other sessions do at the same moment. In one session, `title` and the first `usage` come in either order in both apps.
+- (From the Rust app) Who stops a move while the session is being packed and begins another at once may have that one fail, since the parcel is gone: what comes of the first packing is taken for the second (`packed` in `carry.rs`). A second later it goes.

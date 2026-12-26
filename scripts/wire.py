@@ -165,6 +165,12 @@ class Side:
             f.write(text)
         os.chmod(at, mode)
 
+    def other(self):
+        """Another server of the same program with a home of its own, as on another machine."""
+        o = Other(self)
+        self.others = getattr(self, "others", []) + [o]
+        return o
+
     def run(self, command, cwd=None):
         env = {**self.env, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
                "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a", "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}
@@ -180,6 +186,9 @@ class Side:
         return Client(self, "watcher")
 
     def end(self):
+        for o in getattr(self, "others", []):
+            o.process.terminate()
+            o.process.wait(20)
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
             try:
@@ -196,11 +205,31 @@ class Side:
         return left
 
 
+class Other:
+    def __init__(self, side):
+        self.side, self.home, self.dir = side, side.dir + "/two/home", side.dir
+        side.write("two/home/config.json", json.dumps(side.config))
+        env = {**side.env, "HOME": side.dir + "/two", "CHEAPHAND_HOME": self.home, "COPILOT_HOME": side.dir + "/two/copilot"}
+        self.process = subprocess.Popen([side.program, "serve"], env=env, cwd=side.dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(1000):
+            if os.path.exists(self.home + "/server.sock"):
+                break
+            time.sleep(0.01)
+
+    def client(self):
+        c = Client(self.side, "client %d, there" % (len(self.side.clients) + 1), self.home)
+        self.side.clients.append(c)
+        return c
+
+
 class Client:
-    def __init__(self, side, name):
+    def __init__(self, side, name, home=None, port=None):
         self.side, self.name = side, name
-        self.s = socket.socket(socket.AF_UNIX)
-        self.s.connect(side.home + "/server.sock")
+        if port:
+            self.s = socket.create_connection(("127.0.0.1", port))
+        else:
+            self.s = socket.socket(socket.AF_UNIX)
+            self.s.connect((home or side.home) + "/server.sock")
         self.lines, self.over, self.last = [], False, 0
         self.more = threading.Condition()
         threading.Thread(target=self.read, daemon=True).start()
@@ -261,6 +290,14 @@ class Client:
                     raise Missing("%s, %s: no answer to %s. The last lines: %s" % (self.side.name, self.name, method, "\n".join(self.lines[-6:])))
                 self.more.wait(1)
 
+    def quiet(self, long=0.5):
+        """Waits until nothing more comes."""
+        n = -1
+        while n != len(self.lines):
+            n = len(self.lines)
+            time.sleep(long)
+        self.at = n
+
     def event(self, name, session=None, **has):
         def fits(v):
             p = v.get("params", {})
@@ -281,6 +318,9 @@ class Client:
         return s
 
     def say(self, session, text, queue=False):
+        # What is waited for next comes of this.
+        with self.more:
+            self.at = len(self.lines)
         return self.ask("session.prompt", session=session, text=text, queue=queue)
 
     def turn(self, session, *all):
@@ -299,7 +339,7 @@ class Missing(Exception):
 
 ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Times, and what goes by them; numbers of processes and ports.
-TIMES = {"at", "used", "ago", "created", "ms", "works", "made", "ended", "unread", "sent", "resets", "due", "next", "pid", "last"}
+TIMES = {"at", "used", "ago", "created", "ms", "works", "made", "ended", "unread", "sent", "resets", "due", "next", "pid", "last", "first"}
 
 
 COUNTS = {"context", "before", "after", "tokens"}
@@ -328,6 +368,9 @@ class Mask:
             return {self.text(k): self.value(x, k) for k, x in v.items()}
         if isinstance(v, list):
             return [self.value(x, key) for x in v]
+        # What was put aside has a short name.
+        if key == "id" and isinstance(v, str) and re.fullmatch("[0-9a-f]{6}", v):
+            return self.ids.setdefault(v, "ID%d" % (len(self.ids) + 1))
         if key in ("build", "sum", "bytes"):
             return key.upper()
         if isinstance(v, str):
@@ -598,6 +641,7 @@ def a_session(s):
     c.ask("session.close", session=a)
     # It goes on in the other window.
     c.say(a, "not too late")
+    d.event("user", a, text="not too late")
     d.idle(a)
     d.ask("session.close", session=a)
     d.event("stopped", a)
@@ -765,6 +809,8 @@ def comments(s):
     c.ask("notes.send", session=a, only=7)
     c.ask("notes.change", session=a, change={"do": "reply", "id": 1, "text": "@ask is it?"})
     c.wait(lambda v: v.get("method") == "event" and v["params"]["event"] == "notes" and v["params"]["threads"][0]["said"][-1].get("agent"), "an answer")
+    # What the turn changed is looked at once it is over.
+    c.quiet()
     s.write("work/a.rs", "// new\nfn a() {}\nfn b() {}\nfn c() {}\n")
     c.ask("review.diff", root=s.work)
     c.ask("notes.list", session=a)
@@ -896,6 +942,449 @@ def moving(s):
     c.ask("move.back", session=a)
     c.ask("move.drop", session=a)
     c.ask("move.read", id="none", at=0)
+
+
+@scene(move_sessions=True)
+def from_one_to_another(s):
+    """A session goes to another machine and comes back."""
+    s.write("work/a.txt", "one\n")
+    s.run("rm -rf .git; git init -q -b main; git add -A; git commit -qm first")
+    s.write("work/a.txt", "one\ntwo\n")
+    c, d = s.client(), s.other().client()
+    a = c.new()
+    c.turn(a, "Here.")
+    def move(x, y, to):
+        g = x.ask("move.look", session=a)["result"]
+        room = y.ask("move.room", going=g)["result"]
+        take = {"session": a}
+        p = x.ask("move.pack", sessions=[a], take=take, room=room)["result"]
+        x.ask("session.open", resume=a)
+        y.ask("move.begin", parcel=p)
+        at = 0
+        while at < p["bytes"]:
+            r = x.ask("move.read", id=p["id"], at=at)
+            y.ask("move.write", id=p["id"], at=at, data=r["result"]["data"])
+            at += len(base64.b64decode(r["result"]["data"]))
+        # How it is packed is no matter of what is said: the numbers and the pieces aren't compared.
+        for z in (x, y):
+            with z.more:
+                z.lines = [l for l in z.lines if '"data"' not in l]
+        y.ask("move.place", id=p["id"], room=room)
+        y.ask("move.place", id=p["id"], room=room)
+        x.ask("move.leave", id=p["id"], session=a, to=to)
+        x.ask("move.leave", id=p["id"], session=a, to=to)
+        y.ask("session.list")
+        y.ask("move.settle", id=p["id"], session=a)
+        y.ask("move.settle", id=p["id"], session=a)
+        x.ask("move.drop", id=p["id"], session=a)
+        for z in (x, y):
+            z.ask("session.list")
+    move(c, d, "box")
+    c.ask("session.open", resume=a)
+    c.ask("session.archive", session=a, on=False)
+    d.ask("session.open", resume=a)
+    d.event("ready", a)
+    d.turn(a, {"bash": "echo three >> a.txt; cat a.txt"}, "There.")
+    d.ask("session.close", session=a)
+    move(d, c, "home")
+    c.ask("session.open", resume=a)
+    c.event("ready", a)
+    c.turn(a, {"bash": "cat a.txt"}, "Back.")
+    d.ask("move.back", session=a)
+    d.ask("session.list")
+
+
+@scene
+def waiting(s):
+    """What waits while the model works, and what is done with it."""
+    s.write("home/commands/tidy.md", "---\ndescription: Tidies\n---\nTidy $ARGUMENTS up.\n")
+    c, d = s.client(), s.client()
+    a = c.new()
+    d.ask("session.open", resume=a)
+    # Long enough for all that is asked meanwhile.
+    c.say(a, steps({"bash": "sleep 2"}, "One."))
+    c.event("tool_start", a)
+    c.say(a, "first")
+    c.say(a, "second")
+    d.say(a, "third", True)
+    c.ask("session.later", session=a, line="/rewind")
+    c.ask("session.later", session=a, line="/plan", then=[{"method": "mode", "mode": "plan"}])
+    c.ask("session.later", session=a, line="/x", then=[{"method": "nothing"}])
+    c.ask("session.take_back", session=a, id=9)
+    c.ask("session.take_back", session=a, id=1)
+    c.event("taken_back", a)
+    c.ask("session.unqueue", session=a, id=2)
+    c.ask("session.unqueue", session=a, id=77)
+    c.ask("session.background", session=a, call="none")
+    c.ask("session.kill", session=a, id="none")
+    due = c.event("due", a)
+    c.ask("session.done", session=a, id=due["id"])
+    c.event("mode", a)
+    c.quiet(1)
+    c.say(a, steps({"bash": "sleep 30"}, "Never."))
+    c.event("tool_start", a)
+    # The command itself begins a moment later.
+    c.quiet()
+    c.say(a, "now", True)
+    c.quiet(0.3)
+    c.ask("session.force", session=a)
+    c.event("answer", a, text="ok")
+    c.quiet(1)
+    c.ask("session.take_back", session=a)
+    c.ask("session.run", session=a, name="tidy", args="the shelf")
+    c.idle(a)
+    c.ask("session.run", session=a, name="nothing")
+    c.ask("session.stir", session=a)
+    c.ask("session.wrap_up", session=a)
+    c.quiet(1)
+    c.say(a, steps({"tool": "bash", "args": {"command": "echo a; sleep 30", "background": True}}, "It runs."))
+    c.event("tasks", a)
+    c.idle(a)
+    c.quiet(1)
+    t = json.loads([l for l in c.lines if '"event":"tasks"' in l][-1])["params"]["list"]
+    if t:
+        c.ask("session.kill", session=a, id=t[0]["id"])
+    c.quiet(1)
+    c.say(a, steps({"bash": "sleep 30"}))
+    c.event("tool_start", a)
+    c.quiet()
+    c.ask("session.wrap_up", session=a)
+    c.quiet(1)
+    c.ask("session.abort", session=a)
+    c.quiet(1)
+
+
+@scene
+def failing(s):
+    """The model fails, and what goes on after that."""
+    c = s.client()
+    a = c.new()
+    c.say(a, steps({"status": 400, "say": "No such thing"}))
+    c.event("error", a)
+    c.idle(a)
+    c.quiet(1)
+    c.ask("session.retry", session=a)
+    c.quiet(2)
+    c.ask("session.resume", session=a)
+    c.turn(a, "Fine.")
+    c.ask("session.retry", session=a)
+    c.quiet(1)
+    c.say(a, steps({"status": 402, "say": "Nothing left"}))
+    c.event("error", a)
+    c.quiet(1)
+    c.ask("session.list")
+
+
+@scene
+def put_aside(s):
+    """The conversation is summarized, in part and whole, and put back."""
+    c = s.client()
+    a = c.new()
+    c.turn(a, "One is said.")
+    c.turn(a, "Two is said.")
+    c.turn(a, "Three is said.")
+    c.ask("session.points", session=a)
+    p = c.event("points", a)["list"]
+    c.ask("session.compact", session=a, **{"with": "They counted.", "label": "Counting", "from": p[0]["id"], "to": p[1]["id"]})
+    pill = c.event("pill", a)["id"]
+    c.ask("session.read_pill", session=a, id=pill)
+    c.event("pill_read", a)
+    c.ask("session.read_pill", session=a, id="none")
+    c.ask("session.checkpoints", session=a)
+    c.event("checkpoints", a)
+    c.ask("session.uncompact", session=a, id=pill)
+    c.event("pill_gone", a)
+    c.quiet()
+    c.ask("session.uncompact", session=a)
+    c.ask("session.compact", session=a, focus="numbers", show=True)
+    c.event("draft", a)
+    c.quiet()
+    c.ask("session.compact", session=a, focus="numbers")
+    c.event("pill", a)
+    c.quiet()
+    c.turn(a, "After it.")
+    c.ask("session.context", session=a)
+    c.event("context", a)
+    d = s.client()
+    d.ask("session.open", resume=a)
+    d.quiet()
+
+
+@scene
+def on_the_side(s):
+    """Questions on the side, schedules, the model, folders, servers and what the account has."""
+    s.write("more/x.txt", "x")
+    c = s.client()
+    a = c.new()
+    c.turn(a, "Hello.")
+    c.ask("session.btw", session=a, text="what is this?")
+    c.event("aside", a)
+    c.ask("session.schedule", session=a, text="look", seconds=3600)
+    c.event("schedules", a)
+    c.ask("session.schedule", session=a, text="look once", seconds=1, once=True)
+    c.idle(a)
+    c.quiet(1)
+    c.ask("session.unschedule", session=a, id=1)
+    c.event("schedules", a)
+    c.ask("session.unschedule", session=a, id=7)
+    c.ask("session.model", session=a, id="other", effort="low")
+    c.event("model_changed", a)
+    c.ask("session.model", session=a, id="")
+    c.turn(a)
+    c.ask("session.add_dir", session=a, path=s.dir + "/more")
+    c.ask("session.add_dir", session=a, path=s.dir + "/none")
+    c.ask("session.quota", session=a)
+    c.quiet(1)
+    c.ask("session.mcp", session=a)
+    c.event("mcp", a)
+    c.ask("session.mcp_switch", session=a, name="kb", on=False)
+    c.quiet(1)
+    c.ask("session.mcp_switch", session=a, name="", on=False)
+    c.quiet(1)
+    c.ask("session.mcp_login", session=a, name="none")
+    c.quiet(1)
+    c.ask("session.done", session=a, id=5)
+    c.ask("session.gone", session=a, to=5)
+    c.quiet()
+
+
+@scene
+def below(s):
+    """What is said to a sub-agent while it works, and after."""
+    c = s.client()
+    a = c.new()
+    c.ask("session.pair", session=a, on=True)
+    c.say(a, steps({"tool": "agent", "args": {"task": steps({"bash": "sleep 3"}, "It says so.", "And so.")}}, "Done with it."))
+    v = c.wait(lambda v: v.get("method") == "event" and v["params"]["event"] == "tool_start" and v["params"].get("agent"), "a command below")
+    g = v["params"]["agent"]
+    c.ask("session.say", session=a, agent=g, text="by threes")
+    c.quiet(0.2)
+    c.ask("session.within", session=a, agent=g, command={"method": "take_back"})
+    c.quiet(0.2)
+    c.ask("session.within", session=a, agent=g, command={"method": "mode", "mode": "plan"})
+    c.ask("session.within", session=a, agent="none", command={"method": "force"})
+    c.ask("session.say", session=a, agent="none", text="x")
+    c.ask("session.halt", session=a, agent="none")
+    c.idle(a)
+    c.quiet(1)
+    c.say(a, steps({"tool": "agent", "args": {"task": steps({"bash": "sleep 30"}, "Never.")}}, "Stopped it."))
+    v = c.wait(lambda v: v.get("method") == "event" and v["params"]["event"] == "tool_start" and v["params"].get("agent"), "another command below")
+    c.ask("session.halt", session=a, agent=v["params"]["agent"])
+    c.idle(a)
+    c.quiet(1)
+
+
+@scene
+def asked_by_the_model(s):
+    """Questions of the model with choices and fields, and what they are answered with."""
+    c = s.client()
+    a = c.new()
+    ask = lambda **q: {"tool": "ask", "args": q}
+    c.say(a, steps(ask(question="Which bank?", choices=[{"label": "A", "about": "The first"}, {"label": "B"}]), "So be it."))
+    q = c.event("question", a)
+    d = s.client()
+    d.ask("session.open", resume=a)
+    d.event("question", a)
+    d.ask("session.reply", session=a, id="none", text="A")
+    d.ask("session.reply", session=a, id=q["id"], text="A")
+    c.idle(a)
+    c.say(a, steps(ask(question="Which?", choices=[{"label": "A"}]), "Well."))
+    q = c.event("question", a)
+    c.ask("session.reply", session=a, id=q["id"], how="decline")
+    c.idle(a)
+    c.say(a, steps(ask(question="And which?"), "Then not."))
+    c.event("question", a)
+    c.ask("session.abort", session=a)
+    c.quiet(1)
+
+
+@scene
+def plugins(s):
+    s.write("market/marketplace.json", '{"plugins": [{"name": "kit", "description": "For work", "source": "./kit"}, {"name": "two", "source": "./two"}]}')
+    s.write("market/kit/plugin.json", '{"name": "kit", "version": "1"}')
+    s.write("market/kit/skills/tidy/SKILL.md", "---\ndescription: Tidies up\n---\nTidy.\n")
+    s.write("market/kit/tools/t.json", '{"description": "d", "command": "c"}')
+    s.write("market/kit/hooks.json", '{"hooks": {"stop": [{"type": "command", "bash": "true"}]}}')
+    s.write("market/kit/.mcp.json", '{"mcpServers": {"m": {"command": "false"}}}')
+    c, w = s.client(), s.work
+    for source in ("../market", "kit@../market", "kit@../market", "none@../market", "two@../market", "../nowhere", "http://127.0.0.1:1/x.git", "", "a/b/c"):
+        c.ask("plugin.add", cwd=w, source=source)
+    c.ask("plugin.list", cwd=w)
+    c.ask("skill.list", cwd=w)
+    c.ask("folder.info", cwd=w)
+    c.ask("skill.switch", cwd=w, name="tidy", on=False)
+    c.ask("plugin.switch", cwd=w, name="kit", on=False)
+    c.ask("plugin.list", cwd=w)
+    c.ask("plugin.switch", cwd=w, name="kit", on=True)
+    c.ask("plugin.switch", cwd=w, name="none", on=True)
+    c.ask("plugin.update", cwd=w)
+    s.write("market/kit/plugin.json", '{"name": "kit", "version": "2"}')
+    c.ask("plugin.update", cwd=w, name="kit")
+    c.ask("plugin.update", cwd=w, name="none")
+    c.ask("plugin.remove", cwd=w, name="kit")
+    c.ask("plugin.remove", cwd=w, name="kit")
+    c.ask("plugin.list", cwd=w)
+
+
+@scene
+def reviews(s):
+    """What an agent sends for review, and names in the code."""
+    s.write("work/a.py", "def begin():\n    return 1\n\n\nprint(begin())\n")
+    c = s.client()
+    a = c.new()
+    left = "mkdir -p $CHEAPHAND_SENDS && echo '{\"root\": \"'$PWD'\", \"branch\": \"b\", \"base\": \"main\", \"title\": \"Count on\", \"body\": \"Why: more\", \"files\": 1, \"add\": 1, \"del\": 0}' > $CHEAPHAND_SENDS/1.json"
+    c.turn(a, {"bash": "rm -rf .git; git init -qb main && git add . && git -c user.name=a -c user.email=a@b.c commit -qm begin && git switch -qc b && echo 'x = begin()' >> a.py"},
+           {"bash": left}, "Sent.")
+    w, got = s.watcher(), []
+    for _ in range(300):
+        l = w.ask("session.list")["result"]["sessions"]
+        got = l[0]["about"].get("attachments", [])
+        if got:
+            break
+        time.sleep(0.05)
+    w.close()
+    c.quiet(1)
+    c.ask("session.list")
+    c.ask("intents.get")
+    n = got[0]["id"]
+    c.ask("review.read", session=a, id=n)
+    c.ask("review.read", session=a, id=99)
+    c.ask("review.read", session="none", id=n)
+    c.ask("about.change", session=a, change={"do": "looked", "id": n})
+    c.ask("about.change", session=a, change={"do": "dealt", "id": n})
+    c.ask("about.change", session=a, change={"do": "dealt", "id": 99})
+    c.ask("session.list")
+    c.ask("review.diff", root=s.work)
+    if not NO_NAMES:
+        c.ask("code.names", root=s.work, get="names", paths=["a.py"])
+
+
+GH = r"""#!/bin/sh
+f="$HOME/forge"; repo="$f/acme/shop.git"; at=refs/pull/142/head
+[ "$1" = auth ] && exit 0
+[ -f "$f/broken" ] && { cat "$f/broken" >&2; exit 1; }
+case "$*" in
+*v3.diff*) git -C "$repo" diff main...$at ;;
+*pulls/142/reviews*|*issues/142/comments*)
+  cat > "$f/posted"; echo '{"html_url":"https://github.com/acme/shop/pull/142#review-1"}' ;;
+*repos/acme/shop/compare/*)
+  a="$*"; r="${a##*/compare/}"; from="${r%%...*}"; to="${r##*...}"
+  if git -C "$repo" merge-base --is-ancestor "$from" "$to" 2>/dev/null; then s=ahead; else s=diverged; fi
+  echo "{\"status\":\"$s\",\"ahead_by\":$(git -C "$repo" rev-list --count "$from..$to")}" ;;
+*author:@me*) cat "$f/mine" ;;
+*review-requested:@me*) cat "$f/reviews" ;;
+*repos/acme/shop/pulls/142*) sed "s/HEAD/$(git -C "$repo" rev-parse $at)/" "$f/pull" ;;
+*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
+"""
+
+
+@scene
+def pulls(s):
+    """Sessions about a pull request, with a program that stands in for `gh`."""
+    s.write("bin/gh", GH, 0o755)
+    s.write(".gitconfig", '[url "file://%s/forge/"]\n\tinsteadOf = https://github.com/\n[protocol "file"]\n\tallow = always\n[user]\n\tname = Bo\n\temail = bo@example.com\n' % s.dir)
+    s.write("forge/pull", '{"title": "Take the coupon off once", "body": "It came off twice.", "state": "open", "draft": false, "merged": false, "base": {"ref": "main"}, "head": {"sha": "HEAD"}}')
+    entry = '{"number": %d, "title": "%s", "user": {"login": "%s"}, "draft": false, "updated_at": "2026-12-0%dT10:00:00Z", "repository_url": "https://api.github.com/repos/acme/shop"}'
+    s.write("forge/mine", '{"items": [%s,%s]}' % (entry % (142, "Take the coupon off once", "bo", 9), entry % (139, "Round prices", "bo", 4)))
+    s.write("forge/reviews", '{"items": [%s]}' % (entry % (140, "Send the invoice", "ada", 8)))
+    s.write("forge/work/README.md", "The shop.\n")
+    s.run("mkdir -p acme && git init -q --bare -b main acme/shop.git && cd work && git init -q -b main && git remote add origin ../acme/shop.git && git add . && git commit -qm Begin && git push -q origin main"
+          " && git checkout -qb fix && echo x > cart.rs && git add . && git commit -qm 'Take it off' && git push -q origin +HEAD:refs/pull/142/head", s.dir + "/forge")
+    env = {**s.env, "PATH": s.dir + "/bin:" + s.env["PATH"]}
+    c = s.client()
+    # The lists and what stands on its own are asked with what the server has.
+    a = c.open(pull="acme/shop#142", env=env)
+    c.event("ready", a)
+    c.ask("session.list")
+    c.ask("session.losses", sessions=[a])
+    c.turn(a, {"bash": "git diff --stat origin/main...HEAD"}, "So it is.")
+    c.quiet()
+    c.ask("pull.look", session=a)
+    s.run("echo y > more.rs && git add . && git commit -qm More && git push -q origin +HEAD:refs/pull/142/head", s.dir + "/forge/work")
+    c.ask("pull.look", session=a)
+    c.ask("pull.update", session=a)
+    c.ask("pull.update", session=a)
+    c.quiet()
+    s.run("git commit -q --amend -m Better && git push -q origin +HEAD:refs/pull/142/head", s.dir + "/forge/work")
+    c.ask("pull.look", session=a)
+    c.ask("pull.update", session=a)
+    c.quiet()
+    n = c.ask("notes.change", session=a, change={"do": "add", "root": "", "at": {"file": "cart.rs", "side": "new", "line": 1}, "code": "x", "text": "Why x?"})["result"]["threads"][0]["id"]
+    c.ask("pull.post", session=a)
+    c.ask("pull.post", session=a, notes=[{"id": 99, "text": "x"}])
+    c.ask("pull.post", session=a, notes=[{"id": n, "text": "Why x?"}])
+    c.ask("pull.post", session=a, text="Thanks!")
+    c.ask("notes.list", session=a)
+    c.ask("session.open", pull="acme/shop#7", env=env)
+    c.ask("session.open", pull="nothing", env=env)
+    s.write("forge/broken", "To get started with GitHub CLI, please run:  gh auth login")
+    c.ask("pull.look", session=a)
+    c.ask("session.open", pull="acme/shop#142", env=env)
+
+
+@scene
+def by_a_port(s):
+    """The port wants the token, and a connection there goes on over another wire."""
+    s.process.send_signal(signal.SIGTERM)
+    s.process.wait(20)
+    with socket.socket() as l:
+        l.bind(("127.0.0.1", 0))
+        port = l.getsockname()[1]
+    s.start("--port", str(port))
+    for _ in range(500):
+        if os.path.exists(s.home + "/token"):
+            break
+        time.sleep(0.01)
+    token = open(s.home + "/token").read().strip()
+    def far(name):
+        c = Client(s, name, port=port)
+        s.clients.append(c)
+        return c
+    begin = lambda **p: json.dumps({"jsonrpc": "2.0", "method": "link.begin", "params": p})
+    for i, l in enumerate(["GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", '{"jsonrpc":"2.0","id":1,"method":"server.info"}', begin(link="x", got=0), begin(link="x", got=0, token="wrong"),
+                           begin(link="x", got=0, token=token[1:]), "x" * 100000]):
+        c = far("stranger %d" % i)
+        try:
+            c.raw(l)
+        except OSError:
+            pass
+        for _ in range(500):
+            if c.over:
+                break
+            time.sleep(0.01)
+        assert c.over, "stranger %d is not let go of" % i
+    c = far("far")
+    c.raw(begin(link="one", got=0, token=token))
+    c.wait(lambda v: v.get("method") == "link.made", "link.made")
+    c.ask("server.info")
+    a = c.new()
+    c.turn(a, "Hi.")
+    c.ask("session.export", session=a, inline=True)
+    c.raw('{"jsonrpc":"2.0","method":"link.end"}')
+    for _ in range(500):
+        if c.over:
+            break
+        time.sleep(0.01)
+    d = far("again")
+    d.raw(begin(link="one", got=5, token=token))
+    d.wait(lambda v: v.get("method") == "link.made" or "error" in v, "link.made")
+
+
+@scene
+def stopping(s):
+    c, d = s.client(), s.client()
+    a = c.new()
+    c.say(a, steps({"bash": "sleep 30"}, "Never."))
+    c.event("tool_start", a)
+    d.ask("server.stop")
+    d.ask("server.stop", force=False)
+    d.ask("server.stop", force=True)
+    for x in (c, d):
+        for _ in range(500):
+            if x.over:
+                break
+            time.sleep(0.01)
 
 
 # ---------------------------------------------------------------- running

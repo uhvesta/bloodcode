@@ -1,0 +1,368 @@
+/// What agents hand off: sessions in the tree that work on the engine of another, and go on by
+/// themselves after that.
+namespace server.tests
+
+priv const CHILD: str = "You are a sub-agent"
+
+priv fn hand_on(task: str) -> testkit.Say { testkit.call("agent", serde.obj([("task", serde.string(task))])) }
+
+/// Waits for something in a session, of a sub-agent there too.
+priv fn Front.in_it(mut f: Front, session: str, fits: protocol.Happened -> bool) -> protocol.Event needs { rt.World } { f.until_one({ s, h => s == session && fits(h) }).1.event }
+
+/// Waits for something that the session itself did.
+priv fn Front.own(mut f: Front, session: str, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } { f.in_it(session, { h => h.agent is .None && fits(h.event) }) }
+
+priv fn Front.is_ready(mut f: Front, session: str) needs { rt.World } { let _ = f.own(session) { e => e is .Ready } }
+priv fn Front.is_idle(mut f: Front, session: str) needs { rt.World } { let _ = f.own(session) { e => e is .Idle } }
+priv fn Front.takes(mut f: Front, session: str, text: str) needs { rt.World } { f.say(session, text); f.is_idle(session) }
+
+/// Whether something of that session was seen, by a sub-agent or not.
+priv fn Front.saw_in(f: Front, session: str, fits: protocol.Happened -> bool) -> bool { f.seen.any { s => s.0 == session && fits(s.1) } }
+
+/// The list once it says this of a session.
+priv fn Front.entry_when(mut f: Front, id: str, fits: protocol.SessionEntry -> bool) -> protocol.SessionEntry needs { rt.World } {
+    for _ in 0..300 {
+        let e = f.entry(id)
+        if fits(e) { return e }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    testkit.stop("it never was so: ${serde.encode(serde.to_value(f.entry(id)))}")
+}
+
+/// The session that was handed off with this task.
+priv fn Rig.of_task(r: Rig, task: str) -> agent.SessionInfo needs { rt.World } {
+    for s in agent.list_sessions(r.w.path("home")) { if s.title == task && s.origin.how == "handed" { return s.clone() } }
+    testkit.stop("$task was not handed off")
+}
+
+priv fn queued(e: protocol.Event, what: str) -> bool { e is .Queue { list, .. } && std.text.join(list.map({ q => q.text.clone() }), "") == what }
+
+@timeout(ms: 120000)
+test "one at work is opened like any other" {
+    provide { rt.Real } {
+        let s = script([hand_on("Count."), says("Counted.")]).when(CHILD, [bash("make count"), says("seven"), says("and again seven")])
+        let .Some(r) = rig_with(s, .None) { mut w => w.set("permissions", serde.string("ask")) } else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .Permission }
+        let child = r.of_task("Count.").id
+
+        // It asks, and so does the one that waits for it.
+        let e = f.entry(child)
+        assert e.from == main && e.how == "handed" && e.open && e.working && e.asks
+        assert f.entry(main).asks
+        let all = f.ok("intents.get", j("{}"))
+        assert at(all, "inbox").len() == 1 && text_at(all, "inbox.0.session") == child
+
+        // Whoever opens it gets all of it, as its own.
+        let g = r.front()
+        assert g.open_as(r.again(child)).joined
+        let e = g.own(child) { e => e is .Permission }
+        let id = if e is .Permission { id, .. } { id.clone() } else { "" }
+        assert g.saw_in(child) { h => h.agent is .None && h.event == .User { text: "Count." } }
+        assert g.saw_in(child) { h => h.event is .Ready }
+        let why = g.no("session.model", params([("session", child.clone()), ("id", "other")]))
+        assert why == "It works for \"split it\". Stop it there or wait until it is done."
+
+        // What is written there reaches it at its next step, and the answer goes to the one above.
+        g.say(child, "count again after that")
+        g.command(child, once(id, .Once))
+        g.is_idle(child)
+        f.is_idle(main)
+        assert f.saw_in(main) { h => h.agent is .Some(_) && h.event == .User { text: "count again after that" } }
+        assert !f.saw_in(main) { h => h.agent is .Some(_) && (h.event is .Ready || h.event is .Usage) }
+        let e = f.entry_when(child) { e => !e.working && e.about.unread > 0 }
+        assert !e.asks && e.about.wrote
+        g.drop()
+        r.end(f)
+    }
+}
+
+/// While one works for another, what is said to it waits, joins, comes back and is sent now as in any
+/// session, and the one above gets what it says last.
+@timeout(ms: 120000)
+test "what waits for one at work is taken back or sent now" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([hand_on("Count."), says("Counted.")]).when(CHILD, [bash("sleep 60"), says("nine, by twos")])) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .ToolStart { args, .. } && args.contains("sleep") }
+        let child = r.of_task("Count.").id
+        let g = r.front()
+        let _ = g.open(r.again(child))
+        g.say(child, "by threes")
+        g.say(child, "please")
+        let _ = g.in_it(child) { h => queued(h.event, "by threes\nplease") }
+        g.command(child, .TakeBack { id: 0, to: 0 })
+        let e = g.own(child) { e => e is .TakenBack }
+        assert e is .TakenBack { text, .. } && text == "by threes\nplease"
+        let _ = g.in_it(child) { h => queued(h.event, "") }
+
+        // The same goes where the one above shows it.
+        let agent = ""
+        for (_, h) in f.seen { if agent == "" && h.agent is .Some(a) { agent = a.clone() } }
+        let _ = f.in_it(main) { h => queued(h.event, "by threes\nplease") }
+        let _ = f.in_it(main) { h => queued(h.event, "") }
+        f.command(main, .Say { agent: agent.clone(), text: "by fours" })
+        let _ = f.in_it(main) { h => queued(h.event, "by fours") }
+        f.command(main, .Within { agent: agent.clone(), command: .TakeBack { id: 0, to: 0 } })
+        let _ = f.in_it(main) { h => h.event is .TakenBack { text, .. } && text == "by fours" }
+        let _ = g.in_it(child) { h => queued(h.event, "by fours") }
+        let _ = g.in_it(child) { h => queued(h.event, "") }
+        assert !g.saw_in(child) { h => h.event is .TakenBack { text, .. } && text == "by fours" }
+        g.say(child, "by twos")
+        let _ = f.in_it(main) { h => queued(h.event, "by twos") }
+        f.command(main, .Within { agent, command: .Force })
+        let _ = g.own(child) { e => e == .Answer { text: "nine, by twos" } }
+        f.is_idle(main)
+        let told = r.w.model.last("tool")
+        check(told.contains("nine, by twos"), told)
+        g.drop()
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "one that is done goes on by itself" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([hand_on("Count."), says("Counted."), says("eight, sorry"), says("Noted.")]).when(CHILD, [bash("echo 7"), says("seven")])) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.takes(main, "split it")
+        let child = r.of_task("Count.").id
+        let e = f.entry(child)
+        assert e.open && !e.working && e.about.is_empty()
+
+        // It has an engine of its own now.
+        assert !f.open_as(r.again(child)).joined
+        f.is_ready(child)
+        f.takes(child, "really?")
+        assert !f.saw_in(main) { h => h.event == .User { text: "really?" } }
+        assert f.entry(child).about.wrote
+
+        // The one that handed it off only hears of that when its user says so.
+        let _ = f.ok("session.report", of_session(child))
+        let _ = f.own(main) { e => e == .Answer { text: "Noted." } }
+        let heard = r.w.model.last("user")
+        check(heard.contains("handed off as `Count.`") && heard.contains("eight, sorry"), heard)
+        assert f.no("session.report", of_session(main)).contains("No agent handed")
+        r.end(f)
+    }
+}
+
+/// Who watched it to the end writes in it: the message goes to its own engine.
+@timeout(ms: 120000)
+test "a message to one that is done is not lost" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([hand_on("Count."), says("Counted."), says("eight, sorry")]).when(CHILD, [bash("sleep 0.5"), says("seven")])) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .Child }
+        let child = r.of_task("Count.").id
+        assert f.open_as(r.again(child)).joined
+        f.is_idle(main)
+        assert f.saw_in(child) { h => h.event is .Idle }
+
+        f.say(child, "really?")
+        let _ = f.own(child) { e => e is .Stopped }
+        let late = f.own(child) { e => e is .Unheard }
+        let _ = f.open(r.again(child))
+        f.is_ready(child)
+        if late is .Unheard { commands } { f.command(child, commands[0]) }
+        let _ = f.own(child) { e => e == .Answer { text: "eight, sorry" } }
+        r.end(f)
+    }
+}
+
+priv fn archives(id: str, on: bool) -> std.json.Value { serde.obj([("session", serde.string(id)), ("on", serde.flag(on))]) }
+
+@timeout(ms: 120000)
+test "what nobody touched goes to the archive" {
+    provide { rt.Real } {
+        let both = hand_on("Count one.").and_calls("agent", j("{'task': 'Count two.'}"))
+        let s = script([both, says("Counted."), says("Fine."), says("Fine.")]).when(CHILD, [bash("sleep 0.5"), bash("sleep 0.5"), says("seven"), says("seven"), says("seven")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .ToolStart { args, .. } && args == "sleep 0.5" }
+        let (one, two) = (r.of_task("Count one."), r.of_task("Count two."))
+        f.command(main, .Say { agent: two.origin.call.clone(), text: "and then?" })
+        f.is_idle(main)
+        std.sys.Clock.sleep(std.time.millis(200))
+        // Its result is new.
+        assert f.entry(one.id).about.standing != .Archived
+
+        f.takes(main, "good")
+        let _ = f.entry_when(one.id) { e => e.about.standing == .Archived }
+        // The user wrote in it.
+        assert f.entry(two.id).about.standing != .Archived
+
+        // One that is brought back stays, and one that nobody touched goes with its parent.
+        let _ = f.ok("session.archive", archives(one.id, false))
+        f.takes(main, "good")
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert f.entry(one.id).about.standing != .Archived
+        f.close(main)
+        let _ = f.ok("session.delete", serde.obj([("sessions", serde.texts([main.clone()]))]))
+        assert agent.list_sessions(r.w.path("home")).map({ s => s.title.clone() }) == ["Count two."]
+        r.end(f)
+    }
+}
+
+/// What the command `cheaphand sessions archive` leaves is looked at once the command is done.
+@timeout(ms: 120000)
+test "an agent puts away what it no longer needs" {
+    provide { rt.Real } {
+        let s = script([hand_on("Count."), bash("echo done"), says("Put away."), bash("echo done"), says("It stays."), says("I see.")]).when(CHILD, [bash("echo 7"), says("seven")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        let sends = agent.sends_of(r.w.path("home"), main)
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .ToolEnd { output, .. } && output.starts_with("seven") }
+        let child = r.of_task("Count.").id
+        let _ = try rt.make_dirs(sends, 0o755)
+        let _ = try rt.write_into("$sends/1.away", child)
+        f.is_idle(main)
+        let _ = f.entry_when(child) { e => e.about.standing == .Archived }
+
+        let _ = try rt.write_into("$sends/2.away", main)
+        f.takes(main, "and this one")
+        assert f.entry(main).about.standing == .Open
+        f.takes(main, "so?")
+        let heard = r.w.model.last("user")
+        check(heard.contains("wasn't put away: no agent of yours made it"), heard)
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "what is handed on further down shows on every level" {
+    provide { rt.Real } {
+        let s = script([hand_on("upper"), says("Done.")]).when("upper", [hand_on("lower"), says("from above")]).when("lower", [bash("make lower"), says("from below")])
+        let .Some(r) = rig_with(s, .None) { mut w => w.set("agent_depth", serde.num(2)); w.set("permissions", serde.string("ask")) } else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let e = f.in_it(main) { h => h.event is .Permission }
+        let id = if e is .Permission { id, .. } { id.clone() } else { "" }
+        let (upper, lower) = (r.of_task("upper"), r.of_task("lower"))
+        assert upper.origin.from == main && lower.origin.from == upper.id
+        for s in [main.clone(), upper.id.clone(), lower.id.clone()] { check(f.entry(s).asks, s) }
+        let g = r.front()
+        let _ = g.open(r.again(upper.id))
+        let call = lower.origin.call.clone()
+        let _ = g.in_it(upper.id) { h => h.agent == .Some(call.clone()) && h.event is .Permission }
+        assert g.saw_in(upper.id) { h => h.agent is .None && h.event is .Child { child, .. } && child == lower.id }
+        g.command(upper.id, once(id, .Once))
+        g.is_idle(upper.id)
+        f.is_idle(main)
+        assert g.saw_in(upper.id) { h => h.agent is .None && h.event == .Answer { text: "from above" } }
+        g.drop()
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "the end of the one above stops it and it can go on" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([hand_on("Count."), says("I was stopped.")]).when(CHILD, [bash("echo 7; sleep 20")])) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .ToolOutput }
+        let child = r.of_task("Count.").id
+        let _ = f.open(r.again(child))
+        f.close(main)
+        f.is_idle(child)
+        let _ = f.own(child) { e => e is .Stopped }
+        let _ = f.open(r.again(child))
+        f.is_ready(child)
+        f.takes(child, "go on")
+        let last = serde.encode(r.latest())
+        check(last.contains("sleep 20") && last.contains("go on"), last)
+        assert r.of_task("Count.").permissions == .Some(.All)
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "what the user said to it waits there when the one above ends" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([hand_on("Count."), says("I was stopped.")]).when(CHILD, [bash("echo 7; sleep 20"), says("In blue it is.")])) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.in_it(main) { h => h.event is .ToolOutput }
+        let child = r.of_task("Count.").id
+        let _ = f.open(r.again(child))
+        f.say(child, "count in blue")
+        let _ = f.own(child) { e => e is .Queue { list, .. } && list.any({ q => q.text == "count in blue" }) }
+        // The record says so already, should the server be killed.
+        wait_for("it is written down") { => !r.of_task("Count.").owed.waits.is_empty() }
+        assert r.of_task("Count.").owed.waits == ["count in blue"]
+        f.close(main)
+        let _ = f.own(child) { e => e is .Stopped }
+        let _ = f.open(r.again(child))
+        f.is_ready(child)
+        f.takes(child, "go on")
+        // The runtime may have come to it while the session closed, and then it isn't said again.
+        let heard = serde.encode(at(r.latest(), "messages"))
+        check(times(heard, "count in blue") == 1 && heard.contains("go on"), heard)
+        assert r.of_task("Count.").owed.waits.is_empty()
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "one that never began can be opened" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([hand_on("Count."), says("Seven.")])) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.say(main, "split it")
+        let _ = f.own(main) { e => e is .Child }
+        // It is still being opened.
+        let child = r.of_task("Count.").id
+        let _ = f.open(r.again(child))
+        f.close(main)
+        let _ = f.own(child) { e => e is .Stopped }
+        assert r.of_task("Count.").hears != ""
+        let _ = f.open(r.again(child))
+        f.is_ready(child)
+        f.takes(child, "go on")
+        let heard = r.w.model.last("user")
+        check(heard.contains("Count.\ngo on") && heard.contains("handed off by another session"), heard)
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "what is forbidden later is so in what was handed off" {
+    provide { rt.Real } {
+        let s = script([hand_on("Count."), says("Done.")]).when("count again", [bash("touch counted"), says("I tried.")]).when(CHILD, [says("Counted.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let main = f.begin(r.new_session())
+        f.takes(main, "split it")
+        let child = r.of_task("Count.").id
+        // It goes its own way from here on.
+        let _ = f.open(r.again(child))
+        f.is_ready(child)
+        f.close(child)
+        let _ = f.own(child) { e => e is .Stopped }
+        f.command(main, .Rule { verdict: .Deny, rule: "bash(touch:*)", keep: .Session, remove: false })
+        let _ = f.own(main) { e => e is .Rules }
+        f.close(main)
+        let _ = f.own(main) { e => e is .Stopped }
+        let _ = f.open(r.again(child))
+        f.takes(child, "count again")
+        assert r.w.model.last("tool").contains("touch")
+        assert !rt.exists(r.w.path("work/counted"))
+        r.end(f)
+    }
+}

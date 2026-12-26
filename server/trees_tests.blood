@@ -1,0 +1,748 @@
+/// The intents of sessions over the socket: agents take what is next, and what they need comes to the
+/// inbox.
+namespace server.tests
+
+priv const READY: protocol.IntentChange = .Ready { under: false }
+
+priv fn Front.tree(mut f: Front) -> protocol.Intents needs { rt.World } { serde.from_value<protocol.Intents>(f.ok("intents.get", j("{}"))) catch { e => testkit.stop(serde.text(e)) } }
+
+/// Adds an intent, and says which session it is.
+priv fn Front.add(mut f: Front, title: str, text: str, parent: str) -> str needs { rt.World } {
+    f.ok("intents.add", serde.to_value(protocol.NewIntent { title: title.clone(), text: text.clone(), parent: parent.clone() })).text("session")
+}
+
+priv fn Front.changes(mut f: Front, id: str, c: protocol.IntentChange) needs { rt.World } {
+    let _ = f.ok("intents.change", serde.obj([("session", serde.string(id)), ("change", serde.to_value(c))]))
+}
+
+/// One that an agent may take.
+priv fn Front.is_set(mut f: Front, title: str, parent: str) -> str needs { rt.World } {
+    let id = f.add(title, "$title works", parent)
+    f.changes(id, READY)
+    id
+}
+
+priv fn Front.runs_on(mut f: Front, at_once: u64) needs { rt.World } { let _ = f.ok("intents.run", serde.obj([("on", serde.flag(true)), ("at_once", serde.num(at_once))])) }
+
+/// Asks again whenever something is said to be different, until it fits.
+priv fn Front.until_tree(mut f: Front, what: str, fits: protocol.Intents -> bool) -> protocol.Intents needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    loop {
+        let t = f.tree()
+        if fits(t) { return t }
+        loop {
+            let now = std.sys.Clock.now()
+            let .Some((_, h)) = f.next(if until > now { until - now } else { 0 }) else { testkit.stop<()>("$what: it never came to that. It is ${serde.encode(serde.to_value(t))}"); return t }
+            if h.event is .Intents { break }
+        }
+    }
+}
+
+/// Until the turn of this session is over.
+priv fn Front.over_in(mut f: Front, session: str) needs { rt.World } { let _ = f.until_one { s, h => s == session && h.agent is .None && h.event is .Idle } }
+priv fn Front.takes_turn(mut f: Front, session: str, text: str) needs { rt.World } { f.say(session, text); f.over_in(session) }
+
+priv fn once_done(what: str) -> testkit.Say { testkit.call("progress", serde.obj([("done", serde.string(what))])) }
+priv fn progress(p: str) -> testkit.Say { testkit.call("progress", json(p)) }
+
+priv fn is_at(t: protocol.Intents, id: str, stage: protocol.Stage) -> bool { t.get(id) is .Some(i) && i.stage == stage }
+
+/// Why an intent waits for its user: the kind and the text.
+priv fn why_of(t: protocol.Intents, id: str) -> (protocol.WhyKind, str) {
+    if t.get(id) is .Some(i) { if i.why is .Some(w) { return (w.kind, w.text.clone()) } }
+    (.AllDone, "there is no reason")
+}
+
+priv fn titled(t: protocol.Intents, title: str) -> protocol.Intent needs { std.sys.Fs } {
+    for i in t.intents { if i.title == title { return i.clone() } }
+    testkit.stop("there is no $title")
+}
+
+/// The names of the tools in a request.
+priv fn tools_of(r: std.json.Value) -> Vec<str> {
+    let all = at(r, "tools")
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(text_at(all, "$i.function.name")) }
+    out
+}
+
+/// The first request of the session that `text` was said in.
+priv fn Rig.asked_of(r: Rig, text: str) -> std.json.Value needs { std.sys.Fs } {
+    for v in r.w.model.asked() { if serde.encode(at(v, "messages")).contains(text) { return v.clone() } }
+    testkit.stop("nobody was asked: $text")
+}
+
+priv fn Rig.heard(r: Rig) -> str { serde.encode(at(r.latest(), "messages")) }
+
+@timeout(ms: 240000)
+test "an intent is found out and worked through in one chat" {
+    provide { rt.Real } {
+        let spec = "Fine.\n\n```intent\nWhat: Customers pay by card\nDone when: The bank is asked\n```"
+        let s = script([])
+            .when("Title: Pay", [
+                says("By card or by invoice?"),
+                says(spec),
+                progress(r#"{"steps": [{"text": "Look", "state": "done"}, {"text": "Write", "state": "doing"}], "link": "https://github.com/o/r/pull/7"}"#),
+                // As some models write it.
+                progress(r#"{"steps": "[\"Look\", {\"text\": \"Write\", \"state\": \"in_progress\"}]"}"#),
+                progress(r#"{"steps": [{"text": "Look", "state": "done"}, {"text": "Write", "state": "nearly"}]}"#),
+                progress(r#"{"later": {"title": "Tidy up", "open": "Which warnings?"}}"#),
+                once_done("The bank is asked."),
+                says("Bye."),
+            ])
+            .when("Title: Charge", [once_done("It charges."), says("Bye.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let shop = f.add("Shop", "Money comes in", "")
+        let pay = f.add("Pay", "", shop)
+        let t = f.tree()
+        assert t.intents.all { i => i.draft }
+        assert !t.run && t.at_once == 1 && t.inbox.is_empty()
+        // Each is a session, and none of them runs or has a folder.
+        let all = f.sessions()
+        assert all.len() == 2 && all.all({ s => !s.open && s.cwd == "" })
+
+        let _ = f.open(protocol.OpenSession { resume: pay.clone() })
+        f.takes_turn(pay, "Let's see")
+        // It finds out first.
+        assert f.tree().get(pay) is .Some(i) && i.needs_intent()
+        let q = r.asked_of("Let's see")
+        let names = tools_of(q)
+        assert names[names.len() - 1] == "progress"
+        let told = serde.encode(at(q, "messages"))
+        for part in ["it is a draft", "State: draft", "- Shop: Money comes in"] { check(told.contains(part), "$part: $told") }
+        f.command(pay, .Run { name: "intent", args: "" })
+        f.over_in(pay)
+        let t = f.until_tree("the intent is written") { t => t.get(pay) is .Some(i) && i.text != "" }
+        let i = titled(t, "Pay")
+        assert i.id == pay && i.text == "What: Customers pay by card\nDone when: The bank is asked" && i.draft
+
+        // Shop is a draft, so nothing under it starts.
+        f.runs_on(1)
+        f.changes(pay, READY)
+        assert f.tree().working() == 0
+        let no = f.no("intents.start", of_session(pay))
+        check(no.contains("\"Shop\" above it isn't ready"), no)
+        let charge = f.is_set("Charge", shop)
+        f.changes(shop, READY)
+
+        let t = f.until_tree("both are done") { t => is_at(t, pay, .NeedsYou) && is_at(t, charge, .NeedsYou) }
+        assert why_of(t, pay) == (.SaysDone, "The bank is asked.")
+        let i = titled(t, "Pay")
+        assert i.steps.len() == 2 && i.steps[1].state == .Doing
+        let later = titled(t, "Tidy up")
+        assert later.needs_intent() && later.from == pay && later.parent == shop
+        assert t.inbox.map({ w => w.session.clone() }) == [charge.clone(), pay.clone()]
+
+        // The agent that found it out went on in the same chat, and heard that it is ready.
+        let told = ""
+        for v in r.w.model.asked() { let m = serde.encode(at(v, "messages")); if m.contains("Let's see") { told = m } }
+        check(told.contains("The intent of this session is ready") && told.contains("State: ready"), told)
+        let s = f.entry(pay)
+        check(s.cwd.ends_with("spaces/pay"), s.cwd)
+        assert s.about.attachments[0].target == "https://github.com/o/r/pull/7"
+        assert s.about.parent == shop && f.sessions().len() == 4
+
+        f.changes(pay, .Agree)
+        f.changes(charge, .Agree)
+        let _ = f.ok("session.archive", of_session(later.id))
+        let t = f.until_tree("all under it is done") { t => is_at(t, shop, .NeedsYou) }
+        assert t.inbox.len() == 1 && t.inbox[0].why.kind == .AllDone
+        r.end(f)
+    }
+}
+
+/// What `cheaphand intents lay` leaves for the server, which isn't there to run in these tests.
+priv fn lay(what: str) -> testkit.Say {
+    let quoted = what.replace("'", "'\\''")
+    bash("mkdir -p $$CHEAPHAND_SENDS && echo '$quoted' > $$CHEAPHAND_SENDS/1.tree")
+}
+
+@timeout(ms: 180000)
+test "a session lays out a goal under itself and takes it back" {
+    provide { rt.Real } {
+        let goal = r#"[{"title":"Pay","by_yourself":true,"open":"Which bank?","under":[{"title":"Look at two","intent":"A table of both"}]},{"title":"Imprint","by_yourself":true,"intent":"There is a page"}]"#
+        // One more where it only hears afterwards what came of it.
+        let s = script([says("We need cards."), lay(goal), says("It is there."), says("I see."), says("Good.")]).when("Title: Pay", [says("Which one?")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "What do we need?")
+        f.takes_turn(s, "Make a tree of it")
+        let t = f.until_tree("it is laid out") { t => t.intents.len() == 4 }
+        let (pay, look, page) = (titled(t, "Pay"), titled(t, "Look at two"), titled(t, "Imprint"))
+        assert t.get(s) is .Some(i) && i.plain
+        assert pay.parent == s && look.parent == pay.id && page.parent == s
+        assert pay.needs_intent() && !look.needs_intent() && page.draft
+        assert f.sessions().filter({ s => s.open }).len() == 1
+
+        // A chat below reads what was said above, and works where nobody else does.
+        let _ = f.open(protocol.OpenSession { resume: pay.id.clone() })
+        f.takes_turn(pay.id, "Which banks are there?")
+        let told = serde.encode(at(r.asked_of("Which banks are there?"), "messages"))
+        check(told.contains(r.w.path("home/sessions/${pay.id}/above.md")), told)
+        assert r.w.read("home/sessions/${pay.id}/above.md").contains("We need cards.")
+        check(told.contains("works in ${r.w.path("work")}."), told)
+
+        // The one above hears once of what was agreed below.
+        f.changes(page.id, .Text { text: "Both pages are there" })
+        f.takes_turn(s, "Anything new?")
+        let told = r.heard()
+        check(times(told, "Both pages are there") == 1, told)
+        check(told.contains("What stands under this session is different"), told)
+        // It also heard what came of its own, with their ids.
+        check(told.contains("What stands under this session now") && told.contains(pay.id[..8]), told)
+
+        assert f.ok("intents.undo", of_session(s)).text("said") == "Took back 1 draft. 2 stay, since you had to do with them."
+        assert f.tree().get(look.id) is .None
+        assert f.sessions().len() == 3
+        assert f.no("intents.undo", of_session(s)).contains("Nothing was laid out")
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "a tree is made with the user one step after the other" {
+    provide { rt.Real } {
+        let level = r#"[{"title":"Pay","open":"Which bank?"},{"title":"Imprint","open":"Whose name?"}]"#
+        let goal = r#"{"id":"this","intent":"What: A shop\nDone when: It sells"}"#
+        // The last that was said decides, however often it hears something between.
+        let s = script([])
+            .when("Work on the intent", [says("I built it.")])
+            .when("Those two", [lay(level), says("Pay comes next.")])
+            .when("that is the goal", [lay(goal), says("The goal is there.")])
+            .when("Lay out the shop", [lay(level), says("First the goal.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "Lay out the shop")
+        let told = r.heard()
+        check(told.contains("The goal of this session isn't written down yet"), told)
+        assert f.tree().intents.len() == 1
+
+        // The goal is the intent of the session, and what its agent hears of it.
+        f.takes_turn(s, "Yes, that is the goal")
+        let t = f.until_tree("the goal is written down") { t => t.of(s) is .Some(_) }
+        assert t.of(s) is .Some(i) && i.draft && i.text.contains("It sells") && !i.laid
+        assert r.heard().contains("The goal of this session is written down.")
+        f.takes_turn(s, "Those two")
+        let told = r.heard()
+        check(times(told, "It is still a draft") == 1, told)
+        let t = f.until_tree("two are under it") { t => t.intents.len() == 3 }
+        assert t.get(t.to_settle()[0]) is .Some(i) && i.title == "Pay"
+        check(told.contains("Pay (draft, next to settle)"), told)
+
+        // Without anything under it, it is done here, where the agent has no way to say that it is.
+        let _ = f.ok("intents.undo", of_session(s))
+        f.changes(s, READY)
+        let _ = f.ok("intents.start", of_session(s))
+        let t = f.until_tree("it is done") { t => is_at(t, s, .NeedsYou) }
+        assert why_of(t, s) == (.SaysDone, "I built it.")
+        assert rt.exists(r.w.path("home/sessions/$s/intent.md"))
+        r.end(f)
+    }
+}
+
+/// The instructions that a session kept, by what is listed of it.
+priv fn Front.prompt_of(mut f: Front, id: str) -> str needs { rt.World } { f.entry(id).about.prompt.text.clone() }
+
+@timeout(ms: 300000)
+test "one that is laid out may have instructions of its own" {
+    provide { rt.Real } {
+        let all = r#"[{"title":"Pay","by_yourself":true,"open":"Which bank?","prompt":"Ask the bank first.","under":[{"title":"Look at two","open":"Which?"}]},{"title":"Judge","by_yourself":true,"open":"Is it any good?","prompt":"You are a judge.","prompt_alone":true}]"#
+        let other = r#"{"id":"Pay","prompt":"Never ask.","agreed":true}"#
+        let s = script([lay(all), says("There."), says("I see.")])
+            .when("Tell it otherwise", [lay(other), says("Oh."), says("Oh."), says("Oh.")])
+            .when("Title: Pay", [says("Which one?"), says("Fine."), says("Good.")])
+            .when("Title: Look at two", [says("Hm.")])
+            .when("Title: Judge", [says("No.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "Lay it out by yourself")
+        let t = f.until_tree("it is laid out") { t => t.intents.len() == 4 }
+        let (pay, look, judge) = (titled(t, "Pay").id, titled(t, "Look at two").id, titled(t, "Judge").id)
+        let _ = f.open(protocol.OpenSession { resume: pay.clone() })
+        f.takes_turn(pay, "Go to the bank")
+        let told = serde.encode(at(r.asked_of("Go to the bank"), "messages.0.content"))
+        check(told.contains("Ask the bank first.") && told.contains("not the user's"), told)
+        let whole = told.len()
+        // Nothing of it goes on to those under it.
+        let _ = f.open(protocol.OpenSession { resume: look.clone() })
+        f.takes_turn(look, "Look at both")
+        assert !serde.encode(r.asked_of("Look at both")).contains("Ask the bank first.")
+        let _ = f.open(protocol.OpenSession { resume: judge.clone() })
+        f.takes_turn(judge, "Is it good?")
+        let told = serde.encode(at(r.asked_of("Is it good?"), "messages.0.content"))
+        check(told.starts_with("\"Instructions for this session") && told.contains("You are a judge."), told)
+        check(told.len() < whole, told)
+
+        // The user's own hand counts, from the next message on, and no agent writes over it.
+        f.change(pay, .Prompt { text: "Ask me first.", alone: false }) catch { e => testkit.stop<()>(e.message) }
+        f.takes_turn(pay, "And now?")
+        let told = serde.encode(at(r.asked_of("And now?"), "messages"))
+        check(times(told, "Ask me first.") == 1, told)
+        check(told.contains("The user's instructions for this session alone"), told)
+        f.takes_turn(s, "Tell it otherwise")
+        f.takes_turn(s, "What came of it?")
+        let told = r.heard()
+        check(told.contains("The user has changed the instructions of"), told)
+        f.change(pay, .Prompt { text: "", alone: false }) catch { e => testkit.stop<()>(e.message) }
+        f.takes_turn(pay, "At last")
+        let told = serde.encode(at(r.asked_of("At last"), "messages"))
+        check(told.contains("don't hold any more"), told)
+        let about = f.entry(pay).about
+        assert about.prompt.theirs && about.prompt.text == ""
+
+        // What stays when the rest is taken back keeps what it was given.
+        let _ = try f.call("intents.undo", of_session(s))
+        assert f.prompt_of(judge) == "You are a judge." && f.prompt_of(pay) == ""
+
+        // Its command has it done itself, by the name that it left it by, and hears of its own.
+        let sends = "home/sessions/$s/sends"
+        r.w.write("$sends/1.tree", r#"{"title": "No", "open": "x"}"#)
+        r.w.write("$sends/2.tree", r#"{"title": "Ship", "open": "x", "by_yourself": true}"#)
+        let no = f.no("intents.laid", params([("session", s.clone()), ("name", "1.tree")]))
+        check(no.contains("isn't written down yet"), no)
+        let two = params([("session", s.clone()), ("name", "2.tree")])
+        let yes = f.ok("intents.laid", two).text("told")
+        check(yes.contains(" Ship (draft"), yes)
+        assert f.ok("intents.laid", two).text("told") == ""
+        r.end(f)
+    }
+}
+
+@timeout(ms: 180000)
+test "what the user had to do with stays when the rest is taken back" {
+    provide { rt.Real } {
+        let goal = r#"[{"title":"A","by_yourself":true,"intent":"a"},{"title":"B","by_yourself":true,"intent":"b"},{"title":"C","by_yourself":true,"intent":"c"},{"title":"D","by_yourself":true,"intent":"d"}]"#
+        let s = script([lay(goal), says("There."), lay(r#"{"id":"zz","intent":"else"}"#), says("Oh.")]).when("Title: B", [says("Hm.")]).when("Something else", [says("Yes?")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "Make a tree")
+        let t = f.until_tree("it is laid out") { t => t.intents.len() == 5 }
+        let (b, c, d) = (titled(t, "B").id, titled(t, "C").id, titled(t, "D").id)
+        // A tag, and a session of its own under one, are something too.
+        f.change(c, .Tag { tag: "soon", on: true }) catch { e => testkit.stop<()>(e.message) }
+        let other = f.open(r.new_session())
+        f.takes_turn(other, "Something else")
+        f.change(other, .Move { parent: d.clone() }) catch { e => testkit.stop<()>(e.message) }
+        let _ = f.open(protocol.OpenSession { resume: b.clone() })
+        f.takes_turn(b, "Is that all?")
+        // What can't be done is told to the agent, and nothing of it is.
+        f.takes_turn(s, "Change it")
+        let told = r.heard()
+        check(told.contains("Nothing was laid out.") && told.contains("zz isn't one of those"), told)
+        assert f.ok("intents.undo", of_session(s)).text("said") == "Took back 1 draft. 3 stay, since you had to do with them."
+        assert f.tree().get(b) is .Some(_)
+        r.end(f)
+    }
+}
+
+priv fn needing(t: protocol.Intents) -> u64 { t.intents.count { i => i.stage == .NeedsYou } }
+
+@timeout(ms: 180000)
+test "two are at work at once and a question is answered from the inbox" {
+    provide { rt.Real } {
+        let q = testkit.call("ask", j("{'question': 'Which bank?', 'choices': [{'label': 'A'}, {'label': 'B'}]}"))
+        let s = script([])
+            .when("Title: One", [q, once_done("With bank B."), says("Bye.")])
+            .when("Title: Two", [bash("curl -s http://127.0.0.1:1; true"), once_done("Two."), says("Bye.")])
+        let .Some(r) = rig_with(s, .None) { mut w => w.set("permissions", serde.string("ask")) } else { return }
+        let f = r.front()
+        let (one, two) = (f.is_set("One", ""), f.is_set("Two", ""))
+        f.runs_on(2)
+        let t = f.until_tree("both ask") { t => needing(t) == 2 && t.inbox.len() == 2 }
+        let q = protocol.Waiting {}
+        let p = protocol.Waiting {}
+        for w in t.inbox { if w.session == one { q = w.clone() } else { p = w.clone() } }
+        assert q.why.kind == .Question && q.title == "Which bank?" && q.why.choices.len() == 2
+        assert p.session == two && p.why.kind == .Permission && p.chat == "Two"
+        // One who looks at the session sees the question there.
+        let looks = serde.obj([("session", serde.string(one)), ("on", serde.flag(true))])
+        let _ = f.ok("session.look", looks)
+        assert f.tree().inbox.len() == 1
+        let _ = f.ok("session.look", serde.obj([("session", serde.string(one)), ("on", serde.flag(false))]))
+        assert f.tree().inbox.len() == 2
+        // Nobody sees it any more who left without a word on that.
+        let _ = f.ok("session.look", looks)
+        f.leave(one)
+        assert f.tree().inbox.len() == 2
+
+        f.command(one, protocol.Command.reply(q.why.id, "B"))
+        f.command(two, once(p.why.id, .Once))
+        let t = f.until_tree("both are done") { t => needing(t) == 2 && t.inbox.all({ w => w.why.kind == .SaysDone }) }
+        assert why_of(t, one) == (.SaysDone, "With bank B.")
+        r.end(f)
+    }
+}
+
+/// Those that Run has begun share what may be used, and what isn't begun by then waits.
+@timeout(ms: 180000)
+test "the agents stop once the credits are used up" {
+    provide { rt.Real } {
+        let step = bash("echo hi").costs(1000)
+        let s = script([])
+            .when("Title: First", [step.clone(), once_done("It works.").costs(1000), says("Bye.")])
+            .when("Title: Second", [step.clone(), says("That is half of it."), once_done("Now it works."), says("Bye.")])
+            .when("Title: Third", [step, once_done("This too."), says("Bye.")])
+        let .Some(r) = rig_with(s, .None) { mut w => w.set("most_credits", serde.num(3)) } else { return }
+        let f = r.front()
+        let (first, second, third) = (f.is_set("First", ""), f.is_set("Second", ""), f.is_set("Third", ""))
+        f.runs_on(1)
+        let t = f.until_tree("they stop") { t => !t.run && is_at(t, second, .NeedsYou) }
+        check(t.paused.contains("credits"), t.paused)
+        assert why_of(t, first) == (.SaysDone, "It works.")
+        let (kind, words) = why_of(t, second)
+        check(kind == .Stopped && words.contains("credits"), words)
+        assert is_at(t, third, .Open)
+        let last = r.heard()
+        assert last.contains("Title: Second") && last.contains("credits for this are used up")
+
+        // Run gives them as many again.
+        f.runs_on(1)
+        let t = f.until_tree("the third is done") { t => is_at(t, third, .NeedsYou) }
+        assert why_of(t, second) == (.SaysDone, "Now it works.")
+        assert why_of(t, third) == (.SaysDone, "This too.")
+        assert t.run && t.paused == ""
+        r.end(f)
+    }
+}
+
+@timeout(ms: 300000)
+test "one that isnt done goes on and is there after a restart" {
+    provide { rt.Real } {
+        // The server that ends may still hear the first "Third.".
+        let s = script([]).when("Title: Job", [
+            once_done("First."), says("Bye."), once_done("Second."), says("Bye."), says("Hm."), says("I can't."),
+            bash("sleep 60"), once_done("Third."), once_done("Third."), says("Bye."),
+        ])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let job = f.is_set("Job", "")
+        let _ = f.ok("intents.start", of_session(job))
+        let _ = f.until_tree("it is done") { t => is_at(t, job, .NeedsYou) }
+        f.changes(job, .NotYet { text: "The end is missing" })
+        let _ = f.until_tree("it is done again") { t => why_of(t, job).1 == "Second." }
+        assert serde.encode(at(r.w.model.asked()[2], "messages")).contains("The end is missing")
+
+        // It hears of what changed, is asked once why it stopped, and then its user is.
+        f.changes(job, .Text { text: "Nobody waits" })
+        f.changes(job, .NotYet { text: "" })
+        let t = f.until_tree("it stopped") { t => why_of(t, job).0 == .Stopped }
+        assert why_of(t, job).1 == "I can't."
+        let said = r.heard()
+        check(said.contains("Nobody waits") && said.contains("didn't say that it is done"), said)
+        assert t.inbox.len() == 1
+
+        // A server that ends takes nothing along.
+        let _ = f.ok("intents.start", of_session(job))
+        f.runs_on(1)
+        let _ = f.until_tree("it works") { t => is_at(t, job, .Working) }
+        wait_for("the model is asked") { => r.w.model.asked().len() >= 7 }
+        let r = r.restart(move f)
+        let f = r.front()
+        let t = f.until_tree("it is done at last") { t => is_at(t, job, .NeedsYou) }
+        assert why_of(t, job) == (.SaysDone, "Third.")
+        assert tools_of(r.latest()).contains("progress")
+        r.end(f)
+    }
+}
+
+@timeout(ms: 180000)
+test "stopping and failing leave it to the user" {
+    provide { rt.Real } {
+        let s = script([])
+            .when("Title: Slow", [bash("sleep 60"), once_done("Slow."), says("Bye.")])
+            .when("Title: Dear", [testkit.Say.fails_with(402, "Nothing left"), once_done("Dear."), says("Bye.")])
+            .when("Title: Next", [once_done("Next."), says("Bye.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let slow = f.is_set("Slow", "")
+        f.runs_on(1)
+        let _ = f.until_tree("it works") { t => is_at(t, slow, .Working) }
+        wait_for("the model is asked") { => !r.w.model.asked().is_empty() }
+        let _ = f.ok("intents.stop", of_session(slow))
+        let t = f.tree()
+        assert why_of(t, slow).0 == .Stopped && t.inbox.is_empty()
+        let _ = f.ok("session.archive", serde.obj([("session", serde.string(slow)), ("force", serde.flag(true))]))
+
+        // What all would meet with pauses them all.
+        let (dear, next) = (f.is_set("Dear", ""), f.is_set("Next", ""))
+        let t = f.until_tree("it fails") { t => is_at(t, dear, .NeedsYou) }
+        assert why_of(t, dear).0 == .Failed
+        assert !t.run && t.paused != ""
+        assert is_at(t, next, .Open)
+        f.runs_on(1)
+        let t = f.until_tree("both are done") { t => is_at(t, dear, .NeedsYou) && is_at(t, next, .NeedsYou) }
+        assert why_of(t, dear).1 == "Dear." && t.paused == ""
+
+        // It goes with its session.
+        let _ = f.ok("session.delete", serde.obj([("sessions", serde.texts([dear.clone()])), ("force", serde.flag(true))]))
+        let _ = f.until_tree("it is gone") { t => t.get(dear) is .None && t.get(slow) is .Some(i) && i.archived }
+        r.end(f)
+    }
+}
+
+/// Has a command go on in the background until the file `end` is there, and then says something.
+priv fn left_running() -> testkit.Say { testkit.call("bash", j("{'command': 'while ! test -e end; do sleep 0.05; done; echo > ended', 'background': true}")) }
+
+priv fn sleeps(e: protocol.Event) -> bool { e is .ToolStart { args, .. } && args == "sleep 60" }
+
+@timeout(ms: 180000)
+test "what runs in the background has no stopped agent go on" {
+    provide { rt.Real } {
+        let s = script([]).when("Title: Watched", [left_running(), bash("sleep 60"), says("I went on.")]).when("Title: Alone", [left_running(), bash("sleep 60")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let watched = f.is_set("Watched", "")
+        f.runs_on(2)
+        let _ = f.until_tree("it works") { t => is_at(t, watched, .Working) }
+        let _ = f.open(protocol.OpenSession { resume: watched.clone() })
+        let _ = f.until { e => sleeps(e) }
+        let _ = f.ok("intents.stop", of_session(watched))
+        f.over_in(watched)
+        let asked = r.w.model.asked().len()
+        let cwd = if agent.load_session(r.w.path("home"), watched) is .Some(m) { m.cwd.clone() } else { "" }
+        let _ = try rt.write_into(std.path.join(cwd, "end"), "")
+        let _ = f.until { e => e is .Tasks { list } && list.is_empty() }
+        std.sys.Clock.sleep(std.time.millis(300))
+        // Nobody asked for more.
+        assert r.w.model.asked().len() == asked
+        assert why_of(f.tree(), watched) == (.Stopped, "You stopped it.")
+
+        // Where nobody looks on, the command ends with it.
+        let alone = f.is_set("Alone", "")
+        let _ = f.until_tree("the other works") { t => is_at(t, alone, .Working) }
+        wait_for("it runs in the background") { => r.w.model.asked().any({ v => let m = serde.encode(at(v, "messages")); m.contains("Title: Alone") && m.contains("in the background") }) }
+        let _ = f.ok("intents.stop", of_session(alone))
+        wait_for("it doesn't stay open for the command") { => !f.entry(alone).open }
+        r.end(f)
+    }
+}
+
+@timeout(ms: 180000)
+test "what is put away at work is stopped" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([bash("sleep 60"), says("I went on.")]).when("Title: Job", [bash("sleep 60"), says("I went on.")])) else { return }
+        let f = r.front()
+        let job = f.is_set("Job", "")
+        f.runs_on(1)
+        let _ = f.until_tree("it works") { t => is_at(t, job, .Working) }
+        let _ = f.open(protocol.OpenSession { resume: job.clone() })
+        let _ = f.until { e => sleeps(e) }
+        let chat = f.open(r.new_session())
+        f.say(chat, "go")
+        let _ = f.until { e => sleeps(e) }
+        for id in [job, chat] {
+            let a = f.ok("session.archive", serde.obj([("session", serde.string(id)), ("force", serde.flag(false))]))
+            assert at(a, "busy").len() == 1
+            let _ = f.ok("session.archive", serde.obj([("session", serde.string(id)), ("force", serde.flag(true))]))
+            f.over_in(id)
+        }
+        assert f.tree().working() == 0 && r.w.model.asked().len() == 2
+        r.end(f)
+    }
+}
+
+@timeout(ms: 60000)
+test "a damaged file is said and kept" {
+    provide { rt.Real } {
+        let .Some(r) = rig_with(script([]), .None) { mut w => w.write("home/todo.json", "{\"todo\": {\"items\": [") } else { return }
+        let f = r.front()
+        let why = f.no("intents.get", j("{}"))
+        check(why.contains("todo.json.damaged"), why)
+        let _ = f.no("intents.run", j("{'on': true}"))
+        assert r.w.read("home/todo.json.damaged") == "{\"todo\": {\"items\": ["
+        let _ = f.add("New", "", "")
+        assert f.tree().intents.len() == 1
+        assert r.w.read("home/todo.json.damaged").ends_with("[")
+        r.end(f)
+    }
+}
+
+@timeout(ms: 60000)
+test "one that cant be taken leaves no session" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([])) else { return }
+        let f = r.front()
+        let long = "x".repeat(1 << 20)
+        assert f.no("intents.add", params([("title", "a"), ("text", long.clone())])).contains("too long")
+        assert f.sessions().is_empty()
+        let id = f.add("two\nlines $long", "It works", "")
+        let title = f.tree().intents[0].title.clone()
+        assert title.starts_with("two lines x") && title.len() == 200
+        assert f.sessions()[0].title == title
+        f.changes(id, .Title { text: "other\n$long" })
+        assert f.sessions()[0].title == f.tree().intents[0].title
+        r.end(f)
+    }
+}
+
+/// Its user made it with nothing in it, and wrote it by hand.
+@timeout(ms: 60000)
+test "one that is written by hand is called by what it says" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([])) else { return }
+        let f = r.front()
+        let one = f.add("", "", "")
+        f.changes(one, .Text { text: "Why: it is slow\nWhat: Make the parser faster.\nDone when: it is" })
+        let two = f.add("", "", "")
+        f.changes(two, .Text { text: "the docs say how" })
+        // It has a name from then on.
+        f.changes(two, .Text { text: "the docs say why" })
+        assert f.entry(one).title == "Make the parser faster"
+        assert f.entry(two).title == "the docs say how"
+        assert f.tree().get(one) is .Some(i) && i.title == "Make the parser faster"
+        r.end(f)
+    }
+}
+
+@timeout(ms: 60000)
+test "one that cant be kept leaves no session" {
+    provide { rt.Real } {
+        // It can be begun again there once the folder is back.
+        let .Some(r) = rig_with(script([]), .None) { mut w => let _ = sh(w.path("home"), "ln -s ${w.path("home/disk/i.json")} intents.json") } else { return }
+        let f = r.front()
+        assert f.no("intents.add", params([("title", "a"), ("text", "b")])).contains("can't be saved")
+        assert f.sessions().is_empty() && f.tree().intents.is_empty()
+        let _ = try rt.make_dirs(r.w.path("home/disk"), 0o755)
+        let id = f.add("a", "b", "")
+        assert f.tree().intents[0].id == id
+        r.end(f)
+    }
+}
+
+/// A request but for the session's id and the time, which stand in its messages.
+priv fn but_for_time(v: std.json.Value) -> str {
+    let t = "${serde.encode(at(v, "tools"))}${serde.encode(at(v, "messages"))}"
+    let (head, rest) = text.split_once(t, "/sessions/") ?? ("", "")
+    let (told, time) = text.split_once(rest, "<current_datetime>") ?? ("", "")
+    let (_, said) = text.split_once(time, "<") ?? ("", "")
+    "$head|${if told.len() > 36 { told[36..] } else { "" }}|$said"
+}
+
+@timeout(ms: 120000)
+test "other sessions are told nothing of it" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("a"), says("b"), says("c")])) else { return }
+        let f = r.front()
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "hello")
+        f.close(s)
+        let _ = f.add("Shop", "It sells", "")
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "hello")
+        // Each has a file named for it and the time in its message, and is the same otherwise.
+        let one = r.w.model.asked()[0].clone()
+        assert but_for_time(one).len() > 1000
+        testkit.same(but_for_time(r.latest()), but_for_time(one))
+        assert !serde.encode(one).contains("propose")
+        r.end(f)
+    }
+}
+
+/// What `cheaphand review` leaves for the server, which isn't there to run in these tests.
+priv fn sends(title: str) -> testkit.Say {
+    bash("mkdir -p $$CHEAPHAND_SENDS && echo '{\"root\": \"'$$PWD'\", \"branch\": \"b\", \"base\": \"main\", \"title\": \"$title\", \"files\": 1, \"add\": 1, \"del\": 0}' > $$CHEAPHAND_SENDS/1.json")
+}
+
+@timeout(ms: 240000)
+test "reviews and what agents came to are in the inbox" {
+    provide { rt.Real } {
+        let s = script([says("Whole.")])
+            .when("NOT MET", [says("MET: all there")])
+            .when("Title: Part", [sends("The part"), once_done("Look at it."), says("Bye."), says("Because.")])
+            .when("send it", [sends("The rest"), says("Sent.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let part = f.is_set("Part", "")
+        f.runs_on(1)
+        let t = f.until_tree("the review is there") { t => is_at(t, part, .NeedsYou) && t.inbox.any({ w => w.review is .Some(_) }) }
+        // One entry for both.
+        assert t.inbox.len() == 1
+        assert t.inbox[0].session == part && t.inbox[0].why.kind == .Review && t.inbox[0].title == "The part"
+
+        // Its user asks something by hand, and it is still done as the agent said.
+        let _ = f.open(protocol.OpenSession { resume: part.clone() })
+        f.takes_turn(part, "Why so?")
+        let t = f.until_tree("it is done as before") { t => is_at(t, part, .NeedsYou) }
+        assert why_of(t, part) == (.SaysDone, "Look at it.")
+        f.changes(part, .Agree)
+        assert f.tree().inbox.is_empty()
+
+        // Sessions outside the tree have theirs there as well.
+        let s = f.open(r.new_session())
+        f.takes_turn(s, "send it")
+        let t = f.until_tree("the other review is there") { t => t.inbox.len() == 1 }
+        let id = if t.inbox[0].review is .Some(v) { v.id } else { 0 }
+        f.change(s, .Dealt { id, on: true }) catch { e => testkit.stop<()>(e.message) }
+        let _ = f.until_tree("nothing waits") { t => t.inbox.is_empty() }
+
+        let s = f.open(r.new_session())
+        f.command(s, .Goal { text: "make it whole" })
+        let t = f.until_tree("the goal is reached") { t => t.inbox.len() == 1 }
+        assert t.inbox[0].session == s && t.inbox[0].why.kind == .SaysDone
+        let _ = f.ok("session.look", serde.obj([("session", serde.string(s)), ("on", serde.flag(true))]))
+        let _ = f.until_tree("it was seen") { t => t.inbox.is_empty() }
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "a sub agent has nothing to say of the intent" {
+    provide { rt.Real } {
+        let s = script([]).when("Paint it", [says("Painted.")]).when("Title: Fence", [testkit.call("agent", j("{'task': 'Paint it'}")), once_done("Done."), says("Bye.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let fence = f.is_set("Fence", "")
+        f.runs_on(1)
+        let _ = f.until_tree("it is done") { t => is_at(t, fence, .NeedsYou) }
+        assert !tools_of(r.asked_of("You are a sub-agent")).contains("progress")
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "one is begun by hand changed taken back and rewound" {
+    provide { rt.Real } {
+        let s = script([]).when("Title: Roof", [says("Slate or tiles?"), bash("sleep 60"), once_done("It is on."), says("Bye."), says("Back.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let roof = f.is_set("Roof", "")
+        let _ = f.open(protocol.OpenSession { resume: roof.clone() })
+        // What its user writes themselves is no reason to ask why the agent stopped.
+        f.takes_turn(roof, "What do you need?")
+        // It is still ready, for when its turn comes.
+        let _ = f.until_tree("it is ready still") { t => is_at(t, roof, .Open) }
+        assert r.w.model.asked().len() == 1
+
+        f.say(roof, "Slate")
+        let _ = f.until { e => e is .ToolStart }
+        assert is_at(f.tree(), roof, .Working)
+        f.changes(roof, .Draft)
+        let _ = f.until { e => e == .Idle { aborted: true } }
+        let t = f.tree()
+        assert t.get(roof) is .Some(i) && i.draft && i.stage == .Open && t.inbox.is_empty()
+
+        f.changes(roof, READY)
+        let _ = f.ok("intents.start", of_session(roof))
+        let _ = f.until_tree("it is done") { t => is_at(t, roof, .NeedsYou) }
+
+        // After a rewind another session goes on with it.
+        f.command(roof, .Points)
+        let (_, e) = f.until { e => e is .Points }
+        let first = if e is .Points { list, .. } { list[0].id.clone() } else { "" }
+        f.command(roof, .Rewind { at: first, talk: true, files: false, mine: false })
+        let (_, e) = f.until { e => e is .Moved }
+        let to = if e is .Moved { to, .. } { to.clone() } else { "" }
+        let _ = f.open(protocol.OpenSession { resume: to.clone() })
+        let t = f.tree()
+        assert t.of(to) is .Some(i) && i.title == "Roof" && t.get(roof) is .None
+        f.takes_turn(to, "Again")
+        assert tools_of(r.latest()).contains("progress")
+        assert r.heard().contains("Title: Roof")
+        r.end(f)
+    }
+}

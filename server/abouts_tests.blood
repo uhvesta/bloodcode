@@ -1,0 +1,213 @@
+/// Sessions about a pull request, with a stand-in for GitHub.
+namespace server.tests
+
+priv linear struct Desk { r: Rig, f: Front, hub: testkit.Forge, env: std.BTreeMap<str, str> }
+
+priv fn desk(s: testkit.Script) -> Option<Desk> needs { rt.World, std.sys.Env } {
+    let .Some(w) = world_of(s) else { return .None }
+    let hub = testkit.Forge.new(w) catch { e => testkit.stop(rt.io_text(e)) }
+    let env = hub.env(w)
+    let r = serves(move w, env, .None)
+    let f = r.front()
+    let all: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for k in env.keys() { all.insert(k.clone(), env.lookup(k) ?? "") }
+    .Some(Desk { r: move r, f: move f, hub, env: all })
+}
+
+priv fn Desk.end(move d: Desk) needs { rt.World } { let Desk { r, f, .. } = move d; r.end(f) }
+
+/// Why it can't be opened.
+priv fn Desk.wont(mut d: Desk, o: protocol.OpenSession) -> str needs { rt.World } { d.f.no("session.open", serde.to_value(protocol.OpenSession { env: d.env.clone(), ..o.clone() })) }
+priv fn Desk.open(mut d: Desk, o: protocol.OpenSession) -> str needs { rt.World } { d.f.open(protocol.OpenSession { env: d.env.clone(), ..o.clone() }) }
+
+/// What is told of its pull request next.
+priv fn Desk.pull(mut d: Desk, fits: protocol.PullOf -> bool) -> protocol.PullOf needs { rt.World } {
+    let (_, e) = d.f.until { e => e is .Pull { pull } && fits(pull) }
+    if e is .Pull { pull } { pull.clone() } else { protocol.PullOf {} }
+}
+
+/// The folder that it says it works in.
+priv fn Desk.folder(mut d: Desk) -> str needs { rt.World } {
+    let (_, e) = d.f.until { e => e is .Ready }
+    if e is .Ready { cwd, .. } { cwd.clone() } else { "" }
+}
+
+priv fn about() -> protocol.OpenSession { protocol.OpenSession { pull: testkit.PULL.clone() } }
+priv fn read(cwd: str, file: str) -> str needs { rt.World } { agent.text_of_file(std.path.join(cwd, file)) ?? "" }
+
+@timeout(ms: 240000)
+test "a session about a pull request" {
+    provide { rt.Real } {
+        let s = script([
+            says("It takes the coupon off once."),
+            // What it was told to look with runs without a question.
+            bash("git diff origin/main...HEAD"),
+            says("So it is."),
+            bash("git push origin HEAD"),
+            says("Then I leave it."),
+            says("I see it."),
+        ])
+        let .Some(d) = desk(s) else { return }
+        let s = d.open(about())
+        let p = d.pull { _ => true }
+        assert p.name == testkit.PULL && p.title == "Take the coupon off once" && p.newer == 0
+        let cwd = d.folder()
+        check(cwd.ends_with("/shop") && cwd.contains("/spaces/"), cwd)
+        assert read(cwd, "src/cart.rs").contains("saturating_sub")
+
+        // It is kept though nothing was said yet, with what belongs to it, and has nothing to lose.
+        let one = d.f.entry(s)
+        assert one.title == "Take the coupon off once"
+        assert one.about.attachments[0].target == p.url()
+        assert one.about.pull == .Some(p)
+        testkit.alike(at(d.f.ok("session.losses", serde.obj([("sessions", serde.texts([s.clone()]))])), "losses"), j("[]"))
+
+        // The agent hears of it in one line, and nothing of the repository's own instructions.
+        d.f.turn(s, "What does it do?")
+        let sent = serde.encode(d.r.w.model.asked()[0])
+        assert sent.contains(testkit.PULL) && sent.contains("git diff origin/main...HEAD")
+        check(!sent.contains("MOO"), sent)
+        let info = d.f.folder("folder.info", cwd)
+        assert !info.trusted && info.has_files
+
+        d.f.command(s, .Permissions { mode: .Ask })
+        d.f.seen = []
+        d.f.turn(s, "Is that so?")
+        assert !d.f.saw { e => e is .Permission }
+        d.f.command(s, .Permissions { mode: .All })
+
+        // Whatever runs without asking, what goes to GitHub doesn't.
+        d.f.say(s, "Push it")
+        d.f.command(s, once(d.f.asked().0, .Deny))
+        let _ = d.f.idle()
+
+        // Something new comes in, and is only taken when it is asked for.
+        d.hub.commit("src/cart.rs", "// new\n", "More")
+        d.hub.push()
+        assert at(d.f.ok("pull.look", of_session(s)), "pull.newer").as_u64() == .Some(1)
+        let _ = d.pull { p => p.newer == 1 }
+        assert !read(cwd, "src/cart.rs").contains("new")
+        let _ = try rt.write_into(std.path.join(cwd, "mine"), "x")
+        assert d.f.no("pull.update", of_session(s)).contains("aren't committed")
+        let _ = try std.sys.Fs.remove(std.path.join(cwd, "mine"))
+        // The agent's commands may write there from within a sandbox, and this is outside of it.
+        let ran = d.r.w.path("ran")
+        for (key, line) in [("remote.origin.uploadpack", "git-upload-pack"), ("filter.x.smudge", "cat"), ("filter.x.clean", "cat"), ("core.fsmonitor", "true")] {
+            let _ = sh(cwd, "git config $key 'touch $ran; $line'")
+        }
+        let _ = try rt.write_into(std.path.join(cwd, ".git/info/attributes"), "* filter=x\n")
+        let _ = sh(cwd, "git config protocol.ext.allow always && git config remote.origin.url 'ext::touch $ran'")
+        assert d.f.no("pull.update", of_session(s)).contains("can't be fetched")
+        let _ = sh(cwd, "git config remote.origin.url https://github.com/acme/shop.git")
+        let _ = d.f.ok("pull.update", of_session(s))
+        let p = d.pull { p => p.newer == 0 }
+        assert p.head == p.latest
+        assert read(cwd, "src/cart.rs") == "// new\n"
+        assert !rt.exists(ran)
+        d.f.turn(s, "And now?")
+        assert serde.encode(d.r.latest()).contains("has new commits, and the checkout is at")
+
+        // Its author wrote the last one anew.
+        d.hub.amend("Better")
+        d.hub.push()
+        let _ = d.f.ok("pull.look", of_session(s))
+        assert d.pull({ p => p.newer > 0 }).rewritten
+        let _ = d.f.ok("pull.update", of_session(s))
+        assert !d.pull({ p => p.newer == 0 }).rewritten
+        d.end()
+    }
+}
+
+@timeout(ms: 120000)
+test "an update runs nothing of a repository within" {
+    provide { rt.Real } {
+        let .Some(d) = desk(script([])) else { return }
+        let s = d.open(about())
+        let cwd = d.folder()
+        let ran = d.r.w.path("ran")
+        let sub = std.path.join(cwd, "sub")
+        let _ = sh(cwd, "mkdir sub && cd sub && git init -q && printf one > a && git add a && git commit -qm x && git remote add origin .")
+        let _ = sh(sub, "git config remote.origin.uploadpack 'touch $ran; git-upload-pack' && git config filter.x.clean 'touch $ran; cat'")
+        let _ = sh(sub, "echo 'a filter=x' > .git/info/attributes && printf two > a")
+        let head = sh(sub, "git rev-parse HEAD")
+        assert !rt.exists(ran)
+        let _ = sh(cwd, "git update-index --add --cacheinfo 160000,$head,sub && git commit -qm Mine && git config fetch.recurseSubmodules true && git config submodule.recurse true")
+        d.hub.commit("src/cart.rs", "// new\n", "More")
+        d.hub.push()
+        let why = d.f.no("pull.update", of_session(s))
+        check(why.contains("aren't in the pull request"), why)
+        assert !rt.exists(ran)
+        d.end()
+    }
+}
+
+@timeout(ms: 120000)
+test "it goes on though nothing was said in it" {
+    provide { rt.Real } {
+        let .Some(d) = desk(script([says("Yes.")])) else { return }
+        let s = d.open(about())
+        let _ = d.folder()
+        d.f.close(s)
+        assert d.open(protocol.OpenSession { resume: s.clone() }) == s
+        let _ = d.pull { _ => true }
+        let _ = d.folder()
+        d.f.turn(s, "Still there?")
+        let sent = serde.encode(d.r.w.model.asked()[0])
+        check(sent.contains(testkit.PULL), sent)
+        d.end()
+    }
+}
+
+@timeout(ms: 120000)
+test "only what was agreed to is posted" {
+    provide { rt.Real } {
+        let .Some(d) = desk(script([])) else { return }
+        let s = d.open(about())
+        let _ = d.folder()
+        let change = protocol.NoteChange.Add { root: "", at: protocol.Spot { file: "src/cart.rs", line: 2 }, code: "    sum.saturating_sub(coupon)", text: "Why not checked_sub?" }
+        let id = at(d.f.ok("notes.change", serde.obj([("session", serde.string(s)), ("change", serde.to_value(change))])), "threads.0.id").as_u64() ?? 0
+        assert d.hub.posted() == ""
+        let note = serde.obj([("id", serde.num(id)), ("text", serde.string("Why not checked_sub?"))])
+        let r = d.f.ok("pull.post", serde.obj([("session", serde.string(s)), ("notes", serde.list([note]))]))
+        assert r.text("url").contains("#review-1")
+        let got = json(d.hub.posted())
+        assert got.text("event") == "COMMENT"
+        let c = at(got, "comments.0")
+        assert c.text("path") == "src/cart.rs" && c.num("line") == 2 && c.text("side") == "RIGHT" && c.text("body") == "Why not checked_sub?"
+        let _ = d.f.until { e => e is .Notes { threads, .. } && !threads.is_empty() && threads[0].stands == .Resolved }
+        let _ = d.f.ok("pull.post", params([("session", s.clone()), ("text", "Thanks!")]))
+        assert d.hub.posted() == "{\"body\":\"Thanks!\"}"
+        d.end()
+    }
+}
+
+@timeout(ms: 120000)
+test "the list and what goes wrong" {
+    provide { rt.Real } {
+        let .Some(d) = desk(script([])) else { return }
+        let l = d.f.ok("pull.list", j("{}"))
+        assert text_at(l, "mine.0.name") == testkit.PULL && text_at(l, "reviews.0.by") == "ada"
+        let why = d.wont(protocol.OpenSession { pull: "acme/shop#7" })
+        check(why.contains("GitHub has no pull request acme/shop#7"), why)
+        for (said, want) in [("To get started with GitHub CLI, please run:  gh auth login", "aren't signed in"), ("error connecting to api.github.com", "can't be reached")] {
+            d.hub.breaks(said)
+            assert d.wont(about()).contains(want)
+            assert d.f.no("pull.list", j("{}")).contains(want)
+            d.hub.breaks("")
+        }
+        // GitHub knows of it, and the code can't be had; or it can, and no session comes of it.
+        let forge = d.r.w.path("forge")
+        let _ = sh(forge, "mv acme/shop.git away && mkdir acme/shop.git")
+        let why = d.wont(about())
+        check(why.contains("does not appear to be a git repo"), why)
+        let _ = sh(forge, "rmdir acme/shop.git && mv away acme/shop.git")
+        let why = d.wont(protocol.OpenSession { agent: "nobody", ..about() })
+        check(why.contains("nobody"), why)
+        d.env.insert("PATH", "/nowhere")
+        let why = d.wont(about())
+        check(why.contains("gh isn't installed"), why)
+        // Nothing of what couldn't be done is left.
+        assert entries(d.r.w.path("home/spaces")) == 0
+        d.end()
+    }
+}

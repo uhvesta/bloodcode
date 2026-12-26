@@ -1,0 +1,401 @@
+/// Sessions that agents start and tell things, and what is kept about sessions.
+namespace server.tests
+
+@timeout(ms: 120000)
+test "servers go off in every open session at once" {
+    provide { rt.Real } {
+        let .Some(r) = rig_with(script([]), .None) { mut w => w.set("mcp_servers", j("{'kb': {'command': 'false'}}")) } else { return }
+        let (a, b) = (r.front(), r.front())
+        let one = a.begin(r.new_session())
+        let two = b.begin(r.new_session())
+        a.command(one, .McpSwitch { name: "kb", on: false })
+        assert b.until({ e => kb(e, false, true) }).0 == two
+        b.command(two, .McpSwitch { name: "kb", on: true })
+        // The switch for all, as the settings page has it.
+        let _ = a.ok("settings.set", j("{'key': 'mcp', 'value': 'false'}"))
+        let _ = a.until { e => kb(e, true, false) }
+        let _ = b.until { e => kb(e, true, false) }
+        // And as another program does it, or the user in the file.
+        r.w.set("mcp", serde.flag(true))
+        r.w.set("mcp_off", j("['kb']"))
+        let _ = b.until { e => kb(e, false, true) }
+        a.drop()
+        b.drop()
+        let f = r.front()
+        r.end(f)
+    }
+}
+
+/// The server `kb` is off, by itself or with all of them.
+priv fn kb(e: protocol.Event, all: bool, own: bool) -> bool {
+    e is .Mcp { list, off } && off == all && list.any({ m => m.name == "kb" && m.off == own && m.status == "disabled" })
+}
+
+/// The agent starts a session, which stands in the tree under its own and goes its own way: its
+/// answer, what it used and a stop above don't pass between the two.
+@timeout(ms: 120000)
+test "a session that an agent starts goes its own way" {
+    provide { rt.Real } {
+        let s = script([errand("new", "Look around."), says("It's on its way."), bash("sleep 9")]).when(OTHER, [bash("sleep 0.6; echo seen"), says("all quiet")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let main = f.begin(with(r.new_session(), .All))
+        f.say(main, "start a session that looks around")
+        let (_, e) = f.until { e => e is .Child }
+        let (session, title) = if e is .Child { child, title, .. } { (child, title) } else { ("", "") }
+        assert title == "Look around."
+        // It didn't wait.
+        assert f.idle() == main
+        assert r.w.model.last("tool").contains("don't come back here")
+        let _ = f.open(r.again(session))
+        f.say(main, "and now something long")
+        let _ = f.until { e => e is .ToolStart { args, .. } && args == "sleep 9" }
+        f.command(main, .Abort)
+        let _ = f.until { e => e == .Answer { text: "all quiet" } }
+
+        assert f.count({ s, e => s == main && e is .Told }) == 0
+        assert f.count({ s, e => s == session && e is .Told }) == 1
+        assert f.count({ s, e => s == main && e == .Answer { text: "all quiet" } }) == 0
+        let used: u64 = 0
+        for (s, h) in f.seen { if s == main && h.event is .Usage { input, .. } { used = input } }
+        // Only its own three requests count.
+        assert used == 300
+        let entry = f.entry(session)
+        assert entry.title == "Look around." && entry.how == "agent" && entry.about.parent == main
+        assert !r.requests("something long").any { t => t.contains("all quiet") }
+        r.end(f)
+    }
+}
+
+/// Asked by its user, an agent finds any session by its title, tells it something and reads it.
+@timeout(ms: 120000)
+test "a session is told by its title" {
+    provide { rt.Real } {
+        let s = script([says("Noted."), errand("the docs", "Use v2."), says("Told."), errand("the docs", ""), says("Hm."), errand("nowhere", "x"), says("Hm.")]).when(OTHER, [says("v2 it is")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let docs = f.talked(with(r.new_session(), .Ask), "Write the docs")
+        let main = f.begin(with(r.new_session(), .Ask))
+        f.say(main, "tell the docs session to use v2")
+        let (id, tool, detail, _) = f.asked()
+        assert tool == "session" && detail == "\"tell the docs session to use v2\" tells \"Write the docs\":\n\nUse v2."
+        f.command(main, once(id, .Once))
+        let (x, y) = (f.idle(), f.idle())
+        assert (x == docs && y == main) || (x == main && y == docs)
+
+        f.say(main, "tell it nothing")
+        let _ = f.idle()
+        let told = r.w.model.last("tool")
+        check(told.contains("task is empty"), told)
+
+        f.say(main, "tell nowhere")
+        let _ = f.idle()
+        let read = r.w.model.last("tool")
+        check(read.starts_with("No session is called that.") && read.contains(docs), read)
+        r.end(f)
+    }
+}
+
+/// A refusal starts nothing. What another session says isn't the user's word: it leads no further,
+/// whatever runs without asking.
+@timeout(ms: 120000)
+test "a message of another session leads no further by itself" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([errand("new", "Go."), errand("new", "Tell the others."), says("Good.")]).when(OTHER, [errand("new", "Spread.")])) else { return }
+        let f = r.front()
+        let main = f.begin(with(r.new_session(), .Ask))
+        f.say(main, "start one")
+        f.command(main, once(f.asked().0, .Deny))
+        let _ = f.idle()
+        assert f.sessions().len() == 1
+
+        f.command(main, .Permissions { mode: .All })
+        f.say(main, "start one")
+        let session = f.child()
+        let _ = f.open(r.again(session))
+        let (who, id, why) = f.asked_in()
+        assert who == session
+        check(why.starts_with("Another session's message"), why)
+        f.command(session, once(id, .Deny))
+        while f.idle() != session {}
+        assert f.sessions().len() == 2
+        r.end(f)
+    }
+}
+
+/// Nor by a sub-agent, whose task isn't the user's word either.
+@timeout(ms: 120000)
+test "a message of another session leads no further by a sub agent" {
+    provide { rt.Real } {
+        let look = "cheaphand sessions find tap"
+        let s = script([])
+            .when(OTHER, [testkit.call("agent", j("{'task': 'Find it.'}")), says("No.")])
+            .when("Find it.", [bash(look), says("Nothing.")])
+            .when("start", [errand("new", "Go."), says("Good.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let main = f.begin(with(r.new_session(), .All))
+        f.say(main, "start one")
+        let _ = f.open(r.again(f.child()))
+        let (_, _, detail, why) = f.asked()
+        assert detail == look
+        check(why.starts_with("Another session's message"), why)
+        r.end(f)
+    }
+}
+
+/// A person puts an empty session under another. It works in the same folder, at any depth.
+@timeout(ms: 120000)
+test "a person puts a session under another" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("a"), says("b"), says("c")])) else { return }
+        let f = r.front()
+        let parent = f.talked(r.new_session(), "one")
+        for text in ["two", "three"] {
+            let id = f.talked(protocol.OpenSession { parent: parent.clone(), ..r.nowhere() }, text)
+            let (new, above) = (f.entry(id), f.entry(parent))
+            assert new.about.parent == parent && new.how == "" && new.cwd == above.cwd
+            parent = id
+        }
+        let _ = f.no("session.open", serde.to_value(protocol.OpenSession { parent: "gone", ..r.new_session() }))
+        r.end(f)
+    }
+}
+
+/// A request to the model but for the session and the time of the message.
+priv fn timeless(v: std.json.Value, id: str) -> str {
+    let t = serde.encode(v).replace(id, "ID")
+    let (a, b) = text.split_once(t, "<current_datetime>") ?? ("", "")
+    let (_, rest) = text.split_once(b, "<") ?? ("", "")
+    "$a$rest"
+}
+
+/// The tree is its owner's: it is kept, it says no to what can't be, other windows hear of it, and
+/// the model gets not a word of it.
+@timeout(ms: 120000)
+test "what is kept about a session stays with people" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("ok"), says("ok"), says("ok"), says("ok"), says("ok")])) else { return }
+        let f = r.front()
+        let a = f.talked(r.new_session(), "same words")
+        // The next one has all there is before it is asked anything.
+        let b = f.begin(r.new_session())
+        let other = r.front()
+        let _ = other.sessions()
+        let changes: Vec<protocol.AboutChange> = [
+            .Tag { tag: "zebra", on: true },
+            .Attach { target: "https://example.com/zebra" },
+            .Attach { target: "/tmp/zebra.log" },
+            .Link { session: a.clone(), label: "zebra" },
+            .Move { parent: a.clone() },
+            .Pin { on: true },
+            .Stand { standing: .Shelved },
+        ]
+        for c in changes { f.change(b, c) catch { e => testkit.stop<()>(e.message) } }
+        let _ = other.until { e => e is .Sessions }
+        f.turn(b, "same words")
+        let asked = r.w.model.asked()
+        // The time of the message is all that may differ.
+        testkit.same(timeless(asked[1], b), timeless(asked[0], a))
+        assert !serde.encode(asked[1]).contains("zebra")
+        let kept = f.entry(b).about
+        assert kept.parent == a && kept.tags.len() == 1 && kept.links.len() == 1
+        assert kept.attachments.len() == 2 && kept.past.len() == 6 && kept.pinned
+        let wrong: Vec<(str, std.json.Value, str)> = [
+            (a.clone(), serde.to_value(protocol.AboutChange.Move { parent: b.clone() }), "under itself"),
+            (a.clone(), serde.to_value(protocol.AboutChange.Move { parent: a.clone() }), "under itself"),
+            (a.clone(), serde.to_value(protocol.AboutChange.Move { parent: "x" }), "no session x"),
+            (a.clone(), serde.to_value(protocol.AboutChange.Link { session: a.clone(), label: "" }), "to itself"),
+            (a.clone(), serde.to_value(protocol.AboutChange.Attach { target: "two words" }), "neither a link"),
+            ("../x", serde.to_value(protocol.AboutChange.Pin { on: true }), "no session"),
+            (a.clone(), j("{'do': 'dance'}"), "change"),
+        ]
+        for (id, c, part) in wrong {
+            let why = f.no("about.change", serde.obj([("session", serde.string(id)), ("change", c.clone())]))
+            check(why.contains(part), "$part: $why")
+        }
+        // Putting one away takes along what is under it, and it comes back as it was.
+        assert archived(mut f, a, true) == 2
+        assert f.entry(b).about.standing == .Archived
+        assert archived(mut f, a, false) == 2
+        assert f.entry(a).about.standing == .Open && f.entry(b).about.standing == .Shelved
+        // One that went before stays when the other comes back.
+        let _ = archived(mut f, b, true)
+        std.sys.Clock.sleep(std.time.millis(5))
+        let _ = archived(mut f, a, true)
+        let _ = archived(mut f, a, false)
+        assert f.entry(b).about.standing == .Archived
+        other.drop()
+        r.end(f)
+    }
+}
+
+/// How many went with it.
+priv fn archived(mut f: Front, id: str, on: bool) -> u64 needs { rt.World } {
+    (f.ok("session.archive", serde.obj([("session", serde.string(id)), ("on", serde.flag(on))])).get("sessions") ?? .Null).len()
+}
+
+priv fn losses(mut f: Front, ids: Vec<str>) -> std.json.Value needs { rt.World } { f.ok("session.losses", serde.obj([("sessions", serde.texts(ids))])) }
+priv fn folders(mut f: Front, ids: Vec<str>) -> str needs { rt.World } { serde.encode(losses(mut f, ids).get("folders") ?? .Null) }
+priv fn deletes(id: str, force: bool) -> std.json.Value { serde.obj([("sessions", serde.texts([id.clone()])), ("force", serde.flag(force))]) }
+
+/// A session with no folder gets one, those under it share it, and it goes with the last of them,
+/// but not with work in it that is nowhere else.
+@timeout(ms: 120000)
+test "a session gets a folder of its own" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([bash("pwd > here; pwd"), says("1"), says("2"), says("3")])) else { return }
+        let f = r.front()
+        // One that nothing is said in leaves nothing behind.
+        let spaces = std.path.join(rt.canonical(r.w.path("home")) catch { e => testkit.stop<str>(rt.io_text(e)) }, "spaces")
+        let id = f.begin(r.nowhere())
+        assert entries(spaces) == 1
+        f.close(id)
+        wait_for("its folder goes") { => entries(spaces) == 0 }
+        let a = f.talked(r.nowhere(), "go")
+        let cwd = f.entry(a).cwd
+        check(cwd.starts_with(spaces), cwd)
+        assert (agent.text_of_file("$cwd/here") ?? "").trim() == cwd
+        assert f.folder("folder.info", cwd).space
+        let b = f.talked(protocol.OpenSession { parent: a.clone(), ..r.nowhere() }, "go")
+        let is = f.entry(b)
+        assert is.cwd == cwd && is.about.parent == a
+        assert folders(mut f, [a.clone()]) == "[]"
+        let l = losses(mut f, [a.clone(), b.clone()])
+        assert serde.encode(l.get("folders") ?? .Null) == serde.encode(serde.texts([cwd.clone()]))
+        assert serde.encode(l.get("losses") ?? .Null).starts_with("[\"here")
+        let _ = f.ok("session.delete", deletes(a, false))
+        assert rt.exists(cwd)
+        let why = f.no("session.delete", deletes(b, false))
+        check(why.contains("would be lost: here"), why)
+        // One that nothing was said in yet is in no list, and works there all the same.
+        let quiet = f.open(protocol.OpenSession { cwd: cwd.clone(), ..r.nowhere() })
+        assert folders(mut f, [b.clone()]) == "[]"
+        f.close(quiet)
+        while folders(mut f, [b.clone()]) == "[]" { std.sys.Clock.sleep(std.time.millis(20)) }
+        let _ = f.ok("session.delete", deletes(b, true))
+        assert !rt.exists(cwd)
+        r.end(f)
+    }
+}
+
+/// How many things are in a folder.
+fn entries(path: str) -> u64 needs { rt.World } { if (try std.sys.Fs.list(path)) is .Ok(l) { l.len() } else { 0 } }
+
+/// What is set for new sessions holds for each of them, wherever it comes from, and those that are
+/// open keep theirs. One that an agent starts is never freer than the session of that agent.
+@timeout(ms: 180000)
+test "new sessions begin as the settings say" {
+    provide { rt.Real } {
+        let s = script([errand("new", "Look around."), says("on its way"), errand("new", "Look around."), says("on its way")]).when(OTHER, [says("quiet"), says("quiet")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        // Another window looks as it is told to look here.
+        let other = r.front()
+        let _ = other.sessions()
+        let _ = f.ok("settings.set", j("{'key': 'permissions', 'value': 'ask'}"))
+        let _ = other.until { e => e is .Settings }
+        let (old, was, asks) = f.began(r.new_session())
+        assert asks == .Ask
+        let _ = f.ok("settings.set", j("{'key': 'permissions', 'value': 'edits'}"))
+        let _ = f.ok("settings.set", j("{'key': 'model', 'value': 'another'}"))
+        let (free, model, may) = f.began(with(r.new_session(), .All))
+        // What is asked for wins.
+        assert model == "another" && may == .All
+        let (new, model, may) = f.began(r.new_session())
+        assert model == "another" && may == .Edits
+        // One that a person starts under it.
+        let (_, model, may) = f.began(protocol.OpenSession { parent: new.clone(), ..r.new_session() })
+        assert model == "another" && may == .Edits
+
+        // A file that can't be read stays as it is, and whoever would change it hears so.
+        let good = r.w.read("home/config.json")
+        r.w.write("home/config.json", "{ \"model\": ")
+        let why = f.no("settings.set", j("{'key': 'model', 'value': 'third'}"))
+        check(why.starts_with("Nothing was changed") && why.contains("config.json: it isn't valid JSON"), why)
+        assert r.w.read("home/config.json") == "{ \"model\": "
+        r.w.write("home/config.json", good)
+
+        // Those that agents start: from a freer session, and from a stricter one.
+        for i in 0..2 {
+            f.say(if i == 0 { free } else { old }, "start a session that looks around")
+            let (s, e) = f.until { e => e is .Child || e is .Permission }
+            let child = if e is .Permission { id, .. } { f.command(s, once(id, .Once)); f.child() } else if e is .Child { child, .. } { child.clone() } else { "" }
+            let _ = f.idle()
+            let (_, model, may) = f.began(r.again(child))
+            assert model == "another" && may == (if i == 0 { protocol.Permissions.Edits } else { protocol.Permissions.Ask })
+        }
+        // One that was open before is as it was, also when it is opened again.
+        let (_, model, may) = f.began(r.again(old))
+        assert model == was && may == .Ask
+        other.drop()
+        r.end(f)
+    }
+}
+
+/// A session whose turn ends while nobody looks is unread until somebody does, and as long as its
+/// user says so.
+@timeout(ms: 120000)
+test "a session is unread until it was looked at" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("ok"), says("ok"), says("ok"), says("ok"), says("ok"), says("ok")])) else { return }
+        let f = r.front()
+        let a = f.talked(r.new_session(), "one")
+        let e = f.entry(a)
+        assert e.about.unread >= e.created && e.created > 0 && e.about.turns == 1
+        f.turn(a, "two")
+        let other = r.front()
+        let o = other.open_as(r.again(a))
+        assert o.joined && o.turns == 2
+        looks_at(mut other, a, true)
+        assert f.entry(a).about.unread == 0
+        f.turn(a, "three")
+        // It is before their eyes.
+        assert f.entry(a).about.unread == 0
+        mark(mut other, a, true)
+        looks_at(mut other, a, true)
+        let about = f.entry(a).about
+        assert about.unread > 0 && about.turns == 0 && about.past.is_empty()
+        looks_at(mut other, a, false)
+        looks_at(mut other, a, true)
+        // They came back to it.
+        assert f.entry(a).about.unread == 0
+        mark(mut other, a, true)
+        mark(mut other, a, false)
+        assert f.entry(a).about.unread == 0
+        // One that is gone sees nothing more.
+        other.drop()
+        looks_at(mut f, "x", true)
+        f.turn(a, "four")
+        r.end(f)
+    }
+}
+
+priv fn looks_at(mut f: Front, id: str, on: bool) needs { rt.World } { let _ = f.ok("session.look", serde.obj([("session", serde.string(id)), ("on", serde.flag(on))])) }
+priv fn mark(mut f: Front, id: str, on: bool) needs { rt.World } { f.change(id, .Unread { on }) catch { e => testkit.stop<()>(e.message) } }
+
+/// Whoever joins a session at work hears for how long that has gone on.
+@timeout(ms: 120000)
+test "a turn says how long it has gone on" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([bash("sleep 9"), says("done")])) else { return }
+        let f = r.front()
+        let s = f.open_as(r.new_session())
+        assert s.works == 0
+        f.ready()
+        let from = std.sys.Clock.now()
+        f.say(s.session, "one")
+        let _ = f.until { e => e is .Busy }
+        let seen = std.sys.Clock.now()
+        let _ = f.until { e => e is .ToolStart }
+        let least = std.sys.Clock.now() - seen
+        let other = r.front()
+        let works = other.open_as(r.again(s.session)).works * rt.MILLI
+        assert works + rt.MILLI >= least && works <= std.sys.Clock.now() - from
+        f.command(s.session, .Abort)
+        let _ = f.idle()
+        assert other.open_as(r.again(s.session)).works == 0
+        other.drop()
+        r.end(f)
+    }
+}

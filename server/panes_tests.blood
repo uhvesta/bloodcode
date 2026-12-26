@@ -1,0 +1,312 @@
+/// What a front end shows beside a session: the agent's writing as it goes, files, and the user's
+/// own shells.
+namespace server.tests
+
+priv fn pairs(mut f: Front, session: str, on: bool) needs { rt.World } { let _ = f.ok("session.pair", serde.obj([("session", serde.string(session)), ("on", serde.flag(on))])) }
+
+/// Where the first of those that fit came, by its place among all that came.
+priv fn Front.first(f: Front, fits: protocol.Event -> bool) -> Option<u64> { f.seen.find_index { s => fits(s.1.event) } }
+
+priv fn writes(text: str) -> testkit.Say { testkit.call("write", params([("path", "a.rs"), ("content", text.clone())])) }
+
+priv fn of_pair(e: protocol.Event) -> bool { e is .Writing || e is .Wrote }
+
+@timeout(ms: 240000)
+test "what the agent writes is seen by who asks" {
+    provide { rt.Real } {
+        let long = "let a = 1;\n".repeat(4000)
+        let s = script([
+            writes(long).in_pieces(20),
+            bash("printf 'b\\n' > b.txt; sed -i.x 1d a.rs; rm a.rs.x"),
+            says("done"),
+            writes("all of it"),
+            says("it was changed"),
+            says("quiet"),
+        ])
+        let .Some(r) = rig_with(s, .None, { mut w =>
+            // A profile whose agent has the tools that work on files.
+            w.write("home/profiles/writer.md", "---\ndescription: d\ntools: bash, read, edit, write\n---\nDo what you are asked.\n")
+            w.set("profile", serde.string("writer"))
+        }) else { return }
+        let (f, other) = (r.front(), r.front())
+        let s = f.begin(r.new_session())
+        let _ = other.open(protocol.OpenSession { resume: s.clone() })
+        pairs(mut f, s, true)
+        f.seen = []
+        f.turn(s, "write it")
+        let id = ""
+        for (_, h) in f.seen { if h.event is .ToolStart { id: i, tool, .. } && tool == "write" && id == "" { id = i.clone() } }
+        let written = ""
+        for (_, h) in f.seen { if h.event is .Writing { call, piece, .. } && call == id { written.push(piece) } }
+        check(json(written).text("content") == long, "not all of the arguments: ${written.len()} bytes")
+        let pieces = f.count { _, e => e is .Writing }
+        check(pieces < 1000, "$pieces pieces for 2200 of the model's")
+        assert has_it(f.first({ e => e is .Writing }), "nothing was written") < has_it(f.first({ e => e is .ToolStart }), "no tool ran")
+        // What the commands changed is known without the turn's whole list.
+        let _ = f.until { e => e is .Changed }
+        let wrote: Vec<str> = []
+        for (_, h) in f.seen { if h.event is .Wrote { files, .. } { for x in files { if !wrote.contains(x.path) { wrote.push(x.path.clone()) } } } }
+        wrote.sort()
+        assert wrote == ["a.rs", "b.txt"]
+        let _ = other.until { e => e is .Idle }
+        assert !other.saw { e => of_pair(e) }
+
+        // The user changes the file, and the agent doesn't write over it.
+        let cwd = r.w.path("work")
+        let stamp = f.ok("file.read", params([("cwd", cwd.clone()), ("path", "a.rs")])).text("stamp").to_owned()
+        let mine = params([("cwd", cwd.clone()), ("path", "a.rs"), ("text", "mine\n"), ("stamp", stamp)])
+        assert !f.ok("file.write", mine).flag("changed")
+        let late = f.ok("file.write", mine)
+        assert late.flag("changed") && late.text("text") == "mine\n"
+        f.turn(s, "again")
+        assert r.w.model.last("tool").contains("was changed since you last read it")
+        assert r.w.read("work/a.rs") == "mine\n"
+
+        pairs(mut f, s, false)
+        f.seen = []
+        f.turn(s, "and now nobody looks")
+        assert !f.saw { e => of_pair(e) }
+        other.drop()
+        r.end(f)
+    }
+}
+
+/// A terminal as a front end has it: it takes what comes, says so, and shows it.
+priv struct Pane { id: str, vt: vt.Terminal, all: std.bytes.Bytes, anew: u64, ended: bool }
+
+priv fn blank() -> vt.Terminal { vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 10, cols: 60 }, scrollback: .Lines(100) }) }
+priv fn Pane.new(id: str) -> Pane { Pane { id: id.clone(), vt: blank(), all: std.bytes.Bytes.new(), anew: 0, ended: false } }
+
+/// What shows, each row with an end of line, but for the empty ones below.
+priv fn Pane.text(p: Pane) -> str {
+    let rows: Vec<str> = []
+    for r in 0..p.vt.rows() { rows.push(p.vt.row_text(r).trim_end()) }
+    while !rows.is_empty() && rows[rows.len() - 1] == "" { let _ = rows.pop() ?? "" }
+    std.text.join(rows, "\n")
+}
+priv fn Pane.has(p: Pane, t: str) -> bool { p.text().contains(t) }
+
+priv fn Front.pane(mut f: Front, cwd: str) -> Pane needs { rt.World } {
+    Pane.new(f.ok("shell.open", serde.obj([("cwd", serde.string(cwd)), ("cols", serde.num(60)), ("rows", serde.num(10))])).text("id").to_owned())
+}
+
+priv fn Front.shells(mut f: Front) -> Vec<protocol.ShellInfo> needs { rt.World } { serde.from_value<Vec<protocol.ShellInfo>>(at(f.ok("shell.list", j("{}")), "shells")) catch { e => testkit.stop(serde.text(e)) } }
+
+priv fn Front.kind(mut f: Front, p: Pane, text: str) needs { rt.World } {
+    let _ = f.ok("shell.write", params([("shell", p.id.clone()), ("data", server.base64.encode(text))]))
+}
+
+/// What a front end takes in of its shell.
+priv fn takes(mut p: Pane, e: protocol.Event) -> Option<u64> {
+    if e is .ShellEnded { shell } && shell == p.id { p.ended = true }
+    let .ShellOutput { shell, at, anew, data } = e else { return .None }
+    if shell != p.id { return .None }
+    if anew { p.anew += 1; p.vt = blank() }
+    let b = server.base64.decode(data) ?? []
+    p.vt.feed(b)
+    p.all.push_bytes(b)
+    .Some(at)
+}
+
+/// Goes on until the screen fits.
+priv fn Front.see(mut f: Front, mut p: Pane, what: str, fits: Pane -> bool) needs { rt.World } {
+    let until = std.sys.Clock.now() + 90 * rt.SECOND
+    while !fits(p) {
+        let now = std.sys.Clock.now()
+        let .Some((_, h)) = f.next(if until > now { until - now } else { 0 }) else { testkit.stop<()>("$what: it never came. It shows:\n${p.text()}"); return }
+        if takes(mut p, h.event) is .Some(at) { let _ = f.send("shell.got", serde.obj([("shell", serde.string(p.id)), ("at", serde.num(at))])) }
+        // It would hold all that a flood brings.
+        if f.seen.len() > 1000 { f.seen = [] }
+    }
+}
+
+/// A folder with a server in it that needs no runtime.
+priv linear struct Bare { dir: std.r#test.TempDir, s: server.Server, home: str, work: str }
+
+priv fn bare(port: Option<u16>) -> Bare needs { rt.World } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "t")?
+    let at = rt.canonical(dir.path()) ?? dir.path()
+    let (home, work) = (std.path.join(at, "home"), std.path.join(at, "work"))
+    let _ = try rt.make_dirs(home, 0o755)
+    let _ = try rt.make_dirs(work, 0o755)
+    let _ = try rt.write_into(std.path.join(home, "config.json"), "{\"runtime\": \"/bin/sh\"}")
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", at), ("SHELL", "/bin/sh"), ("PS1", "$$ "), ("PATH", rt.Own.env().lookup("PATH") ?? "")] { env.insert(k.clone(), v.clone()) }
+    let s = server.start(server.Serving { home: home.clone(), port, build: "test" }, env) catch { e => testkit.stop(e.text()) }
+    Bare { dir: move dir, s: move s, home, work }
+}
+
+priv fn Bare.end(move b: Bare, move f: Front) needs { rt.World } {
+    let _ = f.ok("server.stop", j("{'force': true}"))
+    f.drop()
+    let Bare { dir, s, home: _, work: _ } = move b
+    server.Server.wait(move s)
+    dir.close_quiet()
+}
+
+@timeout(ms: 180000)
+test "a shell of ones own" {
+    provide { rt.Real } {
+        let b = bare(.None)?
+        let work = b.work.clone()
+        let f = front_at(b.home)
+        let s = f.pane(work)
+        f.see(mut s, "the prompt") { s => s.has("$$") }
+        f.kind(s, "pwd; tty; echo 'wide 漢字'\n")
+        f.see(mut s, "what it said") { s => s.has("wide 漢字\n") }
+        check(s.has("/work\n") && s.has("/dev/"), s.text())
+        assert f.shells()[0].runs == ""
+
+        // Its size, and Ctrl-C.
+        let _ = f.ok("shell.size", serde.obj([("shell", serde.string(s.id)), ("cols", serde.num(50)), ("rows", serde.num(9))]))
+        f.kind(s, "stty size\n")
+        f.see(mut s, "the new size") { s => s.has("9 50") }
+        f.kind(s, "clear; sleep 100\n")
+        wait_for("sleep runs") { => f.shells()[0].runs == "sleep" }
+        f.kind(s, "\x03")
+        f.kind(s, "echo back-$$((1+1))\n")
+        f.see(mut s, "the shell is back") { s => s.has("back-2") }
+
+        // A program that takes the whole screen, and gives it back.
+        f.kind(s, "clear; echo before; printf '\\033[?1049h\\033[2J\\033[H'; echo full; read x; printf '\\033[?1049l'\n")
+        f.see(mut s, "the whole screen") { s => s.vt.is_alt_screen() && s.has("full") }
+        assert !s.has("before")
+        f.kind(s, "\n")
+        f.see(mut s, "the screen before") { s => !s.vt.is_alt_screen() && s.has("before") }
+
+        // Another that is there at the same time knows nothing of this one's.
+        let t = f.pane(work)
+        assert f.shells().len() == 2
+        f.kind(t, "echo two\n")
+        f.see(mut t, "the other") { s => s.has("two\n") }
+        f.kind(t, "exit\n")
+        f.see(mut t, "its end") { s => s.ended }
+        assert f.shells().len() == 1
+
+        // What it started ends with it.
+        f.kind(s, "clear; sh -c 'echo $$$$ > pid; sleep 100'\n")
+        let at = std.path.join(work, "pid")
+        wait_for("it says its number") { => (agent.text_of_file(at) ?? "").ends_with("\n") }
+        let pid = (agent.text_of_file(at) ?? "").trim()
+        let _ = f.ok("shell.close", params([("shell", s.id.clone())]))
+        wait_for("it is gone") { => sh("/", "if ps -p $pid > /dev/null; then echo there; fi") == "" }
+        assert f.no("shell.write", params([("shell", s.id.clone()), ("data", "")])).contains("closed")
+        b.end(f)
+    }
+}
+
+@timeout(ms: 300000)
+test "a flood neither stops nor fills it" {
+    provide { rt.Real } {
+        let b = bare(.None)?
+        let f = front_at(b.home)
+        let s = f.pane(b.work)
+        f.kind(s, "yes 0123456789012345678901234567890123456789 | head -400000; echo over-$$((1+1))\n")
+        f.see(mut s, "the end of the flood") { s => s.has("over-2") }
+        // Nothing is left out for one who keeps up.
+        let lines: u64 = 0
+        for l in text.lines(std.text.from_utf8_lossy(s.all.view_of())) { if l.trim_end().ends_with("0123456789012345678901234567890123456789") { lines += 1 } }
+        check(lines == 400_000 && s.anew == 1, "$lines lines, ${s.anew} times anew")
+
+        // One who takes nothing holds the program up for a moment only, and then gets the end.
+        f.kind(s, "yes 01234567890123456789 | head -400000; echo > done; echo late-$$((1+1))\n")
+        let done = std.path.join(b.work, "done")
+        wait_for("the program is through") { => rt.exists(done) }
+        s.all = std.bytes.Bytes.new()
+        f.see(mut s, "the end of it") { s => s.has("late-2") }
+        check(s.anew == 2 && s.all.len() < 3 << 20, "${s.anew} times anew, ${s.all.len()} bytes")
+        // Stopping something that floods.
+        f.kind(s, "yes\n")
+        f.see(mut s, "another flood") { s => s.has("y\ny") }
+        f.kind(s, "\x03")
+        f.kind(s, "clear; echo free-$$((1+1))\n")
+        f.see(mut s, "the shell is free") { s => s.has("free-2") }
+        b.end(f)
+    }
+}
+
+/// Hands on what comes to one port to another, and cuts the wire where the file `cut` is there.
+priv struct Wire { listener: u16, to: u16, cut: str, over: str }
+
+priv fn passes_on(l: std.os.Fd, w: Wire) needs { rt.World } {
+    let _ = try std.sys.Net.set_nonblocking(l, true)
+    while !rt.exists(w.over) {
+        let .Ok(a) = try std.sys.Net.accept(l) else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(w.to), .None)) is .Ok(b) {
+            // In pieces of time, to look for the file.
+            while !rt.exists(w.over) && !rt.exists(w.cut) { if !hands_on_for(a, b, 20 * rt.MILLI) { break } }
+            let _ = try std.sys.Fs.remove(w.cut)
+            std.sys.Net.close_quiet(move b)
+        }
+        std.sys.Net.close_quiet(move a)
+    }
+}
+
+/// Hands on for so long. False once one of them is gone.
+priv fn hands_on_for(a: std.os.Fd, b: std.os.Fd, long: u64) -> bool needs { rt.World } {
+    let slot = std.sync.IoSlot.new()
+    let ways: Vec<std.sync.WaitSource> = []
+    for fd in [a.borrow(), b.borrow()] { if (try slot.io(fd, std.sys.Interest.of(.Readable))) is .Ok(x) { ways.push(x) } }
+    let until = std.sync.wait_clock_ns() + long
+    let there = ways.len() == 2
+    while there {
+        let which = (try std.sync.wait_any(mut slot, ways, .Some(until))).ok() ?? .None
+        if which is .None { break }
+        there = if which == .Some(0) { pass_piece(a, b) } else { pass_piece(b, a) }
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    there
+}
+
+/// What a window far away takes in of a shell.
+priv fn Distant.see(mut d: Distant, mut p: Pane, what: str, fits: Pane -> bool) needs { rt.World } {
+    while !fits(p) {
+        let n = d.seen.len()
+        if !d.hear(PATIENCE) { testkit.stop<()>("$what: it never came. It shows:\n${p.text()}") }
+        if d.seen.len() == n { continue }
+        if takes(mut p, d.seen[n].1.event) is .Some(at) { let _ = d.ok("shell.got", serde.obj([("shell", serde.string(p.id)), ("at", serde.num(at))])) }
+    }
+}
+
+@timeout(ms: 180000)
+test "a shell outlives a cut" {
+    provide { rt.Real } {
+        let port = free_port()?
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let between = std.sys.Net.local_port(l) ?? 0
+        let b = bare(.Some(port)) catch { e => testkit.stop(rt.io_text(e)) }
+        let near = front_at(b.home)
+        assert mode_of(std.path.join(b.home, "token")) == 0o600
+        let token = (agent.text_of_file(std.path.join(b.home, "token")) ?? "").trim()
+        // The wire goes through here, where it is cut.
+        let w = Wire { listener: between, to: port, cut: std.path.join(b.work, "cut"), over: std.path.join(b.work, "over") }
+        let crew = rt.Crew.new()
+        match std.sys.Thread.spawn((move l, w.clone()), rt.named("between"), { move x => let (l, w) = move x; passes_on(l, w); std.sys.Net.close_quiet(move l) }) {
+            .Ok(t) => crew.keep(move t)
+            .Err(e) => { let (l, _) = rt.arg_of(move e); std.sys.Net.close_quiet(move l); testkit.stop<()>("no thread") }
+        }
+        let f = distant(.Port { port: between, token })
+        let s = Pane.new(f.ok("shell.open", serde.obj([("cwd", serde.string(b.work)), ("cols", serde.num(60)), ("rows", serde.num(10))])).text("id").to_owned())
+        let _ = f.ok("shell.write", params([("shell", s.id.clone()), ("data", server.base64.encode("x=kept; for i in 1 2 3 4 5; do echo n$$i; sleep 0.3; done\n"))]))
+        f.see(mut s, "the first") { s => s.has("n1\n") }
+        let _ = try rt.write_into(w.cut, "")
+        f.see(mut s, "the last") { s => s.has("n5\n") }
+        check(f.cuts > 0, "the wire was never cut")
+        let _ = f.ok("shell.write", params([("shell", s.id.clone()), ("data", server.base64.encode("clear; echo $$x\n"))]))
+        f.see(mut s, "what it kept") { s => s.has("kept\n") }
+        assert s.anew == 1
+        // Another who opens it gets what was there. It is over once nobody has it any more.
+        let t = Pane.new(s.id)
+        let _ = near.ok("shell.watch", params([("shell", s.id.clone())]))
+        near.see(mut t, "what was there") { s => s.has("kept\n") }
+        f.end()
+        near.kind(t, "echo still\n")
+        near.see(mut t, "it is still there") { s => s.has("still\n") }
+        near.drop()
+        let near = front_at(b.home)
+        wait_for("it is over") { => near.shells().is_empty() }
+        let _ = try rt.write_into(w.over, "")
+        rt.Crew.end(move crew)
+        b.end(near)
+    }
+}

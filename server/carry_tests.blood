@@ -1,0 +1,343 @@
+/// A session goes from one server to another: two homes, a connection to each, and the real runtime.
+namespace server.tests
+
+linear struct Ferry {
+    a: testkit.World
+    b: testkit.World
+    one: server.Server
+    two: server.Server
+    fleet: client.Fleet<client.Heard>
+    mail: rt.Mail<client.Heard>
+    /// What came and nobody looked at yet.
+    waits: Vec<client.Heard> = []
+}
+
+priv fn served(w: testkit.World) -> server.Server needs { rt.World } {
+    server.start(server.Serving { home: w.path("home"), build: "test" }, w.env()) catch { e => testkit.stop(e.text()) }
+}
+
+fn ferry(a: testkit.Script, b: testkit.Script) -> Option<Ferry> needs { rt.World, std.sys.Env } {
+    let .Some(a) = world_of(a) else { return .None }
+    let .Some(b) = world_of(b) else { testkit.World.end(move a); return .None }
+    a.set("move_sessions", serde.flag(true))
+    b.set("move_sessions", serde.flag(true))
+    // Nothing is on the second machine yet.
+    let _ = try std.sys.Fs.remove_tree(b.path("work"))
+    let (one, two) = (served(a), served(b))
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    // What the front end keeps is of neither.
+    let fleet = client.Fleet.new<client.Heard>(a.path("window"), "/nowhere/cheaphand", .None, "", mail.sink())
+    let r = Ferry { a: move a, b: move b, one: move one, two: move two, fleet: move fleet, mail: move mail }
+    r.joins("")
+    r.joins("box")
+    .Some(move r)
+}
+
+fn Ferry.home(r: Ferry, name: str) -> str { if name == "" { r.a.path("home") } else { r.b.path("home") } }
+
+/// Reaches one of the two, and waits until it is there.
+fn Ferry.joins(r: Ferry, name: str) needs { rt.World } {
+    let first = client.connect(r.home(name)) catch { e => testkit.stop(rt.io_text(e)) }
+    r.fleet.join(name, .Here { home: r.home(name), program: "/nowhere/cheaphand" }, .Some(move first), false)
+    wait_for("it is there") { => r.fleet.is_up(name) }
+}
+
+fn Ferry.end(move r: Ferry) needs { rt.World } {
+    let Ferry { a, b, one, two, fleet, mail, waits: _ } = move r
+    client.Fleet.end(move fleet)
+    let _ = rt.Mail.close(move mail)
+    one.stop()
+    two.stop()
+    server.Server.wait(move one)
+    server.Server.wait(move two)
+    testkit.World.end(move a)
+    testkit.World.end(move b)
+}
+
+fn Ferry.call(r: Ferry, on: str, method: str, p: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } { r.fleet.call(on, method, p, .Some(PATIENCE))? }
+fn Ferry.ok(r: Ferry, on: str, method: str, p: std.json.Value) -> std.json.Value needs { rt.World } { r.call(on, method, p) catch { e => testkit.stop("$method: ${e.message}") } }
+fn Ferry.no(r: Ferry, on: str, method: str, p: std.json.Value) -> str needs { rt.World } {
+    if (try r.call(on, method, p)) is .Err(e) { return e.message.clone() }
+    testkit.stop("$method: it can be done")
+}
+
+/// The next thing that fits. What a server told before it waits for [[Ferry.until]].
+fn Ferry.hear(mut r: Ferry, what: str, fits: client.Heard -> bool) -> client.Heard needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while r.mail.next(.Some(until)) is .Some(h) {
+        if fits(h) { return h }
+        if h is .Told { .. } { r.waits.push(h) }
+    }
+    testkit.stop("$what: it never came")
+}
+
+/// Something that a session on that machine did itself.
+priv fn tells(h: client.Heard, machine: str, fits: protocol.Event -> bool) -> bool {
+    h is .Told { machine: m, news } && m == machine && news is .Happened(_, e) && e.agent is .None && fits(e.event)
+}
+
+fn Ferry.until(mut r: Ferry, machine: str, what: str, fits: protocol.Event -> bool) needs { rt.World } {
+    let is = false
+    let waits = std.mem.replace(mut r.waits, [])
+    for h in waits { if is { r.waits.push(h.clone()) } else { is = tells(h, machine, fits) } }
+    if !is { let _ = r.hear(what) { h => tells(h, machine, fits) }; r.waits = [] }
+}
+
+fn Ferry.open(r: Ferry, on: str, o: protocol.OpenSession) -> str needs { rt.World } { r.ok(on, "session.open", serde.to_value(o)).text("session") }
+
+fn Ferry.begin(mut r: Ferry, on: str, o: protocol.OpenSession) -> str needs { rt.World } {
+    let id = r.open(on, o)
+    r.until(on, "ready") { e => e is .Ready }
+    id
+}
+
+fn Ferry.turn(mut r: Ferry, on: str, session: str, text: str) needs { rt.World } {
+    let _ = r.ok(on, "session.prompt", params([("session", session.clone()), ("text", text.clone())]))
+    r.until(on, "the end of the turn") { e => e is .Idle }
+}
+
+fn Ferry.new_session(r: Ferry) -> protocol.OpenSession { protocol.OpenSession { cwd: r.a.path("work"), permissions: .Some(.All) } }
+
+fn Ferry.entry(r: Ferry, on: str, id: str) -> Option<protocol.SessionEntry> needs { rt.World } {
+    let l = serde.from_value<protocol.SessionList>(r.ok(on, "session.list", j("{'cwd': ''}"))) catch { e => testkit.stop(serde.text(e)) }
+    for s in l.sessions { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+/// Where it went, by what is kept about it there.
+fn Ferry.went(r: Ferry, on: str, id: str) -> str needs { rt.World } {
+    let .Some(e) = r.entry(on, id) else { return "not there" }
+    if e.about.went is .Some(w) { w.to.clone() } else { "" }
+}
+
+fn Ferry.weigh(mut r: Ferry, from: str, to: str, take: protocol.Take) -> protocol.Haul needs { rt.World } fails { protocol.RpcError } {
+    let id = r.fleet.weigh(from, to, take)
+    let h = r.hear("it is weighed") { h => h is .Weighed { id: i, .. } && i == id }
+    if h is .Weighed { result, .. } { result? } else { protocol.Haul {} }
+}
+
+fn Ferry.weighs(mut r: Ferry, from: str, to: str, take: protocol.Take) -> protocol.Haul needs { rt.World } { r.weigh(from, to, take) catch { e => testkit.stop(e.message) } }
+
+/// Carries it and gives what came of it, the legs before that included. `ends` says at which it is stopped.
+fn Ferry.carry(mut r: Ferry, h: protocol.Haul, ends: protocol.Leg -> bool) -> (Result<client.Arrived, client.NotMoved>, Vec<protocol.Leg>) needs { rt.World } {
+    let id = r.fleet.carry(h.clone())
+    let legs: Vec<protocol.Leg> = []
+    loop {
+        match r.hear("it is carried", { h => (h is .Leg { id: i, .. } && i == id) || (h is .Carried { id: i, .. } && i == id) }) {
+            .Leg { leg, .. } => {
+                if ends(leg) { r.fleet.stop(id) }
+                legs.push(leg.clone())
+            }
+            .Carried { result, .. } => return (result.clone(), legs)
+            _ => {}
+        }
+    }
+}
+
+/// Moves a session with all that is under it.
+fn Ferry.moves(mut r: Ferry, from: str, to: str, id: str) needs { rt.World } {
+    let h = r.weighs(from, to, protocol.Take { session: id.clone() })
+    let (end, _) = r.carry(h) { _ => false }
+    if end is .Err(e) { testkit.stop<()>("it didn't arrive: ${if e is .Failed(why) { why } else { "stopped" }}") }
+}
+
+@timeout(ms: 180000)
+test "a session goes on where it was moved to and comes back" {
+    provide { rt.Real } {
+        let a = script([bash("echo two >>a.txt"), says("I wrote two."), says("Back again.")])
+        let b = script([bash("echo three >>a.txt; pwd"), says("I wrote three.")])
+        let .Some(r) = ferry(a, b) else { return }
+        let work = r.a.path("work")
+        let _ = sh(work, "git init -q -b main")
+        r.a.write("work/a.txt", "one\n")
+        let _ = sh(work, "git add .")
+        let _ = sh(work, "git commit -qm first")
+        let id = r.begin("", r.new_session())
+        r.turn("", id, "write two")
+        let _ = r.ok("", "session.rename", params([("session", id.clone()), ("title", "Counting")]))
+
+        r.moves("", "box", id)
+        let old = has_it(r.entry("", id), "it isn't listed")
+        assert old.about.standing == .Archived && r.went("", id) == "box"
+        let new = has_it(r.entry("box", id), "it isn't there")
+        assert new.title == "Counting" && new.about.went is .None && new.about.standing == .Open
+        check(new.cwd.starts_with(r.b.path(".")), new.cwd)
+        assert (agent.text_of_file(std.path.join(new.cwd, "a.txt")) ?? "") == "one\ntwo\n"
+        assert sh(new.cwd, "git log --format=%s") == "first"
+
+        // The old one can't be gone on with by accident.
+        let again = protocol.OpenSession { resume: id.clone() }
+        let why = r.no("", "session.open", serde.to_value(again))
+        check(why.contains("was moved to box"), why)
+        let why = r.no("", "session.archive", serde.obj([("session", serde.string(id)), ("on", serde.flag(false))]))
+        check(why.contains("was moved to box"), why)
+
+        let _ = r.begin("box", with(again, .All))
+        r.turn("box", id, "write three")
+        let asked = serde.encode(r.b.model.asked()[0])
+        for part in ["write two", "I wrote two.", "write three", "has moved from the machine"] { check(asked.contains(part), "$part: $asked") }
+        assert (agent.text_of_file(std.path.join(new.cwd, "a.txt")) ?? "") == "one\ntwo\nthree\n"
+        // It hears of the move once.
+        let all = r.b.model.asked()
+        assert times(serde.encode(all[all.len() - 1]), "has moved from the machine") == 1
+
+        r.moves("box", "", id)
+        let home = has_it(r.entry("", id), "it isn't back")
+        assert home.cwd == work && home.about.standing == .Open
+        assert r.a.read("work/a.txt") == "one\ntwo\nthree\n"
+        let _ = r.begin("", again)
+        r.turn("", id, "are you back?")
+        let all = r.a.model.asked()
+        let last = serde.encode(all[all.len() - 1])
+        assert last.contains("write three") && last.contains("I wrote three.")
+        assert r.went("box", id) != ""
+        r.end()
+    }
+}
+
+@timeout(ms: 300000)
+test "one at work waits and one that is stopped stays" {
+    provide { rt.Real } {
+        let .Some(r) = ferry(script([bash("sleep 30"), says("Done."), says("Still here.")]), script([])) else { return }
+        // Enough that it takes a while.
+        r.a.write("work/big.txt", "0123456789abcdef\n".repeat(200_000))
+        let id = r.begin("", r.new_session())
+        let _ = r.ok("", "session.prompt", params([("session", id.clone()), ("text", "sleep")]))
+        r.until("", "a command") { e => e is .ToolStart }
+        let take = protocol.Take { session: id.clone() }
+        let h = r.weighs("", "box", take)
+        assert h.going.busy == [id.clone()]
+        let why = r.no("", "move.pack", serde.obj([("take", serde.to_value(h.take)), ("room", serde.to_value(h.room)), ("sessions", serde.texts([id.clone()]))]))
+        check(why.contains("at work"), why)
+        // It waits for the end of the turn, and stops that where it is told to.
+        let (end, legs) = r.carry(h) { _ => true }
+        assert end == .Err(.Stopped) && legs == [protocol.Leg.Waiting]
+        let (end, legs) = r.carry(protocol.Haul { halt: true, ..h }) { _ => true }
+        assert end == .Err(.Stopped) && !legs.contains(.Waiting)
+        r.until("", "the end of the turn") { e => e is .Idle }
+
+        // Stopped at every point where that can be.
+        for at in 0..3 {
+            // What was laid out until then goes away as well.
+            let h = r.weighs("", "box", take)
+            let until = std.sys.Clock.now() + PATIENCE
+            while h.room.roots[0].how != .New && std.sys.Clock.now() < until {
+                std.sys.Clock.sleep(std.time.millis(50))
+                h = r.weighs("", "box", take)
+            }
+            check(h.room.roots[0].how == .New, "$at: something is left there: ${serde.encode(serde.to_value(h.room))}")
+            let (end, legs) = r.carry(h) { l => match at { 0 => l is .Packing, 1 => l is .Sending, _ => l is .Placing } }
+            check(end == .Err(.Stopped), "$at: it wasn't stopped after ${legs.len()} legs: ${if end is .Err(.Failed(why)) { why } else { "it arrived" }}")
+            // What was being packed as it was stopped has to be through before it is packed again:
+            // see docs/differences.md.
+            if at == 0 { std.sys.Clock.sleep(std.time.seconds(2)) }
+            // It can be gone on with at once.
+            let _ = r.begin("", protocol.OpenSession { resume: id.clone() })
+            assert r.entry("box", id) is .None
+        }
+        r.turn("", id, "there?")
+        assert r.went("", id) == "" && r.entry("", id) is .Some(e) && e.about.standing == .Open
+        for name in ["", "box"] {
+            wait_for("nothing is left of it") { => entries(std.path.join(r.home(name), "moves")) == 0 }
+        }
+        r.end()
+    }
+}
+
+@timeout(ms: 180000)
+test "one that was let go of is taken up later" {
+    provide { rt.Real } {
+        let .Some(r) = ferry(script([says("One.")]), script([])) else { return }
+        let id = r.begin("", r.new_session())
+        r.turn("", id, "one")
+        // The window goes away between the two last steps: that is what is written down.
+        let take = params([("session", id.clone())])
+        let going = r.ok("", "move.look", take)
+        let room = r.ok("box", "move.room", serde.obj([("going", going)]))
+        let p = r.ok("", "move.pack", serde.obj([("take", take.clone()), ("room", room.clone()), ("sessions", serde.texts([id.clone()]))]))
+        assert r.ok("box", "move.begin", serde.obj([("parcel", p.clone())])).num("at") == 0
+        let parcel = text_at(p, "id")
+        let data = r.ok("", "move.read", serde.obj([("id", serde.string(parcel)), ("at", serde.num(0))])).text("data").to_owned()
+        let _ = r.ok("box", "move.write", serde.obj([("id", serde.string(parcel)), ("at", serde.num(0)), ("data", serde.string(data))]))
+        let ask = serde.obj([("id", serde.string(parcel)), ("room", room)])
+        let placed = r.ok("box", "move.place", ask)
+        // An answer that got lost is given again.
+        testkit.alike(r.ok("box", "move.place", ask), placed)
+        assert r.entry("box", id) is .None
+        let leave = params([("id", parcel.clone()), ("session", id.clone()), ("to", "box")])
+        let _ = r.ok("", "move.leave", leave)
+        let _ = r.ok("", "move.leave", leave)
+        assert r.went("", id) == "box" && r.entry("box", id) is .None
+
+        let left = params([("from", ""), ("to", "box"), ("session", id.clone()), ("parcel", parcel.clone()), ("name", "box")])
+        r.a.write("window/machines/moves/x.json", serde.encode(left))
+        r.joins("box")
+        wait_for("it is there after all") { => r.fleet.is_up("box") && r.entry("box", id) is .Some(_) }
+
+        // Somebody goes on with the one that stayed, on purpose.
+        let _ = r.ok("", "move.back", take)
+        assert r.went("", id) == "" && r.entry("", id) is .Some(e) && e.about.standing == .Open
+        r.end()
+    }
+}
+
+@timeout(ms: 180000)
+test "all that stands under it goes along" {
+    provide { rt.Real } {
+        let .Some(r) = ferry(script([says("One."), says("Two."), says("Three."), says("Side.")]), script([])) else { return }
+        let top = r.begin("", r.new_session())
+        r.turn("", top, "one")
+        let all: Vec<str> = [top.clone()]
+        for text in ["two", "three"] {
+            let id = r.begin("", protocol.OpenSession { parent: all[all.len() - 1].clone(), ..r.new_session() })
+            r.turn("", id, text)
+            all.push(id)
+        }
+        let side = r.begin("", protocol.OpenSession { beside: all[1].clone(), side: "side" })
+        r.turn("", side, "aside")
+        let other = r.begin("", r.new_session())
+
+        r.moves("", "box", top)
+        for i in 0..3 {
+            let new = has_it(r.entry("box", all[i]), "$i isn't there")
+            assert new.about.parent == (if i == 0 { "" } else { all[i - 1].clone() })
+            assert r.went("", all[i]) == "box"
+        }
+        assert text_at(r.ok("box", "session.list", params([("beside", all[1].clone())])), "sessions.0.id") == side
+        // One in the middle comes back alone where that is wanted.
+        let h = r.weighs("box", "", protocol.Take { session: all[1].clone(), alone: true })
+        let (end, _) = r.carry(h) { _ => false }
+        assert end.is_ok()
+        assert r.went("", all[1]) == "" && r.went("", all[2]) == "box"
+        assert r.went("box", all[1]) != "" && r.went("box", all[2]) == ""
+        assert r.entry("", other) is .None || r.went("", other) == ""
+        r.end()
+    }
+}
+
+@timeout(ms: 180000)
+test "a machine whose user has not turned it on has no part in it" {
+    provide { rt.Real } {
+        let .Some(r) = ferry(script([says("One.")]), script([])) else { return }
+        let id = r.begin("", r.new_session())
+        r.turn("", id, "one")
+        let take = protocol.Take { session: id.clone() }
+        let h = r.weighs("", "box", take)
+        // The one that would take it in.
+        r.b.set("move_sessions", serde.flag(false))
+        let why = if (try r.weigh("", "box", take)) is .Err(e) { e.message.clone() } else { "" }
+        check(why.contains("off on box"), why)
+        let _ = r.no("box", "move.begin", j("{'parcel': {'session': 'x', 'id': 'y', 'bytes': 1, 'sum': 'z'}}"))
+        let (end, _) = r.carry(h) { _ => false }
+        assert end is .Err(.Failed(_))
+        assert !rt.exists(r.b.path("home/moves"))
+        // The one that it is on.
+        r.b.set("move_sessions", serde.flag(true))
+        r.a.set("move_sessions", serde.flag(false))
+        let why = if (try r.weigh("", "box", take)) is .Err(e) { e.message.clone() } else { "" }
+        check(why.contains("/settings move_sessions on"), why)
+        // It is as it was.
+        let _ = r.open("", protocol.OpenSession { resume: id.clone(), ..r.new_session() })
+        r.end()
+    }
+}

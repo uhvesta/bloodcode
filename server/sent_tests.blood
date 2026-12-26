@@ -1,0 +1,388 @@
+/// Changes that an agent sends its user for review: they come into what is kept about the session,
+/// and are read from the checkout, or as they were once that is gone.
+namespace server.tests
+
+/// A session that may do all, in a folder with one file.
+priv linear struct Changes { r: Rig, f: Front, s: str }
+
+/// What `cheaphand review` leaves for the server, which isn't there to run in these tests.
+priv fn send(title: str, body: str, n: u64) -> str {
+    let body = if body == "" { "" } else { ", \"body\": \"$body\"" }
+    "mkdir -p $$CHEAPHAND_SENDS && echo '{\"root\": \"'$$PWD'\", \"branch\": \"b\", \"base\": \"main\", \"title\": \"$title\"$body, \"files\": 1, \"add\": $n, \"del\": 0}' > $$CHEAPHAND_SENDS/$n.json"
+}
+
+priv const GIT: str = "git -c user.name=a -c user.email=a@b.c"
+
+/// A checkout with one commit on `main`, on another branch with a line that isn't committed.
+priv fn begins() -> str { "git init -qb main && git add . && $GIT commit -qm begin && git switch -qc b && echo two >> a.txt" }
+
+priv fn reviewing(s: testkit.Script, theirs: (testkit.World, mut std.BTreeMap<str, str>) -> ()) -> Option<Changes> needs { rt.World, std.sys.Env } {
+    let .Some(r) = rig_with(s, .None) { mut w => w.write("work/a.txt", "one\n") } else { return .None }
+    let f = r.front()
+    let o = with(r.new_session(), .All)
+    theirs(r.w, mut o.env)
+    let s = f.begin(o)
+    .Some(Changes { r: move r, f: move f, s })
+}
+
+priv fn Changes.end(move d: Changes) needs { rt.World } { let Changes { r, f, s: _ } = move d; r.end(f) }
+
+/// What is attached to the session, once `fits`.
+priv fn Changes.attached(mut d: Changes, fits: Vec<protocol.Attachment> -> bool) -> Vec<protocol.Attachment> needs { rt.World } {
+    for _ in 0..500 {
+        for s in d.f.sessions() { if s.id == d.s && fits(s.about.attachments) { return s.about.attachments.clone() } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    testkit.stop("it never was attached")
+}
+
+priv fn times_sent(a: Vec<protocol.Attachment>, n: u64) -> bool { !a.is_empty() && a[0].review is .Some(r) && r.times == n }
+
+priv fn Changes.read(mut d: Changes, id: u64) -> protocol.Reviewed needs { rt.World } {
+    serde.from_value<protocol.Reviewed>(d.f.ok("review.read", serde.obj([("session", serde.string(d.s)), ("id", serde.num(id))]))) catch { e => testkit.stop(serde.text(e)) }
+}
+
+/// Waits for something that the server says to the user, if it hasn't yet.
+priv fn Changes.told(mut d: Changes, what: str) needs { rt.World } {
+    if d.f.saw({ e => e is .Note { text, .. } && text.contains(what) }) { return }
+    let _ = d.f.until { e => e is .Note { text, .. } && text.contains(what) }
+}
+
+@timeout(ms: 240000)
+test "a change is attached brought up to date and kept" {
+    provide { rt.Real } {
+        let s = script([
+            bash("git init -qb main && git add . && $GIT commit -qm begin && git switch -qc b && echo two >> a.txt && $GIT commit -qam 'Add two' && echo three >> a.txt"),
+            bash(send("Count on", "Why: **more**", 2)),
+            says("There."),
+            bash("echo four >> a.txt; $GIT commit -qam more; ${send("", "", 3)}"),
+            says("Again."),
+            // A second one, on another branch.
+            bash(send("Other", "", 5).replace("\"b\"", "\"main\"")),
+            says("Two."),
+            bash("git switch -q main && git branch -qD b"),
+            says("Gone."),
+            bash("rm -rf .git"),
+            says("All gone."),
+        ])
+        let .Some(d) = reviewing(s) { _, mut _ => } else { return }
+        d.f.turn(d.s, "go")
+        let a = d.attached({ a => !a.is_empty() })[0].clone()
+        let review = has_it(a.review.clone(), "it is no review")
+        assert a.name == "Count on" && review.body == "Why: **more**"
+        assert review.number == 1 && review.times == 1 && review.new
+        let now = d.read(a.id)
+        // Its commits, and what isn't committed yet.
+        check(now.diff.contains("+two\n+three\n"), now.diff)
+        assert now.base == "main" && now.commits.map({ c => c.subject.clone() }) == ["Add two"]
+
+        // It is the same one, with the title and the words that it had.
+        d.f.change(d.s, .Looked { id: a.id }) catch { e => testkit.stop<()>(e.message) }
+        d.f.turn(d.s, "more")
+        let all = d.attached { a => times_sent(a, 2) }
+        let review = has_it(all[0].review.clone(), "it is no review")
+        assert all.len() == 1 && all[0].id == a.id && all[0].name == "Count on"
+        assert review.add == 3 && review.new && review.body == "Why: **more**"
+        d.f.turn(d.s, "other")
+        let _ = d.attached { a => a.len() == 2 }
+
+        // Without its branch, and without the repository, it shows as it was sent.
+        for _ in 0..2 {
+            d.f.turn(d.s, "away")
+            let now = d.read(a.id)
+            assert now.kept
+            check(now.diff.contains("+four"), now.diff)
+        }
+        assert d.f.no("review.read", serde.obj([("session", serde.string(d.s)), ("id", serde.num(99))])).contains("isn't there")
+        // The agent was told nothing of it, and the panel holds nothing else from it.
+        let asked = d.r.w.model.last("user")
+        check(!asked.contains("Count on"), asked)
+        d.end()
+    }
+}
+
+/// `CHEAPHAND_TEST_RB` names the real program, where there is one to try this with.
+priv fn real() -> Option<str> needs { rt.Own } { rt.Own.env().lookup("CHEAPHAND_TEST_RB") }
+
+@timeout(ms: 120000)
+test "what goes to review base is attached too" {
+    provide { rt.Real } {
+        let rb = if real() is .Some(rb) { "$rb submit --title 'From rb' --body '**What:** Said there.\n**Why:** a\n**Approach:** b\n**Tested:** c'" }
+            else { r#"rb() { mkdir -p $HOME/.rb && echo '{"reviews": [{"name": "work", "path": "'$PWD'", "branch": "b", "base": "refs/heads/main", "title": "From rb", "context": [{"kind": "description", "body": "Said there."}]}, {"path": "/elsewhere", "title": "Not ours"}]}' > $HOME/.rb/state.json; }; rb submit --title "From rb""# }
+        let .Some(d) = reviewing(script([bash(begins()), bash(rb), says("There.")])) { _, mut _ => } else { return }
+        d.f.turn(d.s, "go")
+        let all = d.attached { a => !a.is_empty() }
+        let review = has_it(all[0].review.clone(), "it is no review")
+        assert all.len() == 1 && all[0].name == "From rb"
+        check(review.body.contains("Said there."), review.body)
+        assert review.base == "main" && review.files == 1 && review.add == 1
+        d.end()
+    }
+}
+
+/// A program that does what `rb` does as far as this needs it, and notes how it was called. What is
+/// there is what the test writes there.
+priv const STAND_IN: str = r#"#!/bin/sh
+[ "$1" = --version ] && { echo "rb 0.0.0"; exit; }
+{ echo "$@"; cat; echo; echo "remote=$RB_REMOTE session=$RB_AGENT_SESSION"; } >> "$HOME/rb.log"
+[ -e "$HOME/refuses" ] && { echo "rb: No room." >&2; exit 1; }
+echo '{"number": 7, "link": "http://localhost:7420/local/work/pull/7", "id": 1}'
+"#
+
+priv fn put_stand_in(w: testkit.World) needs { rt.World } {
+    w.write("bin/rb", STAND_IN)
+    let _ = try rt.set_mode(w.path("bin/rb"), 0o755)
+}
+
+/// What review-base's file holds with this comment of the user's.
+priv fn state(work: str, text: str) -> str {
+    serde.encode(j("{'reviews': [{'name': 'work', 'number': 7, 'path': '$work', 'comments': [{'id': 1, 'path': 'a.txt', 'line': 2, 'text': 'two', 'author': 'Jeff', 'body': '$text', 'at': 5, 'replies': []}]}]}"))
+}
+
+@timeout(ms: 180000)
+test "a review is opened in review base and its comments are answered there" {
+    provide { rt.Real } {
+        let s = script([bash("${begins()}; ${send("Count on", "**What:** more", 1)}"), says("There."), bash("echo three >> a.txt"), says("[#1] Because it follows one.")])
+        let .Some(d) = reviewing(s, { w, mut env =>
+            put_stand_in(w)
+            env.insert("PATH", "${w.path("bin")}:${old_path(env)}")
+            env.insert("GIT_AUTHOR_NAME", "Jeff")
+        }) else { return }
+        d.f.turn(d.s, "go")
+        let all = d.attached { a => !a.is_empty() }
+        assert all[0].review is .Some(v) && v.rb is .Some(rb) && rb.number == 7
+        check(all[0].about.ends_with("review-base #7"), all[0].about)
+        let work = d.r.w.path("work")
+        testkit.same(d.r.w.read("rb.log"), "submit $work --as CheapHand --json --base main --title Count on --body -\n**What:** more\nremote=off session=${d.s}\n")
+
+        // What the user says there leads to a turn, and the answer goes there.
+        d.r.w.write(".rb/state.json", state(work, "why two?"))
+        let _ = d.f.idle()
+        let asked = d.r.w.model.last("user", .Some(2))
+        check(asked.contains("#1 ") && asked.contains("a.txt:2\n> two\nwhy two?"), asked)
+        // The agent changed something for it, so the review is brought up to date, as it was described.
+        let all = d.attached { a => times_sent(a, 2) }
+        assert all[0].review is .Some(v) && v.body == "**What:** more"
+        wait_for("it is answered there") { => d.r.w.read("rb.log").contains("\nreply") }
+        wait_for("the answer is all there") { => times(d.r.w.read("rb.log"), "remote=off") == 3 }
+        let log = d.r.w.read("rb.log")
+        check(log.contains("reply 1 - --in 7 --json --as CheapHand\nBecause it follows one.\nremote=off session=${d.s}\n"), log)
+        check(times(log, "\nsubmit") == 1 && times(log, "\nreply") == 1, log)
+
+        // Closing it there is as good as being through with it here.
+        let now = d.r.w.read(".rb/state.json")
+        d.r.w.write(".rb/state.json", now.replace("\"name\":\"work\"", "\"name\":\"work\",\"closed\":{\"at\":9999999999,\"by\":\"you\"}"))
+        let _ = d.attached { a => !a.is_empty() && a[0].review is .Some(v) && v.done }
+        d.end()
+    }
+}
+
+@timeout(ms: 120000)
+test "a review without review base and a damaged one are spoken of" {
+    provide { rt.Real } {
+        let s = script([
+            bash("${begins()}; ${send("Count on", "x", 1)}"),
+            says("There."),
+            bash("mkdir -p $$CHEAPHAND_SENDS && echo '{\"root\": \"/w' > $$CHEAPHAND_SENDS/9.json"),
+            says("Again."),
+            bash("echo > $$HOME/refuses; ${send("", "", 2)}"),
+            says("More."),
+        ])
+        // None that this machine has takes part.
+        let .Some(d) = reviewing(s, { w, mut env =>
+            for p in ["git", "sh", "bash", "mkdir", "echo", "env", "cat"] {
+                let _ = sh(w.path("."), "mkdir -p bin && if [ -x /usr/bin/$p ]; then ln -s /usr/bin/$p bin/$p; else ln -s /bin/$p bin/$p; fi")
+            }
+            env.insert("PATH", w.path("bin"))
+        }) else { return }
+        d.f.turn(d.s, "go")
+        d.told("brew install uhvesta/tap/rb")
+        let all = d.attached { a => !a.is_empty() }
+        assert all[0].review is .Some(v) && v.rb is .None
+
+        // The user hears of what got lost, and it is still there.
+        d.f.turn(d.s, "again")
+        d.told("can't be read")
+        assert rt.exists(std.path.join(agent.sends_of(d.r.w.path("home"), d.s), "9.damaged"))
+
+        // One that is refused shows here all the same.
+        put_stand_in(d.r.w)
+        d.f.turn(d.s, "more")
+        d.told("didn't take the review: No room.")
+        let _ = d.attached { a => times_sent(a, 2) }
+        d.end()
+    }
+}
+
+/// Opens a review with the real program.
+priv fn begun() -> str {
+    "git init -qb main && git config user.name Jeff && git config user.email a@b.c && git add . && $GIT commit -qm begin && git switch -qc b && echo two >> a.txt; ${send("Count on", "**What:** more\\n**Why:** a\\n**Approach:** b\\n**Tested:** c", 1)}"
+}
+
+/// Has the user comment there. It isn't new any more: it is made beside the file and then put in its
+/// place at once.
+priv fn says_there(text: str, how: str) -> str {
+    let a = "cd $$HOME; for i in 1 2 3 4 5 6 7 8 9; do [ -e .rb/state.json ] && break; sleep 0.3; done; rm -rf aside && cp -r .rb aside && cd work"
+    let b = "env -u RB_AGENT_SESSION RB_HOME=$$HOME/aside rb $how '$text' --in 1"
+    "$a && $b && sed -E 's/\"at\": 1[0-9]+/\"at\": 5/' $$HOME/aside/state.json > $$HOME/.rb/new && mv $$HOME/.rb/new $$HOME/.rb/state.json"
+}
+
+/// All that is said to the only comment there.
+priv fn thread(r: Rig) -> Vec<str> needs { rt.World } {
+    let c = at(json(r.w.read(".rb/state.json")), "reviews.0.comments.0")
+    let out: Vec<str> = []
+    if text_at(c, "author") != "" { out.push("${text_at(c, "author")}: ${text_at(c, "body")}") }
+    let more = at(c, "replies")
+    for i in 0..more.len() { out.push("${text_at(more, "$i.author")}: ${text_at(more, "$i.body")}") }
+    out
+}
+
+priv fn old_path(env: std.BTreeMap<str, str>) -> str { if env.get_view("PATH") is .Some(p) { p.to_owned() } else { "" } }
+
+priv fn real_first(rb: str, mut env: std.BTreeMap<str, str>) { env.insert("PATH", "${std.path.parent_view(rb) ?? "."}:${old_path(env)}") }
+
+/// The same with the real program, where `CHEAPHAND_TEST_RB` names one.
+@timeout(ms: 240000)
+test "the real review base has the whole thread" {
+    provide { rt.Real } {
+        let .Some(rb) = real() else { return }
+        let s = script([
+            bash(begun()), bash(says_there("why two?", "comment a.txt:2")), says("There."), says("[#1] Because it follows one."),
+            says("Fine."), bash(says_there("and three?", "reply 1")), says("Hm."), says("[#1] Later."),
+        ])
+        let .Some(d) = reviewing(s) { _, mut env => real_first(rb, mut env) } else { return }
+        d.f.turn(d.s, "go")
+        let _ = d.f.idle()
+        wait_for("the answer is there") { => thread(d.r).len() > 1 }
+        assert thread(d.r) == ["Jeff: why two?", "CheapHand: Because it follows one."]
+        d.f.turn(d.s, "fine")
+        d.f.turn(d.s, "hm")
+        let _ = d.f.idle()
+        wait_for("the other answer is there") { => thread(d.r).len() > 3 }
+        assert thread(d.r) == ["Jeff: why two?", "CheapHand: Because it follows one.", "Jeff: and three?", "CheapHand: Later."]
+        d.end()
+    }
+}
+
+/// A question that is written there is answered there, and only what is for the agent comes to it.
+@timeout(ms: 240000)
+test "the real review base can be asked" {
+    provide { rt.Real } {
+        let .Some(rb) = real() else { return }
+        let s = script([bash(begun()), bash(says_there("@ask why two?", "comment a.txt:2")), says("There."), bash(says_there("then say three", "reply 1")), says("Hm."), says("[#1] Done.")]).when("am reviewing", [says("Because it follows one.")])
+        let .Some(d) = reviewing(s) { _, mut env => real_first(rb, mut env) } else { return }
+        d.f.turn(d.s, "go")
+        wait_for("the question is answered") { => thread(d.r).len() >= 2 }
+        assert thread(d.r) == ["Jeff: @ask why two?", "CheapHand @ask: Because it follows one."]
+        let question = ""
+        for q in d.r.requests("why two?") { if q.contains("am reviewing") { question.push(q) } }
+        for part in ["Its title: Count on", "In review-base: review 1", "/.rb/state.json"] { check(question.contains(part), "$part: $question") }
+        d.f.turn(d.s, "on")
+        wait_for("the agent answers") { => thread(d.r).len() >= 4 }
+        assert thread(d.r) == ["Jeff: @ask why two?", "CheapHand @ask: Because it follows one.", "Jeff: then say three", "CheapHand: Done."]
+        let got = d.r.w.model.last("user")
+        check(got.contains("(@ask answered: Because it follows one.)\nthen say three"), got)
+        d.end()
+    }
+}
+
+/// What the page of `rb web` sends to its server.
+priv fn page_sends(port: u16, what: str, body: str) -> str needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while std.sys.Clock.now() < until {
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.send(fd, "POST /api/$what HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+                let out = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(fd, mut out, 4096)
+                std.sys.Net.close_quiet(move fd)
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    testkit.stop("nobody is at that port")
+}
+
+/// The page of `rb web` writes comments itself, without the program, and `@ask` works there too.
+@timeout(ms: 240000)
+test "the page of review base can be asked in" {
+    provide { rt.Real } {
+        let .Some(rb) = real() else { return }
+        let .Some(d) = reviewing(script([bash(begun()), says("Sent.")]).when("am reviewing", [says("Because it follows one.")])) { _, mut env => real_first(rb, mut env) } else { return }
+        d.f.turn(d.s, "go")
+        wait_for("the review is there") { => rt.exists(d.r.w.path(".rb/state.json")) }
+        let port = free_port() catch { _ => 0 }
+        let cmd = std.sys.argv_command([rb.clone(), "web", "--no-open", "--port", "$port"])
+        std.sys.in_dir(mut cmd, d.r.w.path("work"))
+        cmd.env = .Some(rt.env_list(d.r.w.env()))
+        let web = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { e => testkit.stop(rt.io_text(e)) }
+        let said = page_sends(port, "comment", "{\"review\": \"work\", \"path\": \"a.txt\", \"line\": 2, \"body\": \"@ask why two?\"}")
+        check(said.starts_with("HTTP/1.1 200"), said)
+        wait_for("it is answered") { => thread(d.r).len() > 1 }
+        assert thread(d.r) == ["Jeff: @ask why two?", "CheapHand @ask: Because it follows one."]
+        std.sys.IoChild.abort(move web)
+        d.end()
+    }
+}
+
+/// What a session stands under in the list, and whether a rewind left it.
+priv fn Changes.place_of(mut d: Changes, id: str) -> (str, bool) needs { rt.World } { let e = d.f.entry(id); (e.about.parent.clone(), e.left) }
+
+/// The sessions of all that is in the inbox.
+priv fn Changes.waits(mut d: Changes) -> Vec<str> needs { rt.World } {
+    let all = at(d.f.ok("intents.get", j("{}")), "inbox")
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(text_at(all, "$i.session")) }
+    out
+}
+
+/// Leaves it with a rewind, or takes one back.
+priv fn Changes.go(mut d: Changes, from: str, to: str) needs { rt.World } {
+    d.f.command(from, .Rewind { at: to.clone(), talk: true, files: false, mine: false })
+    let (_, e) = d.f.until { e => e is .Moved }
+    if e is .Moved { to, .. } { d.s = to.clone() }
+}
+
+/// A rewind goes on as another session, which has the reviews, the comments on them, and the
+/// sessions that stood under the one it left.
+@timeout(ms: 240000)
+test "reviews and what stands under a session go along with a rewind" {
+    provide { rt.Real } {
+        let .Some(d) = reviewing(script([bash(begins()), bash(send("Count on", "", 1)), says("There."), says("Under it."), says("More.")])) { _, mut _ => } else { return }
+        let main = d.s.clone()
+        d.f.turn(main, "go")
+        let id = d.attached({ a => !a.is_empty() })[0].id
+        let was = d.read(id)
+        let work = d.r.w.path("work")
+        let _ = d.f.ok("notes.change", serde.obj([("session", serde.string(main)), ("change", j("{'do': 'add', 'root': '$work', 'at': {'file': 'a.txt', 'side': 'new', 'line': 2}, 'code': 'two', 'text': 'why?'}"))]))
+        let kid = d.f.talked(protocol.OpenSession { parent: main.clone(), ..d.r.new_session() }, "hello")
+        d.f.turn(main, "again")
+
+        d.f.command(main, .Points)
+        let (_, e) = d.f.until { e => e is .Points }
+        let at = ""
+        if e is .Points { list, .. } { for p in list { if p.text == "again" { at = p.id.clone() } } }
+        d.go(main, at)
+        assert d.s != main
+        let all = d.attached { a => !a.is_empty() }
+        assert all[0].id == id && all[0].name == "Count on"
+        testkit.same(d.read(id).diff, was.diff)
+        let on = d.s.clone()
+        let _ = d.f.open(d.r.again(on))
+        let (_, h) = d.f.until_one { s, h => s == on && h.event is .Notes }
+        assert h.event is .Notes { threads, .. } && threads[0].said[0].text == "why?"
+        assert d.place_of(kid) == (on.clone(), false)
+        assert d.place_of(main).1
+        assert d.waits() == [on.clone()]
+        d.f.ready()
+
+        // Once it is taken back they are where they were, and one can be put elsewhere.
+        d.go(on, "back")
+        assert d.s == main
+        assert d.place_of(kid).0 == main
+        assert d.place_of(on).1 && !d.place_of(main).1
+        assert d.waits() == [main.clone()]
+        d.end()
+    }
+}

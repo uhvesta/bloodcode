@@ -1,0 +1,213 @@
+/// What sessions leave behind: damaged records, sessions of Copilot CLI, what an agent didn't hear,
+/// and the plugins that a window far away looks after.
+namespace server.tests
+
+@timeout(ms: 120000)
+test "a damaged record is not a lost session" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("One."), says("Two.")])) else { return }
+        let f = r.front()
+        let id = f.talked(r.new_session(), "first")
+        f.leave(id)
+        let record = "home/sessions/$id/session.json"
+        r.w.write(record, "rubbish")
+        assert f.entry(id).title == "Damaged session ${id[..8]}"
+        // It shows in every folder, since nobody knows its own.
+        assert f.listed(j("{'cwd': '/no/such'}")).len() == 1
+        let _ = f.open(r.again(id))
+        let _ = f.until { e => e is .Note { text, .. } && text.contains("can't be read") && text.contains(id) }
+        let _ = f.until { e => e == .Answer { text: "One." } }
+        f.say(id, "second")
+        let _ = f.until { e => e == .Answer { text: "Two." } }
+        let _ = f.idle()
+        assert r.w.read(record).starts_with("{")
+        assert r.w.read("$record.damaged") == "rubbish"
+        r.end(f)
+    }
+}
+
+/// Every file under a folder with what is in it.
+priv fn files_in(dir: str) -> Vec<(str, str)> needs { rt.World } {
+    let out: Vec<(str, str)> = []
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let at = std.path.join(dir, e.name)
+        if rt.is_dir(at) { out.append_move(files_in(at)) } else { out.push((at.clone(), agent.text_of_file(at) ?? "")) }
+    }
+    out.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    out
+}
+
+priv fn event_id(n: u64) -> str { "00000000-0000-4000-8000-0000000000${if n < 10 { "0" } else { "" }}$n" }
+
+priv fn cli_event(kind: str, n: u64, data: str) -> str {
+    let above = if n > 0 { "'parentId': '${event_id(n - 1)}'" } else { "'parentId': null" }
+    "${serde.encode(j("{'type': '$kind', 'data': $data, 'id': '${event_id(n)}', 'timestamp': '2026-12-25T10:00:00.000Z', $above}"))}\n"
+}
+
+@timeout(ms: 180000)
+test "a session of copilot cli goes on here in a copy" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("Twice, as I said."), says("Still twice.")])) else { return }
+        let id = "e7ed0988-3ade-4331-9ef7-1fd34f9749e7"
+        let work = rt.canonical(r.w.path("work")) catch { e => testkit.stop<str>(rt.io_text(e)) }
+        let path = std.path.join(work, "cart.rs")
+        let events: Vec<str> = [
+            cli_event("session.start", 0, "{'sessionId': '$id', 'version': 1, 'producer': 'copilot-agent', 'copilotVersion': '1.0.129', 'startTime': '2026-12-25T10:00:00.000Z', 'selectedModel': 'scripted', 'context': {'cwd': '$work'}}"),
+            cli_event("user.message", 1, "{'content': 'What is wrong in the cart?', 'messageId': 'm1', 'delivery': 'idle'}"),
+            cli_event("system.message", 2, "{'role': 'system', 'content': 'You are another program.'}"),
+            cli_event("assistant.turn_start", 3, "{'turnId': '0'}"),
+            cli_event("assistant.message", 4, "{'messageId': 'a1', 'content': 'I look.', 'model': 'scripted', 'toolRequests': [{'toolCallId': 'c1', 'name': 'view', 'arguments': {'path': '$path'}, 'type': 'function'}]}"),
+            cli_event("tool.execution_start", 5, "{'toolCallId': 'c1', 'toolName': 'view', 'arguments': {'path': '$path'}, 'turnId': '0'}"),
+            cli_event("tool.execution_complete", 6, "{'toolCallId': 'c1', 'success': true, 'turnId': '0', 'result': {'content': 'sum - coupon'}}"),
+            cli_event("assistant.turn_end", 7, "{'turnId': '0'}"),
+            cli_event("assistant.turn_start", 8, "{'turnId': '1'}"),
+            cli_event("assistant.message", 9, "{'messageId': 'a2', 'content': 'The coupon comes off twice.', 'model': 'scripted', 'toolRequests': []}"),
+            cli_event("assistant.turn_end", 10, "{'turnId': '1'}"),
+            // The CLI is writing at this moment.
+            "{\"type\":\"session.shut",
+        ]
+        let at = "copilot/session-state/$id"
+        r.w.write("$at/events.jsonl", std.text.join(events, ""))
+        r.w.write("$at/workspace.yaml", "id: $id\ncwd: $work\nclient_name: github/cli\nname: What is wrong in the cart?\ncreated_at: 2026-12-25T10:00:00.000Z\n")
+        r.w.write("$at/inuse.1.lock", "1")
+        r.w.write("copilot/session-state/broken/events.jsonl", "?\n")
+        let before = files_in(r.w.path(at))
+        assert before.len() == 3
+
+        let f = r.front()
+        // Nobody hears of them who doesn't ask.
+        assert f.listed(j("{'cwd': '$work'}")).is_empty()
+        let l = f.listed(j("{'cwd': '$work', 'elsewhere': true}"))
+        assert l.len() == 1 && l[0].id == id && l[0].near == 0 && l[0].cant == ""
+        assert l[0].kept_by == "Copilot CLI" && l[0].title == "What is wrong in the cart?"
+        let near = f.listed(j("{'cwd': '', 'elsewhere': true, 'near': '$work'}"))
+        assert near.any { s => s.id == id && s.near == 2 }
+        // One that can't be read says why.
+        assert near.any { s => s.id == "broken" && s.cant != "" }
+        let found = f.ok("session.find", j("{'text': 'comes off twice'}"))
+        assert text_at(found, "sessions.0.id") == id && text_at(found, "sessions.0.text").contains("comes off twice")
+
+        let new = f.open(r.again(id))
+        assert new != id
+        f.ready()
+        f.turn(new, "How often?")
+        assert f.saw { e => e is .ToolStart { tool, args, .. } && tool == "read" && args == path }
+        assert f.saw { e => e == .Answer { text: "The coupon comes off twice." } }
+        let sent = serde.encode(r.latest())
+        check(sent.contains("The coupon comes off twice.") && sent.contains("held in Copilot CLI until here"), sent)
+        check(!sent.contains("You are another program."), sent)
+        f.turn(new, "And now?")
+
+        // It is in no list twice, and what the CLI has is as it was.
+        let l = f.listed(j("{'cwd': '$work', 'elsewhere': true}"))
+        assert l.map({ s => (s.id.clone(), s.how.clone(), s.from.clone()) }) == [(new.clone(), "copilot", id.clone())]
+        assert files_in(r.w.path(at)) == before
+        // And the CLI doesn't list the copy.
+        wait_for("the copy is marked") { =>
+            let t = r.w.read("copilot/session-state/$new/events.jsonl")
+            let first = text.lines(t)
+            !first.is_empty() && first[0].contains("\"detachedFromSpawningParentSessionId\":\"cheaphand\"")
+        }
+        assert f.no("session.open", serde.to_value(r.again("no-such"))).contains("There is no session no-such")
+        r.end(f)
+    }
+}
+
+priv fn in_blue(e: protocol.Event, is: bool) -> bool { e is .Queue { list, held } && held == is && list.any({ q => q.text == "in blue" }) }
+
+@timeout(ms: 180000)
+test "what an agent didnt hear before its session was closed it hears after" {
+    provide { rt.Real } {
+        let background = testkit.call("bash", j("{'command': 'echo one; sleep 60', 'background': true}"))
+        let .Some(r) = rig(script([background, bash("sleep 60"), says("All in blue.")])) else { return }
+        let f = r.front()
+        let id = f.begin(with(r.new_session(), .All))
+        f.say(id, "go")
+        let _ = f.until { e => e is .ToolStart { args, .. } && args == "sleep 60" }
+        f.say(id, "in blue")
+        let _ = f.until { e => in_blue(e, false) }
+        f.close(id)
+        let _ = f.until { e => e is .Stopped }
+
+        f.seen = []
+        let _ = f.open(r.again(id))
+        let _ = f.until { e => e is .Error { text, .. } && text.contains("wasn't finished") }
+        assert f.saw { e => in_blue(e, true) }
+        f.turn(id, "please")
+        // The runtime may have come to it while the session was closed.
+        let sent = serde.encode(r.latest().get("messages") ?? .Null)
+        check(times(sent, "in blue") == 1, sent)
+        check(sent.contains("please"), sent)
+        assert sent.contains("`echo one; sleep 60`, ended when the session was closed")
+        r.end(f)
+    }
+}
+
+/// Asks something about the plugins of a folder.
+priv fn Front.of(mut f: Front, r: Rig, method: str, p: str) -> std.json.Value needs { rt.World } { f.ok(method, in_work(r, p)) }
+
+priv fn in_work(r: Rig, p: str) -> std.json.Value {
+    let v = j(p)
+    serde.put_key(mut v, "cwd", serde.string(r.w.path("work")))
+    v
+}
+
+/// The first of the plugins, or nothing.
+priv fn first_of(v: std.json.Value) -> std.json.Value { let l = v.get("plugins") ?? .Null; if l.len() == 0 { .Null } else { l.at(0) ?? .Null } }
+
+priv fn is_tidy(i: protocol.FolderInfo) -> (bool, u64) { (i.skills.any({ s => s.name == "tidy" }), i.plugins.len()) }
+
+@timeout(ms: 120000)
+test "plugins are managed from afar" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("hi"), says("hi")])) else { return }
+        for (file, text) in [
+            ("marketplace.json", "{'plugins': [{'name': 'kit', 'description': 'For work', 'source': './kit'}]}"),
+            ("kit/plugin.json", "{'name': 'kit', 'version': '1'}"),
+            ("kit/tools/t.json", "{'description': 'd', 'command': 'c'}"),
+            ("kit/hooks.json", "{'hooks': {'stop': [{'type': 'command', 'bash': 'true'}]}}"),
+        ] { r.w.write("market/$file", text.replace("'", "\"")) }
+        r.w.write("market/kit/skills/tidy/SKILL.md", "---\ndescription: Tidies up\n---\nTidy.\n")
+        let f = r.front()
+        let cwd = r.w.path("work")
+        testkit.alike(f.of(r, "plugin.add", "{'source': '../market'}"), j("{'plugin': null, 'offers': [{'name': 'kit', 'description': 'For work'}], 'notes': []}"))
+        let added = f.of(r, "plugin.add", "{'source': 'kit@../market'}")
+        assert (added.get("plugin") ?? .Null).text("brings") == "1 skill, 1 tool, 1 hook file"
+        assert serde.encode(added.get("notes") ?? .Null).contains("run as you")
+        assert f.no("plugin.add", in_work(r, "{'source': 'kit@../market'}")).contains("already")
+
+        let kit = first_of(f.of(r, "plugin.list", "{}"))
+        assert kit.flag("on") && kit.flag("own") && kit.num("hooks") == 1
+        testkit.alike(kit.get("skills") ?? .Null, j("['tidy']"))
+        testkit.alike(kit.get("tools") ?? .Null, j("['t']"))
+        let skills = serde.encode(f.of(r, "skill.list", "{}"))
+        let all = (f.of(r, "skill.list", "{}").get("skills") ?? .Null)
+        let seen = false
+        for i in 0..all.len() {
+            let s = all.at(i) ?? .Null
+            if s.text("name") == "tidy" { seen = s.text("from") == "plugin" && s.text("plugin") == "kit" && s.flag("on") }
+        }
+        check(seen, skills)
+
+        let _ = f.of(r, "skill.switch", "{'name': 'tidy', 'on': false}")
+        assert is_tidy(f.folder("folder.info", cwd)) == (false, 1)
+        let _ = f.of(r, "skill.switch", "{'name': 'tidy', 'on': true}")
+        let _ = f.of(r, "plugin.switch", "{'name': 'kit', 'on': false}")
+        assert is_tidy(f.folder("folder.info", cwd)) == (false, 0)
+        assert !first_of(f.of(r, "plugin.list", "{}")).flag("on")
+        let _ = f.of(r, "plugin.switch", "{'name': 'kit', 'on': true}")
+        let _ = f.no("plugin.switch", in_work(r, "{'name': 'kit'}"))
+
+        testkit.alike(f.of(r, "plugin.update", "{}"), j("{'updated': [], 'same': ['kit'], 'failed': {}}"))
+        r.w.write("market/kit/plugin.json", "{\"name\": \"kit\", \"version\": \"2\"}")
+        testkit.alike(f.of(r, "plugin.update", "{'name': 'kit'}").get("updated") ?? .Null, j("['kit']"))
+        let _ = f.of(r, "plugin.remove", "{'name': 'kit'}")
+        let _ = f.no("plugin.remove", in_work(r, "{'name': 'kit'}"))
+        testkit.alike(f.of(r, "plugin.list", "{}").get("plugins") ?? .Null, j("[]"))
+
+        // What an open session began with it keeps, and one that is new goes by what there is.
+        let _ = f.talked(r.new_session(), "hello")
+        assert !r.w.model.last("system").contains("- tidy: ")
+        r.end(f)
+    }
+}
