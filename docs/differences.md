@@ -123,7 +123,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A shell of the user's own has one thread, which reads and writes. In the Rust app it has two.
 - A session that goes to another machine is packed by another compressor, so its parcel has another length and another sum. Either app unpacks what the other packed.
 - `docs/parity.md` says which lines may come in another order: those of two sessions, or an answer and what other sessions do at the same moment. In one session, `title` and the first `usage` come in either order in both apps.
-- The hub and a session are threads of their own. So a `session.list` that is asked for in the very moment in which a turn ends may be answered before the session's record is written, and has the time of last use from before. In the Rust app the same can happen in principle, but wasn't seen.
+- The hub and a session are threads of their own, so a client can ask for the list of the sessions before one is through with the end of its turn. The record of the session is therefore written before that end is told of, and once more where the Rust app writes it. There it is written only afterwards, but in 100 tries nobody got a turn in between.
 - (From the Rust app) Who stops a move while the session is being packed and begins another at once may have that one fail, since the parcel is gone: what comes of the first packing is taken for the second (`packed` in `carry.rs`). A second later it goes.
 
 ## The command line
