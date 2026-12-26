@@ -30,6 +30,10 @@ Of 192,357 such commands and 30,006 more that copy and move folders with links i
 
 The seeds 41 to 45, with 800 scripts each, gave 3,618,016 lines, and all were the same at `afe19a6`. Runs before that had found one fault, now put right: the level of a model that is twice in the list.
 
+`scripts/chats.py` makes up other steps for the same two programs: whole conversations. A turn has text, thoughts, tools and agents with tools of their own, permissions and questions with what someone does about them, and messages that wait. Between turns lists are opened, gone through and picked from, slash commands typed, texts pasted, opened and changed, words looked for, and the line breaks and comes back. Every slash command and every other name of one is typed, but there is no server behind them: its answers are made up.
+
+Of 18,000 of these scripts with 4.4 million lines, all were the same but one, in which the Rust app ends with the panic that differences.md names. The time that stands beside a message wasn't compared.
+
 ## What a session does with what comes in
 
 `agent.Core` was held against the Rust app's `Core` by a script that plays the user, the engine and the runtime around both: `scripts/cores.py`, with `testkit/cores.blood` and `scripts/cores.rs`, whose heads say how they are built. It thinks up a session step by step. The runtime's part answers the calls that the core made, late, out of order or with a failure, writes messages down as it reads them, runs tools, summarizes, stops, and falls over in the middle. The user's part sends messages for now and for later, takes them back, stops, forces, picks models and modes, sets goals, pins intents, compacts parts of the conversation and puts them back. The engine's part ends jobs, starts background commands, edits the file with the context, takes the session's folder away, and closes the session and opens it again.

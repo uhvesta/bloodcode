@@ -216,74 +216,74 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 
 | Command | P | T | C |
 |---|---|---|---|
-| `/help` · keys and commands | ~ | ~ |  |
-| `/model [NAME [EFFORT] [long]]` · pick or name a model for this session | ~ | ~ |  |
-| `/effort [LEVEL]` · how hard the model thinks | ~ | ~ |  |
-| `/mode [chat\|plan\|autopilot]` · how it works; Shift-Tab goes through them | ~ | ~ |  |
-| `/plan [TASK]` · look around and write a plan first | ~ | ~ |  |
-| `/autopilot [TASK]` · go on until the task is done | ~ | ~ |  |
-| `/intent [pin [TEXT]\|unpin\|clear\|undo]` · find out what to build in a chat beside this one, make a spec of it there and pin it to the session | ~ | ~ |  |
-| `/intents [TITLE\|run\|pause\|N\|undo]` · the tree of sessions with their intents, which agents work through; with a title, a new one | ~ | ~ |  |
-| `/inbox` · what waits for you, from every session | ~ | ~ |  |
-| `/goal [GOAL\|intent\|resume\|off]` · work until a check finds this met | ~ | ~ |  |
-| `/permissions [ask\|edits\|auto\|all\|never]` · what runs without asking, and the exceptions | ~ | ~ |  |
-| `/allow [all\|auto\|edits\|ask\|COMMAND]` · let all of it run, some of it, or one command | ~ | ~ |  |
-| `/ask COMMAND` · always ask about this command | ~ | ~ |  |
-| `/deny COMMAND` · never run this command | ~ | ~ |  |
-| `/yolo [off]` · run everything without asking | ~ | ~ |  |
-| `/settings [KEY VALUE]` · see and change the settings | ~ | ~ |  |
-| `/new [MESSAGE]` · start afresh in this folder, as /clear does; /resume has this session | ~ | ~ |  |
-| `/sub [MESSAGE]` · start a new session under this one, with an empty conversation | ~ | ~ |  |
-| `/cd [FOLDER]` · start a new session in another folder | ~ | ~ |  |
-| `/resume [WORDS]` · go on with an earlier session | ~ | ~ |  |
-| `/go [WORDS\|-]` · go to a review or a session, or with - back to the one before | ~ | ~ |  |
-| `/machine [USER@BOX]` · sessions on other computers, over ssh | ~ | ~ |  |
-| `/move [MACHINE\|stop]` · move this session to another machine, with its conversation and its code | ~ | ~ |  |
-| `/rewind` · go back to an earlier message, with or without the files | ~ | ~ |  |
-| `/retry` · go on from where the model failed | ~ | ~ |  |
-| `/undo` · put back the files the last turn changed | ~ | ~ |  |
-| `/fork` · go on in a copy, from here or an earlier message | ~ | ~ |  |
-| `/diff` · what the last turn changed in the files | ~ | ~ |  |
-| `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · a session about a pull request: open one, get what is new, comment on it | ~ | ~ |  |
-| `/pair` · see what the agent writes beside the conversation, as it writes it | ~ | ~ |  |
-| `/app [MESSAGE]` · open this session or pull request in the GitHub Copilot app; with a message, a new one there | ~ | ~ |  |
-| `/review [WHAT]` · look for bugs in the changes here | ~ | ~ |  |
-| `/reviews` · the changes the agent sent you to review; /send-review asks it for one | ~ | ~ |  |
-| `/init` · write an AGENTS.md for this project | ~ | ~ |  |
-| `/side [new] [QUESTION]` · a chat beside this one, which reads it and which it doesn't see | ~ | ~ |  |
-| `/btw QUESTION` · ask something there right away | ~ | ~ |  |
-| `/compact [WHAT TO KEEP\|with TEXT\|show\|part]` · put the conversation aside, with a summary or your own words in its place | ~ | ~ |  |
-| `/session checkpoints [NUMBER]` · the checkpoints of this session: read what an earlier /compact made of it | ~ | ~ |  |
-| `/uncompact` · put back what the last /compact put aside | ~ | ~ |  |
-| `/context` · what fills the context | ~ | ~ |  |
-| `/usage` · the AI credits and tokens used: by this turn, the session and each model | ~ | ~ |  |
-| `/status` · the version, the session and how it is set up | ~ | ~ |  |
-| `/doctor` · check that everything it needs is there | ~ | ~ |  |
-| `/copy [code\|output\|command\|id\|NUMBER]` · copy an answer, part of it, or this session's ID | ~ | ~ |  |
-| `/find WORDS` · look for words in the conversation, the last first | ~ | ~ |  |
-| `/links` · what you keep about this session: status, tags, links, pull requests | ~ | ~ |  |
-| `/unread` · mark this session as unread, until you come back to it | ~ | ~ |  |
-| `/archive` · put this session away, with those under it | ~ | ~ |  |
-| `/archived [WORDS]` · the sessions you put away, to bring one back | ~ | ~ |  |
-| `/delete` · delete this session for good | ~ | ~ |  |
-| `/rename NAME` · name this session | ~ | ~ |  |
-| `/export [FILE]` · write the conversation to a Markdown file | ~ | ~ |  |
-| `/tasks` · what is at work: agents, commands, tool calls; x stops one, Enter opens it | ~ | ~ |  |
-| `/every TIME MESSAGE` · send a message again and again, such as /every 10m | ~ | ~ |  |
-| `/after TIME MESSAGE` · send a message once, later | ~ | ~ |  |
-| `/schedules` · messages that are sent later | ~ | ~ |  |
-| `/queue` · messages that wait for the turn to end | ~ | ~ |  |
-| `/add-dir FOLDER` · another folder that belongs to the work | ~ | ~ |  |
-| `/skills [add SOURCE\|on NAME\|off NAME]` · the skills: run, add, switch, update, remove (/NAME runs one) | ~ | ~ |  |
-| `/agents [NAME]` · list the named agents, or start a new session as one | ~ | ~ |  |
-| `/profile [NAME]` · list the profiles, or start a new session with one | ~ | ~ |  |
-| `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` · the model, tools and prompt of each kind of chat: sessions, side and intent chats, @ask and your own | ~ | ~ |  |
-| `/plugins [add SOURCE\|remove NAME\|on NAME\|off NAME]` · the plugins: see, add, update, switch, remove | ~ | ~ |  |
-| `/mcp [on NAME\|off NAME]` · the MCP servers: sign in, turn on and off for good, one or all | ~ | ~ |  |
-| `/trust` · load this project's instructions, skills and servers | ~ | ~ |  |
-| `/login` · sign in to GitHub Copilot | ~ | ~ |  |
-| `/detach` · leave while the model goes on | ~ | ~ |  |
-| `/quit` · leave, and end the session unless another window has it open | ~ | ~ |  |
+| `/help` · keys and commands | ~ | ~ | ~ |
+| `/model [NAME [EFFORT] [long]]` · pick or name a model for this session | ~ | ~ | ~ |
+| `/effort [LEVEL]` · how hard the model thinks | ~ | ~ | ~ |
+| `/mode [chat\|plan\|autopilot]` · how it works; Shift-Tab goes through them | ~ | ~ | ~ |
+| `/plan [TASK]` · look around and write a plan first | ~ | ~ | ~ |
+| `/autopilot [TASK]` · go on until the task is done | ~ | ~ | ~ |
+| `/intent [pin [TEXT]\|unpin\|clear\|undo]` · find out what to build in a chat beside this one, make a spec of it there and pin it to the session | ~ | ~ | ~ |
+| `/intents [TITLE\|run\|pause\|N\|undo]` · the tree of sessions with their intents, which agents work through; with a title, a new one | ~ | ~ | ~ |
+| `/inbox` · what waits for you, from every session | ~ | ~ | ~ |
+| `/goal [GOAL\|intent\|resume\|off]` · work until a check finds this met | ~ | ~ | ~ |
+| `/permissions [ask\|edits\|auto\|all\|never]` · what runs without asking, and the exceptions | ~ | ~ | ~ |
+| `/allow [all\|auto\|edits\|ask\|COMMAND]` · let all of it run, some of it, or one command | ~ | ~ | ~ |
+| `/ask COMMAND` · always ask about this command | ~ | ~ | ~ |
+| `/deny COMMAND` · never run this command | ~ | ~ | ~ |
+| `/yolo [off]` · run everything without asking | ~ | ~ | ~ |
+| `/settings [KEY VALUE]` · see and change the settings | ~ | ~ | ~ |
+| `/new [MESSAGE]` · start afresh in this folder, as /clear does; /resume has this session | ~ | ~ | ~ |
+| `/sub [MESSAGE]` · start a new session under this one, with an empty conversation | ~ | ~ | ~ |
+| `/cd [FOLDER]` · start a new session in another folder | ~ | ~ | ~ |
+| `/resume [WORDS]` · go on with an earlier session | ~ | ~ | ~ |
+| `/go [WORDS\|-]` · go to a review or a session, or with - back to the one before | ~ | ~ | ~ |
+| `/machine [USER@BOX]` · sessions on other computers, over ssh | ~ | ~ | ~ |
+| `/move [MACHINE\|stop]` · move this session to another machine, with its conversation and its code | ~ | ~ | ~ |
+| `/rewind` · go back to an earlier message, with or without the files | ~ | ~ | ~ |
+| `/retry` · go on from where the model failed | ~ | ~ | ~ |
+| `/undo` · put back the files the last turn changed | ~ | ~ | ~ |
+| `/fork` · go on in a copy, from here or an earlier message | ~ | ~ | ~ |
+| `/diff` · what the last turn changed in the files | ~ | ~ | ~ |
+| `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · a session about a pull request: open one, get what is new, comment on it | ~ | ~ | ~ |
+| `/pair` · see what the agent writes beside the conversation, as it writes it | ~ | ~ | ~ |
+| `/app [MESSAGE]` · open this session or pull request in the GitHub Copilot app; with a message, a new one there | ~ | ~ | ~ |
+| `/review [WHAT]` · look for bugs in the changes here | ~ | ~ | ~ |
+| `/reviews` · the changes the agent sent you to review; /send-review asks it for one | ~ | ~ | ~ |
+| `/init` · write an AGENTS.md for this project | ~ | ~ | ~ |
+| `/side [new] [QUESTION]` · a chat beside this one, which reads it and which it doesn't see | ~ | ~ | ~ |
+| `/btw QUESTION` · ask something there right away | ~ | ~ | ~ |
+| `/compact [WHAT TO KEEP\|with TEXT\|show\|part]` · put the conversation aside, with a summary or your own words in its place | ~ | ~ | ~ |
+| `/session checkpoints [NUMBER]` · the checkpoints of this session: read what an earlier /compact made of it | ~ | ~ | ~ |
+| `/uncompact` · put back what the last /compact put aside | ~ | ~ | ~ |
+| `/context` · what fills the context | ~ | ~ | ~ |
+| `/usage` · the AI credits and tokens used: by this turn, the session and each model | ~ | ~ | ~ |
+| `/status` · the version, the session and how it is set up | ~ | ~ | ~ |
+| `/doctor` · check that everything it needs is there | ~ | ~ | ~ |
+| `/copy [code\|output\|command\|id\|NUMBER]` · copy an answer, part of it, or this session's ID | ~ | ~ | ~ |
+| `/find WORDS` · look for words in the conversation, the last first | ~ | ~ | ~ |
+| `/links` · what you keep about this session: status, tags, links, pull requests | ~ | ~ | ~ |
+| `/unread` · mark this session as unread, until you come back to it | ~ | ~ | ~ |
+| `/archive` · put this session away, with those under it | ~ | ~ | ~ |
+| `/archived [WORDS]` · the sessions you put away, to bring one back | ~ | ~ | ~ |
+| `/delete` · delete this session for good | ~ | ~ | ~ |
+| `/rename NAME` · name this session | ~ | ~ | ~ |
+| `/export [FILE]` · write the conversation to a Markdown file | ~ | ~ | ~ |
+| `/tasks` · what is at work: agents, commands, tool calls; x stops one, Enter opens it | ~ | ~ | ~ |
+| `/every TIME MESSAGE` · send a message again and again, such as /every 10m | ~ | ~ | ~ |
+| `/after TIME MESSAGE` · send a message once, later | ~ | ~ | ~ |
+| `/schedules` · messages that are sent later | ~ | ~ | ~ |
+| `/queue` · messages that wait for the turn to end | ~ | ~ | ~ |
+| `/add-dir FOLDER` · another folder that belongs to the work | ~ | ~ | ~ |
+| `/skills [add SOURCE\|on NAME\|off NAME]` · the skills: run, add, switch, update, remove (/NAME runs one) | ~ | ~ | ~ |
+| `/agents [NAME]` · list the named agents, or start a new session as one | ~ | ~ | ~ |
+| `/profile [NAME]` · list the profiles, or start a new session with one | ~ | ~ | ~ |
+| `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` · the model, tools and prompt of each kind of chat: sessions, side and intent chats, @ask and your own | ~ | ~ | ~ |
+| `/plugins [add SOURCE\|remove NAME\|on NAME\|off NAME]` · the plugins: see, add, update, switch, remove | ~ | ~ | ~ |
+| `/mcp [on NAME\|off NAME]` · the MCP servers: sign in, turn on and off for good, one or all | ~ | ~ | ~ |
+| `/trust` · load this project's instructions, skills and servers | ~ | ~ | ~ |
+| `/login` · sign in to GitHub Copilot | ~ | ~ | ~ |
+| `/detach` · leave while the model goes on | ~ | ~ | ~ |
+| `/quit` · leave, and end the session unless another window has it open | ~ | ~ | ~ |
 
 ## Slash commands: other names
 
@@ -291,71 +291,71 @@ Each does what the one behind it does, and is offered once it is typed.
 
 | Name | P | T | C |
 |---|---|---|---|
-| `/exit`, `/q` · for `/quit` | x | x |  |
-| `/clear`, `/reset` · for `/new` | x | x |  |
-| `/continue`, `/sessions`, `/history` · for `/resume` | x | x |  |
-| `/branch` · for `/fork` | x | x |  |
-| `/unarchive` · for `/archived` | x | x |  |
-| `/child` · for `/sub` | x | x |  |
-| `/config` · for `/settings` | x | x |  |
-| `/models` · for `/model` | x | x |  |
-| `/allow-all` · for `/yolo` | x | x |  |
-| `/cost`, `/stats`, `/credits`, `/tokens` · for `/usage` | x | x |  |
-| `/loop` · for `/every` | x | x |  |
-| `/search` · for `/find` | x | x |  |
-| `/bashes`, `/jobs` · for `/tasks` | x | x |  |
-| `/agent`, `/subagents` · for `/agents` | x | x |  |
-| `/profiles` · for `/profile` | x | x |  |
-| `/kind`, `/prompt`, `/output-style` · for `/kinds` | x | x |  |
-| `/signin` · for `/login` | x | x |  |
-| `/checkpoint` · for `/rewind` | x | x |  |
-| `/cwd` · for `/cd` | x | x |  |
-| `/machines`, `/remote` · for `/machine` | x | x |  |
-| `/share` · for `/export` | x | x |  |
-| `/plugin` · for `/plugins` | x | x |  |
-| `/schedule` · for `/schedules` | x | x |  |
-| `/background`, `/bg` · for `/detach` | x | x |  |
-| `/diagnose` · for `/doctor` | x | x |  |
-| `/version`, `/env` · for `/status` | x | x |  |
-| `/pull`, `/pr-comments` · for `/pr` | x | x |  |
-| `/todo`, `/todos` · for `/intents` | x | x |  |
-| `/reasoning` · for `/effort` | x | x |  |
-| `/approvals`, `/allowed-tools`, `/reset-allowed-tools` · for `/permissions` | x | x |  |
-| `/compress` · for `/compact` | x | x |  |
-| `/memory`, `/instructions` · for `/context` | x | x |  |
-| `/name`, `/title` · for `/rename` | x | x |  |
-| `/keys`, `/shortcuts`, `/keybindings`, `/commands` · for `/help` | x | x |  |
-| `/theme` · the setting `theme` | x | x |  |
-| `/sandbox` · the setting `sandbox` | x | x |  |
-| `/autocompact` · the setting `compact_at` | x | x |  |
-| `/statusline` · the setting `status_command` | x | x |  |
-| `/footer` · the setting `status_command` | x | x |  |
-| `/notifications` · the setting `notify` | x | x |  |
-| `/vim` · the setting `editor_mode` | x | x |  |
+| `/exit`, `/q` · for `/quit` | x | x | x |
+| `/clear`, `/reset` · for `/new` | x | x | x |
+| `/continue`, `/sessions`, `/history` · for `/resume` | x | x | x |
+| `/branch` · for `/fork` | x | x | x |
+| `/unarchive` · for `/archived` | x | x | x |
+| `/child` · for `/sub` | x | x | x |
+| `/config` · for `/settings` | x | x | x |
+| `/models` · for `/model` | x | x | x |
+| `/allow-all` · for `/yolo` | x | x | x |
+| `/cost`, `/stats`, `/credits`, `/tokens` · for `/usage` | x | x | x |
+| `/loop` · for `/every` | x | x | x |
+| `/search` · for `/find` | x | x | x |
+| `/bashes`, `/jobs` · for `/tasks` | x | x | x |
+| `/agent`, `/subagents` · for `/agents` | x | x | x |
+| `/profiles` · for `/profile` | x | x | x |
+| `/kind`, `/prompt`, `/output-style` · for `/kinds` | x | x | x |
+| `/signin` · for `/login` | x | x | x |
+| `/checkpoint` · for `/rewind` | x | x | x |
+| `/cwd` · for `/cd` | x | x | x |
+| `/machines`, `/remote` · for `/machine` | x | x | x |
+| `/share` · for `/export` | x | x | x |
+| `/plugin` · for `/plugins` | x | x | x |
+| `/schedule` · for `/schedules` | x | x | x |
+| `/background`, `/bg` · for `/detach` | x | x | x |
+| `/diagnose` · for `/doctor` | x | x | x |
+| `/version`, `/env` · for `/status` | x | x | x |
+| `/pull`, `/pr-comments` · for `/pr` | x | x | x |
+| `/todo`, `/todos` · for `/intents` | x | x | x |
+| `/reasoning` · for `/effort` | x | x | x |
+| `/approvals`, `/allowed-tools`, `/reset-allowed-tools` · for `/permissions` | x | x | x |
+| `/compress` · for `/compact` | x | x | x |
+| `/memory`, `/instructions` · for `/context` | x | x | x |
+| `/name`, `/title` · for `/rename` | x | x | x |
+| `/keys`, `/shortcuts`, `/keybindings`, `/commands` · for `/help` | x | x | x |
+| `/theme` · the setting `theme` | x | x | x |
+| `/sandbox` · the setting `sandbox` | x | x | x |
+| `/autocompact` · the setting `compact_at` | x | x | x |
+| `/statusline` · the setting `status_command` | x | x | x |
+| `/footer` · the setting `status_command` | x | x | x |
+| `/notifications` · the setting `notify` | x | x | x |
+| `/vim` · the setting `editor_mode` | x | x | x |
 
 ## Slash commands: what is typed behind them, and the rest
 
 | What | P | T | C |
 |---|---|---|---|
-| `/NAME` · a skill, a command of one's own with `$ARGUMENTS` and `$1` to `$9`, `/PLUGIN:NAME` | ~ | ~ |  |
+| `/NAME` · a skill, a command of one's own with `$ARGUMENTS` and `$1` to `$9`, `/PLUGIN:NAME` | ~ | ~ | ~ |
 | `/send-review`, `/intent`, `/lay-out`, `/search-sessions` · the skills that come along | x | x |  |
 | `/reload-plugins`, `/reload-skills` | ~ |  |  |
-| What fits while one types · commands, their other names, skills, values of `/mode`, `/permissions`, `/effort`, `/session` | ~ | ~ |  |
-| `/allow COMMAND` · with `project` or `everywhere` before it, `tool NAME`, and Exceptions, the list to take one away | ~ | ~ |  |
-| `/copy` · `code` with a list where there are several, `output`, `command`, `id`, a number for an earlier answer | ~ | ~ |  |
-| `/compact with TEXT`, `/compact show`, `/compact part` · one's own words, looking over the draft, only a part | ~ | ~ |  |
+| What fits while one types · commands, their other names, skills, values of `/mode`, `/permissions`, `/effort`, `/session` | ~ | ~ | ~ |
+| `/allow COMMAND` · with `project` or `everywhere` before it, `tool NAME`, and Exceptions, the list to take one away | ~ | ~ | ~ |
+| `/copy` · `code` with a list where there are several, `output`, `command`, `id`, a number for an earlier answer | ~ | ~ | ~ |
+| `/compact with TEXT`, `/compact show`, `/compact part` · one's own words, looking over the draft, only a part | ~ | ~ | ~ |
 | `/intents ready`, `draft`, `start`, `stop`, `done`, `edit`, `instructions`, `archive`, `run`, `pause`, `N`, `undo` · what the keys of the tree do | ~ |  |  |
-| `/kinds NAME KEY VALUE`, `/kinds add NAME of KIND` | ~ |  |  |
-| `/plugins`, `/skills`: add, on, off, update, remove · with the list and what each brings | ~ |  |  |
-| `/mcp` · sign in, on, off, its tools | ~ |  |  |
-| `/pr LINK`, `/pr OWNER/REPO#12`, `diff`, `look`, `update`, `comment TEXT`, `post` · every word is shown before it goes to GitHub | ~ | ~ |  |
-| `/move MACHINE`, `/move here`, `/move stop` | ~ | ~ |  |
-| `/every 10m TEXT`, `/after 1h TEXT` · `s`, `m`, `h`, `d` | ~ | ~ |  |
-| A command that has to wait · is done when its turn comes (`session.later`, `due`, `session.done`) | ~ | ~ |  |
-| In a chat beside a session · `/model`, `/clear`, `/compact`, `/rewind`, `/fork`, `/delete`, `/resume` are about that chat; others say so | ~ | ~ |  |
-| `!COMMAND`, `!!COMMAND` · run by the user, shown to the model or not | ~ | ~ |  |
-| `@FILE`, `@"A FILE"` · with a picture it is sent along | ~ | ~ |  |
-| `@KIND QUESTION` · opens a chat of that kind beside the session | ~ |  |  |
+| `/kinds NAME KEY VALUE`, `/kinds add NAME of KIND` | ~ |  | ~ |
+| `/plugins`, `/skills`: add, on, off, update, remove · with the list and what each brings | ~ |  | ~ |
+| `/mcp` · sign in, on, off, its tools | ~ |  | ~ |
+| `/pr LINK`, `/pr OWNER/REPO#12`, `diff`, `look`, `update`, `comment TEXT`, `post` · every word is shown before it goes to GitHub | ~ | ~ | ~ |
+| `/move MACHINE`, `/move here`, `/move stop` | ~ | ~ | ~ |
+| `/every 10m TEXT`, `/after 1h TEXT` · `s`, `m`, `h`, `d` | ~ | ~ | ~ |
+| A command that has to wait · is done when its turn comes (`session.later`, `due`, `session.done`) | ~ | ~ | ~ |
+| In a chat beside a session · `/model`, `/clear`, `/compact`, `/rewind`, `/fork`, `/delete`, `/resume` are about that chat; others say so | ~ | ~ | ~ |
+| `!COMMAND`, `!!COMMAND` · run by the user, shown to the model or not | ~ | ~ | ~ |
+| `@FILE`, `@"A FILE"` · with a picture it is sent along | ~ | ~ | ~ |
+| `@KIND QUESTION` · opens a chat of that kind beside the session | ~ |  | ~ |
 | `@ask`, `@KIND` in a comment · with `/clear`, `/compact`, `/rewind`, `/model`, `/SKILL` behind it | ~ |  |  |
 
 ## Keys in the terminal: the conversation

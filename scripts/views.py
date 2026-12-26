@@ -503,7 +503,8 @@ def script():
     return out
 
 
-def main():
+def main(R, script):
+    """Has both go through what `script` makes up with `R`."""
     rust, blood = sys.argv[1:3]
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     many = int(sys.argv[4]) if len(sys.argv) > 4 else 200
@@ -563,4 +564,5 @@ def main():
             print(f"  {name} " + (z[k] if k < len(z) else "(no more)")[:900])
 
 
-main()
+if __name__ == "__main__":
+    main(R, script)

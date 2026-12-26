@@ -394,6 +394,53 @@ impl D {
                 self.say(json!(["files", w]));
             }
             "intent line" => return self.say(json!(["intent line", Intent::line_of(s(1)), Intent::tokens_of(s(1)), self.c.is_kind(s(1)), self.c.short_name(s(1))])),
+            "open paste" => { let w = c.pastes_in_draft(); if let Some(w) = w.get(n(1)) { c.open_paste(&w.word, n(2)); } }
+            "paste here" => { let r = c.open_paste_here(); self.say(json!(["here", r])); }
+            "put in" => c.put_in(),
+            "take out" => c.take_out(),
+            "edited" => { let m = c.message().replace(s(1), s(2)); c.fill_edited(&m); }
+            "fill" => c.fill(s(1)),
+            "scope" => c.set_scope(n(1), n(2)),
+            "shows" => c.shows_question(on(1)),
+            "mark unread" => c.mark_unread(),
+            "no words" => c.no_words(),
+            "calm" => c.calm(),
+            "find" => c.find(s(1)),
+            "back unsent" => c.take_back_unsent(),
+            "drafts apart" => c.drafts_apart = on(1),
+            "take away" => { let w = c.line(); if let Some(w) = w.get(n(1)) { c.take_away(w.which); } }
+            "answer to" => { let r = c.answer_of(s(1).chars().next().unwrap()); self.say(json!(["stands for", r])); }
+            "page to" => c.go_to_page(n(1)),
+            "unsent" => {
+                if let Some(at) = self.asks.iter().position(|a| a.request().0 == s(1)) {
+                    let a = self.asks.remove(at);
+                    c.unsent(a);
+                }
+            }
+            "new chat" => {
+                let mut o: OpenSession = serde_json::from_value(of(1)).unwrap();
+                o.cwd = String::new();
+                let mut o = Chat::new(s(2), "/home/me", o);
+                o.now = c.now;
+                o.open(s(3));
+                self.c = o;
+                self.asks.clear();
+                self.seen.clear();
+            }
+            // All that a front end asks a chat for while it draws.
+            "seen" => {
+                let m = c.entries.len();
+                let fold = c.to_fold(n(1).min(m)..n(2).min(m), if n(3) < m { Some(n(3)) } else { None });
+                let opened: Vec<_> = (0..m).map(|i| c.user_opened(i)).collect();
+                let shared: Vec<_> = (0..m).map(|i| c.is_shared(i, true)).collect();
+                let lines: Vec<_> = c.lines(true).map(|(a, s, n)| json!([a, shown(s), n])).collect();
+                let pastes: Vec<_> = c.pastes_in_draft().iter().map(|p| json!([p.word, p.label(), p.plain()])).collect();
+                let earlier: Vec<_> = c.earlier().map(|s| s.id.clone()).collect();
+                let r = json!(["to fold", fold, opened, shared, lines, c.words_sought(), c.task_of(s(4)), c.agent_asks(s(4)), c.answers_comments(), c.warned(),
+                    c.message(), pastes, c.opened_paste().map(|p| p.word.clone()), c.since_turn, c.notes_rev, earlier, c.finds_out(), Chat::runs_yourself(s(5)),
+                    c.is_long_paste(s(5)), c.next.model, c.next.effort]);
+                self.say(r);
+            }
             other => panic!("{other}"),
         }
         self.dump();
