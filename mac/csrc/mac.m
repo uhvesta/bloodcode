@@ -94,6 +94,7 @@ int32_t ch_mac_place(float *out, size_t n) {
     return 1;
 }
 
+static void note_state(const char *what, NSEvent *e);
 // Sees to it that the window has the keys, once it shows: `ui` asks for them before AppKit has taken
 // in that the program is in front. 0 until it shows.
 int32_t ch_mac_front(void) {
