@@ -1,0 +1,224 @@
+/// The running agent: one session, with the Copilot runtime, the commands in flight and the
+/// [[Core]] that decides. It is a thread of its own: commands go in, events come out.
+///
+///     let common = agent.Common.new()
+///     let told: rt.Mail<agent.Report> = rt.Mail.new()
+///     let a = agent.start(agent.Start { env, cwd }, common, told.sink())?
+///     a.command(.Prompt { text: "Hello", queue: false })
+///     // told.next(..) gives .Happened, .Wants and in the end .Ended, all with the session's id
+///     agent.Agent.close(move a)
+///     agent.Common.end(move common)
+///
+/// Whoever runs many sessions gives each the same sink, and has one thread that hands on what comes
+/// there, or reads it itself.
+namespace agent
+
+/// What a session is started with.
+@derive(Eq, Show)
+pub struct Start {
+    /// The environment of whoever starts it.
+    pub env: Map<str, str>
+    pub cwd: str
+    /// The session to resume, or empty for a new one.
+    pub resume: str = ""
+    /// What was asked for in place of the settings. A session that is resumed keeps its own model,
+    /// effort, mode and permissions otherwise.
+    pub model: str = ""
+    pub effort: str = ""
+    /// The model and the effort of the session that starts this one, for when nothing else names any.
+    pub like_model: str = ""
+    pub like_effort: str = ""
+    pub mode: Option<protocol.AgentMode> = .None
+    pub permissions: Option<protocol.Permissions> = .None
+    /// What the settings say about permissions counts only as far as it is no looser than this.
+    pub at_most: Option<protocol.Permissions> = .None
+    /// Rules for this session only.
+    pub allow: Vec<str> = []
+    pub ask: Vec<str> = []
+    pub deny: Vec<str> = []
+    /// More folders that belong to the work.
+    pub dirs: Vec<str> = []
+    /// The named agent whose instructions the session follows.
+    pub agent: str = ""
+    /// The profile to go by, whatever the settings or an earlier start say.
+    pub profile: str = ""
+    /// How often autopilot or a goal may go on by itself, in place of the settings.
+    pub most_turns: Option<u64> = .None
+    /// How many AI credits it may use for that.
+    pub most_credits: Option<u64> = .None
+    /// No person is there to answer, so the model can't ask.
+    pub unattended: bool = false
+    /// Copilot, also where the settings name another provider: to sign in to it.
+    pub copilot: bool = false
+    /// Somebody is there to open other sessions for the agent, and to pass on what it says to them.
+    /// A chat beside another session has nobody.
+    pub sessions: bool = false
+    /// The session whose agent started this one, or that it is a chat beside.
+    pub maker: str = ""
+    /// What a new one is called, if that is known before its first message, and what its agent hears
+    /// with that. Such a session is worth keeping though nothing was said in it.
+    pub title: str = ""
+    pub hears: str = ""
+    /// The kind of a chat beside the session `maker`, such as `side` or `intent`. One that is resumed
+    /// knows.
+    pub side: str = ""
+    /// It is asked about one thing, which its first message says, so it hears less of that session.
+    pub brief: bool = false
+    /// The folder with what it is about, where it doesn't work in that itself. One that is resumed
+    /// knows.
+    pub about: str = ""
+    /// It has an intent in the tree of them.
+    pub intent: bool = false
+    /// What the session that it is a chat beside lets happen, where that is open. Its record says
+    /// what it was otherwise.
+    pub bounds: Option<Bounds> = .None
+    /// The instructions of a new one that no other has.
+    pub prompt: protocol.OwnPrompt = protocol.OwnPrompt {}
+    /// How many nanoseconds it has nothing to do before it leaves its runtime, or `.None` to stay.
+    pub rests: Option<u64> = .None
+}
+
+/// The session can't start; the text says what to do about it.
+@derive(Eq, Show)
+pub struct CantStart { pub why: str }
+
+/// What the sessions of a program have in common: the runtimes that they are on, and who copies
+/// files. Its shares are the same one. Every session holds one until it is over.
+pub linear struct Common { pub runtimes: Runtimes<Said>, pub takers: agent.turns.Takers }
+
+/// Each runtime ends with the last session on it.
+pub fn Common.new() -> Common { Common.staying(0) }
+
+/// Each runtime stays for so many nanoseconds without a session.
+pub fn Common.staying(stays: u64) -> Common { Common { runtimes: Runtimes.staying<Said>(stays), takers: agent.turns.Takers.new() } }
+
+pub fn Common.share(c: Common) -> Common { Common { runtimes: c.runtimes.share(), takers: c.takers.share() } }
+
+pub fn Common.release(move c: Common) {
+    let Common { runtimes, takers } = move c
+    Runtimes.release(move runtimes)
+    agent.turns.Takers.close(move takers)
+}
+
+/// Lets go of it, once all runtimes have written what they have to and ended. The sessions are to
+/// be over by then.
+pub fn Common.end(move c: Common) needs { std.sys.Clock } {
+    c.runtimes.end()
+    Common.release(move c)
+}
+
+/// What a session tells whoever started it, in the order in which it happened. `session` is its id.
+@derive(Eq, Show)
+pub enum Report {
+    Happened { session: str, h: protocol.Happened }
+    /// What it wants of other sessions.
+    Wants { session: str, want: Want }
+    /// It is over: its files are written, and it is on no runtime. Nothing comes after this.
+    Ended { session: str }
+}
+
+/// A session at work. It goes on until it says [[protocol.Event.Stopped]], or it is told to
+/// [[Agent.leave]].
+pub linear struct Agent {
+    pub id: str
+    /// What chats beside it are held to, until it says something else.
+    pub bounds: Bounds
+    priv to: std.sync.Sink<Said>
+    priv thread: std.sys.Thread<()>
+}
+
+fn Agent.new(id: str, bounds: Bounds, move to: std.sync.Sink<Said>, move thread: std.sys.Thread<()>) -> Agent { Agent { id: id.clone(), bounds: bounds.clone(), to: move to, thread: move thread } }
+
+/// Gives it a command. `false` where it is over, so nobody will hear it. What it couldn't take any
+/// more it gives back as [[protocol.Event.Unheard]].
+pub fn Agent.command(a: Agent, c: protocol.Command) -> bool { a.pass(.Command(c.clone())) }
+
+/// Tells it something of other sessions.
+pub fn Agent.word(a: Agent, w: Word) -> bool { a.pass(.Word(w.clone())) }
+
+/// Nobody has a command for it any more: it ends once it did all that it was told before. This
+/// doesn't wait. [[Report.Ended]] comes when it is over.
+pub fn Agent.leave(a: Agent) { let _ = a.pass(.Leave) }
+
+/// Whether it is over, so that [[Agent.close]] doesn't wait.
+pub fn Agent.is_over(a: Agent) -> bool { a.thread.is_finished() }
+
+/// Lets go of it: has it end as [[Agent.leave]] does, and waits until it has.
+pub fn Agent.close(move a: Agent) {
+    a.leave()
+    let Agent { to, thread, id: _, bounds: _ } = move a
+    std.sync.Sink.release(move to)
+    std.sys.Thread.join(move thread)
+}
+
+priv fn Agent.pass(a: Agent, move m: Said) -> bool {
+    match a.to.send(move m) {
+        .Ok(_) => true
+        .Err(e) => { match move e { .Full { item } => Said.drop(move item), .Closed { item } => Said.drop(move item) }; false }
+    }
+}
+
+/// Starts a session. What can't be known at once, such as a runtime that doesn't start, comes as
+/// an event. What happens goes to `out`.
+pub fn start(s: Start, common: Common, move out: std.sync.Sink<Report>) -> Agent needs { rt.World } fails { CantStart } {
+    // TODO(port): engine.rs start, which waits for Core
+    std.sync.Sink.release(move out)
+    let _ = common
+    fail CantStart { why: "not yet: ${s.cwd}" }
+}
+
+/// Deletes sessions with all that was said in them, and gives those that couldn't be with the
+/// reason.
+pub fn delete_sessions(c: Config, env: Map<str, str>, ids: Vec<str>) -> Vec<(str, str)> needs { rt.World } fails { CantStart } {
+    let .Some(program) = find_runtime(c, env) else { fail CantStart { why: "The Copilot runtime isn't installed, and it keeps the conversations." } }
+    let log: Option<str> = match try open_log(c.home, "runtime") {
+        .Ok(fd) => { std.sys.Fs.close_quiet(move fd); .Some(log_path(c.home, "runtime")) }
+        .Err(_) => .None
+    }
+    let runtime = Runtime.start<copilot.Heard>(program, env, log, c.provider.is_null(), 0) catch { e => fail CantStart { why: e.text } }
+    let left: Vec<(str, str)> = []
+    let all = ids.clone()
+    // What stands beside them goes with them.
+    for b in sessions_beside(c.home) { if all.contains(b.origin.from) && !all.contains(b.id) { all.push(b.id.clone()) } }
+    for id in all {
+        let gone: Option<str> = if load_session(c.home, id) is .Some(_) {
+            // One the runtime doesn't know any more is as good as deleted.
+            match try runtime.client.delete_session(id, .None) {
+                .Err(e) => if text.lower(plain(e)).contains("not found") { .None } else { .Some(plain(e)) }
+                .Ok(_) => .None
+            }
+        } else { .None }
+        let why = gone ?? if (try forget_session(c.home, id)) is .Err(e) { e.text.clone() } else { "" }
+        if why != "" { left.push((id.clone(), why)) }
+    }
+    Runtime.stop(move runtime)
+    left
+}
+
+/// What reaches the engine: from whoever runs it, from the runtime, and from its helpers. All of it
+/// comes by one way, in the order in which it was sent.
+pub linear enum Said {
+    Command(protocol.Command)
+    Word(Word)
+    /// Nobody is left who could give it a command.
+    Leave
+    Heard(copilot.Heard)
+    /// It is on a runtime again, or can't be.
+    Placed(Result<Lease<Said>, Why>)
+}
+
+impl copilot.Hears for Said {
+    fn hears(move h: copilot.Heard) -> Self { .Heard(move h) }
+    fn unheard(move x: Self) { Said.drop(move x) }
+}
+
+/// Nobody took it.
+fn Said.drop(move s: Said) {
+    match move s {
+        .Placed(r) => match move r { .Ok(lease) => { let _ = Lease.release(move lease) }, .Err(_) => {} }
+        .Command(_) => {}
+        .Word(_) => {}
+        .Leave => {}
+        .Heard(_) => {}
+    }
+}
