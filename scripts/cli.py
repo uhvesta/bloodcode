@@ -431,6 +431,11 @@ def commands():
     # Folders whose names begin as that of the home does.
     for name in ["home-too", "home.too", "home", "home..", "home_x", "a/home"]:
         yield Case("doctor beside the home", ["doctor", "-C", "ROOT/" + name], files={name + "/x": ""})
+    logs = {"home/.cheaphand/logs/server.log": "".join("line %d of ROOT/home\n" % i for i in range(20)) + "x" * 400 + " ghp_0123456789abcdefghijABCDEFGHIJ012345\n", "home/.cheaphand/logs/runtime.log": "Bearer abc.def token=5 https://u:p@h/x\n\n\n"}
+    yield Case("doctor and the logs", ["doctor"], files=logs)
+    others = {"tmp/claude/.claude.json": {"mcpServers": {"theirs": {"command": "x"}}}, "tmp/claude/skills/his/SKILL.md": SKILL % ("his", "His own"), "tmp/copilot/mcp-config.json": {"mcpServers": {"cop": {"command": "y"}}}, "tmp/copilot/skills/hers/SKILL.md": SKILL % ("hers", "Hers")}
+    for env in [{}, {"CLAUDE_CONFIG_DIR": "ROOT/tmp/claude"}, {"COPILOT_HOME": "ROOT/tmp/copilot"}, {"CLAUDE_CONFIG_DIR": "ROOT/tmp/claude", "COPILOT_HOME": "ROOT/tmp/copilot"}]:
+        yield Case("the folders of others", ["mcp", "import"], files=others, env=env, steps=[(["mcp", "import"], ""), (["mcp"], ""), (["skills"], ""), (["sessions", "--all"], "")])
     plug = {"tmp/shop/.claude-plugin/plugin.json": {"name": "shop", "version": "1.2", "description": "Sells"}, "tmp/shop/skills/sell/SKILL.md": SKILL % ("sell", "Sell things"), "tmp/shop/commands/buy.md": "Buy it", "tmp/shop/hooks/hooks.json": {"hooks": {}}, "tmp/one/skills/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "tmp/bare/SKILL.md": SKILL % ("bare", "One alone"), "tmp/nothing/x": "x"}
     yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["plugin add ROOT/tmp/shop", "plugin", "skills", "plugin add ROOT/tmp/shop", "plugin off shop", "plugin", "skills", "plugin remove shop", "plugin", "plugin on shop", "config plugins_off"]])
     yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["skills add ROOT/tmp/one", "skills", "skills off knit", "skills", "skills on knit", "skills remove knit", "skills", "skills add ROOT/tmp/shop", "skills remove sell", "skills update sell", "plugin update", "plugin update shop", "plugin add ROOT/tmp/nothing", "plugin add ROOT/tmp/nowhere", "plugin add ROOT/tmp/bare", "skills"]])

@@ -222,8 +222,10 @@ class Side:
                     raise SystemExit("%s doesn't end: %d" % (self.name, self.process.pid))
                 self.process.kill()
                 self.process.wait()
+                self.kept = {}
                 shutil.rmtree(self.dir, ignore_errors=True)
                 return "doesn't end"
+        self.kept = kept(self, self.masks)
         left = "left its socket behind" if os.path.exists(self.home + "/server.sock") else ""
         shutil.rmtree(self.dir, ignore_errors=True)
         return left
@@ -376,11 +378,13 @@ class Mask:
     def text(self, s):
         s = s.replace(self.side.dir, "DIR").replace(self.side.model.url, "MODEL")
         # Where a stand-in on the web is, and what it is told that nobody can guess.
-        s = s.replace(getattr(self.side, "mask", None) or "\0", "WEB")
+        if hasattr(self.side, "mask"):
+            s = s.replace(self.side.mask, "WEB")
         s = re.sub(r"(state=|code_challenge=|127\.0\.0\.1(?:%3A|:))[\w-]+", r"\1ANY", s)
         s = ID.sub(lambda m: self.ids.setdefault(m[0], "ID%d" % (len(self.ids) + 1)), s)
         s = re.sub(r"shell-\d+-", "shell-PID-", s)
         s = re.sub(r"\b\d+\.\ds\b", "SECONDS", s)
+        s = re.sub(r"\b20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d[\d.]*(Z|\+00:00)", "DATE", s)
         s = re.sub(r"(/spaces/)[0-9a-z-]+", r"\1NAME", s)
         # An id makes more tokens or fewer, and so does the name of the folder. How many there are is
         # compared apart.
@@ -465,10 +469,45 @@ def apart(mask, lines):
     return lists, output
 
 
+# The runtime's own, what is for one machine alone, and what hangs on which moment a program was in.
+NOT_KEPT = re.compile(r"/own/bin/|/\.git/|/logs/|\.lock$|\.sock$|/runtime/|/token$|/snapshots/.*/(index|objects|logs|config|description|hooks|info|branches|FETCH_HEAD|ORIG_HEAD|COMMIT_EDITMSG)|context\.jsonl|\.sending|/known|/output-\d+-")
+
+
+def kept(side, mask):
+    """The files of the home, by names and with words in which ids and times are evened out."""
+    out = {}
+    for home in ("home", "two/home"):
+        for at, _, names in os.walk(os.path.join(side.dir, home)):
+            for n in sorted(names):
+                path = os.path.join(at, n)
+                rel = os.path.relpath(path, side.dir)
+                if NOT_KEPT.search("/" + rel) or not os.path.isfile(path):
+                    continue
+                with open(path, "rb") as f:
+                    body = f.read()
+                # A turn without changes is written down only if it was still on when the first copy was made.
+                if n == "turns.json" and all(not t["files"] for t in json.loads(body or b"{}").get("turns", [])):
+                    continue
+                try:
+                    if n.endswith(".json"):
+                        body = json.dumps(mask.value(json.loads(body)), ensure_ascii=False)
+                    elif n.endswith(".jsonl"):
+                        body = "\n".join(json.dumps(mask.value(json.loads(l)), ensure_ascii=False) for l in body.decode().splitlines())
+                    else:
+                        body = mask.text(body.decode("utf-8", "replace"))
+                except ValueError:
+                    body = mask.text(body.decode("utf-8", "replace"))
+                mode = os.stat(path).st_mode & 0o777
+                # What comes of ids that nobody told of stands in any order.
+                out.setdefault(re.sub(r"[0-9a-f]{40}|ID\d+", "ID", re.sub(r"(/snapshots/)[\w.-]+-\d+/|(/own/servers/)[0-9a-f]{16}|(/pills/)[0-9a-f]{6}", lambda m: (m[1] or m[2] or m[3]) + ("OF/" if m[1] else "OF"), mask.text(rel))), []).append("%o %s" % (mode, re.sub(r"\bID\d+|\b[0-9a-f]{40}\b", "ID", body)))
+    return {k: sorted(v) for k, v in out.items()}
+
+
 def compare(name, rust, ours):
     """How many lines there were, and what differs."""
     wrong, n = [], 0
     masks = [Mask(rust), Mask(ours)]
+    rust.masks, ours.masks = masks
     whole = []
     for a, b in zip(rust.clients, ours.clients):
         lines = []
@@ -523,7 +562,19 @@ def compare(name, rust, ours):
     return n, wrong
 
 
-order, between = [], []
+def compare_files(name, rust, ours):
+    wrong, x, y = [], rust.kept, ours.kept
+    for k in sorted(set(x) | set(y)):
+        p, q = x.get(k, []), y.get(k, [])
+        if p != q:
+            one = next(((a, b) for a, b in zip(p, q) if a != b), ("%d files" % len(p), "%d files" % len(q)))
+            at = max(len(os.path.commonprefix(one)) - 80, 0)
+            wrong.append("the file %s:\n      Rust ..%s\n      ours ..%s" % (k, one[0][at:at + 300], one[1][at:at + 300]))
+    files[name] = sum(len(v) for v in x.values())
+    return wrong
+
+
+order, between, files = [], [], {}
 SCENES = []
 
 
@@ -1701,7 +1752,7 @@ def stopped_at_the_edge(s):
     c.event("busy", a)
     c.quiet(0.7)
     c.ask("session.take_back", session=a)
-    c.quiet(1)
+    c.quiet(4)
     c.turn(a, "Two birds.")
     c.ask("session.compact", session=a, focus=json.dumps({"steps": [{"say": "The gist.", "wait": 6}]}))
     c.event("compacting", a)
@@ -1840,6 +1891,7 @@ def main():
             left = s.end()
             if left:
                 wrong.append("%s %s" % (s.name, left))
+        wrong += compare_files(name, *sides)
         total += n
         bad += len(wrong) + len(broke)
         print("%-22s %5d lines %s" % (name, n, "the same" if not wrong and not broke else "%d DIFFERENCES" % (len(wrong) + len(broke))), flush=True)
@@ -1849,7 +1901,7 @@ def main():
         print("In another order within one session:\n    " + "\n    ".join(order))
     if between:
         print("In another order between sessions, or an event and an answer: " + "; ".join(between))
-    print("%d lines, %d differences" % (total, bad))
+    print("%d lines, %d files, %d differences" % (total, sum(files.values()), bad))
     sys.exit(bad > 0)
 
 

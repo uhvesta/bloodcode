@@ -18,43 +18,43 @@ Each line has three marks:
 
 | Option | P | T | C |
 |---|---|---|---|
-| `MESSAGE` · the first message | x | x | ~ |
+| `MESSAGE` · the first message | x | x | x |
 | `-p`, `--print MESSAGE` · one task, the answer on standard output; what is piped in goes along, or is the message with `-` | x | x | x |
 | `--output text` · the answer alone | x | x | x |
 | `--output json` · one object at the end: the answer, whether it went well, what it used | x | x | x |
 | `--output stream` · every event as a JSON line while it happens | x | x | x |
-| `--json` · hidden: the same as `--output stream` | x | ~ | x |
+| `--json` · hidden: the same as `--output stream` | x | x | x |
 | `-c`, `--continue` · the last session here | x | x | x |
 | `-r`, `--resume ID` · a session by the start of its id, one of Copilot CLI too | x | x | x |
-| `--resume` · without an id: the list of all | x | x | ~ |
-| `-m`, `--model NAME` · the model | x | ~ | x |
-| `--effort LEVEL` · how hard it thinks | x | ~ | x |
-| `--mode MODE` · chat, plan or autopilot | x | ~ | x |
+| `--resume` · without an id: the list of all | x | x | x |
+| `-m`, `--model NAME` · the model | x | x | x |
+| `--effort LEVEL` · how hard it thinks | x | x | x |
+| `--mode MODE` · chat, plan or autopilot | x | x | x |
 | `--plan` | x | x | x |
-| `--autopilot` | x | ~ | x |
+| `--autopilot` | x | x | x |
 | `--goal GOAL` · work until it is met | x | x | x |
 | `--agent NAME` · follow a named agent's instructions | x | x | x |
 | `--profile NAME` · its prompt and tools | x | x | x |
 | `-w`, `--worktree BRANCH` · a folder of its own beside the repository, with `.worktreeinclude` | x | x | x |
 | `--max-turns N` · of autopilot or a goal | x | x | x |
-| `--max-credits N` · for each message or goal | x | ~ | x |
-| `--permissions MODE` · ask, edits, auto, all, never | x | ~ | x |
+| `--max-credits N` · for each message or goal | x | x | x |
+| `--permissions MODE` · ask, edits, auto, all, never | x | x | x |
 | `--yolo` · the same as `--permissions all` | x | x | x |
 | `--allow RULE` | x | x | x |
-| `--ask RULE` | x | ~ | x |
-| `--deny RULE` | x | ~ | x |
-| `--add-dir DIR` · another folder of the work | x | ~ | x |
-| `--host HOST` · `user@box` or `user@box:FOLDER`, over ssh | x | x |  |
-| `--connect PORT\|PATH` · through a port or socket that was forwarded by hand | x | x |  |
+| `--ask RULE` | x | x | x |
+| `--deny RULE` | x | x | x |
+| `--add-dir DIR` · another folder of the work | x | x | x |
+| `--host HOST` · `user@box` or `user@box:FOLDER`, over ssh | x | x | x |
+| `--connect PORT\|PATH` · through a port or socket that was forwarded by hand | x | x | x |
 | `--trust` · trust the folder from now on | x | x | x |
 | `-C`, `--cd DIR` · work there | x | x | x |
-| `--help`, `-h` · in the words of clap, also for each command | x | ~ | x |
-| `--version`, `-V` | x | ~ | x |
-| Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | x | ~ |  |
+| `--help`, `-h` · in the words of clap, also for each command | x | x | x |
+| `--version`, `-V` | x | x | x |
+| Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | x | x | x |
 | A message that begins like a command · `cheaphand stop the timer when …` is a message | x | x | x |
 | What is piped in · read to its end, with a word after 3 seconds of silence | x | x | x |
 | Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x | x | x |
-| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x | ~ |
+| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x | x |
 
 ## Command line: commands
 
@@ -63,12 +63,12 @@ Each line has three marks:
 | `serve` · the local server alone | x | x | x |
 | `serve --leave` · ends once nobody needs it | x | x | x |
 | `serve --port N` · listens there too, with the token | x | x | x |
-| `bridge` · hidden: joins input and output to the server, for another machine | x | x | ~ |
+| `bridge` · hidden: joins input and output to the server, for another machine | x | x | x |
 | `names` · hidden: where names in code are defined, for the server | x | x | x |
 | `stop` · ends the server and every session | x | x | x |
-| `login` · signs in to Copilot by a code | x | ~ |  |
-| `setup` · installs the runtime from npm, or with curl | x | ~ |  |
-| `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | ~ |
+| `login` · signs in to Copilot by a code; both with a script in place of the runtime, as there is no account to test with | x | x | x |
+| `setup` · installs the runtime from npm, or with curl; both with scripts in place of `npm`, `curl` and the runtime | x | x | x |
+| `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | x |
 | `sessions` · this folder's | x | x | x |
 | `sessions --all` · every folder's | x | x | x |
 | `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:cheaphand`, `-n COUNT` | x | x | x |
@@ -86,46 +86,46 @@ Each line has three marks:
 | `mcp import` · those of Copilot CLI and Claude Code | x | x | x |
 | `config` · all settings, `config KEY` one, `config KEY VALUE` changes it, `default` takes it back | x | x | x |
 | `intents` · also `todo`: the tree, with how far each is; `--json` | x | x | x |
-| `intents lay -` · for an agent: lays out a goal as drafts | x | ~ | x |
-| `models` · those that the account can use | x | ~ | ~ |
+| `intents lay -` · for an agent: lays out a goal as drafts | x | x | x |
+| `models` · those that the account can use | x | x | x |
 | `prompt` · the system prompt of a session here; `--profile NAME` | x | x | x |
 | `profiles` · also `profile`; `profiles NAME` prints the whole file | x | x | x |
-| `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | ~ | x |
-| `completions SHELL` · bash, zsh, fish, elvish, powershell | x | ~ | x |
+| `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | x | x |
+| `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
 
 ## Environment and files
 
 | What | P | T | C |
 |---|---|---|---|
-| `CHEAPHAND_HOME` · another folder than `~/.cheaphand` | x | ~ | x |
+| `CHEAPHAND_HOME` · another folder than `~/.cheaphand` | x | x | x |
 | `CHEAPHAND_RUNTIME` · another `copilot-runtime` | x | x | x |
-| `CHEAPHAND_TOKEN` · for `--connect` to a port | x | x |  |
-| `CHEAPHAND_SSH` · another `ssh`, or options for it | x | x |  |
-| `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x |  |  |
-| `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | ~ | ~ |
-| `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | ~ |  |
-| `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x |  |
-| `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x |  |
-| `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests | x |  |  |
-| `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | ~ |  |
-| `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | ~ |
+| `CHEAPHAND_TOKEN` · for `--connect` to a port | x | x | x |
+| `CHEAPHAND_SSH` · another `ssh`, or options for it | x | x | x |
+| `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x | x | x |
+| `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
+| `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | x | x |
+| `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
+| `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
+| `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
+| `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | x | x |
+| `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | x |
 | `NO_COLOR`, `COLORTERM`, `TERM` · what colors there are | x | x | x |
-| `VISUAL`, `EDITOR` · for Ctrl-G | x | x |  |
-| `HTTPS_PROXY`, `ALL_PROXY` · for what the runtime and curl fetch | x | ~ |  |
+| `VISUAL`, `EDITOR` · for Ctrl-G | x | x | x |
+| `HTTPS_PROXY`, `ALL_PROXY` · for what the runtime and curl fetch; both get them as they are, and Git what the user's says of a proxy | x | x | x |
 | `config.json` · settings | x | x | x |
-| `cache.toml` · times for keeping the cache warm | x | ~ | ~ |
+| `cache.toml` · times for keeping the cache warm; what the Rust app's TOML library says of a broken file is said in its words for 16 common faults, and otherwise in those of ours | x | x | ~ |
 | `token`, `server.sock`, `server.lock` · how the server is reached | x | x | x |
-| `logs/` · `server.log`, `runtime.log` | x |  |  |
-| `sessions/ID/session.json`, `about.json`, `usage.json`, `notes.md`, `turns.json`, `conversation.md` | x | x | ~ |
-| `sessions/` · the conversations of the runtime, with their events | x | ~ | ~ |
+| `logs/` · `server.log`, `runtime.log` | x | x | x |
+| `sessions/ID/session.json`, `about.json`, `usage.json`, `notes.md`, `turns.json`, `conversation.md` | x | x | x |
+| `sessions/` · the conversations of the runtime, with their events; the runtime writes them, so only which there are is compared, not what is in them | x | x | ~ |
 | `trust.json` · what was trusted, file by file | x | x | x |
-| `intents.json` · with `todo.json` taken over | x | x | ~ |
-| `snapshots/` · copies of a project's files, in Git | x | x | ~ |
+| `intents.json` · with `todo.json` taken over | x | x | x |
+| `snapshots/` · copies of a project's files, in Git | x | x | x |
 | `moves/` · sessions under way to another machine | x | x | x |
-| `spaces/` · folders that were made for sessions | x | x |  |
-| `pulls/`, `received/` · checkouts of pull requests, files of another machine | x | ~ |  |
-| `profiles/`, `tools/`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `AGENTS.md` · one's own | x | x | ~ |
-| `bin/`, `runtime/` · what a session finds in its `PATH`, the installed runtime | x | ~ |  |
+| `spaces/` · folders that were made for sessions | x | x | x |
+| `pulls/`, `received/` · checkouts of pull requests, files of another machine | x | x | x |
+| `profiles/`, `tools/`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `AGENTS.md` · one's own | x | x | x |
+| `bin/`, `runtime/` · what a session finds in its `PATH`, the installed runtime | x | x | x |
 
 ## Settings
 
@@ -133,66 +133,66 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 
 | Setting | P | T | C |
 |---|---|---|---|
-| `model` · text. The model new sessions use. Empty leaves it to Copilot. With :long behind it, for a model that has it, it … | x | ~ | ~ |
-| `effort` · text. How hard the model thinks in new sessions, for models that offer it. | x | ~ | ~ |
-| `profile` · text, by itself `auto`. The prompt and tools of new sessions: auto (lean for small models, full for the rest, or a profile of your … | x | ~ | ~ |
-| `profile_rules` · list. Profiles by model, the first that fits wins: 'MODEL*: lean'. The rest go by profile. | x | ~ | ~ |
-| `permissions` · text, by itself `ask`. What runs without asking in new sessions: ask (only commands that read), edits (also changes to files in the … | x | ~ | ~ |
-| `mode` · text, by itself `chat`. How new sessions begin: chat, plan (look around and write a plan first) or autopilot (go on until the task is … | x | ~ | ~ |
-| `allow` · list. Rules for what runs without asking, such as bash(npm test:*) or server/tool. | x | ~ | ~ |
-| `ask` · list. Rules for what is always asked about. | x | ~ | ~ |
-| `deny` · list. Rules for what never runs, in every mode. | x | ~ | ~ |
-| `compact` · flag, by itself `true`. Summarize a conversation that gets long, so that it can go on. | x | ~ | ~ |
-| `compact_at` · text. How full the context may get before that: a share such as 60%, or tokens such as 400k. Empty keeps the … | x | ~ | ~ |
-| `compact_rules` · list. Limits by model, the first that fits wins: '>800k: 500k' for a model that holds over 800k tokens, or 'MODEL* … | x | ~ | ~ |
-| `compact_keep` · text. What every summary has to keep, in your words. | x | ~ | ~ |
-| `autopilot_turns` · number, by itself `5`. How often autopilot goes on by itself before it stops for you. 0 is no limit. | x | ~ | ~ |
-| `goal_turns` · number, by itself `0`. How many turns a goal may take before it pauses. 0 is no limit. | x | ~ | ~ |
-| `most_credits` · number, by itself `0`. How many AI credits may be used after your last word, with all sub-agents: a message, a goal, or Run for all … | x | ~ | ~ |
-| `keep_warm` · flag, by itself `true`. Send a tiny request now and then while tools, commands or sub-agents work, so that the model's prompt cache … | x | ~ |  |
-| `plan_model` · text. The model for plan mode; the session's own takes over again to carry the plan out. Empty plans with the … | x | ~ | ~ |
-| `side_model` · text. The model that a new side chat begins with, alone or with how hard it thinks, such as NAME high. Empty takes … | x | ~ | ~ |
-| `judge_model` · text. The model that checks commands under auto. Empty takes the session's. | x | ~ | ~ |
-| `notify` · text, by itself `away`. When to tell you through the terminal: while it isn't in front, always, or never. | x | ~ | ~ |
-| `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error. | x | ~ | ~ |
-| `notify_command` · text. A shell command to run as well for each notification. It gets CHEAPHAND_EVENT, CHEAPHAND_TITLE … | x | ~ | ~ |
-| `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | ~ | ~ |
-| `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent. | x | x | ~ |
-| `background` · text, by itself `cheaphand`. What is behind the text in the terminal: cheaphand (a dark blue grey, or white), or what your terminal has … | x | ~ | ~ |
-| `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | ~ | ~ |
-| `details` · text, by itself `folded`. How much shows of what a tool did: folded (one line, and a click opens it), some (also a few lines of the … | x | ~ | ~ |
-| `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | ~ | ~ |
-| `paste_pill` · number, by itself `10`. How many lines a pasted text may have before it shows as one pill that opens on a click; a hundred characters … | x | ~ | ~ |
-| `show_credits` · flag, by itself `true`. Show what the session and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | ~ | ~ |
-| `pair` · flag, by itself `false`. Show what the agent writes beside the conversation, as it writes it. /pair opens and closes that for now. | x | ~ | ~ |
-| `status_command` · text. A shell command whose first line shows at the bottom left while nothing goes on. It gets the state of the … | x | ~ | ~ |
-| `sandbox` · flag, by itself `false`. Keep the model's commands from writing outside the project and the temporary folder. Needs bubblewrap on … | x | ~ | ~ |
-| `sandbox_network` · flag, by itself `true`. Let commands in the sandbox use the network. | x | ~ | ~ |
-| `questions` · flag, by itself `true`. Let the model put a question with choices to you. | x | ~ | ~ |
-| `snapshots` · flag, by itself `true`. Remember the project's files before each message, so that /rewind can bring them back. | x | ~ | ~ |
-| `agents` · flag, by itself `true`. Let the model hand tasks to sub-agents. | x | ~ | ~ |
-| `agent_depth` · number, by itself `3`. How many levels of agents a session may start, up to 5: 1 keeps those from starting their own. However deep … | x | ~ | ~ |
-| `bash_timeout` · number, by itself `120`. Seconds a command may run when the model names no limit. | x | ~ | ~ |
-| `output_limit` · number, by itself `30000`. Most bytes of a command's output the model is given. | x | ~ | ~ |
-| `tools` · list. Tools of the Copilot runtime to offer with every profile, such as web_fetch. | x | ~ | ~ |
-| `skill_dirs` · list. Folders that hold skills, besides the skills folder beside this file and the project's own. | x | ~ | ~ |
-| `plugins` · list. Paths of plugins, or of folders that hold some, besides those that /plugins has put in. | x | ~ | ~ |
-| `plugins_off` · list. Plugins that are switched off, by name. /plugins does the same. | x | ~ | ~ |
-| `skills_off` · list. Skills that are switched off, by name. /skills does the same. | x | ~ | ~ |
-| `machines` · list. Other machines whose sessions show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | ~ | ~ |
-| `move_sessions` · flag, by itself `false`. Let sessions move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | ~ | ~ |
-| `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | ~ | ~ |
-| `prompt_file` · text. A file whose text replaces the prompt of every profile for sessions. To change tools as well, write a profile. | x | ~ | ~ |
-| `runtime` · text. The path of the copilot-runtime program. Empty takes the one that cheaphand setup has put in. | x | ~ | ~ |
-| `provider` · object. A model provider with your own key, in place of GitHub Copilot. | x | ~ | ~ |
+| `model` · text. The model new sessions use. Empty leaves it to Copilot. With :long behind it, for a model that has it, it … | x | x | x |
+| `effort` · text. How hard the model thinks in new sessions, for models that offer it. | x | x | x |
+| `profile` · text, by itself `auto`. The prompt and tools of new sessions: auto (lean for small models, full for the rest, or a profile of your … | x | x | x |
+| `profile_rules` · list. Profiles by model, the first that fits wins: 'MODEL*: lean'. The rest go by profile. | x | x | x |
+| `permissions` · text, by itself `ask`. What runs without asking in new sessions: ask (only commands that read), edits (also changes to files in the … | x | x | x |
+| `mode` · text, by itself `chat`. How new sessions begin: chat, plan (look around and write a plan first) or autopilot (go on until the task is … | x | x | x |
+| `allow` · list. Rules for what runs without asking, such as bash(npm test:*) or server/tool. | x | x | x |
+| `ask` · list. Rules for what is always asked about. | x | x | x |
+| `deny` · list. Rules for what never runs, in every mode. | x | x | x |
+| `compact` · flag, by itself `true`. Summarize a conversation that gets long, so that it can go on. | x | x | x |
+| `compact_at` · text. How full the context may get before that: a share such as 60%, or tokens such as 400k. Empty keeps the … | x | x | x |
+| `compact_rules` · list. Limits by model, the first that fits wins: '>800k: 500k' for a model that holds over 800k tokens, or 'MODEL* … | x | x | x |
+| `compact_keep` · text. What every summary has to keep, in your words. | x | x | x |
+| `autopilot_turns` · number, by itself `5`. How often autopilot goes on by itself before it stops for you. 0 is no limit. | x | x | x |
+| `goal_turns` · number, by itself `0`. How many turns a goal may take before it pauses. 0 is no limit. | x | x | x |
+| `most_credits` · number, by itself `0`. How many AI credits may be used after your last word, with all sub-agents: a message, a goal, or Run for all … | x | x | x |
+| `keep_warm` · flag, by itself `true`. Send a tiny request now and then while tools, commands or sub-agents work, so that the model's prompt cache … | x | x | x |
+| `plan_model` · text. The model for plan mode; the session's own takes over again to carry the plan out. Empty plans with the … | x | x | x |
+| `side_model` · text. The model that a new side chat begins with, alone or with how hard it thinks, such as NAME high. Empty takes … | x | x | x |
+| `judge_model` · text. The model that checks commands under auto. Empty takes the session's. | x | x | x |
+| `notify` · text, by itself `away`. When to tell you through the terminal: while it isn't in front, always, or never. | x | x | x |
+| `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error. | x | x | x |
+| `notify_command` · text. A shell command to run as well for each notification. It gets CHEAPHAND_EVENT, CHEAPHAND_TITLE … | x | x | x |
+| `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | x | x |
+| `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
+| `background` · text, by itself `cheaphand`. What is behind the text in the terminal: cheaphand (a dark blue grey, or white), or what your terminal has … | x | x | x |
+| `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | x | x |
+| `details` · text, by itself `folded`. How much shows of what a tool did: folded (one line, and a click opens it), some (also a few lines of the … | x | x | x |
+| `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | x | x |
+| `paste_pill` · number, by itself `10`. How many lines a pasted text may have before it shows as one pill that opens on a click; a hundred characters … | x | x | x |
+| `show_credits` · flag, by itself `true`. Show what the session and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
+| `pair` · flag, by itself `false`. Show what the agent writes beside the conversation, as it writes it. /pair opens and closes that for now. | x | x | x |
+| `status_command` · text. A shell command whose first line shows at the bottom left while nothing goes on. It gets the state of the … | x | x | x |
+| `sandbox` · flag, by itself `false`. Keep the model's commands from writing outside the project and the temporary folder. Needs bubblewrap on …; there is no bubblewrap here, so only the refusal without it is compared | x | x | ~ |
+| `sandbox_network` · flag, by itself `true`. Let commands in the sandbox use the network; compared as far as `sandbox` is | x | x | ~ |
+| `questions` · flag, by itself `true`. Let the model put a question with choices to you. | x | x | x |
+| `snapshots` · flag, by itself `true`. Remember the project's files before each message, so that /rewind can bring them back. | x | x | x |
+| `agents` · flag, by itself `true`. Let the model hand tasks to sub-agents. | x | x | x |
+| `agent_depth` · number, by itself `3`. How many levels of agents a session may start, up to 5: 1 keeps those from starting their own. However deep … | x | x | x |
+| `bash_timeout` · number, by itself `120`. Seconds a command may run when the model names no limit. | x | x | x |
+| `output_limit` · number, by itself `30000`. Most bytes of a command's output the model is given. | x | x | x |
+| `tools` · list. Tools of the Copilot runtime to offer with every profile, such as web_fetch. | x | x | x |
+| `skill_dirs` · list. Folders that hold skills, besides the skills folder beside this file and the project's own. | x | x | x |
+| `plugins` · list. Paths of plugins, or of folders that hold some, besides those that /plugins has put in. | x | x | x |
+| `plugins_off` · list. Plugins that are switched off, by name. /plugins does the same. | x | x | x |
+| `skills_off` · list. Skills that are switched off, by name. /skills does the same. | x | x | x |
+| `machines` · list. Other machines whose sessions show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
+| `move_sessions` · flag, by itself `false`. Let sessions move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
+| `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
+| `prompt_file` · text. A file whose text replaces the prompt of every profile for sessions. To change tools as well, write a profile. | x | x | x |
+| `runtime` · text. The path of the copilot-runtime program. Empty takes the one that cheaphand setup has put in. | x | x | x |
+| `provider` · object. A model provider with your own key, in place of GitHub Copilot. | x | x | x |
 | `mcp` · flag, by itself `true`. Use MCP servers. While this is off none starts, whatever brings it, also those that are added later. /mcp … | x | x | x |
 | `mcp_off` · list. MCP servers that are switched off, by name, wherever they come from. /mcp does the same. | x | x | x |
 | `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | x |
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
-| `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. cheaphand mcp add writes one. | x | ~ | ~ |
-| `context` · no setting by itself: long or normal, a part of `model` on the page | x | x | ~ |
+| `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. cheaphand mcp add writes one. | x | x | x |
+| `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no session | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
-| A project's own `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | ~ |
+| A project's own `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | x |
 
 ## Pages of the settings
 
@@ -564,10 +564,10 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `move.settle` · The sessions are in the list, and can be opened | x | x | x |
 | `move.write` · `data`, or up to where it is there now | x | x | x |
 | `session.abort` · Stops the turn and every command it runs, but those in the background | x | x | x |
-| `session.add_dir` · Another folder that belongs to the work | x | ~ | x |
+| `session.add_dir` · Another folder that belongs to the work | x | x | x |
 | `session.answer` · Answers a `permission` event. `feedback` goes to the model with a refusal. With `always`, `rule` is what runs without … | x | x | x |
 | `session.archive` · `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at … | x | x | x |
-| `session.background` · Moves the command of this tool call into the background | x | ~ | x |
+| `session.background` · Moves the command of this tool call into the background | x | x | x |
 | `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | x | x | x |
 | `session.checkpoints` · Asks for a `checkpoints` event: the summary of each compaction | x | x | x |
 | `session.close` · Stops its work and closes it. While another client watches it, that is the same as `session.leave` | x | x | x |
@@ -581,18 +581,18 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.force` · Goes on with what waits right now: the turn is stopped with its commands, and so is a summary that is being written. … | x | x | x |
 | `session.fork` · Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy | x | x | x |
 | `session.goal` · Works toward it until a check finds it met. Without `text`, gives the goal up | x | x | x |
-| `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | x | x | ~ |
+| `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | x | x | x |
 | `session.halt` · Stops a sub-agent, and those under it. | x | x | x |
 | `session.intent` · What the user wants of the session. `pin`: the agent hears it once, has it put back word for word after a summary, and … | x | x | x |
 | `session.kill` · Ends one command, in the background or not: `id` is that of the `tasks`, or of its `tool_start`. The turn goes on, and … | x | x | x |
 | `session.later` · Does something once all that was said before it is done: the commands in `then`, or without any, `due` tells the client … | x | x | x |
 | `session.leave` · Stops this client's events. A session nobody watches finishes its turn and is then closed | x | x | x |
 | `session.list` · `sessions`, latest first: `id`, `cwd`, `title`, `model`, `used` and `created` (milliseconds of Unix time; `created` is … | x | x | x |
-| `session.login` · Signs in to GitHub Copilot: a `device` event, then `signed_in` | x | ~ | ~ |
+| `session.login` · Signs in to GitHub Copilot: a `device` event, then `signed_in` | x | x | x |
 | `session.look` · Says that the user has the end of this session before their eyes, or no more. That makes it a read one. A turn that … | x | x | x |
 | `session.losses` · `folders`: those that would go with them, and `losses`: what is in them and nowhere else | x | x | x |
 | `session.mcp` · Asks for an `mcp` event: the MCP servers and how they are | x | x | x |
-| `session.mcp_login` · Signs in to a server that wants it: a `device` event has the address | x | ~ | ~ |
+| `session.mcp_login` · Signs in to a server that wants it: a `device` event has the address | x | x | x |
 | `session.mcp_switch` · Turns a server on or off for good, in every session, or with an empty `name` all of them. The settings `mcp_off` and … | x | x | x |
 | `session.mode` · How it goes about a message | x | x | x |
 | `session.model` · Changes the model. `:long` behind the `id` means its long context | x | x | x |
@@ -603,7 +603,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.plan` · Asks for a `plan` event: what going back would do to the files. `at` is a message, or `back` for the last rewind | x | x | x |
 | `session.points` · Asks for a `points` event: the messages to go back to | x | x | x |
 | `session.prompt` · Sends a message. While the model works, it reaches the model at its next step, or with `queue` once the turn is over. … | x | x | x |
-| `session.quota` · Asks for a `quota` event: what the account has used | x | x | ~ |
+| `session.quota` · Asks for a `quota` event: what the account has used | x | x | x |
 | `session.read_pill` · What a pill holds, answered by `pill_read` | x | x | x |
 | `session.rename` · `title` | x | x | x |
 | `session.reply` · Answers a `question` event | x | x | x |
@@ -612,7 +612,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.retry` · Goes on from where the model failed. A message that never reached the model is sent again, and nothing that was done is … | x | x | x |
 | `session.rewind` · Goes back to before the message `at`. With `files`, the files become what the last plan for `at` said, but not those … | x | x | x |
 | `session.rule` · Adds a rule, or takes one away | x | x | x |
-| `session.rules` · Asks for a `rules` event | x | ~ | x |
+| `session.rules` · Asks for a `rules` event | x | x | x |
 | `session.run` · Sends the message that a command of `folder.info` stands for. `intent` in a chat of that kind starts the skill of that … | x | x | x |
 | `session.say` · A message to the sub-agent that the call `agent` started: at its next step while it works, and otherwise it goes on … | x | x | x |
 | `session.schedule` · Sends `text` every so many seconds, or once after them | x | x | x |
@@ -620,17 +620,17 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.stir` · The user is about to say something. A session that let go of its runtime gets it back now, so the message doesn't wait … | x | x | x |
 | `session.take_back` · The same, and `taken_back` brings its text to the client that asked. Without `id` it is what the user said last | x | x | x |
 | `session.uncompact` · Puts back what a pill holds, or the last one | x | x | x |
-| `session.unqueue` · Takes away something that waits | x | ~ | x |
+| `session.unqueue` · Takes away something that waits | x | x | x |
 | `session.unschedule` · `id` | x | x | x |
 | `session.usage` · Asks for a `spending` event: what this session used, part by part | x | x | x |
 | `session.within` · What waits for a sub-agent that works is taken back, taken away or sent now: `command` is `Command.TakeBack` … | x | x | x |
-| `session.wrap_up` · Has the agent say where things stand and stop, as when its credits are used up | x | ~ | x |
-| `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | x | ~ | x |
+| `session.wrap_up` · Has the agent say where things stand and stop, as when its credits are used up | x | x | x |
+| `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | x | x | x |
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
 | `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x | x | x |
 | `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | x | x | x |
 | `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | x | x | x |
-| `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x |  | x |
+| `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x | x | x |
 | `pull.update` · The same, once the checkout has all that is new. It fails where that would lose something: changes that aren't … | x | x | x |
 | `review.diff` · `diff`: all that a checkout changed since its branch left the main one, with what isn't committed and new files; the … | x | x | x |
 | `review.list` · `checkouts`: the Git checkout that the folder is in, or those up to three folders below it | x | x | x |
@@ -647,7 +647,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `shell.watch` · Gets what it wrote so far (1 MB at most) and what it writes | x | x | x |
 | `shell.write` · `shell`, `data` in Base64 | x | x | x |
 | A wrong method, bad parameters, a line that isn't JSON · the errors in the words of the Rust app | x | x | x |
-| The version and the build · a front end that is newer than the server has it replaced | x |  |  |
+| The version and the build · a front end that is newer than the server has it replaced | x | x | x |
 
 ## The server: events
 
@@ -656,10 +656,10 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `ready` · A session is open. `resumed` says its earlier messages come before this. | x | x | x |
 | `user` · A message was sent, by any client | x | x | x |
 | `delta` · A piece of the answer being written, and of the model's reasoning. | x | x | x |
-| `thinking` · Pieces of the answer and of the model's reasoning | x | ~ | ~ |
+| `thinking` · Pieces of the answer and of the model's reasoning | x | x | x |
 | `answer` · The whole message the pieces made. | x | x | x |
 | `tool_start` · A tool call; for `bash`, `args` is the command. The tool `!` is the user's own command | x | x | x |
-| `tool_output` · A piece of its output | x | x | ~ |
+| `tool_output` · A piece of its output | x | x | x |
 | `tool_end` · Its result, whole, in place of the pieces | x | x | x |
 | `permission` · The turn waits for a `Command.Answer` with this id. `call` is the tool call it is about, `why` says why it is asked … | x | x | x |
 | `settled` · That question is answered, perhaps by another client | x | x | x |
@@ -668,12 +668,12 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `usage` · `context` of `limit` tokens are in use, and at `compact_at` the conversation is summarized. The rest are totals of this … | x | x | x |
 | `spent` · What was used since the message `turn` of the user's, until the next one. It may come again, since work in the … | x | x | x |
 | `spending` · An answer to `Command.Usage`. | x | x | x |
-| `quota` · An answer to `Command.Quota`. | x | x | ~ |
+| `quota` · An answer to `Command.Quota`. | x | x | x |
 | `busy` · The model's turn begins and ends | x | x | x |
 | `idle` · The turn is over. | x | x | x |
 | `queue` · All that waits, in the order in which it is done. `held`: after a stop or a failure it stays until the user says … | x | x | x |
 | `taken_back` · What `to` took back, for its message box. Without a text it was too late: the model has it. | x | x | x |
-| `unsaid` · The model never answered this message, which was taken back just as it went in: the conversation is as if it hadn't … | x | x | ~ |
+| `unsaid` · The model never answered this message, which was taken back just as it went in: the conversation is as if it hadn't … | x | x | x |
 | `due` · All that was said before this slash command of `to` is done, so it does it now, and says so with `Command.Done`. | x | x | x |
 | `title` · `text` | x | x | x |
 | `models` · Those that the account has, or why they can't be had. | x | x | x |
@@ -687,9 +687,9 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `schedules` · `list` of `id`, `text`, `seconds`, `once`, `due` (milliseconds from now) | x | x | x |
 | `tasks` · The commands and sub-agents in the background | x | x | x |
 | `mcp` · Also comes unasked, when the user turned some on or off elsewhere and the session has them running | x | x | x |
-| `context_edited` · The model edited its own context. | x | x | ~ |
+| `context_edited` · The model edited its own context. | x | x | x |
 | `compacting` · The conversation is being summarized | x | x | x |
-| `compacted` · The runtime summarized by itself, because a single step ran far past the limit | x | x | ~ |
+| `compacted` · The runtime summarized by itself, because a single step ran far past the limit | x | x | x |
 | `pill` · A part of the conversation was put aside: `text` stands for it, after a line that says where it is. What was there is … | x | x | x |
 | `draft` · A summary to look over before it stands for anything. | x | x | x |
 | `pill_read` · What a pill holds, as it happened. | x | x | x |
@@ -706,24 +706,24 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `points` · The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or … | x | x | x |
 | `plan` · What a rewind would do to the files. `left` can't be put back; `why` says why there is nothing. | x | x | x |
 | `moved` · The conversation goes on in the session `to`. `how` is `fork`, `rewind` or `back`, and `text` the message a rewind went … | x | x | x |
-| `device` · Sign in by entering `code` at `url`. Without a code, opening `url` is enough. | x | ~ | ~ |
-| `signed_in` · `login` | x | ~ | ~ |
+| `device` · Sign in by entering `code` at `url`. Without a code, opening `url` is enough. | x | x | x |
+| `signed_in` · `login` | x | x | x |
 | `note` · For the user to read | x | x | x |
 | `error` · `way` is what helps, once the turn is over. | x | x | x |
 | `sent` · The message before this was sent then, in milliseconds of Unix time. | x | x | x |
-| `waits` · Only an older server on another machine says it: the message before this is for the sub-agent's turn at work, and the … | x | x | ~ |
-| `heard` · The model reads the first of those messages now. | x | x | ~ |
-| `uncompacted` · No summary is being written any more, and the conversation is as it was. | x | x | ~ |
-| `again` · The model broke off and is asked again: what it had written of its answer is void. | x | x | ~ |
+| `waits` · Only an older server on another machine says it: the message before this is for the sub-agent's turn at work, and the …; so no server of ours says it, and none of the Rust app's that is at hand | x | x | ~ |
+| `heard` · The model reads the first of those messages now. Only an older server says it too | x | x | ~ |
+| `uncompacted` · No summary is being written any more, and the conversation is as it was. | x | x | x |
+| `again` · The model broke off and is asked again: what it had written of its answer is void. | x | x | x |
 | `child` · The call `call` of the `agent` tool started the session `child`, which goes its own way. With `handed` it works for … | x | x | x |
 | `agent` · More about the sub-agent that the call `call` of the `agent` tool started: a few words on what it is for, the named … | x | x | x |
 | `told` · A message that the agent of another session sent, because its user asked for it. | x | x | x |
 | `notes` · The comments on lines of the changes, all of them, whenever one of them is different. | x | x | x |
 | `stopped` · The session is closed; nothing more comes. | x | x | x |
-| `unheard` · These came too late for the session, which was ending. They go to whoever gave them, after `Event.Stopped`, and are for … | x | x | ~ |
+| `unheard` · These came too late for the session, which was ending. They go to whoever gave them, after `Event.Stopped`, and are for … | x | x | x |
 | `sessions` · Something in the list of sessions is different now, of whichever session: one came or went, began or ended to work or … | x | x | x |
-| `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | x | ~ |
-| `settings` · A setting was changed, here or in another window. It comes to the same people. | x | x | ~ |
+| `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | x | x |
+| `settings` · A setting was changed, here or in another window. It comes to the same people. | x | x | x |
 
 ## The server: what a change can be
 
@@ -749,10 +749,10 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.change: agree` · Yes, it is done. | x | x | x |
 | `intents.change: not_yet` · No, and what is missing. The agent goes on. | x | x | x |
 | `intents.change: reopen` · One that was done is open again. | x | x | x |
-| `notes.change: add` | x | x | ~ |
-| `notes.change: reply` | x | x | ~ |
-| `notes.change: resolve` | x | x | ~ |
-| `notes.change: remove` · Takes back what wasn't sent yet. | x | x | ~ |
+| `notes.change: add` | x | x | x |
+| `notes.change: reply` | x | x | x |
+| `notes.change: resolve` | x | x | x |
+| `notes.change: remove` · Takes back what wasn't sent yet. | x | x | x |
 
 ## Screens in the terminal
 

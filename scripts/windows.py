@@ -619,6 +619,7 @@ THERE = [READY, "which database", ENTER, until("Postgres"), WAIT, ENTER, until("
 FIXED = [*TASK, ENTER, until("Change files"), WAIT, ENTER, until("Run this command?"), WAIT, ENTER, until("overflow"), gone("Esc stops"), QUIET]
 SEEN = [READY, *FIXED, "/side", ENTER, QUIET, "Why?", ENTER, QUIET, ctrl("x") + "o", ESC, QUIET, paste("one\ntwo\nthree\nfour"), QUIET, ESC, QUIET, ctrl("c"), "/status", ENTER, QUIET]
 SCENES |= {
+    "the other editor": [READY, "a word", ctrl("g"), QUIET, ctrl("c")],
     # Each option that says where, or how it begins.
     "by a host": THERE, "by a host's folder": THERE, "by a host that isn't there": [QUIET, WAIT, QUIET], "by a socket": THERE, "by a socket that isn't there": [QUIET, WAIT, QUIET],
     "by a port": [by_port(True), *THERE], "by a port with a wrong token": [by_port(False), QUIET, WAIT, QUIET],
@@ -643,6 +644,8 @@ BEFORE |= {
     "set to show all": [config(details="all", notify="always", notify_on=["question"], notify_command='echo "$CHEAPHAND_EVENT $CHEAPHAND_TITLE $CHEAPHAND_CWD $CHEAPHAND_HOST" >> ~/heard')],
     "set to pair": [config(pair=True, paste_pill=4)],
 }
+ENV_MORE["the other editor"] = {"VISUAL": "ed-too"}
+BEFORE["the other editor"] = [script("ed-too", '#!/bin/sh\necho "seen by the other" >> "$1"\n')]
 ENV_MORE |= {n: {"CHEAPHAND_SSH": "my-ssh -o BatchMode=no"} for n in SCENES if n.startswith("by a host")}
 
 LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN, *OFF, "/model", ENTER, ESC, "/intents", ENTER, ESC, "!ls", ctrl("u"), BTAB, BTAB, drag("The coupon", "twice"), mouse("up", 30, 12), "/side", ENTER, size(140, 40), ESC]
