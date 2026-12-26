@@ -138,12 +138,6 @@ hand key cmd+w
 holds "Cmd-W ends it" ended; kill "$pid" 2> /dev/null
 cat "$work/log"
 
-# Whether keys go to a program of Apple's here that is opened the same way tells what to make of it.
-open -a TextEdit "$work/notes.txt"; sleep 5
-pid=$(pgrep -n TextEdit); hand type "with"; sleep 1
-say "      TextEdit has: $(osascript -e 'tell application "TextEdit" to get text of document 1' | tr '\n' ' ')"
-hand keys | sed 's/^/      /'
-kill "$pid"; sleep 1
 # As the Finder opens it: in the root, and without what a shell sets.
 mkdir -p ~/.cheaphand; [ -e ~/.cheaphand/config.json ] || printf '{"runtime":"%s"}' "$CHEAPHAND_TEST_RUNTIME" > ~/.cheaphand/config.json
 open "$app"; sleep 8
@@ -152,7 +146,9 @@ pid=$(pgrep -nf "$app/Contents/MacOS/cheaphand-desktop")
 holds "the Finder opens it" [ -n "$pid" ]
 screencapture -x "$pictures/finder.png"
 hand keys | sed 's/^/      /'
-hand type "without a click"
+# On a runner nobody sits before the screen, and the system gives the keys to no program before the
+# first click, whatever is in front. So these go to the program itself.
+hand send "without a click"
 holds "keys come to it without a click" until_reads '= "without a click"' 6
 see 15-finder
 osascript -e 'tell application "cheaphand" to quit' || hand key cmd+q

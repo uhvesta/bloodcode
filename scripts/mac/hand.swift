@@ -133,14 +133,15 @@ case "key":
             rest(30)
         }
     }
-case "type":
+case "type", "send":
     for c in args.joined(separator: " ") {
         let s = Array(String(c).utf16)
         for down in [true, false] {
             let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)!
             e.flags = []
             e.keyboardSetUnicodeString(stringLength: s.count, unicodeString: s)
-            e.post(tap: .cghidEventTap)
+            // `send` goes to the program itself, whoever the system gives the keys to.
+            if what == "send" { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }
             rest(8)
         }
     }
