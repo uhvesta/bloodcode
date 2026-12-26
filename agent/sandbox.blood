@@ -1,0 +1,128 @@
+/// Keeps commands from writing outside the project, with what the system has for it: bubblewrap on
+/// Linux, `sandbox-exec` on macOS. They can still read, and use the network unless that is off.
+namespace agent.sandbox
+
+pub struct agent.Sandbox {
+    /// Cheaphand's own folder. A server listens there that does anything for whoever reaches it,
+    /// outside of any sandbox, so its socket and the token for its port are out of reach.
+    pub home: str
+    /// Folders that may be written to, besides the temporary ones.
+    pub roots: Vec<str>
+    pub network: bool
+}
+
+/// The file in the home with the token for the server's port.
+pub const agent.TOKEN: str = "token"
+
+/// The program that a sandbox needs here.
+priv fn program() -> str { if std.os.target() is .MacOs { "sandbox-exec" } else { "bwrap" } }
+
+/// Whether commands can be kept in a sandbox on this machine, or what is missing.
+pub fn available() needs { std.sys.Fs, std.sys.Process } fails { agent.Why } {
+    let mac = std.os.target() is .MacOs
+    let args: Vec<str> = if mac { ["sandbox-exec", "-p", "(version 1)(allow default)", "true"] } else { ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"] }
+    let ran = (rt.Program { args }).run() catch { _ => fail agent.said("${program()} isn't installed${if mac { "" } else { "; it is in the package bubblewrap" }}") }
+    if !ran.ok { fail agent.said("${program()} doesn't work here: ${text.trim(ran.err)}") }
+}
+
+/// Sockets by which a program outside does anything for whoever reaches it: it starts containers and
+/// services with the user's folders in them, or types into the user's terminals. Those that aren't
+/// there are left out.
+priv fn helpers(network: bool) -> Vec<str> needs { std.sys.Fs, rt.Own } {
+    let env = rt.Own.env()
+    let user = std.os.current_euid() ?? 0
+    let own = agent.var_of(env, "XDG_RUNTIME_DIR") ?? "/run/user/$user"
+    let home = agent.var_of(env, "HOME") ?? ""
+    let tmp = agent.var_of(env, "TMUX_TMPDIR") ?? "/tmp"
+    let out: Vec<str> = []
+    for n in ["bus", "containerd", "dbus-1", "docker.sock", "podman", "systemd"] { out.push(std.path.join(own, n)) }
+    for n in [".colima", ".docker/desktop", ".docker/run", ".lima", ".orbstack/run", ".screen"] { out.push(std.path.join(home, n)) }
+    for n in ["containerd", "crio", "dbus", "docker.sock", "libvirt", "podman", "screen", "snapd.socket", "systemd/private"] { out.push(std.path.join("/run", n)) }
+    for n in ["lib/incus/unix.socket", "lib/lxd/unix.socket", "run/docker.sock", "snap/lxd/common/lxd/unix.socket"] { out.push(std.path.join("/var", n)) }
+    out.push(std.path.join(tmp, "tmux-$user"))
+    // PATH,PROCESS,SESSION
+    if agent.var_of(env, "TMUX") is .Some(t) { out.push(t.split(",")[0].clone()) }
+    if agent.var_of(env, "DOCKER_HOST") is .Some(d) { if text.strip_prefix(d, "unix://") is .Some(at) { out.push(at.to_owned()) } }
+    // With the network a command may sign in elsewhere, as `git push` does.
+    if !network && agent.var_of(env, "SSH_AUTH_SOCK") is .Some(s) { out.push(s) }
+    let there: Vec<str> = []
+    for p in out { if p.starts_with("/") && (try rt.stat(p)) is .Ok(st) && !(st.kind is .File) { there.push(agent.real_path(p)) } }
+    there.sort()
+    there.dedup()
+    there
+}
+
+/// Cheaphand's folder, the roots around it or beside it, and those in it, which come after what
+/// holds for the folder. All without links in them, which is how both kinds of sandbox see one.
+priv fn agent.Sandbox.places(s: agent.Sandbox) -> (str, Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let home = agent.real_path(s.home)
+    let around: Vec<str> = []
+    let within: Vec<str> = []
+    for r in s.roots {
+        let r = agent.real_path(r)
+        if rt.is_in(r, home) { within.push(r) } else { around.push(r) }
+    }
+    (home, around, within)
+}
+
+/// `bash -c COMMAND` inside it: the program and what it is given.
+pub fn agent.Sandbox.wrap(s: agent.Sandbox, command: str) -> Vec<str> needs { std.sys.Fs, rt.Own } {
+    let c: Vec<str> = [program()]
+    if std.os.target() is .MacOs {
+        c.push("-p")
+        c.push(s.profile())
+    } else {
+        for a in [
+            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp", "--die-with-parent",
+            // Without what it shares with other processes, theirs would lead around all this.
+            "--unshare-user-try",
+        ] { c.push(a.clone()) }
+        let (home, around, within) = s.places()
+        for r in around { bind(mut c, "--bind-try", r, r) }
+        // An empty folder in its place, so that a socket that comes later isn't there either.
+        if rt.is_dir(home) {
+            c.push("--tmpfs")
+            c.push(home.clone())
+            for e in std.sys.Fs.list(home) ?? [] {
+                let at = std.path.join(home, e.name)
+                // Files and folders, and no socket.
+                if e.name != agent.TOKEN && (rt.is_file(at) || rt.is_dir(at)) { bind(mut c, "--ro-bind-try", at, at) }
+            }
+        }
+        for r in within { bind(mut c, "--bind-try", r, r) }
+        for h in helpers(s.network) {
+            if rt.is_dir(h) {
+                c.push("--tmpfs")
+                c.push(h.clone())
+            } else { bind(mut c, "--ro-bind-try", "/dev/null", h) }
+        }
+        if !s.network { c.push("--unshare-net") }
+    }
+    c.push("bash")
+    c.push("-c")
+    c.push(command.clone())
+    c
+}
+
+priv fn bind(mut c: Vec<str>, how: str, from: str, to: str) {
+    c.push(how.clone())
+    c.push(from.clone())
+    c.push(to.clone())
+}
+
+priv fn named(what: str, path: str) -> str { "($what \"${path.replace("\\", "\\\\").replace("\"", "\\\"")}\")" }
+
+/// What `sandbox-exec` goes by.
+pub fn agent.Sandbox.profile(s: agent.Sandbox) -> str needs { std.sys.Fs, rt.Own } {
+    let (home, around, within) = s.places()
+    let around = std.text.join(around.map { r => named("subpath", r) }, " ")
+    let within = std.text.join(within.map { r => named("subpath", r) }, " ")
+    // The last rule that fits holds.
+    let hidden: Vec<str> = []
+    for p in helpers(s.network) { hidden.push(named(if rt.is_dir(p) { "subpath" } else { "literal" }, p)) }
+    hidden.push(named("literal", protocol.socket_path(home)))
+    hidden.push(named("literal", std.path.join(home, agent.TOKEN)))
+    let network = if s.network { "" } else { "(deny network*)" }
+    if within != "" { within = "(allow file-write* $within)" }
+    "(version 1)(allow default)(deny file-write*)(allow file-write* $around (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (subpath \"/dev\"))$network(deny file-write* ${named("subpath", home)})$within(deny file* network-outbound ${std.text.join(hidden, " ")})"
+}
