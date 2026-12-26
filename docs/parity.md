@@ -126,7 +126,7 @@ Reading them took 1.8, 1.9 and 0.8 s there, and 2.2, 1.2 and 0.2 s here.
 
 ## The pages of the desktop app
 
-The Rust app's tests take 227 pictures of its window, from what a scripted server tells and from keys and clicks. The scenes in `desktop/scene` go through the same days with the same events, keys and clicks, hold the same values against what they find, and take the same pictures by `scenes`. `scripts/shots.py` lays each over that of the Rust app and says how many points differ. 215 were held against each other: 0.6 to 3 % of the points differ in nearly all, and at most 4.4 %, all at the edges of letters, by all that was found by looking at them side by side.
+The Rust app's tests take pictures of its window, from what a scripted server tells and from keys and clicks. The scenes in `desktop/scene` go through the same days with the same events, keys and clicks, hold the same values against what they find, and take the same pictures by `scenes`. `scripts/shots.py` lays each over that of the Rust app and says how many points differ. 229 were held against each other: 1.9 % of the points differ on the average, and at most 4.4 %. Most of them were also looked at side by side, and what differs there is the edges of letters.
 
 The window itself, its notices, its clipboard and its dialogs were only tried by hand.
 

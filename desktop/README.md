@@ -116,7 +116,7 @@ BLOOD_CC=$PWD/scripts/cc blood build scenes -o /tmp/scenes
 scripts/shots.py /tmp/shots PATH/TO/CheapHand/crates/desktop/tests/pictures
 ```
 
-`shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise. Of the 215 pictures nearly all differ in 0.6 to 3 % of their points, small windows with much text in up to 4.4 %.
+`shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise. The 229 pictures differ in 1.9 % of their points on the average, and small windows with much text in up to 4.4 %.
 
 ## How quick it is
 
