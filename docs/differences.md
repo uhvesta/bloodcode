@@ -75,3 +75,10 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - An editor moves to the side by as much as its longest line needs from the start. GPUI measures some lines and grows as others come into view.
 - In Unified a mark over removed and added lines copies all of them. GPUI's copies those of the side where it began.
 - Times of day go by one distance from Greenwich that whoever embeds the page says, and not by the rules of a time zone.
+
+## The desktop app
+
+- A list of sessions or intents that was asked for again before the first answer came counts only once: each asking has a number, and an answer to an older one is dropped. The Rust app stops waiting for it.
+- The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
+- (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
+- The time beside a message goes by how far the time here is ahead of UTC (`view.Wall`), and not by the rules of a time zone.
