@@ -13,13 +13,12 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A program has no global variable in Blood. What the Rust app remembers for the whole program of the records it listed (`SEEN` in `store.rs` and `elsewhere.rs`) is a value here, `agent.Records` and `agent.Foreigners`, which whoever lists again and again holds. Without one, everything is read anew.
 - Where the settings, the profiles, a snapshot or a program that is to be started meet something that the system forbids for good, such as a file marked `chattr +i`, the reason is "Permission denied (os error 13)" and not "Operation not permitted (os error 1)". The services of Blood have one name for both; everywhere else the number is asked for (`rt.io_told`).
 - A file that is written whole goes through a name with a random number beside it, where the Rust app counts.
-- A folder whose name isn't UTF-8 stays behind when a session of Copilot CLI is copied: `std.sys` can't list one. Files with such names come along.
 - The sandbox asks for the user that the program acts as, not for the one that started it. They are the same unless somebody makes the program setuid.
 
 ## Profiles, skills, plugins and trust
 
 - Where front matter has a value of the wrong kind and further down a fault in the YAML itself, the Rust app names the first and this one the second. The commoner faults of YAML are named in the same words and places; for rare ones the words are those of Blood's own reader.
-- A file with a name that isn't UTF-8 is no skill, hook or command. Trust tells of it as the Rust app does, but of a folder with such a name only that it is there.
+- A file with a name that isn't UTF-8 is no skill, hook or command. Trust tells of it as the Rust app does.
 - (From the Rust app) The keys of a profile that one takes out on the page of kinds change places in its file: the last one goes where the one that left was.
 - (From the Rust app) Of more than 5000 files with power in a project, those that only a hook, a tool or a server names aren't looked at any more.
 
