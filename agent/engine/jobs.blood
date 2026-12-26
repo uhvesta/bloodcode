@@ -1,0 +1,309 @@
+/// The commands in flight.
+namespace agent.engine
+
+/// Commands at work in the background at once.
+priv const MOST_TASKS: u64 = 16
+
+linear struct Running {
+    job: u64
+    who: str
+    spec: agent.JobSpec
+    from: u64
+    log: str = ""
+    /// The way to the thread that runs the command. Work on a file has none.
+    control: Option<std.sync.Sink<agent.Control>>
+    /// It is work on a file, and was told to end before it began.
+    halted: bool = false
+    /// Its name among the commands in the background, if it is one.
+    task: Option<str> = .None
+}
+
+/// Work on a file that waits for its turn. It is done one after another, so that two changes to a
+/// file don't undo each other.
+struct FileJob {
+    job: u64
+    call: agent.filetools.FileCall
+    cwd: str
+    limit: u64
+    /// Where it may write, if that isn't everywhere.
+    roots: Option<Vec<str>>
+    /// What the file held when the model last saw or wrote it.
+    had: Option<u64> = .None
+}
+
+/// What came of such work, and what the file holds now where that is known.
+struct FileDone { job: u64, path: str, now: Option<u64>, done: agent.JobDone }
+
+priv fn FileJob.go(j: FileJob) -> FileDone needs { rt.World } {
+    let from = std.sys.Clock.now()
+    let path = j.call.path()
+    let r: Result<agent.filetools.Worked, agent.Why> =
+        // One that is written whole would lose what somebody else put there meanwhile.
+        if j.call.replaces() && j.had is .Some(_) && agent.stamp_of(path) != j.had {
+            .Err(agent.said("$path was changed since you last read it. Read it again, and keep what is new"))
+        } else { try j.run() }
+    let ok = r is .Ok(_)
+    let now: Option<u64> = if ok { agent.stamp_of(path) } else { .None }
+    let (whole, shown) = match r {
+        .Ok(w) => (w.text.clone(), w.shown.clone())
+        .Err(e) => (e.text.clone(), agent.filetools.short(e.text, j.cwd))
+    }
+    // What was read stays as it is.
+    if j.call.writes() || !ok { whole = agent.filetools.short(whole, j.cwd) }
+    let ms = (std.sys.Clock.now() - from) / rt.MILLI
+    FileDone { job: j.job, path, now, done: agent.JobDone { text: whole, ok, ms, shown: .Some(shown) } }
+}
+
+fn FileJob.run(j: FileJob) -> agent.filetools.Worked needs { rt.Disk } fails { agent.Why } {
+    if j.roots is .Some(roots) && j.call.writes() {
+        let path = j.call.path()
+        let at = agent.shell.resolve(path)
+        let within = false
+        if at is .Some(p) { for r in roots { if rt.is_in(p, agent.real_path(r)) { within = true } } }
+        if !within { fail agent.said("$path is outside what the sandbox lets you write to") }
+    }
+    j.call.run(j.limit)?
+}
+
+/// The temporary folders, which the sandbox leaves open.
+priv fn temporary() -> Vec<str> { if std.os.target() is .MacOs { ["/tmp", "/private/tmp", "/private/var/folders"] } else { ["/tmp"] } }
+
+priv const DOCTOR: str = "cheaphand doctor"
+
+/// A command of cheaphand's own with the program that runs here.
+priv fn own_program(command: str) -> str needs { rt.World } {
+    let .Ok(own) = try std.sys.Process.self_path() else { return command.clone() }
+    let .Some((_, rest)) = text.split_once(command, " ") else { return command.clone() }
+    if agent.paths.name_of(own) != "cheaphand" { return command.clone() }
+    "'${own.replace("'", "'\\''")}' $rest"
+}
+
+priv fn Engine.job_at(e: Engine, job: u64) -> Option<u64> {
+    for i in 0..e.jobs.len_linear() { if e.jobs[i].job == job { return .Some(i) } }
+    .None
+}
+
+priv linear struct Shell { job: u64, work: agent.Job, orders: std.sync.Channel<agent.Control>, to: std.sync.Sink<Said> }
+
+priv fn run_shell(move s: Shell) needs { rt.World } {
+    let Shell { job, work, orders, to } = move s
+    work.run(orders) { news => say(to, .News { job, news: news.clone() }) }
+    std.sync.Channel.release(move orders)
+    std.sync.Sink.release(move to)
+}
+
+fn Engine.start_job(mut e: Engine, who: str, move spec: agent.JobSpec) needs { rt.World } {
+    let .Some(ground) = e.ground_of(who) else { return }
+    if spec.work is .File(f) { return e.start_file_job(who, spec.clone(), f.clone()) }
+    let busy: u64 = 0
+    for i in 0..e.jobs.len_linear() { if e.jobs[i].task is .Some(_) { busy += 1 } }
+    if spec.background && busy >= MOST_TASKS {
+        return e.finish(who, spec, agent.JobDone { text: "$MOST_TASKS commands run in the background already.", status: "not started" })
+    }
+    let home = e.core.opts.home.clone()
+    let (dir, own) = (agent.session_dir(home, e.core.session), agent.session_dir(home, who))
+    let _ = try rt.make_dirs(dir, 0o777)
+    e.count += 1
+    let job = e.count
+    let now = agent.now_ms()
+    let log = std.path.join(dir, "output-$now-$job.txt")
+    // With nowhere to write to, a command fails that would have gone well.
+    if (try agent.room_in(dir)) is .Err(err) {
+        let aside = agent.temp_of(rt.Own.env())
+        if (try agent.room_in(aside)).is_ok() { log = std.path.join(aside, "cheaphand-output-${std.sys.Process.pid()}-$now-$job.txt") }
+        if agent.no_room(err) { e.no_room() }
+    }
+    let sandbox: Option<agent.Sandbox> = if e.c.sandbox {
+        let roots = ground.roots.clone()
+        roots.push(dir)
+        roots.push(own)
+        .Some(agent.Sandbox { home: e.c.home.clone(), roots, network: e.c.sandbox_network })
+    } else { .None }
+    let input = ""
+    let vars: Vec<(str, str)> = []
+    if spec.work is .Custom { input: i, vars: v } {
+        input = i.clone()
+        vars = v.clone()
+    }
+    if spec.runner is .Model {
+        // What a sub-agent sends for review is its own: it is a session too.
+        vars.push((agent.sending.SENDS, agent.sends_of(e.c.home, who)))
+        // A sub-agent isn't told that what it looks for was said by whoever asked it.
+        vars.push((agent.LOOKS_FOR, e.core.session.clone()))
+        // What it writes with review-base's own program is marked as this session's.
+        vars.push((agent.review_base.SESSION, who.clone()))
+    }
+    let work = agent.Job {
+        // Whatever program of that name there is, it is this one that is asked about.
+        command: if spec.runner is .User { .. } && spec.command == DOCTOR { own_program(DOCTOR) } else { spec.command.clone() }
+        input, vars, cwd: ground.cwd.clone(), env: e.env.clone(), log: log.clone(), home: e.c.home.clone(),
+        timeout: spec.timeout, limit: e.c.output_limit, sandbox, background: spec.background,
+    }
+    let orders: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
+    let control = orders.sink()
+    match std.sys.Thread.spawn(Shell { job, work, orders: move orders, to: e.mail.sink() }, rt.named("command"), { move s => run_shell(move s) }) {
+        .Ok(t) => e.crew.keep(move t)
+        // No room for a thread, so nothing here waits for it either: it says why it didn't run.
+        .Err(err) => {
+            let Shell { job: _, work: _, orders, to } = rt.arg_of(move err)
+            std.sync.Channel.release(move orders)
+            tell(move to, .News { job, news: .Done(agent.JobDone { status: "bash can't be started: there is no room for one more thread" }) })
+        }
+    }
+    let background = spec.background
+    spec.background = false
+    // What it was given isn't needed any more.
+    if spec.work is .Custom { .. } { spec.work = .Custom { input: "", vars: [] } }
+    e.jobs.push_linear(Running { job, who: who.clone(), spec, from: std.sys.Clock.now(), log, control: .Some(move control) })
+    if background { e.go_on(job, "") }
+}
+
+/// Puts work on a file behind what there is.
+priv fn Engine.start_file_job(mut e: Engine, who: str, move spec: agent.JobSpec, move call: agent.filetools.FileCall) needs { rt.World } {
+    // The sandbox is for commands, and this is none, so its limits are looked at here.
+    let roots: Option<Vec<str>> = if e.c.sandbox {
+        let all = e.core.ground.roots.clone()
+        all.push(agent.session_dir(e.core.opts.home, e.core.session))
+        all.push(agent.session_dir(e.core.opts.home, who))
+        for t in temporary() { all.push(t.clone()) }
+        .Some(all)
+    } else { .None }
+    e.count += 1
+    let job = e.count
+    e.file_jobs.push(FileJob { job, call, cwd: e.core.ground.cwd.clone(), limit: e.c.output_limit, roots })
+    e.jobs.push_linear(Running { job, who: who.clone(), spec, from: std.sys.Clock.now(), control: .None })
+    e.next_file_job()
+}
+
+priv linear struct FileJobAt { job: FileJob, to: std.sync.Sink<Said> }
+
+priv fn run_file_job(move j: FileJobAt) needs { rt.World } {
+    let FileJobAt { job, to } = move j
+    tell(move to, .Filed(job.go()))
+}
+
+priv fn Engine.next_file_job(mut e: Engine) needs { rt.World } {
+    while !e.file_at_work && !e.file_jobs.is_empty() {
+        let j = e.file_jobs.remove(0) catch { _ => return }
+        // It was stopped before it began.
+        let .Some(i) = e.job_at(j.job) else { continue }
+        if e.jobs[i].halted { continue }
+        j.had = e.held_files.lookup(j.call.path())
+        e.file_at_work = true
+        match std.sys.Thread.spawn(FileJobAt { job: j, to: e.mail.sink() }, rt.named("file"), { move j => run_file_job(move j) }) {
+            .Ok(t) => e.crew.keep(move t)
+            .Err(err) => run_file_job(rt.arg_of(move err))
+        }
+    }
+}
+
+fn Engine.filed(mut e: Engine, move d: FileDone) needs { rt.World } {
+    e.file_at_work = false
+    if d.done.ok { if d.now is .Some(n) { e.held_files.insert(d.path.clone(), n) } else { let _ = e.held_files.remove(d.path) } }
+    e.job_news(d.job, .Done(d.done.clone()))
+    e.next_file_job()
+}
+
+/// The command goes on in the background, and the model with its turn.
+priv fn Engine.go_on(mut e: Engine, job: u64, so_far: str) needs { rt.World } {
+    let .Some(i) = e.job_at(job) else { return }
+    let id = "bg-$job"
+    e.jobs[i].task = .Some(id.clone())
+    let who = e.jobs[i].who.clone()
+    let t = agent.Started { call: e.jobs[i].spec.call.clone(), id, command: e.jobs[i].spec.command.clone(), log: e.jobs[i].log.clone() }
+    e.with(who) { mut c, now, mut fx => c.task_started(t, so_far, now, mut fx) }
+}
+
+fn Engine.job_news(mut e: Engine, job: u64, move news: agent.JobNews) needs { rt.World } {
+    let .Some(i) = e.job_at(job) else { return }
+    match news {
+        .Output(t) => {
+            let who = e.jobs[i].who.clone()
+            e.show(who, .ToolOutput { id: e.jobs[i].spec.call.clone(), text: t })
+        }
+        .Detached(so_far) => e.go_on(job, so_far)
+        .Done(d) => {
+            let (who, spec, task) = e.take_job(i)
+            if task is .Some(id) { e.with(who) { mut c, now, mut fx => c.task_ended(id, d, now, mut fx) } }
+            else { e.finish(who, spec, d) }
+        }
+    }
+}
+
+fn let_go_of_job(move j: Running) {
+    let Running { control, .. } = move j
+    if move control is .Some(c) { std.sync.Sink.release(move c) }
+}
+
+/// Lets go of a command, which ends it where it still runs.
+priv fn Engine.take_job(mut e: Engine, i: u64) -> (str, agent.JobSpec, Option<str>) {
+    let last = e.jobs.len_linear() - 1
+    if i < last { e.jobs.swap(i, last) }
+    let .Ok(j) = try e.jobs.pop_linear() else { return ("", nothing_to_do(), .None) }
+    let Running { who, spec, task, control, job: _, from: _, log: _, halted: _ } = move j
+    if move control is .Some(c) { std.sync.Sink.release(move c) }
+    (who, spec, task)
+}
+
+priv fn nothing_to_do() -> agent.JobSpec { agent.JobSpec { call: "", work: .Shell, command: "", timeout: 0, runner: .Model, background: false } }
+
+fn Engine.finish(mut e: Engine, who: str, spec: agent.JobSpec, d: agent.JobDone) needs { rt.World } {
+    if e.sub_at(who) is .Some(i) { e.subs[i].commands += 1 }
+    e.with(who) { mut c, now, mut fx => c.job_done(spec.call, spec.runner, spec.command, d.clone(), now, mut fx) }
+}
+
+priv fn Engine.order(mut e: Engine, i: u64, o: agent.Control) {
+    if e.jobs[i].control is .Some(c) { let _ = c.send(o.clone()) } else { e.jobs[i].halted = true }
+}
+
+fn Engine.detach(mut e: Engine, call: str) {
+    for i in 0..e.jobs.len_linear() {
+        if e.jobs[i].spec.call == call && e.jobs[i].task is .None && e.jobs[i].spec.runner is .Model { e.order(i, .Detach) }
+    }
+}
+
+/// Ends one command, by its name in the background or by the call that runs it.
+fn Engine.kill_task(mut e: Engine, id: str) {
+    for i in 0..e.jobs.len_linear() {
+        let named = if e.jobs[i].task is .Some(t) { t == id } else { false }
+        if named || e.jobs[i].spec.call == id { e.order(i, .Kill(agent.core.BY_USER)) }
+    }
+}
+
+/// Ends the commands that `which` picks, and takes them for done without waiting for them.
+fn Engine.stop_jobs(mut e: Engine, why: str, which: Running -> bool) needs { rt.World } {
+    let ids: Vec<u64> = []
+    for i in 0..e.jobs.len_linear() { if which(e.jobs[i]) { ids.push(e.jobs[i].job) } }
+    ids.sort()
+    for id in ids {
+        let .Some(i) = e.job_at(id) else { continue }
+        let ms = (std.sys.Clock.now() - e.jobs[i].from) / rt.MILLI
+        let said = if e.jobs[i].log == "" { "" } else { agent.read_output(e.jobs[i].log, e.c.output_limit).0 }
+        e.order(i, .Kill(why.clone()))
+        let (who, spec, task) = e.take_job(i)
+        if task is .None { e.finish(who, spec, agent.JobDone { text: said, status: why.clone(), ms }) }
+    }
+}
+
+/// The user stopped the turn: everything ends but what is in the background. With `leave` the
+/// user's own commands go on.
+fn Engine.stop_all(mut e: Engine, why: str, leave: bool) needs { rt.World } {
+    // The sub-agents' turns stop before their commands, so no result starts a new step.
+    e.stop_subs(why)
+    // Those in the background go on, with their commands.
+    let subs = e.subs.map { s => s.core.session.clone() }
+    for (who, spec) in move std.mem.replace(mut e.held, []) {
+        if subs.contains(who) { e.held.push((who, spec)) }
+        else if who == e.core.session { e.tell(.ToolEnd { id: spec.call.clone(), ok: false, output: why.clone(), ms: 0 }) }
+    }
+    e.stop_jobs(why) { j => j.task is .None && !subs.contains(j.who) && !(leave && !(j.spec.runner is .Model)) }
+}
+
+/// Ends the commands that the turn of `who` waits for.
+fn Engine.stop_jobs_of(mut e: Engine, who: str) needs { rt.World } { e.stop_jobs(agent.core.BY_USER) { j => j.who == who && j.task is .None } }
+
+/// Ends whatever the session `who` left running.
+fn Engine.drop_jobs(mut e: Engine, who: str) {
+    let i: u64 = 0
+    while i < e.jobs.len_linear() { if e.jobs[i].who == who { let _ = e.take_job(i) } else { i += 1 } }
+}

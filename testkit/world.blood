@@ -72,4 +72,190 @@ pub fn World.env(w: World) -> Map<str, str> needs { rt.Own } {
     env
 }
 
-// TODO(port): `World.begin`, `open` and `open_with`, and `Session`. They drive the engine.
+/// What a test begins a session with.
+pub fn World.begin(w: World) -> agent.Start needs { rt.Own } { agent.Start { env: w.env(), cwd: w.path("work") } }
+
+/// Opens a session and waits until it is ready.
+pub fn World.open(w: World) -> Session needs { rt.World } { w.open_with(w.begin()) }
+
+/// It has a runtime of its own, as a test does without more.
+pub fn World.open_with(w: World, s: agent.Start) -> Session needs { rt.World } {
+    let common = agent.Common.new()
+    let out = w.start(s, common)
+    agent.Common.release(move common)
+    out.is_ready()
+    move out
+}
+
+/// It shares its runtime with others that have the same.
+pub fn World.open_in(w: World, s: agent.Start, common: agent.Common) -> Session needs { rt.World } {
+    let out = w.start(s, common)
+    out.is_ready()
+    move out
+}
+
+/// Opens one without waiting for anything.
+pub fn World.start(w: World, s: agent.Start, common: agent.Common) -> Session needs { rt.World } {
+    let mail: rt.Mail<agent.Report> = rt.Mail.new()
+    match try agent.start(s, common, mail.sink()) {
+        .Ok(a) => Session { id: a.id.clone(), agent: move a, mail: move mail, log: w.path("home/logs/runtime.log") }
+        .Err(e) => {
+            let _ = rt.Mail.close(move mail)
+            stop("it can't start: ${e.why}")
+        }
+    }
+}
+
+/// How long a test waits for what is to come.
+pub const PATIENCE: u64 = 30 * rt.SECOND
+
+/// A session and all that happened in it.
+pub linear struct Session {
+    pub id: str
+    pub agent: agent.Agent
+    pub seen: Vec<protocol.Happened> = []
+    priv mail: rt.Mail<agent.Report>
+    /// What came and nobody looked at yet.
+    priv events: Vec<protocol.Happened> = []
+    priv wants: Vec<agent.Want> = []
+    pub ended: bool = false
+    /// Where the runtime says what is wrong with it.
+    priv log: str
+}
+
+pub fn Session.tell(s: Session, c: protocol.Command) { let _ = s.agent.command(c) }
+
+pub fn Session.word(s: Session, w: agent.Word) { let _ = s.agent.word(w) }
+
+pub fn Session.say(s: Session, text: str) { s.tell(.Prompt { text: text.clone(), queue: false }) }
+
+/// Takes in what comes until then. False where nothing did.
+priv fn Session.listen(mut s: Session, until: u64) -> bool needs { std.sys.Clock } {
+    if s.ended { return false }
+    match s.mail.next(.Some(until)) {
+        .Some(.Happened { h, .. }) => s.events.push(h)
+        .Some(.Wants { want, .. }) => s.wants.push(want)
+        .Some(.Ended { .. }) => s.ended = true
+        .None => return false
+    }
+    true
+}
+
+/// The next event, or nothing where none comes for so long or the session is over.
+pub fn Session.next(mut s: Session, within: u64) -> Option<protocol.Happened> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + within
+    while s.events.is_empty() { if !s.listen(until) { return .None } }
+    let h = s.events.remove(0) catch { _ => return .None }
+    s.seen.push(h.clone())
+    .Some(h)
+}
+
+/// What it wants of other sessions next.
+pub fn Session.want(mut s: Session) -> agent.Want needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while s.wants.is_empty() { if !s.listen(until) { s.never_came() } }
+    s.wants.remove(0) ?? stop("it wants nothing")
+}
+
+/// The same where it needn't want anything.
+pub fn Session.wants_by(mut s: Session, within: u64) -> Option<agent.Want> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + within
+    while s.wants.is_empty() { if !s.listen(until) { return .None } }
+    (try s.wants.remove(0)).ok()
+}
+
+priv fn Session.never_came(s: Session) needs { std.sys.Fs } {
+    let log = agent.text_of_file(s.log) ?? ""
+    stop<()>("it never came. What did:\n${s.told()}The runtime's log:\n$log")
+}
+
+/// Waits for an event that fits. The test fails where none comes for half a minute, or the session
+/// ends before.
+pub fn Session.until(mut s: Session, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } { s.until_one({ h => fits(h.event) }).event }
+
+/// The same with whose event it is.
+pub fn Session.until_one(mut s: Session, fits: protocol.Happened -> bool) -> protocol.Happened needs { rt.World } {
+    while s.next(PATIENCE) is .Some(h) { if fits(h) { return h } }
+    s.never_came()
+    stop("")
+}
+
+pub fn Session.is_ready(mut s: Session) needs { rt.World } { let _ = s.until { e => e is .Ready { .. } } }
+
+/// Waits for the end of the session's own turn, and not only of a sub-agent's.
+pub fn Session.idle(mut s: Session) needs { rt.World } { let _ = s.until_one { h => h.agent is .None && h.event is .Idle { .. } } }
+
+/// Says something and waits for the end of the turn.
+pub fn Session.turn(mut s: Session, text: str) needs { rt.World } {
+    s.say(text)
+    s.idle()
+}
+
+/// Whether something of the kind happened.
+pub fn Session.saw(s: Session, fits: protocol.Event -> bool) -> bool { s.seen.any { h => fits(h.event) } }
+
+/// And how often.
+pub fn Session.count(s: Session, fits: protocol.Event -> bool) -> u64 {
+    let n: u64 = 0
+    for h in s.seen { if fits(h.event) { n += 1 } }
+    n
+}
+
+/// What happened, for a person to read.
+pub fn Session.told(s: Session) -> str {
+    let out = ""
+    for h in s.seen { out.push("  ${serde.encode(h.to_params())}\n") }
+    for h in s.events { out.push("  ${serde.encode(h.to_params())} (nobody looked at it)\n") }
+    out
+}
+
+/// Ends it, waits until it has, and gives its id.
+pub fn Session.close(move s: Session) -> str needs { rt.World } {
+    s.agent.leave()
+    let until = std.sys.Clock.now() + 2 * PATIENCE
+    while !s.ended { if !s.listen(until) { break } }
+    if !s.ended { s.never_came() }
+    s.drop()
+}
+
+/// Waits for the end of one that ends by itself, and gives what it said until then.
+pub fn Session.over(mut s: Session) needs { rt.World } { while s.next(PATIENCE) is .Some(_) {} }
+
+/// Lets go of it, whatever it is at.
+priv fn Session.drop(move s: Session) -> str {
+    let Session { id, agent: a, mail, .. } = move s
+    agent.Agent.close(move a)
+    let _ = rt.Mail.close(move mail)
+    id
+}
+
+/// Ends a test with words. An `assert` says only where it was.
+pub fn stop<T: ?Discard>(why: str) -> T needs { std.sys.Fs } {
+    if (try std.sys.Fs.open("/dev/stderr", .WriteOnly)) is .Ok(fd) {
+        let _ = try std.sys.Fs.write_all(fd, "$why\n")
+        std.sys.Fs.close_quiet(move fd)
+    }
+    agent.never(why)
+}
+
+pub fn check(ok: bool, why: str) needs { std.sys.Fs } { if !ok { stop<()>(why) } }
+
+/// The same where two texts have to be the same.
+pub fn same(got: str, want: str) needs { std.sys.Fs } { if got != want { stop<()>("got:\n$got\nand not:\n$want") } }
+
+/// One of the programs that stand beside this file, such as `sums`: it is built once, for all tests.
+pub fn program(name: str) -> str needs { rt.World } {
+    if rt.Own.env().lookup("CHEAPHAND_TEST_PROGRAMS") is .Some(dir) { return std.path.join(dir, name) }
+    let source = std.sys.Fs.read("testkit/$name.blood") catch { e => stop("testkit/$name.blood: ${rt.io_text(e)}") }
+    let dir = std.path.join(agent.temp_of(rt.Own.env()), "cheaphand-test-programs")
+    let _ = try rt.make_dirs(dir, 0o700)
+    let at = std.path.join(dir, "$name-${agent.stamp(source)}")
+    let lock = rt.open_mode("$at.lock", .Append, 0o600) catch { e => stop("$at.lock: ${rt.io_text(e)}") }
+    defer std.sys.Fs.close_quiet(move lock)
+    let _ = try std.sys.Fs.lock(lock, .Exclusive)
+    if rt.exists(at) { return at }
+    let r = (rt.Program { args: ["blood", "build", "testkit.$name.main", "-o", "$at.new"] }).run() catch { e => stop("blood can't be started: ${rt.io_text(e)}") }
+    if !r.ok { stop<()>("$name can't be built:\n${r.out}${r.err}") }
+    std.sys.Fs.rename("$at.new", at) catch { e => stop<()>(rt.io_text(e)) }
+    at
+}

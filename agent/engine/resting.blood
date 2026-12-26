@@ -1,0 +1,245 @@
+/// A session that has nothing to do leaves its runtime, which keeps it in memory otherwise. All that
+/// was said is in the runtime's files by then, so the next call opens the session again first, on
+/// whatever runtime has room, and nobody hears of it.
+namespace agent.engine
+
+/// How much longer one stays whose MCP servers run: they end with it, and take a while to start.
+priv const WITH_SERVERS: u64 = 10
+/// How long the runtime may take to write what it has of the sessions.
+priv const GOODBYE: u64 = 3 * rt.SECOND
+
+/// How a session stands with its runtime.
+struct Rests {
+    after: Option<u64> = .None
+    /// When something last happened, unless it was found since that it can't rest.
+    since: Option<u64> = .None
+    /// Those that were open and are on no runtime now, and those of them that are being opened again.
+    away: Set<str> = Set.new()
+    waking: Set<str> = Set.new()
+    placing: bool = false
+    /// Those that were opened again, and were given no message since.
+    unproven: Set<str> = Set.new()
+    /// What waits for that.
+    calls: Vec<(str, agent.Outgoing)> = []
+    /// How many calls have no answer yet.
+    asked: u64 = 0
+    /// It holds something that would be lost: what an MCP server keeps in memory once it was used, or
+    /// a sign-in that was made for this session.
+    holds: bool = false
+}
+
+fn Rests.after(after: Option<u64>) -> Rests needs { std.sys.Clock } { Rests { after, since: .Some(std.sys.Clock.now()) } }
+
+/// Something happened, or it was only looked whether it can rest.
+fn Rests.moved(mut r: Rests, looked: bool) needs { std.sys.Clock } { r.since = if looked { .None } else { .Some(std.sys.Clock.now()) } }
+
+fn Rests.is_away(r: Rests, who: str) -> bool { r.away.contains(who) }
+fn Rests.wakes(r: Rests, who: str) -> bool { r.waking.contains(who) }
+
+fn Rests.forget(mut r: Rests, who: str) {
+    let _ = r.away.remove(who)
+    let _ = r.waking.remove(who)
+}
+
+fn Rests.opens(mut r: Rests, who: str, again: bool) { let _ = if again { r.unproven.insert(who.clone()) } else { r.unproven.remove(who) } }
+
+/// Whether the core is to hear of this. Of what the runtime tells as it opens a session again, only
+/// how the MCP servers are is news.
+fn Rests.minds(mut r: Rests, who: str, e: copilot.SessionEvent) -> bool {
+    if e.event_type == "tool.execution_start" && e.data.text("mcpServerName") != "" { r.holds = true }
+    !r.away.contains(who) || e.event_type.starts_with("session.mcp_server")
+}
+
+/// A share of the client for a helper, which waits for the runtime no longer than this session is
+/// on it.
+fn Engine.client_for_helper(e: Engine) -> Option<copilot.Client<Said>> { if e.runtime is .Some(l) { .Some(l.client.share_for(e.port)) } else { .None } }
+
+/// A share of the client that stays as it is.
+fn Engine.client(e: Engine) -> Option<copilot.Client<Said>> { if e.runtime is .Some(l) { .Some(l.client.share()) } else { .None } }
+
+/// It is on this runtime from now on.
+fn Engine.take_place(mut e: Engine, move lease: agent.Lease<Said>) {
+    e.port = lease.client.join(e.mail.sink())
+    let old = std.mem.replace(mut e.runtime, .Some(move lease))
+    if move old is .Some(l) { let _ = agent.Lease.release(move l) }
+}
+
+/// When it is time to look whether it can rest.
+fn Engine.rests_at(e: Engine) -> Option<u64> {
+    if e.runtime is .None { return .None }
+    let (.Some(after), .Some(since)) = (e.rests.after, e.rests.since) else { return .None }
+    .Some(since + after * if e.core.servers.any_on() { WITH_SERVERS } else { 1 })
+}
+
+/// Nothing is at work here that the runtime has a part in.
+priv fn Engine.is_idle(e: Engine) -> bool needs { rt.World } {
+    if e.rests.asked != 0 || e.warmth.under_way || e.rests.placing || !e.rests.waking.is_empty() || !e.core.is_idle() || !e.waiting_subs.is_empty() { return false }
+    for i in 0..e.subs.len() { if e.subs[i].works() || !e.subs[i].core.is_idle() { return false } }
+    true
+}
+
+/// It is on no runtime, and isn't being opened again.
+fn Engine.is_resting(e: Engine) -> bool { e.rests.is_away(e.core.session) && !e.rests.wakes(e.core.session) }
+
+priv fn Engine.kept_at(e: Engine, who: str) -> str { std.path.join(agent.elsewhere.kept_in(e.on.env), who) }
+
+/// Whether the runtime has written down what was said in the session.
+fn Engine.is_written(e: Engine, who: str) -> bool needs { std.sys.Fs } { (try rt.stat(std.path.join(e.kept_at(who), "events.jsonl"))) is .Ok(st) && st.len > 0 }
+
+fn Engine.rest_if_idle(mut e: Engine) needs { rt.World } {
+    if e.rests.holds || e.full || e.unkept || !e.is_idle() { return }
+    // What can't be written is only there.
+    for o in e.sessions {
+        let is_new = if o.who == e.core.session { e.core.is_new() } else if e.sub_at(o.who) is .Some(i) { e.subs[i].core.is_new() } else { true }
+        if !is_new && !e.is_written(o.who) { return }
+    }
+    e.leave_runtime()
+    e.common.runtimes.healed(e.core.session)
+    e.core.press()
+    for i in 0..e.subs.len() { e.subs[i].core.press() }
+    let _ = std.mem.trim_heap()
+}
+
+/// Lets go of the sessions that are open, and of the runtime, once all of them are written down.
+fn Engine.leave_runtime(mut e: Engine) needs { rt.World } {
+    let was = std.mem.replace(mut e.runtime, .None)
+    let .Some(lease) = move was else { return }
+    e.warmth.setup = .None
+    let open = std.mem.replace(mut e.sessions, [])
+    for o in open { e.rests.away.insert(o.who.clone()) }
+    let until = std.sys.Clock.now() + GOODBYE
+    for o in open {
+        let left = until.saturating_sub(std.sys.Clock.now())
+        if (try lease.client.detach(o.session, .Some(left))) is .Err(err) && err.code == copilot.TIMED_OUT { lease.is_stuck() }
+    }
+    lease.client.part(e.port)
+    e.calls = []
+    e.openings = []
+    // Those that still ask it for something wait no longer.
+    if e.ended { rt.Crew.end(move std.mem.replace(mut e.helpers, rt.Crew.new())) }
+    agent.Lease.leave(move lease)
+}
+
+/// Why the runtime would lose this. Where it can't write down the first message to a session that it
+/// opened again, it says nothing, and never answers.
+fn Engine.would_lose(mut e: Engine, who: str, c: agent.Outgoing) -> Option<str> needs { rt.World } {
+    if c.method != "session.send" || !e.rests.unproven.contains(who) { return .None }
+    let dir = e.kept_at(who)
+    let .Err(err) = try agent.room_in(dir) else {
+        let _ = e.rests.unproven.remove(who)
+        return .None
+    }
+    // As the runtime says it where it says something.
+    .Some("Failed to persist session events: Failed to append to JSONL file ${std.path.join(dir, "events.jsonl")}: ${rt.io_text(err)}")
+}
+
+priv linear struct Placing { runtimes: agent.Runtimes<Said>, id: str, on: agent.Needs, to: std.sync.Sink<Said> }
+
+priv fn run_placing(move p: Placing) needs { rt.World } {
+    let Placing { runtimes, id, on, to } = move p
+    let place = try runtimes.place(id, on)
+    agent.Runtimes.release(move runtimes)
+    tell(move to, .Placed(move place))
+}
+
+/// Opens the session `who` again, if it isn't open. What it is needed for can come later.
+fn Engine.wake(mut e: Engine, who: str) needs { rt.World } {
+    if !e.rests.is_away(who) { return }
+    if e.runtime is .Some(_) {
+        if e.rests.waking.contains(who) { return }
+        e.rests.waking.insert(who.clone())
+        return e.open(who, false)
+    }
+    if e.rests.placing { return }
+    e.rests.placing = true
+    let p = Placing { runtimes: e.common.runtimes.share(), id: e.core.session.clone(), on: e.on.clone(), to: e.mail.sink() }
+    match std.sys.Thread.spawn(move p, rt.named("place"), { move p => run_placing(move p) }) {
+        .Ok(t) => e.crew.keep(move t)
+        .Err(err) => run_placing(rt.arg_of(move err))
+    }
+}
+
+/// The call waits until the session is open again.
+fn Engine.call_later(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt.World } {
+    e.rests.calls.push((who.clone(), c))
+    e.wake(who)
+}
+
+fn Engine.is_placed(mut e: Engine, move place: Result<agent.Lease<Said>, agent.Why>) needs { rt.World } {
+    e.rests.placing = false
+    match move place {
+        .Ok(lease) => {
+            e.take_place(move lease)
+            let who: Vec<str> = []
+            for c in e.rests.calls { who.push(c.0.clone()) }
+            who.push(e.core.session.clone())
+            for w in who { e.wake(w) }
+        }
+        .Err(err) => e.cant_wake(err.text)
+    }
+}
+
+/// The session is open again, or can't be for that reason.
+fn Engine.is_awake(mut e: Engine, who: str, r: Result<copilot.Session, agent.CantOpen>) needs { rt.World } {
+    e.rests.forget(who)
+    let theirs: Vec<agent.Outgoing> = []
+    let others: Vec<(str, agent.Outgoing)> = []
+    for c in move std.mem.replace(mut e.rests.calls, []) { if c.0 == who { theirs.push(c.1.clone()) } else { others.push(c) } }
+    e.rests.calls = others
+    // One that waited for this goes out now.
+    if who == e.core.session { e.warmth.waits = false }
+    let why = ""
+    match r {
+        .Ok(s) => {
+            e.sessions.push(Open { who: who.clone(), session: s.clone() })
+            e.with(who) { mut c, _, mut fx => c.name_again(mut fx) }
+            for c in move theirs { e.call_now(who, c) }
+            return
+        }
+        .Err(w) => why = w.text()
+    }
+    e.rests.away.insert(who.clone())
+    if who == e.core.session { return e.cant_wake(why) }
+    for c in move theirs {
+        e.rests.asked = e.rests.asked.saturating_sub(1)
+        e.with(who) { mut core, now, mut fx => core.reply(c.ask.clone(), .Err(why.clone()), now, mut fx) }
+    }
+}
+
+/// What it is to do is written down, and goes on once it is opened anew.
+priv fn Engine.cant_wake(mut e: Engine, why: str) {
+    e.tell(.Error { text: "The session can't be resumed: $why\nWhat was said is kept. Try again with /retry.", way: .Retry })
+    e.ended = true
+}
+
+/// It goes on neither by itself nor on another runtime.
+priv fn cant_go_on(c: agent.Core) -> bool needs { rt.Disk } { !c.is_idle() && !c.can_go_on() }
+
+/// The runtime ended by itself. Where nothing was at work on it that is no loss. Others may have
+/// been, so a turn goes on by itself, and in the end on a runtime that no other session is on.
+/// `false` says that this isn't possible.
+fn Engine.goes_on_without(mut e: Engine) -> bool needs { rt.World } {
+    let idle = e.is_idle()
+    let was = std.mem.replace(mut e.runtime, .None)
+    let .Some(lease) = move was else { return true }
+    let alone = lease.is_alone()
+    lease.client.part(e.port)
+    let _ = agent.Lease.release(move lease)
+    for o in move std.mem.replace(mut e.sessions, []) { e.rests.away.insert(o.who) }
+    e.rests.waking = Set.new()
+    e.calls = []
+    e.openings = []
+    if idle && !e.rests.holds { return true }
+    if alone || e.rests.holds || cant_go_on(e.core) { return false }
+    for i in 0..e.subs.len() { if cant_go_on(e.subs[i].core) { return false } }
+    e.common.runtimes.hurt(e.core.session)
+    e.rests.asked = e.rests.calls.len()
+    e.stop_all(agent.core.BY_RUNTIME, true)
+    let all = e.subs.map { s => s.core.session.clone() }
+    all.push(e.core.session.clone())
+    for who in all {
+        e.clear_asks(who)
+        e.with(who) { mut c, _, mut fx => c.goes_on_elsewhere(mut fx) }
+    }
+    true
+}

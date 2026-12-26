@@ -1,0 +1,76 @@
+/// Keeps the session's conversation in the provider's cache while its tools work.
+namespace agent.engine
+
+/// The context may be this full, in percent. Above it the copy would be summarized first.
+priv const FULLEST: u64 = 90
+
+/// How a request went that was to read the cache.
+struct Warmed {
+    ping: agent.warm.Ping
+    used: Result<std.json.Value, agent.Why>
+    /// When it began, by both clocks.
+    from: u64
+    wall: u64
+}
+
+/// Whether the session waits for something that is at work, and not only for the user.
+priv fn Engine.is_worked_for(e: Engine) -> bool needs { rt.World } {
+    for i in 0..e.jobs.len_linear() { if e.jobs[i].spec.runner is .Model { return true } }
+    for i in 0..e.subs.len() { if e.subs[i].works() && !e.subs[i].core.asks() { return true } }
+    // Those of MCP servers run in the runtime.
+    for c in e.core.calls_at_work() { if !e.subs.any({ s => s.spec.call == c }) { return true } }
+    false
+}
+
+/// When to look whether to keep it warm. No timer runs while nothing works.
+fn Engine.warms_at(e: Engine) -> Option<u64> needs { rt.World } {
+    let .Some(due) = e.warmth.due() else { return .None }
+    if e.is_worked_for() { .Some(e.from + due * rt.MILLI) } else { .None }
+}
+
+priv linear struct Warming { client: copilot.Client<Said>, of: str, ping: agent.warm.Ping, setup: agent.SessionSetup, env: Map<str, str>, from: u64, wall: u64, to: std.sync.Sink<Said> }
+
+priv fn run_warming(move w: Warming) needs { rt.World } {
+    let Warming { client, of, ping, setup, env, from, wall, to } = move w
+    let used = try agent.warm.read_again(client, of, ping, setup, env)
+    copilot.Client.release(move client)
+    tell(move to, .Warmed(Warmed { ping, used, from, wall }))
+}
+
+fn Engine.keep_warm(mut e: Engine) needs { rt.World } {
+    // It may have been turned off meanwhile.
+    e.look_at_servers()
+    let full = e.core.limit > 0 && e.core.context * 100 >= e.core.limit * FULLEST
+    if e.core.is_spent() || full || e.core.is_moving() { return e.warmth.forget() }
+    if e.runtime is .None || e.rests.is_away(e.core.session) {
+        // One that rests is opened again first, and that is a moment before it is due.
+        if e.warmth.due() is .Some(_) {
+            e.warmth.waits = true
+            let id = e.core.session.clone()
+            e.wake(id)
+        }
+        return
+    }
+    let (now, wall) = (e.now(), agent.now_ms())
+    let .Some(ping) = e.warmth.take(now, wall) else { return }
+    let .Some(setup) = e.warmth.setup.clone() else { return e.warmth.read(ping.answer, .None, now, wall) }
+    let client = e.client_for_helper()
+    let .Some(client) = move client else { return e.warmth.read(ping.answer, .None, now, wall) }
+    // They may have changed since it was opened.
+    setup.model = e.core.model.clone()
+    setup.effort = e.core.effort.clone()
+    let w = Warming { client: move client, of: e.core.session.clone(), ping, setup, env: e.env.clone(), from: now, wall, to: e.mail.sink() }
+    match std.sys.Thread.spawn(move w, rt.named("warm"), { move w => run_warming(move w) }) {
+        .Ok(t) => e.helpers.keep(move t)
+        .Err(err) => run_warming(rt.arg_of(move err))
+    }
+}
+
+fn Engine.warmed(mut e: Engine, move w: Warmed) needs { rt.World } {
+    let used = w.used.ok()
+    e.warmth.read(w.ping.answer, used, w.from, w.wall)
+    if used is .Some(u) {
+        let model = agent.plain_model(u.text("model").to_owned())
+        e.with_core { mut c, _, mut fx => c.charge(.Warming, model, agent.tally_of(u), mut fx) }
+    }
+}

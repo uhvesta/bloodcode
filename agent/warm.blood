@@ -1,0 +1,446 @@
+/// Keeps what a provider has cached of a conversation while the session waits for its tools. The
+/// cache goes away some minutes after the last request, and the next one then pays for the whole
+/// conversation again. A tiny request reads it once more, which costs a tenth or less of that, and
+/// has it stay.
+///
+/// It goes out from a copy of the session that ends before the model's last answer, so it begins with
+/// the very words of the last request. The session itself never hears of it.
+namespace agent.warm
+
+/// What the copy is asked. Whatever is said to it is paid for in full, so it is short.
+priv const ASKS: str = "Reply with OK and nothing else."
+priv const PATIENCE: u64 = 60 * rt.SECOND
+/// Below this there is little to lose, and an answer costs as much.
+priv const FEWEST: u64 = 4096
+/// How many requests cost as much as losing the cache, where nobody says what either does. It is what
+/// the dearest of the usual prices give: a tenth for what is read, against one and a quarter.
+const USUAL: u64 = 10
+/// Most of the time that is left for a request to get there.
+priv const LONGEST_LEAD: u64 = 120
+/// How often a session finds nothing in the cache before it stops trying.
+priv const MISSES: u64 = 2
+
+/// Where the user says how long what is cached.
+pub fn times_path(home: str) -> str { std.path.join(home, "cache.toml") }
+
+// ── What the user says of it ───────────────────────────────────────────────────────────────
+
+/// Seconds, as `300` or as `90s`, `5m` or `1h`.
+priv fn seconds(whole: str) -> Option<u64> {
+    let t = text.trim(whole).to_owned()
+    let unit: u64 = if t.ends_with("h") { 3600 } else if t.ends_with("m") { 60 } else { 1 }
+    if unit > 1 || t.ends_with("s") { t = text.trim(t[..t.len() - 1]).to_owned() }
+    if t.starts_with("+") { t = t[1..].clone() }
+    let n = std.num.parse_u64(t) ?? return .None
+    // A day is longer than any provider keeps it.
+    if n > 86_400 { .None } else { .Some(n * unit) }
+}
+
+priv const LIKE_THIS: str = "a time is written like \"90s\", \"5m\" or \"1h\", up to 24h"
+
+/// What the file says of all models, or of some by their names.
+@derive(Eq, Show)
+pub struct Rule {
+    on: Option<bool> = .None
+    lasts: Option<u64> = .None
+    before: Option<u64> = .None
+    most: Option<u64> = .None
+    min_tokens: Option<u64> = .None
+}
+
+priv fn Rule.or(r: Rule, other: Rule) -> Rule {
+    Rule {
+        on: if r.on is .None { other.on } else { r.on }, lasts: if r.lasts is .None { other.lasts } else { r.lasts },
+        before: if r.before is .None { other.before } else { r.before }, most: if r.most is .None { other.most } else { r.most },
+        min_tokens: if r.min_tokens is .None { other.min_tokens } else { r.min_tokens },
+    }
+}
+
+@derive(Eq, Show)
+pub struct Times { priv all: Rule = Rule {}, priv models: Vec<(str, Rule)> = [] }
+
+/// What is wrong in the file, and with what: the keys that lead there. It is the key itself or what
+/// stands behind it.
+priv struct Fault { path: Vec<str>, key: bool, why: str }
+
+pub fn Times.read(whole: str) -> Times fails { agent.Why } {
+    let v = toml.parse(whole) catch { e => fail agent.said("line ${e.line}: ${text.trim_end(e.msg)}") }
+    let t = Times {}
+    read_into(v, true, [], mut t.all, mut t.models) catch { f => {
+        let line = line_of(whole, f)
+        fail agent.said("${if line is .Some(n) { "line $n: " } else { "" }}${f.why}")
+    } }
+    t
+}
+
+priv fn read_into(v: toml.Value, outer: bool, at: Vec<str>, mut r: Rule, mut models: Vec<(str, Rule)>) fails { Fault } {
+    let .Table { entries } = v else { fail Fault { path: at.clone(), key: false, why: "invalid type: ${kind_of(v)}, expected struct Rule" } }
+    for e in entries {
+        let path = at.clone()
+        path.push(e.key.clone())
+        match e.key {
+            "on" => match e.value { .Bool { v } => r.on = .Some(v), _ => fail off(path, e.value, "a boolean") }
+            "before" => r.before = .Some(time_in(path, e.value)?)
+            "lasts" if !outer => r.lasts = .Some(time_in(path, e.value)?)
+            "most" => r.most = .Some(whole_in(path, e.value, "u32", 0xffff_ffff)?)
+            "min_tokens" => r.min_tokens = .Some(whole_in(path, e.value, "u64", 0x7fff_ffff_ffff_ffff)?)
+            "models" if outer => {
+                let .Table { entries } = e.value else { fail off(path, e.value, "a map") }
+                for m in entries {
+                    let one = Rule {}
+                    let to = path.clone()
+                    to.push(m.key.clone())
+                    let none: Vec<(str, Rule)> = []
+                    read_into(m.value, false, to, mut one, mut none)?
+                    models.push((m.key.clone(), one))
+                }
+            }
+            _ => {
+                let known = if outer { "`on`, `before`, `most`, `min_tokens`, `models`" } else { "`on`, `lasts`, `before`, `most`, `min_tokens`" }
+                fail Fault { why: "unknown field `${e.key}`, expected one of $known", path, key: true }
+            }
+        }
+    }
+}
+
+priv fn off(path: Vec<str>, v: toml.Value, wants: str) -> Fault { Fault { path: path.clone(), key: false, why: "invalid type: ${kind_of(v)}, expected $wants" } }
+
+priv fn time_in(path: Vec<str>, v: toml.Value) -> u64 fails { Fault } {
+    let n: Option<u64> = match v {
+        .Int { v } => if v >= 0 { .Some(v.to_u64()) } else { .None }
+        .Str { v } => seconds(v)
+        _ => .None
+    }
+    if n is .Some(n) && n >= 1 && n <= 86_400 { return n }
+    fail Fault { path: path.clone(), key: false, why: LIKE_THIS }
+}
+
+priv fn whole_in(path: Vec<str>, v: toml.Value, kind: str, most: u64) -> u64 fails { Fault } {
+    let .Int { v: n } = v else { fail off(path, v, kind) }
+    if n < 0 || n.to_u64() > most { fail Fault { path: path.clone(), key: false, why: "invalid value: integer `$n`, expected $kind" } }
+    n.to_u64()
+}
+
+/// As serde names what it doesn't want.
+priv fn kind_of(v: toml.Value) -> str {
+    match v {
+        .Str { v } => "string ${text.quoted(v)}"
+        .Int { v } => "integer `$v`"
+        .Float { v } => "floating point `${std.json.Value.from_f64(v).encode()}`"
+        .Bool { v } => "boolean `$v`"
+        .Array { .. } => "sequence"
+        .DateTime { .. } | .Table { .. } => "map"
+    }
+}
+
+/// The line that a fault is in.
+priv fn line_of(whole: str, f: Fault) -> Option<u64> {
+    let doc = toml.parse_cst_bytes_with(whole, .V1_1) catch { _ => return .None }
+    for s in doc.sections {
+        let up: Vec<str> = []
+        for k in s.header_keys { up.push(k.name.clone()) }
+        // The table itself is what is wrong.
+        if up.len() >= f.path.len() && starts(up, f.path) { return .Some(line_at(whole, s.header_line_span.start)) }
+        if !starts(f.path, up) { continue }
+        for i in s.items {
+            if i is .Entry { entry } {
+                if spot_in(entry.keys, entry.key_span, entry.value, entry.value_span, up, f) is .Some(at) { return .Some(line_at(whole, at)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn spot_in(keys: Vec<toml.KeySegment>, key: toml.Span, v: toml.CstValue, value: toml.Span, up: Vec<str>, f: Fault) -> Option<u64> {
+    let here = up.clone()
+    for k in keys { here.push(k.name.clone()) }
+    if here.len() >= f.path.len() && starts(here, f.path) { return .Some(if f.key || here.len() > f.path.len() { key.start } else { value.start }) }
+    if !starts(f.path, here) { return .None }
+    if v is .InlineTable { table } {
+        for e in table.entries { if spot_in(e.keys, e.key_span, e.value, e.value_span, here, f) is .Some(at) { return .Some(at) } }
+    }
+    .None
+}
+
+/// Whether `long` begins with `short`.
+priv fn starts(long: Vec<str>, short: Vec<str>) -> bool {
+    if long.len() < short.len() { return false }
+    for i in 0..short.len() { if long[i] != short[i] { return false } }
+    true
+}
+
+priv fn line_at(whole: str, at: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..at { if whole.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Those of the user, or none where there is no file.
+pub fn Times.load(home: str) -> Times needs { std.sys.Fs } fails { agent.Why } {
+    let at = times_path(home)
+    let whole = std.sys.Fs.read(at) catch { e => {
+        if e.kind is .NotFound { return Times {} }
+        fail agent.said("$at: ${rt.io_text(e)}")
+    } }
+    let read = whole.to_str() catch { _ => fail agent.said("$at: stream did not contain valid UTF-8") }
+    Times.read(read) catch { e => fail agent.said("$at: ${e.text}") }
+}
+
+/// What holds for a model: of the names that fit, the one that says most of it.
+fn Times.of(t: Times, model: str) -> Rule {
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    // The last of several that say as much, by their names in order.
+    for i in 0..t.models.len() {
+        let name = t.models[i].0.clone()
+        if !agent.fits(name, model) { continue }
+        let n = name.char_count() - name.count("*")
+        if best is .None || n > most || n == most && name > t.models[best ?? 0].0 { best = .Some(i); most = n }
+    }
+    if best is .Some(i) { t.models[i].1.or(t.all) } else { t.all.clone() }
+}
+
+/// How long a model is known to be cached through Copilot, where the runtime doesn't say it with the
+/// answer. Of others nothing is known, and nothing is sent. docs/performance.md says from where.
+fn known(model: str) -> Option<u64> {
+    if model.starts_with("claude-") { return .Some(300) }
+    if text.lower(model).starts_with("mai-") { return .Some(1800) }
+    let rest = text.strip_prefix(model, "gpt-")?.to_owned()
+    let v: str = if text.split_once(rest, "-") is .Some((a, _)) { a.to_owned() } else { rest }
+    let (major, minor) = if text.split_once(v, ".") is .Some((a, b)) { (a.to_owned(), b.to_owned()) } else { (v, "0") }
+    let (a, b) = (std.num.parse_u64(major) ?? return .None, std.num.parse_u64(minor) ?? return .None)
+    if a > 5 || a == 5 && b >= 6 { .Some(1800) } else { .None }
+}
+
+// ── What it costs ──────────────────────────────────────────────────────────────────────────
+
+/// What a token costs that is read from the cache, and one that isn't there any more, in billionths
+/// of an AI credit.
+struct Prices { read: Option<f64> = .None, anew: Option<f64> = .None }
+
+/// Copilot tells the prices with what a request cost.
+priv fn Prices.learn(mut p: Prices, usage: std.json.Value) {
+    let .Some(cost) = usage.get_view("copilotUsage") else { return }
+    for d in cost.list("tokenDetails") {
+        let per = float_of(d, "costPerBatch")
+        let of = float_of(d, "batchSize")
+        if per <= 0.0 || of <= 0.0 { continue }
+        let one = per / of
+        match d.text("tokenType") {
+            "cache_read" => p.read = .Some(one)
+            // To write it costs more than to read it plainly, where there is a price for that.
+            "cache_write" | "input" => p.anew = .Some(if p.anew is .Some(a) && a > one { a } else { one })
+            _ => {}
+        }
+    }
+}
+
+priv fn float_of(v: std.json.Value, key: str) -> f64 { if v.get_view(key) is .Some(x) { x.as_f64() ?? 0.0 } else { 0.0 } }
+
+/// After how many requests they have cost as much as the cache is worth.
+fn Prices.even(p: Prices) -> u64 {
+    let (.Some(r), .Some(a)) = (p.read, p.anew) else { return USUAL }
+    // The prices are no round numbers in binary.
+    let n = (a - r) / r + 0.000001
+    if n <= 0.0 { 0 } else if n >= 1000.0 { 1000 } else { n.to_u64() }
+}
+
+// ── When it is due ─────────────────────────────────────────────────────────────────────────
+
+/// What the provider has of the conversation since the last request.
+struct Held {
+    model: str
+    /// The last answer of the model, before which the copy ends.
+    answer: str = ""
+    tokens: u64
+    /// When the last request that read it began: by the clock that times are counted on here, and by
+    /// the one that goes on while the machine sleeps.
+    from: u64
+    wall: u64
+    /// How long it stays, as far as the runtime said.
+    told: Option<u64>
+    /// Copilot counts tokens for it, or a provider of the user's own does.
+    by_token: bool
+}
+
+/// Whether and when the session's cache is to be read again.
+pub struct Warmth {
+    pub on: bool = false
+    times: Times = Times {}
+    stamp: Option<agent.Stamp> = .None
+    held: Option<Held> = .None
+    prices: Prices = Prices {}
+    /// The model that the prices are of.
+    priced: str = ""
+    /// How many requests went out since the session's own last one.
+    sent: u64 = 0
+    /// One is on its way.
+    pub under_way: bool = false
+    /// It waits for the session to be opened again.
+    pub waits: bool = false
+    misses: u64 = 0
+    /// How the session was opened, which the copy has to be too.
+    pub setup: Option<agent.SessionSetup> = .None
+}
+
+/// What a request on the side is to be made of.
+@derive(Eq, Show)
+pub struct Ping { pub answer: str, pub model: str }
+
+/// Reads the times again if the file changed, and gives what is wrong with it.
+pub fn Warmth.look(mut w: Warmth, home: str) -> Option<str> needs { std.sys.Fs } {
+    let now = agent.stamp_at(times_path(home))
+    if now == w.stamp { return .None }
+    w.stamp = now
+    match try Times.load(home) {
+        .Ok(t) => { w.times = t; .None }
+        .Err(e) => { w.times = Times {}; .Some("${e.text}. Until that is right, the usual times hold.") }
+    }
+}
+
+/// Something happened in the session. `now` and `wall` are in milliseconds.
+pub fn Warmth.heard(mut w: Warmth, kind: str, id: str, data: std.json.Value, own: bool, now: u64, wall: u64) {
+    match kind {
+        "assistant.usage" => {
+            let model = agent.plain_model(data.text("model").to_owned())
+            w.learn(model, data)
+            let took = data.num("duration")
+            w.sent = 0
+            w.waits = false
+            let paid = if data.get_view("copilotUsage") is .Some(u) { u.num("totalNanoAiu") > 0 } else { false }
+            w.held = .Some(Held {
+                model, tokens: data.num("cacheReadTokens") + data.num("cacheWriteTokens"),
+                from: now.saturating_sub(took), wall: wall.saturating_sub(took), told: lasts(data), by_token: own || paid,
+            })
+        }
+        "assistant.message" => if std.mem.replace(mut w.held, .None) is .Some(h) {
+            w.held = .Some(if h.answer == "" { Held { answer: id.clone(), ..h } } else { h })
+        }
+        // The next request reads it by itself, or it isn't the same conversation any more.
+        "assistant.turn_start" | "session.model_change" | "session.compaction_start" | "session.compaction_complete"
+            | "session.context_cleared" | "session.truncation" | "session.snapshot_rewind" => w.held = .None
+        _ => {}
+    }
+}
+
+pub fn Warmth.forget(mut w: Warmth) { w.held = .None }
+
+priv fn Warmth.learn(mut w: Warmth, model: str, usage: std.json.Value) {
+    if w.priced != model {
+        w.prices = Prices {}
+        w.priced = model.clone()
+        w.misses = 0
+    }
+    w.prices.learn(usage)
+}
+
+/// When the next request is due, if there is to be one while the session's tools work.
+pub fn Warmth.due(w: Warmth) -> Option<u64> {
+    let .Some(h) = w.held else { return .None }
+    if h.answer == "" || !w.on || w.under_way || w.waits || !h.by_token || w.misses >= MISSES { return .None }
+    let r = w.times.of(h.model)
+    let most = r.most ?? w.prices.even()
+    if r.on == .Some(false) || h.tokens < std.num.max(r.min_tokens ?? FEWEST, 1) || w.sent >= most { return .None }
+    let lasts = stays(h, r)?
+    let before = r.before ?? std.num.min(lasts / 5, LONGEST_LEAD)
+    // One that is as long as all of it leaves half.
+    if before >= lasts { before = lasts / 2 }
+    .Some(h.from + (lasts - before) * 1000)
+}
+
+priv fn stays(h: Held, r: Rule) -> Option<u64> {
+    if r.lasts is .Some(n) { .Some(n) } else if h.told is .Some(n) { .Some(n) } else { known(h.model) }
+}
+
+/// The request that is due by now. There is none once the cache is gone, as after a question that
+/// waited for long, or a night with the machine asleep.
+pub fn Warmth.take(mut w: Warmth, now: u64, wall: u64) -> Option<Ping> {
+    if w.due()? > now { return .None }
+    let gone = false
+    let ping: Option<Ping> = .None
+    if w.held is .Some(h) {
+        let lasts = (stays(h, w.times.of(h.model)) ?? return .None) * 1000
+        gone = now.saturating_sub(h.from) >= lasts || wall.saturating_sub(h.wall) >= lasts
+        ping = .Some(Ping { answer: h.answer.clone(), model: h.model.clone() })
+    }
+    if gone { w.held = .None; return .None }
+    w.under_way = true
+    ping
+}
+
+/// The request for `answer` is over, which began at that time.
+pub fn Warmth.read(mut w: Warmth, answer: str, usage: Option<std.json.Value>, from: u64, wall: u64) {
+    w.under_way = false
+    w.sent += 1
+    let hit: Option<u64> = .None
+    let told: Option<u64> = .None
+    if usage is .Some(u) {
+        w.prices.learn(u)
+        hit = .Some(u.num("cacheReadTokens"))
+        told = lasts(u)
+    }
+    // The session may have gone on meanwhile, and then this says nothing of what it has now.
+    let .Some(h) = std.mem.replace(mut w.held, .None) else { return }
+    if h.answer != answer { w.held = .Some(h); return }
+    // Where it wasn't read, it was gone before its time, or isn't what was sent. Each further one
+    // would cost what they are to save.
+    if hit is .Some(n) && n * 2 >= h.tokens { w.held = .Some(Held { from, wall, told: if told is .None { h.told } else { told }, ..h }) }
+    else if hit is .Some(_) { w.misses += 1 }
+}
+
+/// How long the runtime says that it stays, in seconds.
+priv fn lasts(usage: std.json.Value) -> Option<u64> {
+    for k in ["cacheTtlSeconds", "cachePolicyTtlSeconds"] { if usage.num(k) > 0 { return .Some(usage.num(k)) } }
+    .None
+}
+
+// ── The request ────────────────────────────────────────────────────────────────────────────
+
+/// Sends the request from a copy of the session `of`, and gives what the runtime says it used. This
+/// waits, so it is for a thread of its own.
+pub fn read_again<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, of: str, ping: Ping, setup: agent.SessionSetup, env: Map<str, str>) -> std.json.Value needs { std.sys.Fs } fails { agent.Why } {
+    let s = setup.clone()
+    if !s.mcp.is_empty() {
+        // Its servers aren't started a second time, only their tools are named.
+        let r = client.call("session.tools.getCurrentMetadata", copilot.of_session(of), .None) catch { e => fail agent.said(agent.plain(e)) }
+        let there: Vec<std.json.Value> = []
+        for t in r.list("tools") { there.push(t.to_owned()) }
+        s.stands_in(there)
+    }
+    let params = serde.obj([("sessionId", serde.string(of)), ("toEventId", serde.string(ping.answer))])
+    let copy = client.call("sessions.fork", params, .None) catch { e => fail agent.said(agent.plain(e)) }
+    let id = copy.text("sessionId").to_owned()
+    if id == "" { fail agent.said("the session can't be copied") }
+    agent.keep_out(env, id)
+    s.id = id.clone()
+    // They are for what the user says and the agent does.
+    s.hook_dirs = []
+    let used = try ask(client, s)
+    let _ = try client.delete_session(id, .None)
+    used?
+}
+
+priv fn ask<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, setup: agent.SessionSetup) -> std.json.Value fails { agent.Why } {
+    // It is asked for nothing that would need a tool.
+    let session = client.open_now(setup.options(), true, setup.named, .None) catch { e => fail agent.said(setup.cant(e).text()) }
+    defer client.leave(session)
+    let _ = client.call("session.send", serde.obj([("sessionId", serde.string(session.id)), ("prompt", serde.string(ASKS)), ("maxToolTurns", serde.num(1))]), .None) catch { e => fail agent.said(agent.plain(e)) }
+    let used: Option<std.json.Value> = .None
+    let until = std.sync.wait_clock_ns() + PATIENCE
+    while true {
+        let now = std.sync.wait_clock_ns()
+        if now >= until { break }
+        let all = client.events(session, ["session.error", "session.idle", "session.shutdown"], until - now)
+        if all.is_empty() { break }
+        for e in all {
+            match e.event_type {
+                "assistant.usage" if used is .None => used = .Some(e.data.clone())
+                "session.error" if used is .None => fail agent.said(e.data.text("message").to_owned())
+                "session.idle" | "session.shutdown" => return used ?? fail agent.said("it gave no answer")
+                _ => {}
+            }
+        }
+    }
+    let _ = try client.abort(session, .None)
+    fail agent.said("no answer")
+}

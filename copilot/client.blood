@@ -26,8 +26,8 @@ namespace copilot
 pub enum Heard {
     /// Something happened in the session `who`.
     Event { who: str, event: SessionEvent }
-    /// What came of the call `id`.
-    Answer { id: u64, result: Result<std.json.Value, Error> }
+    /// What came of the call `id` of the runtime `nr`.
+    Answer { nr: u64, id: u64, result: Result<std.json.Value, Error> }
     /// The model calls a tool of ours: `call` is the call's id, as the events have it.
     Tool { who: str, call: str, ask: Ask }
     /// A tool wants to be allowed.
@@ -44,6 +44,9 @@ pub enum Heard {
 pub struct Ask { priv kind: AskKind, priv session: str, priv token: u64, priv request: str }
 
 @derive(Copy, Eq, Show) pub enum AskKind { Tool, Permit, Form }
+
+/// One as it would come from the runtime, for tests of whoever answers them.
+pub fn asked_of(session: str, request: str) -> Ask { Ask { kind: .Tool, session: session.clone(), token: 0, request: request.clone() } }
 
 pub fn Ask.kind(a: Ask) -> AskKind { a.kind }
 pub fn Ask.request(a: Ask) -> str { a.request.clone() }
@@ -65,13 +68,22 @@ impl Hears for Heard {
 pub struct Session { pub id: str, priv token: u64 }
 
 /// Somebody's hold on a runtime. Any thread may have one.
-pub linear struct Client<M> { priv common: std.sync.Shared<std.sync.Mutex<State<M>>> }
+pub linear struct Client<M> {
+    priv common: std.sync.Shared<std.sync.Mutex<State<M>>>
+    /// The port in whose name it waits, if any.
+    priv of: u64 = 0
+}
 
-pub fn Client.share<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> Client<M> { Client { common: c.common.share() } }
+pub fn Client.share<M: ?Discard + std.Portable + Hears>(c: Client<M>) -> Client<M> { Client { common: c.common.share(), of: c.of } }
+
+/// A share for a helper of whoever has this port. Once they part ([[Client.part]]) nothing that it
+/// asks for is waited for any more, and that includes what it waits for right then. What it still
+/// lets go of or deletes is told to the runtime all the same.
+pub fn Client.share_for<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64) -> Client<M> { Client { common: c.common.share(), of: port } }
 
 /// Lets go of it. The runtime goes on until [[Client.end]] or [[Client.stay]] ends it.
 pub fn Client.release<M: ?Discard + std.Portable + Hears>(move c: Client<M>) {
-    let Client { common } = move c
+    let Client { common, of: _ } = move c
     std.sync.Shared.release_mutex_with(move common) { move s => State.end(move s) }
 }
 
@@ -127,6 +139,10 @@ pub fn Client.part<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64) 
         let theirs: Vec<str> = []
         for r in s.routes { if r.port == port { theirs.push(r.who.clone()) } }
         for who in theirs { s.unroute(who) }
+        for nr in s.those_for(port) {
+            s.give_up { to => to is .Wait(n) && n == nr }
+            s.wake(nr, .Err(cut_off()))
+        }
         for i in 0..s.ports.len_linear() {
             if s.ports[i].nr != port { continue }
             let .Ok(p) = try s.ports.swap_remove(i) else { return }
@@ -147,7 +163,8 @@ pub fn Client.ask<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64, m
         if refused is .Some(e) {
             s.calls += 1
             let call = s.calls
-            s.tell(port, .Answer { id: call, result: .Err(e.clone()) })
+            let nr = s.nr
+            s.tell(port, .Answer { nr, id: call, result: .Err(e.clone()) })
             return call
         }
         if s.stage != .Up { return 0 }
@@ -165,7 +182,8 @@ pub fn Client.forget<M: ?Discard + std.Portable + Hears>(c: Client<M>, call: u64
 pub fn Client.call<M: ?Discard + std.Portable + Hears>(c: Client<M>, method: str, params: std.json.Value, within: Option<u64>) -> std.json.Value fails { Error } {
     if refusal(method, params) is .Some(e) { fail e }
     let (said, session) = (serde.encode(params), text_of(params, "sessionId"))
-    c.held_up(within) { mut s, nr =>
+    let lets_go = method == "session.delete" || method == "session.detach" || method == "session.abort"
+    c.held_up(within, lets_go) { mut s, nr =>
         let _ = s.ask(method, said, session, .Wait(nr), if method == "session.detach" { .Detached } else { .Done })
     }?
 }
@@ -176,15 +194,22 @@ priv fn refusal(method: str, params: std.json.Value) -> Option<Error> {
     .Some(wrong("the $method request was not sent: it nests deeper than $MOST_NESTED levels of arrays and objects, which the CLI cannot read"))
 }
 
-/// Begins something, and waits until [[State.wake]] is called for it.
-priv fn Client.held_up<M: ?Discard + std.Portable + Hears>(c: Client<M>, within: Option<u64>, begin: |mut State<M>, u64| -> () from { begin }) -> std.json.Value fails { Error } {
+/// Begins something, and waits until [[State.wake]] is called for it. `lets_go`: it is said also
+/// where nobody waits for it.
+priv fn Client.held_up<M: ?Discard + std.Portable + Hears>(c: Client<M>, within: Option<u64>, lets_go: bool, begin: |mut State<M>, u64| -> () from { begin }) -> std.json.Value fails { Error } {
     let ch: std.sync.Channel<Result<std.json.Value, Error>> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move ch)
     let nr = c.common.with_mutex { mut s =>
         if s.stage != .Up { return 0 }
         let nr = s.fresh()
-        s.waiting.push_linear(Waiting { nr, sink: ch.sink() })
-        begin(mut s, nr)
+        let alone = c.of != 0 && !s.has_port(c.of)
+        s.waiting.push_linear(Waiting { nr, of: c.of, sink: ch.sink() })
+        if !alone || lets_go { begin(mut s, nr) }
+        if alone {
+            // It is said, and nobody waits for the answer.
+            for i in 0..s.pending.len() { if s.pending[i].to is .Wait(n) && n == nr { s.pending[i].to = .Nobody } }
+            s.wake(nr, if lets_go { .Ok(.Null) } else { .Err(cut_off()) })
+        }
         nr
     }
     if nr == 0 { fail shut() }
@@ -222,7 +247,7 @@ pub fn Client.open<M: ?Discard + std.Portable + Hears>(c: Client<M>, port: u64, 
 pub fn Client.open_now<M: ?Discard + std.Portable + Hears>(c: Client<M>, o: SessionOptions, resume: bool, needs_tools: Vec<str>, within: Option<u64>) -> Session fails { Error } {
     let (method, params, names) = opening(o, resume)?
     let session = Session { id: o.session_id.clone(), token: 0 }
-    let _ = c.held_up(within) { mut s, nr =>
+    let _ = c.held_up(within, false) { mut s, nr =>
         session = s.register(o.session_id, names)
         s.open(session, method, params, needs_tools, .Wait(nr))
     }?
@@ -263,7 +288,7 @@ pub fn Client.events<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: 
         false
     }
     if !there {
-        let _ = try c.held_up(.Some(within)) { mut s, nr =>
+        let _ = try c.held_up(.Some(within), false) { mut s, nr =>
             let i = s.at(session.id, session.token)
             if i is .None { return s.wake(nr, .Ok(.Null)) }
             let i = i ?? 0
@@ -421,7 +446,7 @@ priv enum Then {
 }
 
 /// Somebody who is held up.
-priv linear struct Waiting { nr: u64, sink: std.sync.Sink<Result<std.json.Value, Error>> }
+priv linear struct Waiting { nr: u64, of: u64, sink: std.sync.Sink<Result<std.json.Value, Error>> }
 
 priv linear struct Port<M> { nr: u64, sink: std.sync.Sink<M> }
 
@@ -475,7 +500,7 @@ fn State.new<M: ?Discard + std.Portable + Hears>(nr: u64, pid: u32, move out: st
 fn State.end<M: ?Discard + std.Portable + Hears>(move s: State<M>) {
     let State { out, waiting, ports, nr: _, pid: _, stage: _, ends_at: _, exit: _, dies: _, calls: _, last: _, pending: _, routes: _ } = move s
     std.sync.Sink.release(move out)
-    waiting.drain_with { move w => let Waiting { sink, nr: _ } = move w; std.sync.Sink.release(move sink) }
+    waiting.drain_with { move w => let Waiting { sink, nr: _, of: _ } = move w; std.sync.Sink.release(move sink) }
     ports.drain_with { move p => let Port { sink, nr: _ } = move p; std.sync.Sink.release(move sink) }
 }
 
@@ -510,7 +535,7 @@ fn State.wake<M: ?Discard + std.Portable + Hears>(mut s: State<M>, nr: u64, move
     for i in 0..s.waiting.len_linear() {
         if s.waiting[i].nr != nr { continue }
         let .Ok(w) = try s.waiting.swap_remove(i) else { return }
-        let Waiting { sink, nr: _ } = move w
+        let Waiting { sink, nr: _, of: _ } = move w
         let _ = sink.send(move r)
         std.sync.Sink.release(move sink)
         return
@@ -521,8 +546,23 @@ priv fn State.answer<M: ?Discard + std.Portable + Hears>(mut s: State<M>, to: To
     match to {
         .Nobody => {}
         .Wait(nr) => s.wake(nr, move r)
-        .Port { nr, call } => s.tell(nr, .Answer { id: call, result: move r })
+        .Port { nr, call } => {
+            let of = s.nr
+            s.tell(nr, .Answer { nr: of, id: call, result: move r })
+        }
     }
+}
+
+priv fn State.has_port<M: ?Discard + std.Portable + Hears>(s: State<M>, port: u64) -> bool {
+    for i in 0..s.ports.len_linear() { if s.ports[i].nr == port { return true } }
+    false
+}
+
+/// Those that wait in the name of this port.
+priv fn State.those_for<M: ?Discard + std.Portable + Hears>(s: State<M>, port: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.waiting.len_linear() { if s.waiting[i].of == port { out.push(s.waiting[i].nr) } }
+    out
 }
 
 priv fn State.route_of<M: ?Discard + std.Portable + Hears>(s: State<M>, who: str) -> Option<u64> {

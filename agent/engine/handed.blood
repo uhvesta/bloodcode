@@ -1,0 +1,126 @@
+/// What an agent hands off is a session of its own from the beginning. While it works for the one
+/// that handed it off it shares that one's engine and runtime. After that it stays as it is, and an
+/// engine of its own can go on with it.
+namespace agent.engine
+
+/// What the agent of a session hears first that ended before its conversation began.
+priv const NOT_BEGUN: str = "This was handed off by another session, which ended before anything was done here. The user goes on with it."
+
+/// How long a turn that is stopped may take to end before its session is closed all the same.
+const LAST_STEP: u64 = 2 * rt.SECOND
+
+/// What is written down of a session that goes by `core`.
+fn record_of(core: agent.Core) -> agent.SessionInfo needs { rt.Disk } {
+    let using = core.own_model()
+    agent.SessionInfo {
+        id: core.session.clone(), cwd: core.ground.cwd.clone(), about: core.ground.about.clone() ?? "", title: core.title.clone(),
+        model: using.model.clone(), effort: using.effort.clone(), mode: core.mode, permissions: .Some(core.permissions), rules: core.own_rules(),
+        named: core.named, hears: core.hears.clone(), profile: core.profile_name(),
+    }
+}
+
+/// Those that handed off a session that came about like this, the nearest first.
+fn makers(home: str, origin: agent.Origin) -> Vec<agent.SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<agent.SessionInfo> = []
+    let at = origin.clone()
+    while at.how == agent.HANDED {
+        let .Some(up) = agent.load_session(home, at.from) else { break }
+        // Damaged records could go round.
+        if out.any({ s => s.id == up.id }) { break }
+        at = up.origin.clone()
+        out.push(up)
+    }
+    out
+}
+
+/// Writes down that there is this session, and tells which call it came from.
+fn Engine.hand_off(e: Engine, s: Sub) needs { rt.World } {
+    keep_record(s)
+    e.report(e.call_of(s.parent), .Child { call: s.spec.call.clone(), child: s.core.session.clone(), title: s.core.title.clone(), handed: true })
+}
+
+/// Writes down how a session stands that works for another here. Without it the session is only
+/// missing from the list later.
+fn Engine.keep_sub(e: Engine, i: u64) needs { rt.World } { keep_record(e.subs[i]) }
+
+priv fn keep_record(s: Sub) needs { rt.World } {
+    let info = agent.SessionInfo {
+        agent: s.spec.kind.clone(), created: s.created, used: s.used,
+        origin: agent.Origin { from: s.parent.clone(), how: agent.HANDED, call: s.spec.call.clone(), done: s.done },
+        owed: s.core.owed(),
+        // Without a conversation in the runtime there is none to resume.
+        hears: if s.core.ready { "" } else { NOT_BEGUN },
+        ..record_of(s.core)
+    }
+    let _ = try agent.save_session(s.core.opts.home, info)
+}
+
+/// Something happened in such a session that its record is to say.
+fn Engine.mind_record(mut e: Engine, who: str, events: Vec<protocol.Event>) needs { rt.World } {
+    let .Some(at) = e.sub_at(who) else { return }
+    // What it hasn't heard is kept as that changes: nobody says when a server is killed.
+    let owed = e.subs[at].core.owed()
+    let news = owed != e.subs[at].owed
+    e.subs[at].owed = owed
+    let turn = events.any { v => v is .Busy || v is .Idle { .. } }
+    if !news && !turn && !events.any({ v => v is .Title { .. } || v is .ModelChanged { .. } || v is .Mode { .. } }) { return }
+    if turn { e.subs[at].used = agent.now_ms() }
+    e.keep_sub(at)
+}
+
+priv linear struct Parting {
+    client: Option<copilot.Client<Said>>
+    open: Option<copilot.Session>
+    who: str
+    home: str
+    busy: bool
+    empty: bool
+    /// The session that it worked for, and who hears that it is gone.
+    main: str
+    out: std.sync.Sink<agent.Report>
+}
+
+/// Closes a session that worked here, for as long as that may take.
+priv fn run_parting(move p: Parting) needs { rt.World } {
+    let Parting { client, open, who, home, busy, empty, main, out } = move p
+    if move client is .Some(c) {
+        if open is .Some(s) {
+            if busy { let _ = try c.abort(s, .Some(LAST_STEP)) }
+            // The runtime writes down what was said, and only then may another open it.
+            let _ = try c.detach(s, .Some(SLOW))
+        }
+        if empty { let _ = try c.delete_session(who, .Some(SLOW)) }
+        copilot.Client.release(move c)
+    }
+    if empty { let _ = try agent.forget_session(home, who) }
+    let _ = out.send(.Wants { session: main, want: .Gone { session: who } })
+    std.sync.Sink.release(move out)
+}
+
+/// Lets go of a session that worked here, so that an engine of its own can go on with it. One that
+/// failed before it said anything is forgotten.
+fn Engine.part_with(mut e: Engine, move s: Sub) needs { rt.World } {
+    let who = s.core.session.clone()
+    e.parting.push(who.clone())
+    e.rest(who)
+    keep_record(s)
+    e.rests.forget(who)
+    let home = s.core.opts.home.clone()
+    // What its user said to it is theirs.
+    let empty = s.failed && !s.said && !agent.load_about(home, who).wrote
+    let p = Parting { client: e.client(), open: e.take_open(who), who, home, busy: s.core.busy, empty, main: e.core.session.clone(), out: e.out.share() }
+    match std.sys.Thread.spawn(move p, rt.named("parting"), { move p => run_parting(move p) }) {
+        .Ok(t) => e.helpers.keep(move t)
+        .Err(err) => run_parting(rt.arg_of(move err))
+    }
+}
+
+/// The user goes on with such a session by itself: it is let go of as soon as its turn is over.
+fn Engine.release(mut e: Engine, session: str) {
+    if e.sub_at(session) is .Some(i) { e.subs[i].leaves = true }
+    // It is told once that is over.
+    else if !e.parting.contains(session) { e.want(.Gone { session: session.clone() }) }
+}
+
+/// The call that started the session `who`, if it is one that works for another here.
+fn Engine.call_of(e: Engine, who: str) -> Option<str> { if e.sub_at(who) is .Some(i) { .Some(e.subs[i].spec.call.clone()) } else { .None } }

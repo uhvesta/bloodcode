@@ -1,0 +1,358 @@
+/// Sub-agents: sessions of their own on the same runtime, with the same shell, for as long as they
+/// work for the one that handed something off to them.
+namespace agent.engine
+
+/// Most sub-agents at work at once, on every level together. Others wait. One that only waits for
+/// its own doesn't count, or six that each hand something on would wait for ever.
+priv const MOST_SUBS: u64 = 6
+
+/// How many that are done stay here, where they can be talked to at once. Others go on by an engine
+/// of their own.
+priv const KEPT_SUBS: u64 = 12
+
+struct Sub {
+    core: agent.Core
+    /// The session that asked for it, and how many levels it is below the main one.
+    parent: str
+    depth: u64
+    spec: agent.AgentSpec
+    from: u64
+    /// When it was begun, and last used.
+    created: u64
+    used: u64
+    answer: str = ""
+    commands: u64 = 0
+    /// How it ended, once it has, and whether well.
+    ended: Option<(str, bool)> = .None
+    /// Whoever started it has its answer. It goes on only if somebody talks to it.
+    told: bool = false
+    /// It said or did something, and its last turn went wrong.
+    said: bool = false
+    failed: bool = false
+    /// Whoever handed it off got a result.
+    done: bool = false
+    /// It is let go of once its turn is over.
+    leaves: bool = false
+    /// The user stops it.
+    halted: bool = false
+    /// What its record says that it hasn't heard.
+    owed: agent.Owed = agent.Owed {}
+    /// Its name among what runs in the background, if whoever started it goes on meanwhile.
+    task: Option<str> = .None
+}
+
+fn Sub.works(s: Sub) -> bool { !s.told || s.core.busy }
+
+/// Where the sub-agent is whose session is `who`.
+fn Engine.sub_at(e: Engine, who: str) -> Option<u64> {
+    for i in 0..e.subs.len() { if e.subs[i].core.session == who { return .Some(i) } }
+    .None
+}
+
+/// And the one that this call started.
+priv fn Engine.sub_by(e: Engine, call: str) -> Option<u64> {
+    for i in 0..e.subs.len() { if e.subs[i].spec.call == call { return .Some(i) } }
+    .None
+}
+
+/// Starts a sub-agent for the session `parent`, or keeps it for later when many are at work.
+fn Engine.start_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec) needs { rt.World } {
+    if spec.model != "" && !spec.named { return e.start_named(parent, spec) }
+    if e.at_work() >= MOST_SUBS { return e.waiting_subs.push((parent.clone(), spec)) }
+    e.begin_sub(parent, spec)
+}
+
+/// Opens a session for a sub-agent and gives it its task.
+priv fn Engine.begin_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec) needs { rt.World } {
+    if e.core.is_spent() { return e.refuse_sub(parent, spec, "The credits for this are used up.") }
+    if spec.session != "" {
+        if parent != e.core.session || !e.core.opts.sessions { return e.refuse_sub(parent, spec, "Only a sub-agent can be started here.") }
+        return e.reach(spec)
+    }
+    let kind: Option<agent.AgentKind> = e.kit.agents.find { k => k.name == spec.kind }
+    if spec.kind != "" && kind is .None { return e.refuse_sub(parent, spec, "There is no sub-agent named ${spec.kind}.") }
+    let depth = (if e.sub_at(parent) is .Some(i) { e.subs[i].depth } else { 0 }) + 1
+    let opts = agent.CoreOptions {
+        role: agent.prompt.of_child(kind), agents: depth < e.c.agent_depth, questions: false, sessions: false, intent: false, child: true, guest: spec.guest,
+        kind: "", free_effort: false, shared_tokens: [], ..e.core.opts.clone()
+    }
+    let core = agent.Core.new(opts, agent.new_id(), false)
+    let (prompt, task) = agent.own_prompt_of(spec.task)
+    if !prompt.is_none() {
+        if (try agent.save_about(e.c.home, core.session, protocol.About { prompt })) is .Err(err) {
+            return e.refuse_sub(parent, spec, "Its instructions can't be written down: ${rt.io_text(err)}.")
+        }
+        spec.task = task
+    }
+    core.sizes = e.core.sizes.clone()
+    core.title = text.first_line(if text.is_blank(spec.title) { spec.task } else { text.trim(spec.title).to_owned() }, 60)
+    // The runtime's own would be made of what was said last.
+    core.named = true
+    let of_kind = if kind is .Some(k) { k.model.clone() } else { "" }
+    core.model = if spec.model != "" { spec.model.clone() } else if of_kind != "" { of_kind } else { e.core.model.clone() }
+    if core.model == e.core.model { core.effort = e.core.effort.clone() }
+    let fx = agent.Fx {}
+    core.follow(e.core, mut fx)
+    core.heed(e.core, mut fx)
+    core.start(mut fx)
+    core.command(.Prompt { text: spec.task.clone(), queue: false }, e.now(), mut fx)
+    let (who, call, background) = (core.session.clone(), spec.call.clone(), spec.background)
+    let now = agent.now_ms()
+    let sub = Sub { core, parent: parent.clone(), depth, spec, from: std.sys.Clock.now(), created: now, used: now }
+    e.hand_off(sub)
+    e.subs.push(sub)
+    e.tell_of_sub(who)
+    e.apply(who, fx)
+    if background { e.sub_goes_on(call) }
+}
+
+/// What the requests of a sub-agent are for.
+fn Engine.cost_of(e: Engine, who: str) -> Option<agent.For> {
+    let .Some(i) = e.sub_at(who) else { return .None }
+    let above = if e.sub_at(e.subs[i].parent) is .Some(p) { e.subs[p].spec.call.clone() } else { "" }
+    let spec = e.subs[i].spec
+    .Some(.Agent { call: spec.call.clone(), above, task: if spec.title == "" { spec.task.clone() } else { spec.title.clone() } })
+}
+
+/// Tells what there is to know of the sub-agent whose session is `who`, which its user can't see by
+/// what it does.
+fn Engine.tell_of_sub(e: Engine, who: str) {
+    let .Some(i) = e.sub_at(who) else { return }
+    let used = protocol.Tally {}
+    let call = e.subs[i].spec.call.clone()
+    for a in e.core.ledger.agents { if a.call == call { used = a.used.clone() } }
+    let event = protocol.Event.Agent { call, title: e.subs[i].spec.title.clone(), name: e.subs[i].spec.kind.clone(), model: e.subs[i].core.model.clone(), used }
+    e.report(e.call_of(e.subs[i].parent), event)
+}
+
+/// How many hold a place: all but those whose every open call is a sub-agent of their own.
+priv fn Engine.at_work(e: Engine) -> u64 needs { rt.World } {
+    let n: u64 = 0
+    for i in 0..e.subs.len() {
+        if !e.subs[i].works() { continue }
+        let open = e.subs[i].core.open_calls()
+        let who = e.subs[i].core.session.clone()
+        let rests = !open.is_empty()
+        for c in open {
+            let theirs = false
+            for s in e.subs { if s.parent == who && s.spec.call == c { theirs = true } }
+            for w in e.waiting_subs { if w.0 == who && w.1.call == c { theirs = true } }
+            if !theirs { rests = false }
+        }
+        if !rests { n += 1 }
+    }
+    n
+}
+
+/// Whoever started a sub-agent goes on, and hears of it when it is done.
+fn Engine.sub_goes_on(mut e: Engine, call: str) needs { rt.World } {
+    let .Some(i) = e.subs.find_index({ s => s.spec.call == call && !s.told && s.task is .None }) else { return }
+    e.count += 1
+    let id = "agent-${e.count}"
+    e.subs[i].task = .Some(id.clone())
+    let parent = e.subs[i].parent.clone()
+    let t = agent.Started { call: call.clone(), id, command: text.first_line(e.subs[i].spec.task, 60), log: "" }
+    e.with(parent) { mut c, now, mut fx => c.task_started(t, "", now, mut fx) }
+}
+
+/// The turn that started them is about to be stopped, and they are to go on without it.
+fn Engine.leave_subs(mut e: Engine, parent: str) needs { rt.World } {
+    let stay: Vec<str> = []
+    for i in 0..e.waiting_subs.len() {
+        if e.waiting_subs[i].0 == parent && !e.waiting_subs[i].1.background {
+            e.waiting_subs[i].1.background = true
+            stay.push(text.first_line(e.waiting_subs[i].1.task, 60))
+        }
+    }
+    e.with(parent) { mut c, _, mut _fx => for task in stay { c.sub_stays(task) } }
+    let calls: Vec<str> = []
+    for s in e.subs { if s.parent == parent { calls.push(s.spec.call.clone()) } }
+    for call in calls { e.sub_goes_on(call) }
+}
+
+/// Says something to a sub-agent: at its next step while it works, and otherwise it goes on with
+/// its conversation.
+fn Engine.say_to_sub(mut e: Engine, call: str, said: str) needs { rt.World } {
+    let .Some(i) = e.sub_by(call) else { return e.error("It goes on in a session of its own now. Open that one to write in it.") }
+    e.subs[i].halted = false
+    let who = e.subs[i].core.session.clone()
+    // The user had their say, from which the credits of all count.
+    e.core.land_anew()
+    let images = e.images_of(said)
+    e.with(who) { mut c, now, mut fx =>
+        for (name, path) in images { c.images.insert(name.clone(), path.clone()) }
+        c.command(.Prompt { text: said.clone(), queue: false }, now, mut fx)
+    }
+}
+
+/// Does something with what waits for a sub-agent.
+fn Engine.within_sub(mut e: Engine, call: str, c: protocol.Command) needs { rt.World } {
+    if !(c is .TakeBack { .. } || c is .Unqueue { .. } || c is .Force) { return }
+    let .Some(i) = e.sub_by(call) else { return }
+    let who = e.subs[i].core.session.clone()
+    e.with(who) { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+}
+
+/// Gives whoever started a sub-agent what it said last.
+fn Engine.report_sub(mut e: Engine, call: str) needs { rt.World } {
+    let .Some(i) = e.subs.find_index({ s => s.spec.call == call && s.told }) else { return }
+    let whole = "The sub-agent for `${text.first_line(e.subs[i].spec.task, 60)}` was asked more, and now says:\n\n${e.subs[i].answer}"
+    // The conversation it was started from may have gone on as a copy.
+    let parent = if e.knows(e.subs[i].parent) { e.subs[i].parent.clone() } else { e.core.session.clone() }
+    e.with(parent) { mut c, now, mut fx => c.hear(whole, now, mut fx) }
+}
+
+/// Stops one sub-agent, with what is under it.
+fn Engine.halt_sub(mut e: Engine, call: str) needs { rt.World } {
+    let .Some(i) = e.sub_by(call) else { return e.halt_waiting(call) }
+    let who = e.subs[i].core.session.clone()
+    e.stop_below(who, .Some(call.clone()), agent.core.BY_USER, true)
+    if e.sub_by(call) is .Some(i) { e.subs[i].halted = e.subs[i].works() }
+    e.with(who) { mut c, now, mut fx => c.command(.Abort, now, mut fx) }
+    e.stop_jobs(agent.core.BY_USER) { j => j.who == who }
+}
+
+/// Stops one that hasn't begun yet.
+priv fn Engine.halt_waiting(mut e: Engine, call: str) needs { rt.World } {
+    let .Some(at) = e.waiting_subs.find_index({ w => w.1.call == call }) else { return }
+    let (parent, spec) = e.waiting_subs.remove(at) catch { _ => return }
+    e.answer_for(parent, spec, agent.JobDone { status: agent.core.BY_USER })
+}
+
+/// The call of the sub-agent with this name in the background.
+fn Engine.sub_named(e: Engine, task: str) -> Option<str> {
+    for s in e.subs { if !s.told && s.task is .Some(t) && t == task { return .Some(s.spec.call.clone()) } }
+    .None
+}
+
+fn Engine.refuse_sub(mut e: Engine, parent: str, spec: agent.AgentSpec, why: str) needs { rt.World } {
+    e.answer_for(parent, spec, agent.JobDone { text: why.clone(), status: "nothing was started" })
+}
+
+fn Engine.answer_for(mut e: Engine, parent: str, spec: agent.AgentSpec, d: agent.JobDone) needs { rt.World } {
+    e.with(parent) { mut c, now, mut fx => c.job_done(spec.call, .Model, spec.task, d.clone(), now, mut fx) }
+}
+
+/// Passes on what happened in a session: the main one's events as they are, and those of a
+/// sub-agent with the call that started it.
+fn Engine.show(mut e: Engine, who: str, move ev: protocol.Event) needs { rt.World } {
+    if who == e.core.session { return e.tell(ev) }
+    let .Some(i) = e.sub_at(who) else { return }
+    match ev {
+        // The server says when one is over.
+        .Stopped => return
+        .Busy => e.subs[i].failed = false
+        .Delta { .. } | .ToolStart { .. } => e.subs[i].said = true
+        .Answer { text: t } => {
+            e.subs[i].said = true
+            e.subs[i].answer = t.clone()
+        }
+        .Idle { aborted } => {
+            // The next one begins with what the user said to it.
+            if !e.subs[i].core.goes_on_with_line() && e.subs[i].ended is .None {
+                let how: str = if !aborted { "done" } else if e.subs[i].halted { agent.core.BY_USER } else { "stopped" }
+                e.subs[i].ended = .Some((how, !aborted))
+            }
+        }
+        .Error { text: t, .. } => {
+            e.subs[i].failed = true
+            // Its session didn't open, or the model failed.
+            if e.subs[i].answer == "" { e.subs[i].answer = t.clone() }
+            if e.subs[i].ended is .None { e.subs[i].ended = .Some(("failed", false)) }
+        }
+        _ => {}
+    }
+    e.report(.Some(e.subs[i].spec.call.clone()), ev)
+}
+
+/// Gives the answers of sub-agents that are done to the agent that asked, and lets go of them.
+fn Engine.end_subs(mut e: Engine) needs { rt.World } {
+    while e.subs.find_index({ s => s.ended is .Some(_) }) is .Some(i) {
+        let (how, ok) = std.mem.replace(mut e.subs[i].ended, .None) ?? ("", false)
+        if e.subs[i].told { continue }
+        e.subs[i].told = true
+        let (who, parent, spec) = (e.subs[i].core.session.clone(), e.subs[i].parent.clone(), e.subs[i].spec.clone())
+        let task = std.mem.replace(mut e.subs[i].task, .None)
+        e.subs[i].done = ok
+        let d = agent.JobDone {
+            text: e.subs[i].answer.clone(), ok, ms: (std.sys.Clock.now() - e.subs[i].from) / rt.MILLI,
+            status: "agent $how, ${text.plural(e.subs[i].commands, "command")}",
+        }
+        // It may have failed while its own were at work.
+        e.stop_below(who, .Some(spec.call.clone()), "stopped, since the sub-agent above $how", true)
+        if how == "failed" { e.let_go_of(who) }
+        else {
+            e.rest(who)
+            if e.sub_at(who) is .Some(i) { e.keep_sub(i) }
+        }
+        if task is .Some(id) { e.with(parent) { mut c, now, mut fx => c.task_ended(id, d, now, mut fx) } }
+        else { e.answer_for(parent, spec, d) }
+    }
+    while true {
+        let done: u64 = 0
+        for s in e.subs { if !s.works() { done += 1 } }
+        if done <= KEPT_SUBS { break }
+        let .Some(i) = e.subs.find_index({ s => !s.works() }) else { break }
+        let who = e.subs[i].core.session.clone()
+        e.let_go_of(who)
+    }
+    while e.subs.find_index({ s => s.leaves && !s.works() }) is .Some(i) {
+        let who = e.subs[i].core.session.clone()
+        e.let_go_of(who)
+    }
+    while !e.waiting_subs.is_empty() && e.at_work() < MOST_SUBS {
+        // The deepest first: what is begun ends before more is begun.
+        let best: u64 = 0
+        let deepest: u64 = 0
+        for i in 0..e.waiting_subs.len() {
+            let depth = if e.sub_at(e.waiting_subs[i].0) is .Some(p) { e.subs[p].depth } else { 0 }
+            if i == 0 || depth > deepest { best = i; deepest = depth }
+        }
+        let (parent, spec) = e.waiting_subs.remove(best) catch { _ => break }
+        e.begin_sub(parent, spec)
+    }
+}
+
+/// Its turn is over, but it can still be talked to.
+fn Engine.rest(mut e: Engine, session: str) needs { rt.World } {
+    e.drop_jobs(session)
+    e.held.retain { h => h.0 != session }
+    e.clear_asks(session)
+}
+
+priv fn Engine.let_go_of(mut e: Engine, session: str) needs { rt.World } {
+    let .Some(at) = e.sub_at(session) else { return }
+    let s = e.subs.remove(at) catch { _ => return }
+    e.part_with(s)
+}
+
+fn Engine.stop_subs(mut e: Engine, why: str) needs { rt.World } {
+    let main = e.core.session.clone()
+    e.stop_below(main, .None, why, false)
+    e.drop_errands(why)
+}
+
+/// Stops the sub-agents of a session, and theirs with them. `call` is what started it, if it is a
+/// sub-agent itself. Those in the background are only stopped with `all`.
+priv fn Engine.stop_below(mut e: Engine, session: str, move call: Option<str>, why: str, all: bool) needs { rt.World } {
+    let above: Vec<(str, Option<str>)> = [(session.clone(), call)]
+    let ends: Vec<(Option<str>, str, u64)> = []
+    while (try above.pop()) is .Ok(up) {
+        let (who, by) = up
+        let every = all || by is .Some(_)
+        let stay: Vec<(str, agent.AgentSpec)> = []
+        for w in move std.mem.replace(mut e.waiting_subs, []) {
+            if w.0 == who && (every || !w.1.background) { ends.push((by.clone(), w.1.call.clone(), 0)) } else { stay.push(w) }
+        }
+        e.waiting_subs = stay
+        while e.subs.find_index({ s => s.parent == who && !s.told && (every || s.task is .None) }) is .Some(at) {
+            let s = e.subs.remove(at) catch { _ => break }
+            let (child, started, from) = (s.core.session.clone(), s.spec.call.clone(), s.from)
+            e.part_with(s)
+            ends.push((by.clone(), started.clone(), (std.sys.Clock.now() - from) / rt.MILLI))
+            above.push((child, .Some(started)))
+        }
+    }
+    // Each ends before the one that started it.
+    while (try ends.pop()) is .Ok(x) { e.report(x.0.clone(), .ToolEnd { id: x.1.clone(), ok: false, output: why.clone(), ms: x.2 }) }
+}

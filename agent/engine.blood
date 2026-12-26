@@ -84,13 +84,13 @@ pub struct CantStart { pub why: str }
 
 /// What the sessions of a program have in common: the runtimes that they are on, and who copies
 /// files. Its shares are the same one. Every session holds one until it is over.
-pub linear struct Common { pub runtimes: Runtimes<Said>, pub takers: agent.turns.Takers }
+pub linear struct Common { pub runtimes: Runtimes<agent.engine.Said>, pub takers: agent.turns.Takers }
 
 /// Each runtime ends with the last session on it.
 pub fn Common.new() -> Common { Common.staying(0) }
 
 /// Each runtime stays for so many nanoseconds without a session.
-pub fn Common.staying(stays: u64) -> Common { Common { runtimes: Runtimes.staying<Said>(stays), takers: agent.turns.Takers.new() } }
+pub fn Common.staying(stays: u64) -> Common { Common { runtimes: Runtimes.staying<agent.engine.Said>(stays), takers: agent.turns.Takers.new() } }
 
 pub fn Common.share(c: Common) -> Common { Common { runtimes: c.runtimes.share(), takers: c.takers.share() } }
 
@@ -123,22 +123,22 @@ pub linear struct Agent {
     pub id: str
     /// What chats beside it are held to, until it says something else.
     pub bounds: Bounds
-    priv to: std.sync.Sink<Said>
+    priv to: std.sync.Sink<agent.engine.Said>
     priv thread: std.sys.Thread<()>
 }
 
-fn Agent.new(id: str, bounds: Bounds, move to: std.sync.Sink<Said>, move thread: std.sys.Thread<()>) -> Agent { Agent { id: id.clone(), bounds: bounds.clone(), to: move to, thread: move thread } }
+fn Agent.new(id: str, bounds: Bounds, move to: std.sync.Sink<agent.engine.Said>, move thread: std.sys.Thread<()>) -> Agent { Agent { id: id.clone(), bounds: bounds.clone(), to: move to, thread: move thread } }
 
 /// Gives it a command. `false` where it is over, so nobody will hear it. What it couldn't take any
 /// more it gives back as [[protocol.Event.Unheard]].
-pub fn Agent.command(a: Agent, c: protocol.Command) -> bool { a.pass(.Command(c.clone())) }
+pub fn Agent.command(a: Agent, c: protocol.Command) -> bool { a.pass(agent.engine.Said.command(c)) }
 
 /// Tells it something of other sessions.
-pub fn Agent.word(a: Agent, w: Word) -> bool { a.pass(.Word(w.clone())) }
+pub fn Agent.word(a: Agent, w: Word) -> bool { a.pass(agent.engine.Said.word(w)) }
 
 /// Nobody has a command for it any more: it ends once it did all that it was told before. This
 /// doesn't wait. [[Report.Ended]] comes when it is over.
-pub fn Agent.leave(a: Agent) { let _ = a.pass(.Leave) }
+pub fn Agent.leave(a: Agent) { let _ = a.pass(agent.engine.Said.leave()) }
 
 /// Whether it is over, so that [[Agent.close]] doesn't wait.
 pub fn Agent.is_over(a: Agent) -> bool { a.thread.is_finished() }
@@ -151,20 +151,213 @@ pub fn Agent.close(move a: Agent) {
     std.sys.Thread.join(move thread)
 }
 
-priv fn Agent.pass(a: Agent, move m: Said) -> bool {
+priv fn Agent.pass(a: Agent, move m: agent.engine.Said) -> bool {
     match a.to.send(move m) {
         .Ok(_) => true
-        .Err(e) => { match move e { .Full { item } => Said.drop(move item), .Closed { item } => Said.drop(move item) }; false }
+        .Err(e) => { match move e { .Full { item } => agent.engine.Said.drop(move item), .Closed { item } => agent.engine.Said.drop(move item) }; false }
     }
+}
+
+priv fn cant(why: str) -> CantStart { CantStart { why: why[0..].clone() } }
+
+/// The first that isn't empty.
+priv fn first_of_all(all: Vec<str>) -> str {
+    for one in all { if one != "" { return one.clone() } }
+    ""
 }
 
 /// Starts a session. What can't be known at once, such as a runtime that doesn't start, comes as
 /// an event. What happens goes to `out`.
-pub fn start(s: Start, common: Common, move out: std.sync.Sink<Report>) -> Agent needs { rt.World } fails { CantStart } {
-    // TODO(port): engine.rs start, which waits for Core
-    std.sync.Sink.release(move out)
-    let _ = common
-    fail CantStart { why: "not yet: ${s.cwd}" }
+pub fn start(how: Start, common: Common, move out: std.sync.Sink<Report>) -> Agent needs { rt.World } fails { CantStart } {
+    let b = begun(how) catch { e => { std.sync.Sink.release(move out); fail e } }
+    let (id, bounds) = (b.core.session.clone(), b.core.bounds())
+    let mail: rt.Mail<agent.engine.Said> = rt.Mail.new()
+    let to = mail.sink()
+    let e = agent.engine.Engine.new(b, common.share(), move mail, move out)
+    match std.sys.Thread.spawn(move e, rt.named("session"), { move e => agent.engine.Engine.live(move e) }) {
+        .Ok(t) => Agent { id, bounds, to: move to, thread: move t }
+        .Err(err) => {
+            std.sync.Sink.release(move to)
+            agent.engine.Engine.give_up(rt.arg_of(move err))
+            fail cant("There is no room for one more thread.")
+        }
+    }
+}
+
+/// All that a session begins with, read from the disk.
+priv fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart } {
+    let s = how.clone()
+    let user = Config.load(s.env) catch { e => fail cant("${e.text()}.") }
+    if s.copilot { user.provider = .Null }
+    make_home(user.home)
+    name_program(user.home, mut s.env)
+    let known: Option<SessionInfo> = if s.resume == "" { .None } else { load_session(user.home, s.resume) }
+    let is_known = known is .Some(_)
+    let old = known ?? SessionInfo {}
+    if s.about == "" { s.about = old.about.clone() }
+    let kit = Kit.gather(user, s.env, if s.about != "" { s.about } else { s.cwd })
+    if s.about != "" { kit.away = .Some(s.cwd.clone()) }
+    let root = if s.about != "" { s.cwd.clone() } else { kit.place.root() }
+    let c = std.mem.replace(mut kit.settings, .None) ?? user
+    let config = c.path()
+    let .Some(program) = find_runtime(c, s.env) else {
+        fail cant("The Copilot runtime isn't installed. Run `cheaphand setup` to fetch it, or set \"runtime\" in $config to its path.")
+    }
+    let key = c.provider_key(s.env) catch { e => fail cant("${e.text()}.") }
+    let provider = provider_of(c.provider, key)
+    if provider is .None && !c.provider.is_null() { fail cant("$config: \"provider\" needs a \"base_url\".") }
+    if c.sandbox {
+        agent.sandbox.available() catch { e => fail cant("Commands can't be kept in a sandbox: ${e.text}. Set \"sandbox\" to false in $config to go without one.") }
+    }
+    // One that is only written down so far begins like any other.
+    let fresh = !is_known || old.hears != "" && old.profile == ""
+    if old.damage() is .Some(t) { kit.notes.push(t) }
+    if old.origin.is_beside() {
+        s.side = old.origin.how.clone()
+        s.maker = old.origin.from.clone()
+    }
+    // It has nobody to pass anything on to.
+    let beside = s.side != ""
+    if beside {
+        s.sessions = false
+        kit.skills.retain { k => !(k.from is .Own) || k.name != agent.sending.NAME && k.name != agent.sending.TREE }
+        if !is_known && s.mode is .None { s.mode = .Some(.Chat) }
+    }
+    let named = first_of_all([s.agent.clone(), old.agent.clone()])
+    let kind: Option<AgentKind> = kit.agents.find { k => k.name == named }
+    if s.agent != "" && kind is .None {
+        let names = std.text.join(kit.agents.map({ k => k.name.clone() }), ", ")
+        fail cant(if names == "" { "There is no agent $named here, nor any other." } else { "There is no agent $named here. There are: $names." })
+    }
+    let of_agent = if kind is .Some(k) { k.model.clone() } else { "" }
+    // What a new chat of its kind begins with, whoever opens it.
+    let led: Option<Profile> = .None
+    if !is_known && (s.profile != "" || beside) {
+        let name = first_of_all([s.profile.clone(), s.side.clone()])
+        let p = kit.profiles.get(name) catch { e => fail cant(e.text) }
+        if beside && s.about == "" && !p.offered.in_chats() { fail cant("@$name answers comments on a change. Begin one there with it.") }
+        led = .Some(p.to_owned())
+    }
+    let (led_model, led_effort) = if led is .Some(p) { (p.model.clone(), p.effort.clone()) } else { ("", "") }
+    let (first, second) = if beside { (s.like_model.clone(), c.model.clone()) } else { (c.model.clone(), s.like_model.clone()) }
+    let model = first_of_all([s.model.clone(), old.model.clone(), of_agent.clone(), led_model.clone(), first, second])
+    if provider is .Some(_) && model == "" { fail cant("With a \"provider\" of your own, name the \"model\" too, in $config or with --model.") }
+    // An effort goes with the model it was picked for.
+    let effort = if s.effort != "" { s.effort.clone() }
+        else if is_known && model == old.model { old.effort.clone() }
+        else if led_model != "" && led_model == model { led_effort }
+        else if s.model == "" && of_agent == "" && s.like_model != "" && s.like_model == model { s.like_effort.clone() }
+        else if s.model == "" || s.model == c.model { c.effort.clone() }
+        else { "" }
+    // After everything else, so that a plugin's program never stands in for another.
+    if s.env.lookup("PATH") is .Some(path) {
+        for d in kit.bins() { path.push(":$d") }
+        s.env.insert("PATH", path)
+    }
+    let hook_dirs = kit.hooks(c.home) catch { e => fail cant("The plugins' hooks can't be prepared: ${rt.io_text(e)}.") }
+    for n in c.notes { if !kit.notes.contains(n) { kit.notes.push(n.clone()) } }
+    if !kit.place.trusted && kit.place.has_project_files() {
+        kit.notes.push("This folder's instructions, skills, plugins and servers are not loaded, because it isn't trusted. Use /trust, or start with --trust.")
+    }
+
+    let profiles = kit.profiles.clone()
+    // What a session began with it keeps, unless told otherwise.
+    let kept: str = if s.profile != "" { s.profile.clone() } else if is_known && old.profile == "" && !fresh { FIRST } else { old.profile.clone() }
+    // One that others only change for some models is a kind of chat, and those hold for it.
+    let kind_of_chat = if led is .Some(p) && p.leads() && p.name != FIRST { p.name.clone() } else { "" }
+    if s.profile != "" { profiles.fix(s.profile) }
+    profiles.check() catch { e => fail cant(e.text) }
+    let own_profile: Option<Profile> = .None
+    if kept != "" && kind_of_chat == "" {
+        let p = profiles.get(kept) catch { e =>
+            fail cant(if s.profile == "" { "${e.text} This session goes by it. Put it right, or start with --profile NAME." } else { e.text.clone() })
+        }
+        own_profile = .Some(p.to_owned())
+    }
+    let opts = CoreOptions {
+        home: c.home.clone(), profiles, kind: kind_of_chat, free_effort: fresh && s.effort == "", prompts: Prompts.gather(c, kit, Facts.now()), role: agent.prompt.of_kind(kind),
+        bash_timeout: c.bash_timeout, compact: c.compact, compact_rules: c.compact_rules.clone(), compact_keep: c.compact_keep.clone(),
+        autopilot_turns: s.most_turns ?? c.autopilot_turns, goal_turns: s.most_turns ?? c.goal_turns, most_credits: s.most_credits ?? c.most_credits, plan_model: c.plan_model.clone(),
+        builtins: c.tools.clone(), agents: c.agents, sessions: s.sessions, questions: c.questions && !s.unattended, intent: s.intent, unattended: s.unattended, child: false, guest: false,
+        own_provider: provider is .Some(_), vision: !(c.provider.get_view("vision") is .Some(v) && v.as_bool() == .Some(false)), models: c.provider.texts("models"),
+        shared_tokens: shared_tokens(s.env), copilot_token: (s.env.lookup(COPILOT_TOKEN) ?? "") != "",
+    }
+    let id = if s.resume == "" { new_id() } else { s.resume.clone() }
+    if !s.prompt.is_none() {
+        let about = protocol.About { prompt: s.prompt.clone(), ..load_about(c.home, id) }
+        save_about(c.home, id, about) catch { e => fail cant("Its instructions can't be written down: ${rt.io_text(e)}.") }
+    }
+    // One in which nothing was said yet has nothing to be resumed.
+    let core = Core.new(opts, id, s.resume != "" && (!is_known || old.hears == ""))
+    core.hears = "${s.hears}${old.hears}"
+    core.came = old.came.clone()
+    core.model = model
+    core.effort = effort
+    core.sizes = load_sizes(c.home)
+    if own_profile is .Some(p) { core.wear(p) }
+    core.title = "${s.title}${old.title}"
+    core.named = old.named || core.hears != "" && core.title != ""
+    core.servers.off = kit.servers_off.clone()
+    let roots: Vec<str> = [root.clone()]
+    for d in s.dirs { roots.push(d.clone()) }
+    core.ground = Ground {
+        cwd: s.cwd.clone(), about: if s.about != "" { .Some(s.about.clone()) } else { .None }, user_home: c.user_home.clone(), roots, trusted: kit.place.trusted, home: c.home.clone(),
+        kept: session_dir(c.home, id), skills: kit.skill_dirs(), path: s.env.lookup("PATH") ?? "", ripgreprc: s.env.lookup("RIPGREP_CONFIG_PATH") ?? "",
+    }
+    let main: SessionInfo = if beside { load_session(c.home, s.maker) ?? SessionInfo {} } else { SessionInfo {} }
+    if beside {
+        core.ground.roots.push(session_dir(c.home, id))
+        core.beside = .Some(Beside { main: s.maker.clone(), title: main.title.clone(), intent: s.side == "intent", brief: s.brief })
+    } else if is_known { core.recall_intent() }
+    core.permissions = s.permissions ?? old.permissions ?? c.permissions
+    if s.at_most is .Some(most) && looser(core.permissions, most) { core.permissions = most }
+    let (allow, ask, deny) = project_rules(c.home, kit.place.main)
+    core.rules = agent.core.rules_of([
+        (.Allow, .User, c.allow.clone()), (.Ask, .User, c.ask.clone()), (.Deny, .User, c.deny.clone()),
+        (.Allow, .Project, allow), (.Ask, .Project, ask), (.Deny, .Project, deny),
+    ])
+    for (verdict, list) in [(protocol.Verdict.Allow, s.allow.clone()), (.Ask, s.ask.clone()), (.Deny, s.deny.clone())] {
+        for rule in list { core.rules.add(verdict, rule, .Session) catch { e => fail cant("The rule ${text.quoted(rule)} can't be read: ${e.text()}.") } }
+    }
+    // What is forbidden in a session, or asked about, is so in what it handed off, also where that
+    // came later.
+    for m in agent.engine.makers(c.home, old.origin) { for r in m.rules { if !(r.verdict is .Allow) { let _ = try core.rules.add(r.verdict, r.rule, .Session) } } }
+    // What was allowed for this session holds as long as there is this session.
+    for r in old.rules { let _ = try core.rules.add(r.verdict, r.rule, .Session) }
+    // What is forbidden in a session, or asked about, is so in the chats beside it too.
+    if beside {
+        let most = s.bounds.clone() ?? Bounds { permissions: main.permissions ?? c.permissions, plan: main.mode is .Plan, rules: main.rules.clone() }
+        let none = Fx {}
+        core.bound(most, mut none)
+    }
+    core.begin_in(s.mode ?? if fresh { c.mode } else { old.mode })
+    core.own = load_own(c.home, s.resume)
+    core.was_over = old.unfinished == .Some(false)
+    core.was_at_work = old.unfinished == .Some(true)
+    if old.goal != "" { core.recall_goal(old.goal) }
+    let (turns, damaged) = if s.resume == "" { (agent.turns.Turns {}, Option<str>.None) } else { agent.turns.Turns.load(c.home, s.resume) }
+    if damaged is .Some(t) { kit.notes.push(t) }
+    core.known_files = Map.new()
+    for t in turns.turns { if t.event != "" { core.known_files.insert(t.event.clone(), t.files.clone()) } }
+    let files = agent.engine.Files.new(c, root, turns)
+    let ledger = Ledger.load(c.home, s.resume)
+    core.owes(old.owed.clone())
+    if ledger is .None && old.origin.how == FROM_CLI && old.owed.notices.is_empty() { core.learn(agent.elsewhere.TOLD) }
+    // What it used for the one that handed it off is counted there.
+    core.recall_usage(ledger ?? Ledger { partly: !fresh && old.origin.how != HANDED })
+
+    // One from before this was written down keeps its 0.
+    let (created, used) = if is_known { (old.created, old.used) } else { (now_ms(), now_ms()) }
+    let origin = if s.maker == "" { old.origin.clone() } else { Origin { from: s.maker.clone(), how: if beside { s.side.clone() } else { "agent" }, ..old.origin.clone() } }
+    // The session it is beside said these.
+    let notes: Vec<str> = if beside { [] } else { kit.notes.clone() }
+    // One that was picked would have stopped the start.
+    for b in kit.profiles.broken { notes.push("${b.text()}, so it isn't used.") }
+    let on = Needs { program, home: c.home.clone(), env: s.env.clone(), signs_in: provider is .None, whole: !hook_dirs.is_empty() }
+    agent.engine.Begun {
+        core, env: s.env.clone(), on, provider, own_limit: s.most_credits is .Some(_), hook_dirs, origin, created, used, owed: old.owed.clone(), agent: named,
+        files, rests: s.rests, notes, kit, c,
+    }
 }
 
 /// Deletes sessions with all that was said in them, and gives those that couldn't be with the
@@ -195,16 +388,30 @@ pub fn delete_sessions(c: Config, env: Map<str, str>, ids: Vec<str>) -> Vec<(str
     left
 }
 
+// ── The thread of a session ────────────────────────────────────────────────────────────────
+
+namespace agent.engine
+
 /// What reaches the engine: from whoever runs it, from the runtime, and from its helpers. All of it
 /// comes by one way, in the order in which it was sent.
 pub linear enum Said {
     Command(protocol.Command)
-    Word(Word)
+    Word(agent.Word)
     /// Nobody is left who could give it a command.
     Leave
     Heard(copilot.Heard)
     /// It is on a runtime again, or can't be.
-    Placed(Result<Lease<Said>, Why>)
+    Placed(Result<agent.Lease<Said>, agent.Why>)
+    /// A session is open, or can't be opened.
+    Opened { who: str, result: Result<copilot.Session, agent.CantOpen> }
+    /// A call has its answer without the runtime.
+    Replied { who: str, call: CallFor, result: Result<std.json.Value, str> }
+    /// `used`: what that took, by the model.
+    Judged { who: str, id: str, verdict: Result<Option<str>, str>, used: Vec<(str, protocol.Tally)> }
+    News { job: u64, news: agent.JobNews }
+    Filed(FileDone)
+    Copied { work: u64, result: Result<agent.turns.Outcome, agent.snapshot.SnapError> }
+    Warmed(Warmed)
 }
 
 impl copilot.Hears for Said {
@@ -215,10 +422,965 @@ impl copilot.Hears for Said {
 /// Nobody took it.
 fn Said.drop(move s: Said) {
     match move s {
-        .Placed(r) => match move r { .Ok(lease) => { let _ = Lease.release(move lease) }, .Err(_) => {} }
-        .Command(_) => {}
-        .Word(_) => {}
+        .Placed(r) => match move r { .Ok(lease) => { let _ = agent.Lease.release(move lease) }, .Err(_) => {} }
+        .Command(_) | .Word(_) | .Heard(_) | .Filed(_) | .Warmed(_) => {}
         .Leave => {}
-        .Heard(_) => {}
+        .Opened { .. } => {}
+        .Replied { .. } => {}
+        .Judged { .. } => {}
+        .News { .. } => {}
+        .Copied { .. } => {}
+    }
+}
+
+/// The last that a helper says to the engine.
+fn tell(move to: std.sync.Sink<Said>, move m: Said) {
+    say(to, move m)
+    std.sync.Sink.release(move to)
+}
+
+fn say(to: std.sync.Sink<Said>, move m: Said) {
+    match to.send(move m) {
+        .Ok(_) => {}
+        .Err(e) => match move e { .Full { item } => Said.drop(move item), .Closed { item } => Said.drop(move item) }
+    }
+}
+
+
+/// What whoever runs it says.
+fn Said.command(c: protocol.Command) -> Said { .Command(c.clone()) }
+fn Said.word(w: agent.Word) -> Said { .Word(w.clone()) }
+fn Said.leave() -> Said { .Leave }
+
+/// How long a new session waits for Copilot's list of models.
+priv const PATIENCE: u64 = 5 * rt.SECOND
+/// A session that isn't open after this waits for one of its MCP servers.
+const SLOW: u64 = 3 * rt.SECOND
+/// The MCP server that the runtime may bring by itself.
+priv const RUNTIMES_OWN: str = "github-mcp-server"
+
+/// What a session begins with.
+struct Begun {
+    core: agent.Core
+    env: Map<str, str>
+    on: agent.Needs
+    provider: Option<copilot.NamedProviderConfig>
+    own_limit: bool
+    hook_dirs: Vec<str>
+    kit: agent.Kit
+    c: agent.Config
+    origin: agent.Origin
+    created: u64
+    used: u64
+    owed: agent.Owed
+    agent: str
+    files: Files
+    rests: Option<u64>
+    /// What its user hears first.
+    notes: Vec<str>
+}
+
+/// The runtime's questions, and their answers, which are decided by what its events say. Either may
+/// be first.
+struct Meeting<T> { waiting: Vec<(str, str, copilot.Ask)> = [], early: Vec<(str, str, T)> = [] }
+
+/// The runtime asks: the answer, if there is one already.
+fn Meeting.asked<T>(mut m: Meeting<T>, who: str, id: str, ask: copilot.Ask) -> Option<T> {
+    for i in 0..m.early.len() { if m.early[i].1 == id { return .Some((m.early.remove(i) catch { _ => return .None }).2) } }
+    m.waiting.push((who.clone(), id.clone(), ask.clone()))
+    .None
+}
+
+/// It is decided: who waits for it, if somebody does already. Then it gives the answer back as well.
+fn Meeting.answer<T>(mut m: Meeting<T>, who: str, id: str, move answer: T) -> Option<(copilot.Ask, T)> {
+    for i in 0..m.waiting.len() {
+        if m.waiting[i].1 != id { continue }
+        let w = m.waiting.remove(i) catch { _ => return .None }
+        return .Some((w.2, answer))
+    }
+    m.early.push((who.clone(), id.clone(), answer))
+    .None
+}
+
+/// The turn of session `who` is over, and nothing of it needs an answer. Gives those that wait.
+fn Meeting.clear<T>(mut m: Meeting<T>, who: str) -> Vec<copilot.Ask> {
+    let out: Vec<copilot.Ask> = []
+    for w in m.waiting { if w.0 == who { out.push(w.2.clone()) } }
+    m.waiting.retain { w => w.0 != who }
+    m.early.retain { w => w.0 != who }
+    out
+}
+
+/// What a call to the runtime is for.
+@derive(Eq, Show)
+pub enum CallFor {
+    /// The core asked for it. `whole`: it is all that was ever said.
+    Core { ask: agent.Ask, whole: bool }
+    /// The models that there are, for a sub-agent that the session asked for on one of them.
+    Models(agent.AgentSpec)
+}
+
+/// A call that has no answer yet. `nr` is the runtime that it was made to.
+priv struct Call { nr: u64, id: u64, who: str, what: CallFor, until: Option<u64> }
+
+/// A session that is open.
+struct Open { who: str, session: copilot.Session }
+
+/// A session that is being opened.
+struct Opening {
+    who: str
+    setup: agent.SessionSetup
+    resume: bool
+    /// The MCP servers that it waits for.
+    servers: Vec<str>
+    /// The call that it waits for.
+    nr: u64
+    id: u64
+    /// Nothing while one that is there already with nothing in it is deleted first.
+    session: Option<copilot.Session> = .None
+    /// When to tell what it takes so long about.
+    slow: Option<u64> = .None
+}
+
+linear struct Engine {
+    core: agent.Core
+    c: agent.Config
+    env: Map<str, str>
+    /// What it needs of a runtime.
+    on: agent.Needs
+    common: agent.Common
+    /// `.None` while the session rests, and by what number that knows us.
+    runtime: Option<agent.Lease<Said>> = .None
+    port: u64 = 0
+    rests: Rests
+    warmth: agent.warm.Warmth = agent.warm.Warmth {}
+    /// What every session on this runtime has.
+    provider: Option<copilot.NamedProviderConfig>
+    mcp: std.json.Value
+    /// How the settings were when it was last looked up which servers are off.
+    settings: Option<agent.Stamp> = .None
+    /// Whoever opened it said how many credits it may use.
+    own_limit: bool
+    hook_dirs: Vec<str>
+    kit: agent.Kit
+    origin: agent.Origin
+    /// When it was begun.
+    created: u64
+    /// When something was last done in it. To open it and look isn't.
+    used: u64
+    in_turn: bool = false
+    /// What its record says that the agent didn't hear yet.
+    owed: agent.Owed
+    agent: str
+    /// Times of the core are counted from then.
+    from: u64
+
+    mail: rt.Mail<Said>
+    out: std.sync.Sink<agent.Report>
+    /// Threads that run commands and look after files; and those that wait for the runtime.
+    crew: rt.Crew
+    helpers: rt.Crew
+    calls: Vec<Call> = []
+    openings: Vec<Opening> = []
+
+    sessions: Vec<Open> = []
+    tools: Meeting<copilot.ToolResult> = Meeting {}
+    permits: Meeting<copilot.PermissionResult> = Meeting {}
+    forms: Meeting<copilot.ElicitationResult> = Meeting {}
+    jobs: Vec<Running>
+    /// Work on files, which goes one after another in the order it was asked for.
+    file_jobs: Vec<FileJob> = []
+    file_at_work: bool = false
+    /// What the files held when the model last saw or wrote them.
+    held_files: Map<str, u64> = Map.new()
+    subs: Vec<Sub> = []
+    /// Those that wait for a place, each with the session that asked for it.
+    waiting_subs: Vec<(str, agent.AgentSpec)> = []
+    /// The sessions that were let go of, some of which are still being closed.
+    parting: Vec<str> = []
+    /// The models that there are, once one of them was asked for by name.
+    known_models: Vec<Known> = []
+    /// What is wanted of other sessions right now.
+    errands: Vec<agent.AgentSpec> = []
+    count: u64 = 0
+    files: Files
+    /// The model's commands, which wait until the files are copied.
+    held: Vec<(str, agent.JobSpec)> = []
+    writes: Writes = Writes {}
+    /// What its user hears first.
+    notes: Vec<str>
+    /// The user knows that the disk is full.
+    full: bool = false
+    /// And that the session can't be kept for another reason.
+    unkept: bool = false
+    /// Nobody is left who could give it a command.
+    left: bool = false
+    ended: bool = false
+    /// Commands that came too late.
+    unheard: Vec<protocol.Command> = []
+}
+
+fn Engine.new(move b: Begun, move common: agent.Common, move mail: rt.Mail<Said>, move out: std.sync.Sink<agent.Report>) -> Engine needs { rt.World } {
+    let Begun { core, env, on, provider, own_limit, hook_dirs, kit, c, origin, created, used, owed, agent: named, files, rests, notes } = move b
+    Engine {
+        core, c, env, on, common: move common, rests: Rests.after(rests), provider, mcp: kit.mcp.clone(), own_limit, hook_dirs, kit, origin, created, used, owed, agent: named,
+        from: std.sys.Clock.now(), mail: move mail, out: move out, crew: rt.Crew.new(), helpers: rt.Crew.new(), jobs: Vec.new_linear<Running>(), files, notes,
+    }
+}
+
+/// It never began.
+fn Engine.give_up(move e: Engine) {
+    let Engine { common, runtime, mail, out, crew, helpers, jobs, .. } = move e
+    if move runtime is .Some(l) { let _ = agent.Lease.release(move l) }
+    agent.Common.release(move common)
+    for m in move rt.Mail.close(move mail) { Said.drop(move m) }
+    std.sync.Sink.release(move out)
+    rt.Crew.end(move crew)
+    rt.Crew.end(move helpers)
+    Vec.drain_with(move jobs) { move j => let_go_of_job(move j) }
+}
+
+/// The session's own thread, until it is over.
+fn Engine.live(move e: Engine) needs { rt.World } {
+    for n in move std.mem.replace(mut e.notes, []) { e.tell(.Note { text: n }) }
+    let begun = e.first_place()
+    if begun { e.run() }
+    let id = e.core.session.clone()
+    let out = e.out.share()
+    // What the helpers still say nobody hears.
+    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, .. } = move e
+    Vec.drain_with(move jobs) { move j => let_go_of_job(move j) }
+    let late = unheard
+    for m in move rt.Mail.close(move mail) { if m is .Command(c) { late.push(c.clone()) }; Said.drop(move m) }
+    if move runtime is .Some(l) { agent.Lease.leave(move l) }
+    if begun && !late.is_empty() { let _ = own.send(.Happened { session: id.clone(), h: protocol.Happened.of(.Unheard { commands: late }) }) }
+    let _ = own.send(.Happened { session: id.clone(), h: protocol.Happened.of(.Stopped) })
+    std.sync.Sink.release(move own)
+    rt.Crew.end(move helpers)
+    rt.Crew.end(move crew)
+    agent.Common.release(move common)
+    let _ = std.mem.trim_heap()
+    let _ = out.send(.Ended { session: id })
+    std.sync.Sink.release(move out)
+}
+
+/// Gets the session its first place on a runtime.
+priv fn Engine.first_place(mut e: Engine) -> bool needs { rt.World } {
+    match try e.common.runtimes.place(e.core.session, e.on) {
+        .Ok(lease) => { e.take_place(move lease); true }
+        .Err(why) => { e.error(why.text); false }
+    }
+}
+
+// ── What it says ───────────────────────────────────────────────────────────────────────────
+
+/// Milliseconds since it began.
+fn Engine.now(e: Engine) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - e.from) / rt.MILLI }
+
+fn Engine.report(e: Engine, move by: Option<str>, move ev: protocol.Event) {
+    let _ = e.out.send(.Happened { session: e.core.session.clone(), h: protocol.Happened { agent: by, event: ev } })
+}
+
+fn Engine.tell(e: Engine, move ev: protocol.Event) { e.report(.None, ev) }
+fn Engine.note(e: Engine, whole: str) { e.tell(.Note { text: whole.clone() }) }
+fn Engine.error(e: Engine, whole: str) { e.tell(.Error { text: whole.clone(), way: .None }) }
+fn Engine.want(e: Engine, move w: agent.Want) { let _ = e.out.send(.Wants { session: e.core.session.clone(), want: w }) }
+
+// ── The loop ───────────────────────────────────────────────────────────────────────────────
+
+/// Nobody hears any more what the model would say to the last results, and it would cost all the
+/// same.
+priv fn Engine.end_turns(e: Engine) needs { rt.World } {
+    let until = std.sys.Clock.now() + LAST_STEP
+    if e.runtime is .Some(l) {
+        for o in e.sessions {
+            let busy = if o.who == e.core.session { e.core.busy } else if e.sub_at(o.who) is .Some(i) { e.subs[i].core.busy } else { false }
+            if busy { let _ = try l.client.abort(o.session, .Some(until.saturating_sub(std.sys.Clock.now()))) }
+        }
+    }
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a is .None { b } else { a }
+}
+
+/// When something of what it has under way takes too long, or is to be told.
+priv fn Engine.overdue(e: Engine) -> Option<u64> {
+    let at: Option<u64> = .None
+    for c in e.calls { at = sooner(at, c.until) }
+    for o in e.openings { at = sooner(at, o.slow) }
+    at
+}
+
+priv fn Engine.run(mut e: Engine) needs { rt.World } {
+    for t in e.owed.said.clone() { e.know_images(t) }
+    for t in e.owed.waits.clone() { e.know_images(t) }
+    e.with_core { mut c, _, mut fx => c.start(mut fx) }
+    if e.core.hears != "" { e.save() }
+    e.begin_files()
+    while !e.ended && !e.left {
+        let pieces = e.writes.due
+        let due: Option<u64> = if e.core.next_due() is .Some(ms) { .Some(e.from + ms * rt.MILLI) } else { .None }
+        let late = e.files.late_at()
+        let over = e.overdue()
+        let warms = e.warms_at()
+        let rests = e.rests_at()
+        let first: Option<u64> = .None
+        for at in [pieces, due, late, over, warms, rests] { first = sooner(first, at) }
+        let got = e.mail.next(first)
+        let rested = false
+        match move got {
+            .Some(m) => e.take(move m)
+            .None => {
+                let now = std.sys.Clock.now()
+                if passed(pieces, now) { e.tell_pieces() }
+                else if passed(due, now) { e.with_core { mut c, now, mut fx => c.timer(now, mut fx) } }
+                else if passed(over, now) { e.look_at_overdue(now) }
+                else if passed(late, now) {
+                    e.too_late()
+                    e.end_subs()
+                }
+                else if passed(warms, now) { e.keep_warm() }
+                else if passed(rests, now) {
+                    e.rest_if_idle()
+                    rested = true
+                }
+            }
+        }
+        e.rests.moved(rested)
+    }
+    e.ended = true
+    e.end_turns()
+    e.stop_jobs("ended with the session") { _ => true }
+    e.finish_files()
+    // Each stays a session, with what it said.
+    for i in 0..e.subs.len() { e.keep_sub(i) }
+    e.leave_runtime()
+}
+
+priv fn passed(at: Option<u64>, now: u64) -> bool { if at is .Some(t) { t <= now } else { false } }
+
+/// Lets the main core decide something, and does it.
+fn Engine.with_core(mut e: Engine, act: |mut agent.Core, u64, mut agent.Fx| -> () from { act }) needs { rt.World } {
+    let fx = agent.Fx {}
+    let now = e.now()
+    act(mut e.core, now, mut fx)
+    let main = e.core.session.clone()
+    e.apply(main, fx)
+}
+
+/// The same for the core of session `who`, if it is still there.
+fn Engine.with(mut e: Engine, who: str, act: |mut agent.Core, u64, mut agent.Fx| -> () from { act }) needs { rt.World } {
+    let fx = agent.Fx {}
+    let now = e.now()
+    if who == e.core.session {
+        act(mut e.core, now, mut fx)
+        return e.apply(who, fx)
+    }
+    let .Some(i) = e.sub_at(who) else { return }
+    act(mut e.subs[i].core, now, mut fx)
+    let charges = std.mem.replace(mut fx.charges, [])
+    e.apply(who, fx)
+    // What any of them uses is the session's, at once, so that its limit holds for all.
+    if !charges.is_empty() { e.charge_for(who, charges) }
+}
+
+priv fn Engine.charge_for(mut e: Engine, who: str, charges: Vec<agent.Charge>) needs { rt.World } {
+    let .Some(what) = e.cost_of(who) else { return }
+    e.with_core { mut c, _, mut fx => for ch in charges { c.charge(what, ch.model, ch.used, mut fx) } }
+    e.tell_of_sub(who)
+    if !e.core.is_spent() { return }
+    let .Some(i) = e.sub_at(who) else { return }
+    let fx = agent.Fx {}
+    e.subs[i].core.wrap_up(mut fx)
+    e.apply(who, fx)
+}
+
+priv fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
+    match move m {
+        .Command(c) => {
+            // For these, all that was put aside is read again.
+            let whole = c is .Points || c is .ReadPill { .. } || c is .Checkpoints
+            e.command(c)
+            if whole { let _ = std.mem.trim_heap() }
+            return
+        }
+        // What it is to know before a message comes before that.
+        .Word(w) => return e.word(w)
+        .Leave => { e.left = true; return }
+        .Placed(place) => e.is_placed(move place)
+        .Opened { who, result } => e.is_open(who, result)
+        .Heard(h) => e.hears(h)
+        .Replied { who, call, result } => e.replied(who, call, result)
+        .Judged { who, id, verdict, used } => {
+            e.with_core { mut c, _, mut fx => for (model, t) in used { c.charge(.Checks, model, t, mut fx) } }
+            e.with(who) { mut c, _, mut fx => c.judged(id, verdict.clone(), mut fx) }
+        }
+        .Warmed(w) => e.warmed(w)
+        .News { job, news } => e.job_news(job, news)
+        .Filed(d) => e.filed(d)
+        .Copied { work, result } => e.copied(work, move result)
+    }
+    e.end_subs()
+}
+
+/// The runtime says something.
+priv fn Engine.hears(mut e: Engine, move h: copilot.Heard) needs { rt.World } {
+    match h {
+        .Event { who, event } => e.happened(who, event)
+        .Answer { nr, id, result } => e.answered(nr, id, result)
+        .Tool { who, call, ask } => if e.tools.asked(who, call, ask) is .Some(r) && e.runtime is .Some(l) { l.client.answer_tool(ask, r) }
+        .Permit { who, id, ask } => if e.permits.asked(who, id, ask) is .Some(r) && e.runtime is .Some(l) { l.client.answer_permit(ask, r) }
+        .Form { who, id, ask } => if e.forms.asked(who, id, ask) is .Some(r) && e.runtime is .Some(l) { l.client.answer_form(ask, r) }
+        .Over { nr } => {
+            // It may be one that we left.
+            let ours = if e.runtime is .Some(l) { l.client.nr() == nr } else { false }
+            if ours && !e.goes_on_without() {
+                e.tell(.Error { text: "The Copilot runtime stopped by itself. What was said is kept.\nGo on with /retry.", way: .Retry })
+                e.ended = true
+            }
+        }
+    }
+}
+
+priv fn Engine.happened(mut e: Engine, who: str, move ev: copilot.SessionEvent) needs { rt.World } {
+    if !e.rests.minds(who, ev) { return }
+    let kind = ev.event_type.clone()
+    // Before each request to the model, and each call of a tool.
+    if kind == "assistant.turn_start" || kind == "permission.requested" { e.look_at_servers() }
+    if kind == "assistant.turn_start" || kind == "session.idle" { agent.keep_out(e.env, who) }
+    if e.writing(who, ev) { return }
+    let main = who == e.core.session
+    if main { e.warmth.heard(kind, ev.id, ev.data, e.provider is .Some(_), e.now(), agent.now_ms()) }
+    e.with(who) { mut c, now, mut fx => c.event(kind, ev.id, ev.data, now, mut fx) }
+    if main { e.name_turn() }
+}
+
+/// Lets those go who wait for an answer that belongs to the turn of `who`, which is over.
+fn Engine.clear_asks(mut e: Engine, who: str) needs { rt.World } {
+    let all = e.tools.clear(who)
+    for a in e.permits.clear(who) { all.push(a.clone()) }
+    for a in e.forms.clear(who) { all.push(a.clone()) }
+    if e.runtime is .Some(l) { for a in all { agent.dismiss(l.client, a) } }
+}
+
+/// The skill of cheaphand's own that goes by this name, for the model to go by. A command that the
+/// user has under the name comes first.
+priv fn Engine.own_skill(e: Engine, name: str, words: str) -> Option<str> needs { rt.World } {
+    if e.kit.prompts.any({ p => p.name == name }) { return .None }
+    for s in e.kit.skills { if s.name == name { return s.handed(words) } }
+    .None
+}
+
+priv fn Engine.command(mut e: Engine, move c: protocol.Command) needs { rt.World } {
+    e.does(c)
+    e.end_subs()
+}
+
+priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } {
+    match c {
+        .Run { name, args } => e.run_named(name, args)
+        .Answer { id, decision, feedback, rule, keep } => {
+            // The question may be a sub-agent's; what is always allowed holds for all.
+            let of: Option<(str, str)> = .None
+            for s in e.subs { if of is .None && s.core.asked(id) is .Some(tool) { of = .Some((s.core.session.clone(), tool)) } }
+            let .Some((who, tool)) = of else { return e.settle(c) }
+            if decision is .Always {
+                let rules = if rule == "" { tool } else { rule.clone() }
+                for r in text.lines(rules) { e.settle(.Rule { verdict: .Allow, rule: r.to_owned(), keep, remove: false }) }
+            }
+            let once: protocol.Decision = if decision is .Deny { .Deny } else { .Once }
+            let answer = protocol.Command.Answer { id: id.clone(), decision: once, feedback: feedback.clone(), rule: "", keep }
+            e.with(who) { mut core, now, mut fx => core.command(answer.clone(), now, mut fx) }
+        }
+        .Reply { id, .. } => {
+            // A tool of a sub-agent may have asked.
+            let who = e.core.session.clone()
+            for s in e.subs { if s.core.asks_user(id) { who = s.core.session.clone(); break } }
+            e.with(who) { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+        }
+        .Usage => e.tell(.Spending { spending: e.core.ledger.told(e.core.opts.home, e.core.session, e.core.opts.own_provider) })
+        .Pair { on } => e.writes.set(on)
+        .Stir => {
+            let id = e.core.session.clone()
+            e.wake(id)
+        }
+        .Say { agent: call, text: said } => e.say_to_sub(call, said)
+        .Report { agent: call } => e.report_sub(call)
+        .Halt { agent: call } => e.halt_sub(call)
+        .Within { agent: call, command } => e.within_sub(call, command)
+        .Points | .Fork { .. } | .Plan { .. } | .Rewind { .. } | .Diff { .. } => e.travel(c)
+        .Prompt { text: said, .. } => {
+            e.know_images(said)
+            e.look_at_servers()
+            e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+        }
+        .Mcp | .McpSwitch { .. } => e.servers(c)
+        .Permissions { .. } | .Intent { .. } | .Yolo { .. } | .Mode { .. } | .Rule { .. } | .AddDir { .. } => e.settle(c)
+        _ => e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+    }
+}
+
+priv fn Engine.run_named(mut e: Engine, name: str, args: str) needs { rt.World } {
+    e.look_at_servers()
+    let whole: Option<str> = .None
+    if name == agent.INTENT && (e.core.beside is .Some(_) || e.core.opts.intent) {
+        // One that is switched off is started by nobody but its user, as here.
+        let body = ""
+        for s in e.kit.skills_off { if s.name == agent.INTENT { body = s.body(); break } }
+        for s in e.kit.skills { if s.name == agent.INTENT { body = s.body(); break } }
+        whole = .Some(agent.intent_skill(body, args, e.core.opts.intent))
+    } else if e.own_skill(name, args) is .Some(t) { whole = .Some(t) }
+    else { for p in e.kit.prompts { if p.name == name { whole = .Some(p.fill(args)); break } } }
+    let .Some(whole) = whole else { return e.error("There is no command /$name.") }
+    e.know_images(whole)
+    let shown = text.trim_end("/$name $args").to_owned()
+    e.with_core { mut c, now, mut fx => c.run(whole, shown, now, mut fx) }
+}
+
+/// A command that may change what tools are allowed to do, for the sub-agents too.
+priv fn Engine.settle(mut e: Engine, c: protocol.Command) needs { rt.World } {
+    e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+    e.hold_subs()
+}
+
+/// Has the sub-agents go by what holds here now.
+fn Engine.hold_subs(mut e: Engine) needs { rt.World } {
+    let i: u64 = 0
+    while i < e.subs.len() {
+        let fx = agent.Fx {}
+        let was = (e.subs[i].core.mode, e.subs[i].core.permissions)
+        e.subs[i].core.follow(e.core, mut fx)
+        e.subs[i].core.heed(e.core, mut fx)
+        if was.0 != e.subs[i].core.mode || was.1 != e.subs[i].core.permissions { e.subs[i].core.push_mode(mut fx) }
+        let who = e.subs[i].core.session.clone()
+        e.apply(who, fx)
+        i += 1
+    }
+}
+
+/// The user looks at the MCP servers, or turns some on or off. That is for every session, so it is
+/// kept in the settings, and whoever has other sessions open hears that these changed.
+fn Engine.servers(mut e: Engine, move c: protocol.Command) needs { rt.World } {
+    let here: Option<agent.ServersOff> = .None
+    if c is .McpSwitch { name, on } {
+        if (try agent.switch_server(e.c, name, on)) is .Err(err) {
+            e.error("${err.text()}, so this holds for this session only.")
+            let off = e.core.servers.off.clone()
+            off.turn(name, on)
+            here = .Some(off)
+            // Until the file says something new.
+            e.settings = e.c.stamp()
+        }
+        e.tell(.Settings)
+    }
+    if here is .Some(off) { e.with_core { mut core, _, mut fx => core.turn_off(off.clone(), mut fx) } } else { e.look_at_servers() }
+    e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+}
+
+/// Goes by what the settings say by now of MCP servers, of credits and of the cache. Another session
+/// may have changed them, or `cheaphand mcp`, or the user in the file.
+fn Engine.look_at_servers(mut e: Engine) needs { rt.World } {
+    if e.warmth.look(e.c.home) is .Some(why) { e.note(why) }
+    let now = e.c.stamp()
+    if now == e.settings { return }
+    // What is half written holds once it is whole.
+    let .Ok(c) = try e.c.read_again() else { return }
+    e.settings = now
+    e.warmth.on = c.keep_warm
+    if !e.own_limit { e.core.opts.most_credits = c.most_credits }
+    if e.is_resting() { e.core.servers.off = c.servers_off.clone() }
+    else if c.servers_off != e.core.servers.off { e.with_core { mut core, _, mut fx => core.turn_off(c.servers_off.clone(), mut fx) } }
+}
+
+/// Finds the pictures that a message names.
+fn Engine.know_images(mut e: Engine, whole: str) needs { rt.World } {
+    // One may have been good when an earlier message named it.
+    for name in text.images_in(whole) { let _ = e.core.images.remove(name) }
+    for (name, path) in e.images_of(whole) { e.core.images.insert(name.clone(), path.clone()) }
+}
+
+fn Engine.images_of(e: Engine, whole: str) -> Vec<(str, str)> needs { rt.World } {
+    let known: Vec<(str, str)> = []
+    for name in text.images_in(whole) {
+        let path = std.path.join(e.core.ground.cwd, agent.expand_home(name, e.c.user_home))
+        let why = if !rt.exists(path) { "There is no picture $path" }
+            else if (try agent.read_picture(path, agent.picture.MOST_SENT)) is .Err(w) { "$path ${w.text}" }
+            else { known.push((name.clone(), path)); continue }
+        e.note("$why, so only its name was sent.")
+    }
+    known
+}
+
+// ── What a core wants done ─────────────────────────────────────────────────────────────────
+
+/// Does what the core of session `who` wants done.
+fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
+    let mine = who == e.core.session
+    let (save, past, idle, stopped, busy, changed) = (false, false, false, false, false, false)
+    for v in fx.events {
+        match v {
+            .Busy => { save = true; busy = true }
+            .Idle { .. } => { save = true; idle = true }
+            .Mode { .. } | .Rules { .. } => { save = true; changed = true }
+            .Title { .. } | .ModelChanged { .. } | .Goal { .. } => save = true
+            .Sent { .. } | .Ready { .. } => past = true
+            .Stopped => stopped = true
+            _ => {}
+        }
+    }
+    if mine {
+        if busy { e.in_turn = true }
+        if e.in_turn {
+            e.used = agent.now_ms()
+            e.origin.undone = false
+        }
+        if idle { e.in_turn = false }
+    }
+    for p in fx.permits { if e.permits.answer(who, p.0, agent.permission_result(p.1, p.2)) is .Some(w) && e.runtime is .Some(l) { l.client.answer_permit(w.0, w.1) } }
+    for f in fx.filled { if e.forms.answer(who, f.0, agent.form_result(f.1, f.2)) is .Some(w) && e.runtime is .Some(l) { l.client.answer_form(w.0, w.1) } }
+    for r in fx.results { if e.tools.answer(who, r.0, agent.tool_result(r.1, r.2, e.core.ground.cwd)) is .Some(w) && e.runtime is .Some(l) { l.client.answer_tool(w.0, w.1) } }
+    if mine && busy { e.begin_turn() }
+    if fx.unwritten is .Some(w) {
+        if agent.is_full(e.c.home) { e.no_room() }
+        else if !e.full && !e.unkept { e.note("${w.0} can't be written, so the model can't edit its context: ${w.1}") }
+    }
+    for c in fx.calls { e.call(who, c.clone()) }
+    if !mine { e.mind_record(who, fx.events) } else if changed { e.want(.Bounds(e.core.bounds())) }
+    for v in fx.events {
+        if e.writes.on && v is .ToolEnd { .. } { e.look_for_changes(who) }
+        // A message that was only now sent says no time of its own.
+        let new = v is .User { .. } && !past
+        e.show(who, v.clone())
+        if new && mine { e.tell(.Sent { at: agent.now_ms() }) }
+    }
+    if mine && !fx.charges.is_empty() { e.core.ledger.save(e.c.home, who) }
+    if fx.kill && mine {
+        if fx.leave { e.leave_subs(who) }
+        e.stop_all(agent.core.BY_USER, fx.leave)
+    } else if fx.kill && fx.leave {
+        // A sub-agent that goes on with what was said to it.
+        e.leave_subs(who)
+        e.stop_jobs_of(who)
+    }
+    if fx.sizes is .Some(sizes) {
+        agent.save_sizes(e.c.home, sizes)
+        e.core.sizes = sizes.clone()
+    }
+    if fx.open { e.open(who, fx.anew) }
+    for j in fx.judge { e.have_judged(who, j) }
+    for id in fx.kill_tasks {
+        e.kill_task(id)
+        if e.sub_named(id) is .Some(call) { e.halt_sub(call) }
+    }
+    for call in fx.detach {
+        e.detach(call)
+        e.sub_goes_on(call)
+    }
+    for k in fx.keep { if (try agent.keep_rule(e.c, e.kit.place.main, k.0, k.1)) is .Err(err) { e.error("The rule holds for this session only: ${err.text()}.") } }
+    if mine {
+        if !fx.renamed.is_empty() {
+            e.files.rename(fx.renamed)
+            e.save_turns()
+        }
+        if fx.repointed { e.files.recount(e.core.points.len()) }
+        if fx.branched is .Some(b) { e.branched(b.clone()) }
+        if idle { e.end_turn() }
+    }
+    for spec in fx.jobs {
+        // The model's own commands wait until the files are copied, but for those that change none.
+        if e.files.holds() && spec.runner is .Model && !e.only_looks(who, spec) { e.held.push((who.clone(), spec.clone())) } else { e.start_job(who, spec.clone()) }
+    }
+    for p in fx.progress { e.say_progress(p.0, p.1) }
+    for spec in fx.agents { e.start_sub(who, spec.clone()) }
+    if idle { e.clear_asks(who) }
+    if mine && !fx.start_without.is_empty() { e.start_again(fx.start_without) }
+    if !mine { return }
+    // A session with nothing in it isn't worth listing.
+    let owed = e.core.owed()
+    if owed != e.owed {
+        e.owed = owed
+        save = true
+    }
+    if save && e.core.title != "" { e.save() }
+    if stopped { e.ended = true }
+    for c in fx.commands { e.command(c.clone()) }
+}
+
+fn Engine.save(mut e: Engine) needs { rt.World } {
+    let info = agent.SessionInfo {
+        goal: e.core.open_goal(), used: e.used, created: e.created, came: e.core.came.clone(), agent: e.agent.clone(), origin: e.origin.clone(), owed: e.owed.clone(),
+        unfinished: .Some(e.core.is_unfinished()), ..record_of(e.core)
+    }
+    match try agent.save_session(e.core.opts.home, info) {
+        .Ok(_) => e.unkept = false
+        .Err(err) => {
+            if agent.no_room(err) { return e.no_room() }
+            // It works all the same, for now.
+            if e.unkept { return }
+            e.unkept = true
+            e.error("This session can't be kept, so it may be missing later: nothing can be written in ${agent.session_dir(e.c.home, info.id)} (${agent.in_words(err)}).")
+        }
+    }
+}
+
+/// Says once that the disk is full, whatever turned it up.
+fn Engine.no_room(mut e: Engine) {
+    if e.full { return }
+    e.full = true
+    e.error("The disk with ${e.c.home} is full. Free some space there. Until then the conversation may not be kept, and what changes in files can't be shown or taken back.")
+}
+
+// ── Calls of the runtime ───────────────────────────────────────────────────────────────────
+
+/// Calls the runtime. The request is on its way before this returns, so calls keep their order. A
+/// session that rests is opened again for it.
+fn Engine.call(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt.World } {
+    e.rests.asked += 1
+    if c.method == "session.account.setActive" { e.rests.holds = true }
+    if e.runtime is .None || e.rests.is_away(who) { return e.call_later(who, c) }
+    e.call_now(who, c)
+}
+
+fn Engine.call_now(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt.World } {
+    if e.would_lose(who, c) is .Some(why) { return e.post(.Replied { who: who.clone(), call: .Core { ask: c.ask, whole: false }, result: .Err(why) }) }
+    // A session waits for this one, and can do without.
+    let within: Option<u64> = if c.ask is .Sizes { .Some(PATIENCE) } else { .None }
+    e.request(who, c.method, c.params, .Core { ask: c.ask, whole: c.method == "session.getMessages" }, within)
+}
+
+/// Puts something behind what it has yet to look at.
+priv fn Engine.post(e: Engine, move m: Said) { tell(e.mail.sink(), move m) }
+
+/// Asks the runtime, whose answer comes to [[Engine.replied]], at the latest after so long.
+fn Engine.request(mut e: Engine, who: str, method: str, params: std.json.Value, move what: CallFor, within: Option<u64>) needs { rt.World } {
+    let (nr, id) = if e.runtime is .Some(l) { (l.client.nr(), l.client.ask(e.port, method, params)) } else { (0u64, 0u64) }
+    // It is over, which we are about to hear.
+    if id == 0 { return e.post(.Replied { who: who.clone(), call: what, result: .Err("the connection was closed") }) }
+    e.calls.push(Call { nr, id, who: who.clone(), what, until: if within is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None } })
+}
+
+priv fn Engine.answered(mut e: Engine, nr: u64, id: u64, move r: Result<std.json.Value, copilot.Error>) needs { rt.World } {
+    if e.calls.find_index({ c => c.nr == nr && c.id == id }) is .Some(i) {
+        let c = e.calls.remove(i) catch { _ => return }
+        let result: Result<std.json.Value, str> = match r { .Ok(v) => .Ok(v), .Err(err) => .Err(agent.plain(err)) }
+        return e.replied(c.who, c.what, result)
+    }
+    let .Some(i) = e.openings.find_index({ o => o.nr == nr && o.id == id }) else { return }
+    let o = e.openings.remove(i) catch { _ => return }
+    let .Some(session) = o.session.clone() else { return e.open_it(o) }
+    let result: Result<copilot.Session, agent.CantOpen> = match r { .Ok(_) => .Ok(session), .Err(err) => .Err(o.setup.cant(err)) }
+    e.is_open(o.who, result)
+}
+
+/// What came of a call.
+priv fn Engine.replied(mut e: Engine, who: str, move what: CallFor, move r: Result<std.json.Value, str>) needs { rt.World } {
+    let (ask, whole) = match what {
+        .Models(spec) => return e.models_came(who, spec, r)
+        .Core { ask, whole } => (ask, whole)
+    }
+    e.rests.asked = e.rests.asked.saturating_sub(1)
+    // What it was asked is lost with the runtime, whose end is about to be dealt with.
+    if r is .Err(_) && e.runtime is .Some(l) && l.is_over() { return }
+    e.with(who) { mut c, now, mut fx => c.reply(ask.clone(), r.clone(), now, mut fx) }
+    // A conversation as the runtime tells it takes many times its size for a moment, in small pieces.
+    if whole { let _ = std.mem.trim_heap() }
+}
+
+/// Goes through what takes too long.
+priv fn Engine.look_at_overdue(mut e: Engine, now: u64) needs { rt.World } {
+    if e.calls.find_index({ c => passed(c.until, now) }) is .Some(i) {
+        let c = e.calls.remove(i) catch { _ => return }
+        if e.runtime is .Some(l) { l.client.forget(c.id) }
+        e.replied(c.who, c.what, .Err("no answer"))
+        return e.end_subs()
+    }
+    for i in 0..e.openings.len() {
+        if !passed(e.openings[i].slow, now) { continue }
+        e.openings[i].slow = .None
+        e.note("Waiting for the MCP servers to start: ${std.text.join(e.openings[i].servers, ", ")}. One that doesn't answer is given up on after a minute. /mcp turns one off for good.")
+    }
+}
+
+// ── Opening sessions ───────────────────────────────────────────────────────────────────────
+
+/// How the session `who` is to be opened, and which of its MCP servers are started.
+priv fn Engine.setup_of(e: Engine, core: agent.Core) -> agent.SessionSetup needs { rt.World } fails { agent.Why } {
+    let o = core.opts
+    let off = core.servers.off
+    let mcp: Vec<(str, std.json.Value)> = []
+    if !o.child {
+        let all = core.tools.servers(e.mcp, off) catch { why => fail agent.said("The profile ${core.profile_name()} ${why.text}.") }
+        if all is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let s = values.get(i).clone()
+                agent.with_own(mut s, e.env)
+                mcp.push((keys.get(i).clone(), s))
+            }
+        }
+    }
+    let mcp_off: Vec<str> = []
+    for m in mcp { if off.has(m.0) { mcp_off.push(m.0.clone()) } }
+    for n in off.names { mcp_off.push(n.clone()) }
+    if off.all { mcp_off.push(RUNTIMES_OWN.clone()) }
+    // The runtime opens nothing in a folder it can't enter. What was said is there to read all the
+    // same, and nothing is sent or run before the folder can be entered.
+    let cwd = core.ground.cwd.clone()
+    if agent.no_way_in(cwd) is .Some(_) {
+        cwd = agent.session_dir(e.c.home, core.session)
+        let _ = try rt.make_dirs(cwd, 0o777)
+    }
+    agent.SessionSetup {
+        id: core.session.clone(), cwd, profile: core.profile_name(), system: core.system(), model: core.model.clone(), effort: core.effort.clone(), tiers: core.tiers,
+        tools: core.tools.declared(o.bash_timeout), builtins: core.tools.builtins(), named: core.tools.named(), mcp, mcp_off, hook_dirs: e.hook_dirs.clone(),
+        provider: e.provider.clone(), vision: o.vision, compact: .Some(agent.compaction(e.c)),
+    }
+}
+
+/// Opens the session of `who`, or resumes it, and hears of its events from then. `anew` puts it in
+/// place of one with nothing in it.
+fn Engine.open(mut e: Engine, who: str, anew: bool) needs { rt.World } {
+    if e.runtime is .None { return }
+    let wakes = e.rests.wakes(who)
+    let old: Option<copilot.Session> = if anew { e.take_open(who) } else { .None }
+    let main = who == e.core.session
+    let at = e.sub_at(who)
+    if !main && at is .None { return }
+    let made = if main { try e.setup_of(e.core) } else { try e.setup_of(e.subs[at ?? 0].core) }
+    let setup = match move made { .Ok(s) => s, .Err(why) => return e.post(.Opened { who: who.clone(), result: .Err(.Setup(why.text)) }) }
+    if main && !wakes {
+        for name in e.core.tools.named_servers() {
+            if e.core.servers.off.has(name) { e.note("The profile ${e.core.profile_name()} names the MCP server $name, which is off. /mcp turns it on.") }
+        }
+    }
+    // The runtime writes a session down with its first message, and knows of none before. Where more
+    // was said it can't go on without that.
+    let (resuming, begun) = if main { (e.core.resuming(), e.core.is_begun()) } else { (e.subs[at ?? 0].core.resuming(), e.subs[at ?? 0].core.is_begun()) }
+    let resume = resuming || wakes && (begun || e.is_written(who))
+    e.rests.opens(who, resume)
+    let names: Vec<str> = []
+    let servers: Vec<str> = []
+    for m in setup.mcp { names.push(m.0.clone()); if !setup.mcp_off.contains(m.0) { servers.push(m.0.clone()) } }
+    if main {
+        e.warmth.setup = .Some(setup.clone())
+        e.core.servers.begin(names)
+    }
+    let o = Opening { who: who.clone(), setup, resume, servers, nr: 0, id: 0 }
+    let .Some(s) = old else { return e.open_it(o) }
+    if e.runtime is .Some(l) {
+        l.client.leave(s)
+        o.nr = l.client.nr()
+        o.id = l.client.ask(e.port, "session.delete", copilot.of_session(who))
+    }
+    if o.id != 0 { e.openings.push(o) } else { e.not_open(who) }
+}
+
+/// The runtime is over, which we are about to hear.
+priv fn Engine.not_open(e: Engine, who: str) { e.post(.Opened { who: who.clone(), result: .Err(.Runtime("the connection was closed")) }) }
+
+priv fn Engine.open_it(mut e: Engine, move o: Opening) needs { rt.World } {
+    let r: Result<(copilot.Session, u64), copilot.Error> =
+        if e.runtime is .Some(l) { o.nr = l.client.nr(); try l.client.open(e.port, o.setup.options(), o.resume, o.setup.named) } else { .Ok((copilot.nowhere(), 0)) }
+    match r {
+        .Ok(x) => {
+            if x.1 == 0 { return e.not_open(o.who) }
+            o.session = .Some(x.0.clone())
+            o.id = x.1
+            if !o.servers.is_empty() { o.slow = .Some(std.sys.Clock.now() + SLOW) }
+            e.openings.push(o)
+        }
+        .Err(err) => e.post(.Opened { who: o.who.clone(), result: .Err(o.setup.cant(err)) })
+    }
+}
+
+priv fn Engine.is_open(mut e: Engine, who: str, move r: Result<copilot.Session, agent.CantOpen>) needs { rt.World } {
+    if e.rests.wakes(who) { return e.is_awake(who, r) }
+    let cant: Option<agent.CantOpen> = .None
+    match r {
+        .Ok(s) => e.sessions.push(Open { who: who.clone(), session: s })
+        .Err(why) => cant = .Some(why)
+    }
+    e.with(who) { mut c, _, mut fx => c.opened(cant, mut fx) }
+}
+
+/// The session that is open for `who`, which isn't any more as far as this goes.
+fn Engine.take_open(mut e: Engine, who: str) -> Option<copilot.Session> {
+    let .Some(i) = e.sessions.find_index({ o => o.who == who }) else { return .None }
+    let o = e.sessions.remove(i) catch { _ => return .None }
+    .Some(o.session)
+}
+
+// ── The second model ───────────────────────────────────────────────────────────────────────
+
+priv linear struct Judging {
+    client: copilot.Client<Said>
+    model: str
+    provider: Option<copilot.NamedProviderConfig>
+    spec: agent.JudgeSpec
+    cwd: str
+    who: str
+    to: std.sync.Sink<Said>
+}
+
+priv fn run_judging(move j: Judging) needs { rt.World } {
+    let Judging { client, model, provider, spec, cwd, who, to } = move j
+    let (verdict, used) = agent.judge.judge(client, model, provider, spec, cwd)
+    copilot.Client.release(move client)
+    tell(move to, .Judged { who, id: spec.id.clone(), verdict, used })
+}
+
+priv fn Engine.have_judged(mut e: Engine, who: str, spec: agent.JudgeSpec) needs { rt.World } {
+    let client = e.client_for_helper()
+    let .Some(client) = move client else { return }
+    let model = agent.tier_of(if e.c.judge_model == "" { e.core.model } else { e.c.judge_model }).0
+    let j = Judging {
+        client: move client, model, provider: e.provider.clone(), spec: agent.JudgeSpec { said: e.core.words.clone(), ..spec.clone() }, cwd: e.core.ground.cwd.clone(), who: who.clone(), to: e.mail.sink(),
+    }
+    match std.sys.Thread.spawn(move j, rt.named("judge"), { move j => run_judging(move j) }) {
+        .Ok(t) => e.helpers.keep(move t)
+        .Err(err) => run_judging(rt.arg_of(move err))
+    }
+}
+
+// ── The rest ───────────────────────────────────────────────────────────────────────────────
+
+/// Whether this changes no file, and comes after nothing that does and still waits.
+priv fn Engine.only_looks(e: Engine, who: str, spec: agent.JobSpec) -> bool needs { rt.World } {
+    if e.held.any({ h => h.0 == who }) { return false }
+    match spec.work {
+        .Shell => !spec.background && e.ground_of(who) is .Some(g) && g.only_looks(spec.command)
+        .File(f) => !f.writes()
+        .Custom { .. } => false
+    }
+}
+
+/// Whether there is a session here by this name.
+fn Engine.knows(e: Engine, who: str) -> bool { who == e.core.session || e.sub_at(who) is .Some(_) }
+
+/// Where the session `who` works.
+fn Engine.ground_of(e: Engine, who: str) -> Option<agent.Ground> {
+    if who == e.core.session { .Some(e.core.ground.clone()) } else if e.sub_at(who) is .Some(i) { .Some(e.subs[i].core.ground.clone()) } else { .None }
+}
+
+/// Puts a new runtime in place of one that has no session open, without these variables.
+priv fn Engine.start_again(mut e: Engine, without: Vec<str>) needs { rt.World } {
+    for k in without {
+        let _ = e.env.remove(k)
+        let _ = e.on.env.remove(k)
+    }
+    match try e.common.runtimes.place(e.core.session, e.on) {
+        .Ok(next) => {
+            if e.runtime is .Some(l) { l.client.part(e.port) }
+            // What it was asked for is asked for again.
+            for c in e.calls { if c.what is .Core { .. } { e.rests.asked = e.rests.asked.saturating_sub(1) } }
+            e.calls = []
+            e.openings = []
+            e.take_place(move next)
+            e.with_core { mut c, _, mut fx => c.start(mut fx) }
+        }
+        .Err(why) => {
+            e.error(why.text)
+            e.ended = true
+        }
     }
 }

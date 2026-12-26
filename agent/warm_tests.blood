@@ -1,0 +1,141 @@
+namespace agent.warm
+
+const M: u64 = 60_000
+
+fn times(whole: str) -> Times fails { agent.Why } { Times.read(whole)? }
+
+fn with(v: std.json.Value, more: str) -> std.json.Value {
+    let out = v.clone()
+    let add = serde.parse(more) ?? .Null
+    if add is .Object { keys, values } { for i in 0..keys.len() { serde.put_key(mut out, keys.get(i).clone(), values.get(i).clone()) } }
+    out
+}
+
+fn price(of: str, n: u64) -> str { "{\"tokenType\": \"$of\", \"batchSize\": 1000000, \"costPerBatch\": $n, \"tokenCount\": 1}" }
+
+/// What Copilot tells of a request to Opus with 100,000 tokens.
+fn usage(model: str, more: str) -> std.json.Value {
+    let all = "${price("input", 400000)}, ${price("cache_read", 20000)}, ${price("cache_write", 500000)}, ${price("output", 2000000)}"
+    let u = serde.parse("{\"model\": \"$model\", \"duration\": 5000, \"cacheReadTokens\": 90000, \"cacheWriteTokens\": 10000, \"copilotUsage\": {\"totalNanoAiu\": 7000000000, \"tokenDetails\": [$all]}}") ?? .Null
+    with(u, more)
+}
+
+/// One whose last request to `model` began at minute 1, and whose tools work since.
+fn after(model: str, more: str, whole: str) -> Warmth fails { agent.Why } {
+    let w = Warmth { on: true, times: times(whole)? }
+    w.heard("assistant.usage", "", usage(model, more), false, M + 5000, M + 5000)
+    w.heard("assistant.message", "a1", serde.none(), false, M + 5000, M + 5000)
+    w
+}
+
+test "times are read as people write them" {
+    let t = times("before = 30\nmost = 7\n[models.\"claude-*\"]\nlasts = \"5m\"\n[models.\"claude-opus-*\"]\nlasts = \"1h\"\nbefore = \"90s\"\n[models.grok]\non = false\n")?
+    assert t.of("claude-haiku-5.5") == Rule { lasts: .Some(300), before: .Some(30), most: .Some(7) }
+    assert t.of("claude-opus-5.5") == Rule { lasts: .Some(3600), before: .Some(90), most: .Some(7) }
+    assert t.of("grok") == Rule { on: .Some(false), before: .Some(30), most: .Some(7) }
+    assert t.of("other") == Rule { before: .Some(30), most: .Some(7) }
+    assert times("")? == Times {}
+    for (whole, says) in [
+        ("most = 1\n[models.x]\nlast = \"5m\"", "line 3: unknown field `last`"),
+        ("before = \"soon\"", "line 1: a time is written like"),
+        ("before = \"3d\"", "line 1: a time is written like"),
+        ("[models.x]\nlasts = 0", "line 2: a time is written like"),
+        ("most = ", "line 1: "),
+        ("\n[models]\nx = { on = true, lasts = 0 }", "line 3: a time is written like"),
+        ("models = 5", "line 1: invalid type: integer `5`, expected a map"),
+        ("on = 1", "line 1: invalid type: integer `1`, expected a boolean"),
+        ("[models]\n\nx = 5", "line 3: invalid type: integer `5`, expected struct Rule"),
+        ("most = -1", "line 1: invalid value: integer `-1`, expected u32"),
+    ] {
+        let .Err(e) = try Times.read(whole) else { fail agent.said(whole.clone()) }
+        if !e.text.starts_with(says) { fail agent.said("$whole: ${e.text}") }
+    }
+}
+
+test "each model has its time" {
+    for (model, lasts) in [
+        ("claude-opus-5.5", 300u64), ("gpt-5.6-sol", 1800), ("gpt-6-luna", 1800), ("gpt-6.2-sol", 1800), ("mai-code-2", 1800),
+        ("gpt-5.4-nano", 0), ("gpt-5.3-codex", 0), ("gpt-4o", 0), ("gemini-4-neon", 0), ("grok-4.7", 0),
+    ] {
+        if (known(model) ?? 0) != lasts { fail agent.said(model.clone()) }
+    }
+    // A minute before the end of five, and two before that of thirty, from the begin of the request.
+    assert after("claude-x", "{}", "")?.due() == .Some(5 * M)
+    assert after("gpt-6-sol", "{}", "")?.due() == .Some(29 * M)
+    // What the runtime says of the request comes first, and what the user says before that.
+    let hour = "{\"cacheTtlSeconds\": 3600, \"cachePolicyTtlSeconds\": 300}"
+    assert after("claude-x", hour, "")?.due() == .Some(59 * M)
+    assert after("claude-x", hour, "[models.\"claude-*\"]\nlasts = \"10m\"")?.due() == .Some(9 * M)
+    assert after("grok-4.7", "{}", "")?.due() == .None
+    assert after("grok-4.7", "{}", "[models.\"grok-*\"]\nlasts = \"10m\"\nbefore = \"20m\"")?.due() == .Some(6 * M)
+}
+
+test "nothing is sent that would save nothing" {
+    // A plan that counts requests and not tokens, or a cost that isn't told.
+    for u in ["{}", "{\"totalNanoAiu\": 0}"] { assert after("claude-x", "{\"copilotUsage\": $u}", "")?.due() == .None }
+    assert after("claude-x", "{\"cacheReadTokens\": 0, \"cacheWriteTokens\": 3000}", "")?.due() == .None
+    let w = after("claude-x", "{}", "")?
+    w.on = false
+    assert w.due() == .None
+    w.on = true
+    assert w.due() != .None
+    for kind in ["assistant.turn_start", "session.model_change", "session.compaction_start"] {
+        let w = after("claude-x", "{}", "")?
+        w.heard(kind, "", serde.none(), false, 2 * M, 2 * M)
+        if w.due() != .None { fail agent.said(kind.clone()) }
+    }
+}
+
+fn went(mut w: Warmth, hit: u64) -> u64 fails { agent.Why } {
+    let n: u64 = 0
+    while w.due() is .Some(at) {
+        let .Some(p) = w.take(at, at) else { fail agent.said("none was sent") }
+        assert w.take(at, at) == .None && w.due() == .None
+        w.read(p.answer, .Some(usage("claude-x", "{\"cacheReadTokens\": $hit}")), at, at)
+        n += 1
+    }
+    n
+}
+
+fn again(mut w: Warmth) {
+    w.heard("assistant.usage", "", usage("claude-x", "{}"), false, M, M)
+    w.heard("assistant.message", "a2", serde.none(), false, M, M)
+}
+
+test "they stop once they cost what the cache is worth" {
+    // To read costs 2 where to write it again costs 50.
+    let w = after("claude-x", "{}", "")?
+    assert went(mut w, 100_000)? == 24
+    let w = after("claude-x", "{}", "most = 3")?
+    assert went(mut w, 100_000)? == 3
+    // Without prices, a tenth is taken for what is usual.
+    let w = after("claude-x", "{\"copilotUsage\": {\"totalNanoAiu\": 5}}", "")?
+    assert w.prices.even() == USUAL
+    // One that found nothing is the last until the session asks again, and after two of them none is
+    // sent any more.
+    assert went(mut w, 20)? == 1
+    again(mut w)
+    assert went(mut w, 20)? == 1
+    again(mut w)
+    assert went(mut w, 20)? == 0
+}
+
+test "one that comes too late isnt sent" {
+    // A question waited for long, or the machine slept, which only one of the clocks knows.
+    let w = after("claude-x", "{}", "")?
+    assert w.take(4 * M, 4 * M) == .None
+    assert w.due() != .None
+    assert w.take(6 * M, 6 * M) == .None
+    assert w.due() == .None
+    let w = after("claude-x", "{}", "")?
+    assert w.take(5 * M, 500 * M) == .None
+    assert w.due() == .None
+    // The session went on before the answer came, which says nothing of what it has now.
+    let w = after("claude-x", "{}", "")?
+    let .Some(p) = w.take(5 * M, 5 * M) else { fail agent.said("none was sent") }
+    w.heard("assistant.turn_start", "", serde.none(), false, 5 * M, 5 * M)
+    w.heard("assistant.usage", "", usage("claude-x", "{}"), false, 6 * M, 6 * M)
+    w.heard("assistant.message", "a2", serde.none(), false, 6 * M, 6 * M)
+    w.read(p.answer, .None, 5 * M, 5 * M)
+    assert w.due() == .Some(10 * M - 5000)
+}
