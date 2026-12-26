@@ -21,13 +21,375 @@ pub enum NotMoved {
     Failed(str)
 }
 
+/// How much is in one message, and how many of these are on their way at once. What else is said on
+/// the connection waits behind them, so it isn't much.
+priv const PIECE_OF_IT: u64 = 128 << 10
+priv const AHEAD: u64 = 8
+/// The pause before a machine that is away is asked again.
+priv const BREATH: u64 = rt.SECOND
+/// How often the first machine hears that the session is still on its way.
+priv const HOLD: u64 = 30 * rt.SECOND
+/// How often it is packed anew where something changed meanwhile.
+priv const TIMES: u64 = 3
+/// How soon somebody who stops it is heard.
+priv const EAR: u64 = 50 * rt.MILLI
+
+/// One that the first machine is about to let go of, or has.
+@derive(serde.Json, Eq, Show)
+struct Open {
+    from: str = ""
+    to: str = ""
+    session: str = ""
+    parcel: str = ""
+    /// What the other machine is called where it left.
+    name: str = ""
+}
+
+priv fn kept_at(home: str) -> str { std.path.join(home, "machines/moves") }
+
+/// Files that nobody was asked about, as they weren't there yet.
+fn unasked(asked: Vec<protocol.GoingFile>, now: Vec<protocol.GoingFile>) -> Option<str> {
+    let new: Vec<str> = []
+    for n in now { if asked.find_index({ a => a.path == n.path }) is .None { new.push(n.path.clone()) } }
+    if new.is_empty() { return .None }
+    let more = if new.len() > 3 { new.len() - 3 } else { 0 }
+    new.truncate(3)
+    .Some("New since you were asked, and left there: ${std.text.join(new, ", ")}${if more > 0 { " and $more more" } else { "" }}.")
+}
+
+/// Those that weren't carried through. Each is a file, as several windows may write.
+fn open_ones(home: str) -> Vec<Open> needs { std.sys.Fs } {
+    let out: Vec<Open> = []
+    let .Ok(all) = try std.sys.Fs.list(kept_at(home)) else { return out }
+    for e in all {
+        let .Some(words) = read_file(std.path.join(kept_at(home), e.name)) else { continue }
+        if (try serde.decode<Open>(words)) is .Ok(o) { out.push(o) }
+    }
+    out
+}
+
+fn file_of(home: str, o: Open) -> str { std.path.join(kept_at(home), "${o.parcel}.json") }
+
+/// Says to the user why a machine won't have anything to do with moving, if that is it.
+priv fn wont(machine: str, move e: protocol.RpcError) -> protocol.RpcError {
+    let name = if (try Host.parse(machine)) is .Ok(h) { h.name() } else { machine.clone() }
+    if e.code == protocol.RpcError.OFF {
+        return protocol.RpcError.failed(if machine == "" { "Moving sessions is off. /settings move_sessions on turns it on." }
+            else { "Moving sessions is off on $name, and it has to be on on both machines. This turns it on there: cheaphand config move_sessions on" })
+    }
+    if e.code == protocol.RpcError.NO_METHOD && machine != "" { return protocol.RpcError.failed("The cheaphand on $name is older and can't move sessions yet.") }
+    e
+}
+
 /// Asks the machine `from` what goes with a session, and `to` how that would stand there. The answer
 /// comes as [[Heard.Weighed]] with the number that this gives.
-pub fn Fleet.weigh<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, from: str, to: str, take: protocol.Take) -> u64 needs { rt.World } { 0 } // TODO(port)
+pub fn Fleet.weigh<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, from: str, to: str, take: protocol.Take) -> u64 needs { rt.World } {
+    f.begin_trek(.Weigh { from: from.clone(), to: to.clone(), take: take.clone() })
+}
 
 /// Moves a session. How far it is comes as [[Heard.Leg]], and last [[Heard.Carried]], with the
 /// number that this gives. When that is an error, the session is where it was, as it was.
-pub fn Fleet.carry<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, move h: protocol.Haul) -> u64 needs { rt.World } { 0 } // TODO(port)
+pub fn Fleet.carry<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, move h: protocol.Haul) -> u64 needs { rt.World } { f.begin_trek(.Carry(h)) }
 
 /// Stops the session that is on its way under this number, if it still can.
-pub fn Fleet.stop<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, id: u64) {} // TODO(port)
+pub fn Fleet.stop<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, id: u64) { f.inner.with_mutex { mut i => i.stopped.push(id) } }
+
+/// Carries through what was broken off once the one machine had let go of it, as far as both
+/// are there now.
+fn Fleet.go_on_carrying<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) needs { rt.World } {
+    if !open_ones(f.home()).is_empty() { let _ = f.begin_trek(.Rest) }
+}
+
+/// What the thread of a move does.
+enum Errand {
+    Weigh { from: str, to: str, take: protocol.Take }
+    Carry(protocol.Haul)
+    Rest
+}
+
+priv linear struct Trek<M> { fleet: Fleet<M>, id: u64, what: Errand }
+
+priv fn Fleet.begin_trek<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, move what: Errand) -> u64 needs { rt.World } {
+    let id = f.fresh()
+    match std.sys.Thread.spawn(Trek<M> { fleet: f.share(), id, what }, rt.named("move"), { move t => Trek.run(move t) }) {
+        .Ok(t) => f.keep_thread(move t)
+        // No room for one: here and now.
+        .Err(e) => Trek.run(rt.arg_of(move e))
+    }
+    id
+}
+
+priv fn Trek.run<M: ?Discard + std.Portable + Hears>(move t: Trek<M>) needs { rt.World } {
+    let id = t.id
+    match t.what {
+        .Weigh { from, to, take } => {
+            let r: Result<protocol.Haul, protocol.RpcError> = match try t.weigh(from, to, take) {
+                .Ok(h) => .Ok(h)
+                .Err(.Wrong(e)) => .Err(e)
+                .Err(.Stopped) => .Err(gone())
+            }
+            t.fleet.hear(.Weighed { id, result: r })
+        }
+        .Carry(h) => {
+            let r: Result<Arrived, NotMoved> = match try t.carry(h.clone()) {
+                .Ok(a) => .Ok(a)
+                .Err(.Wrong(e)) => .Err(.Failed(e.message.clone()))
+                .Err(.Stopped) => .Err(.Stopped)
+            }
+            t.fleet.hear(.Carried { id, result: r })
+        }
+        .Rest => for o in open_ones(t.fleet.home()) {
+            // Nobody hears of it.
+            if t.fleet.is_up(o.from) && t.fleet.is_up(o.to) { let _ = try t.through(o) }
+        }
+    }
+    let Trek { fleet, id: _, what: _ } = move t
+    fleet.inner.with_mutex { mut i => i.stopped.retain { s => s != id } }
+    Fleet.release(move fleet)
+}
+
+/// Why a step came to nothing.
+priv enum Broke { Stopped, Wrong(protocol.RpcError) }
+
+priv fn Trek.tell<M: ?Discard + std.Portable + Hears>(t: Trek<M>, move leg: protocol.Leg) { if !(t.what is .Rest) { t.fleet.hear(.Leg { id: t.id, leg }) } }
+
+priv fn Trek.is_stopped<M: ?Discard + std.Portable + Hears>(t: Trek<M>) -> bool { t.fleet.inner.with_mutex { mut i => i.stopped.contains(t.id) } }
+
+/// Waits for so long, or until somebody stops it.
+priv fn Trek.rest<M: ?Discard + std.Portable + Hears>(t: Trek<M>, ns: u64, may_stop: bool) needs { rt.World } fails { Broke } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until {
+        if may_stop && t.is_stopped() { fail .Stopped }
+        std.sys.Clock.sleep(std.time.nanos(EAR))
+    }
+}
+
+/// Asks a machine. While it takes long, the machine that the parcel `holds` is from hears that it is
+/// still wanted.
+priv fn Trek.call<M: ?Discard + std.Portable + Hears>(t: Trek<M>, machine: str, method: str, params: std.json.Value, may_stop: bool, holds: Option<(str, str)>) -> std.json.Value needs { rt.World } fails { Broke } {
+    let .Some(w) = t.fleet.way(machine) else { fail .Wrong(away(machine)) }
+    defer Way.release(move w)
+    let a = w.begin(method, params)
+    defer w.forget(move a)
+    let since = std.sys.Clock.now()
+    loop {
+        if w.look(a, EAR) is .Some(r) { match r { .Ok(v) => return v, .Err(e) => fail .Wrong(e) } }
+        if may_stop && t.is_stopped() { fail .Stopped }
+        if holds is .Some((from, parcel)) && std.sys.Clock.now() - since > HOLD {
+            since = std.sys.Clock.now()
+            t.drop_call(from, "move.read", nothing_of(parcel))
+        }
+    }
+}
+
+/// Sends a request whose answer nobody waits for.
+priv fn Trek.drop_call<M: ?Discard + std.Portable + Hears>(t: Trek<M>, machine: str, method: str, params: std.json.Value) needs { rt.World } {
+    let .Some(w) = t.fleet.way(machine) else { return }
+    w.ask(method, params, Sent {})
+    Way.release(move w)
+}
+
+priv fn nothing_of(parcel: str) -> std.json.Value { serde.obj([("id", serde.string(parcel)), ("at", serde.num(0)), ("most", serde.num(0))]) }
+
+/// Asks a machine until it is there to answer.
+priv fn Trek.insist<M: ?Discard + std.Portable + Hears>(t: Trek<M>, machine: str, method: str, params: std.json.Value, may_stop: bool, holds: Option<(str, str)>) -> std.json.Value needs { rt.World } fails { Broke } {
+    loop {
+        match try t.call(machine, method, params, may_stop, holds) {
+            .Ok(v) => return v
+            .Err(.Wrong(e)) => {
+                if e.code != protocol.RpcError.GONE || !t.fleet.has(machine) { fail .Wrong(e) }
+                t.tell(.Away(machine.clone()))
+                t.rest(BREATH, may_stop)?
+            }
+            .Err(.Stopped) => fail .Stopped
+        }
+    }
+}
+
+priv fn read_into<T: serde.Json>(v: std.json.Value) -> T fails { Broke } { read_as<T>(v) catch { e => fail .Wrong(e) } }
+
+priv fn Trek.first_call<M: ?Discard + std.Portable + Hears>(t: Trek<M>, machine: str, method: str, params: std.json.Value) -> std.json.Value needs { rt.World } fails { Broke } {
+    match try t.call(machine, method, params, false, .None) {
+        .Ok(v) => v
+        .Err(.Wrong(e)) => fail .Wrong(wont(machine, e))
+        .Err(.Stopped) => fail .Stopped
+    }
+}
+
+priv fn Trek.weigh<M: ?Discard + std.Portable + Hears>(t: Trek<M>, from: str, to: str, take: protocol.Take) -> protocol.Haul needs { rt.World } fails { Broke } {
+    let going = read_into<protocol.Going>(t.first_call(from, "move.look", serde.to_value(take))?)?
+    let room = read_into<protocol.Room>(t.first_call(to, "move.room", serde.obj([("going", serde.to_value(going))]))?)?
+    if room.no != "" { fail .Wrong(protocol.RpcError.failed(room.no.clone())) }
+    protocol.Haul { from: from.clone(), to: to.clone(), take: take.clone(), going, room }
+}
+
+priv fn Trek.carry<M: ?Discard + std.Portable + Hears>(t: Trek<M>, move h: protocol.Haul) -> Arrived needs { rt.World } fails { Broke } {
+    let left = TIMES
+    let asked = h.going.asks.clone()
+    loop {
+        left -= 1
+        let r = try {
+            t.wait_for_it(mut h)?
+            t.bring(h)?
+        }
+        let (parcel, there) = match r { .Ok(p) => p, .Err(e) => { t.let_go(h); fail e } }
+        t.tell(.Settling)
+        let o = Open { from: h.from.clone(), to: h.to.clone(), session: h.take.session.clone(), parcel: parcel.id.clone(), name: if h.to == "" { h.room.host.clone() } else { h.to.clone() } }
+        // Without that written down it isn't let go of there.
+        if (try client.known.write(file_of(t.fleet.home(), o), serde.encode(o))) is .Err(e) {
+            t.let_go(h)
+            fail .Wrong(protocol.RpcError.failed("The move can't be written down: ${rt.io_text(e)}."))
+        }
+        match try t.through(o) {
+            .Ok(_) => {
+                let notes = there.notes.clone()
+                if unasked(asked, h.going.asks) is .Some(n) { notes.push(n) }
+                return Arrived { cwd: there.cwd.clone(), notes }
+            }
+            .Err(e) => {
+                if left == 0 || t.is_stopped() { fail e }
+                // Something changed there meanwhile, so all of it is asked again.
+                let new = t.weigh(h.from, h.to, h.take)?
+                if !is_alike(h, new) || !new.going.busy.is_empty() { fail e }
+                h = new
+            }
+        }
+    }
+}
+
+priv fn is_alike(a: protocol.Haul, b: protocol.Haul) -> bool {
+    if a.room.roots.len() != b.room.roots.len() { return false }
+    for i in 0..a.room.roots.len() { if a.room.roots[i].path != b.room.roots[i].path || a.room.roots[i].how != b.room.roots[i].how { return false } }
+    a.going.asks == b.going.asks
+}
+
+/// Nothing goes before the turns in it are over, which end at once where that is wanted.
+priv fn Trek.wait_for_it<M: ?Discard + std.Portable + Hears>(t: Trek<M>, mut h: protocol.Haul) needs { rt.World } fails { Broke } {
+    if h.halt {
+        for s in h.going.busy.clone() {
+            match try t.call(h.from, "session.abort", of_session(s), true, .None) { .Err(.Stopped) => fail .Stopped, _ => {} }
+        }
+    }
+    while !h.going.busy.is_empty() {
+        if !h.halt { t.tell(.Waiting) }
+        t.rest(BREATH, true)?
+        h.going = read_into<protocol.Going>(t.insist(h.from, "move.look", serde.to_value(h.take), true, .None)?)?
+        if h.going.busy.is_empty() {
+            // The turn may have changed what that machine has to have.
+            h.room = read_into<protocol.Room>(t.insist(h.to, "move.room", serde.obj([("going", serde.to_value(h.going))]), true, .None)?)?
+            if h.room.no != "" { fail .Wrong(protocol.RpcError.failed(h.room.no.clone())) }
+        }
+    }
+}
+
+/// Packs it, takes it over and has it laid out there.
+priv fn Trek.bring<M: ?Discard + std.Portable + Hears>(t: Trek<M>, h: protocol.Haul) -> (protocol.Parcel, protocol.Placed) needs { rt.World } fails { Broke } {
+    t.tell(.Packing)
+    let ids: Vec<str> = []
+    for s in h.going.sessions { if !s.beside && !s.left { ids.push(s.id.clone()) } }
+    let ask = serde.obj([("take", serde.to_value(h.take)), ("room", serde.to_value(h.room)), ("sessions", serde.texts(ids))])
+    let again = true
+    loop {
+        let p = read_into<protocol.Parcel>(t.insist(h.from, "move.pack", ask, true, .None)?)?
+        t.send(h, p)?
+        t.tell(.Placing)
+        let place = serde.obj([("id", serde.string(p.id)), ("room", serde.to_value(h.room))])
+        match try t.insist(h.to, "move.place", place, true, .Some((h.from.clone(), p.id.clone()))) {
+            .Ok(v) => return (p, read_into<protocol.Placed>(v)?)
+            // It isn't there whole. That happens once at most.
+            .Err(.Wrong(e)) => if again && e.message.contains("isn't what was sent") { again = false } else { fail .Wrong(e) }
+            .Err(.Stopped) => fail .Stopped
+        }
+    }
+}
+
+priv fn Trek.send<M: ?Discard + std.Portable + Hears>(t: Trek<M>, h: protocol.Haul, p: protocol.Parcel) needs { rt.World } fails { Broke } {
+    loop {
+        let at = num_at(t.insist(h.to, "move.begin", serde.obj([("parcel", serde.to_value(p))]), true, .None)?, "at")
+        t.tell(.Sending(at, p.bytes))
+        match try t.pour(h, p, at) {
+            .Ok(_) => return
+            .Err(.Stopped) => fail .Stopped
+            .Err(.Wrong(e)) => {
+                if e.code != protocol.RpcError.GONE { fail .Wrong(e) }
+                // It goes on where it was as soon as both are there.
+                let _ = t.insist(h.from, "move.read", nothing_of(p.id), true, .None)?
+            }
+        }
+    }
+}
+
+/// Requests under way, the oldest first.
+priv linear struct Queue { way: Way, all: Vec<Waited> }
+
+priv fn Queue.end(move q: Queue) {
+    let Queue { way, all } = move q
+    all.drain_with { move a => way.forget(move a) }
+    Way.release(move way)
+}
+
+/// Waits for the answer to the oldest.
+priv fn Trek.next<M: ?Discard + std.Portable + Hears>(t: Trek<M>, mut q: Queue) -> std.json.Value needs { rt.World } fails { Broke } {
+    q.all.reverse()
+    let a = try q.all.pop_linear()
+    q.all.reverse()
+    let .Ok(a) = move a else { fail .Wrong(gone()) }
+    defer q.way.forget(move a)
+    loop {
+        if q.way.look(a, EAR) is .Some(r) { match r { .Ok(v) => return v, .Err(e) => fail .Wrong(e) } }
+        if t.is_stopped() { fail .Stopped }
+    }
+}
+
+/// Reads on the one side and writes on the other, with several pieces under way.
+priv fn Trek.pour<M: ?Discard + std.Portable + Hears>(t: Trek<M>, h: protocol.Haul, p: protocol.Parcel, from: u64) needs { rt.World } fails { Broke } {
+    let .Some(reads) = t.fleet.way(h.from) else { fail .Wrong(away(h.from)) }
+    let reads = Queue { way: move reads, all: Vec.new_linear<Waited>() }
+    defer Queue.end(move reads)
+    let .Some(writes) = t.fleet.way(h.to) else { fail .Wrong(away(h.to)) }
+    let writes = Queue { way: move writes, all: Vec.new_linear<Waited>() }
+    defer Queue.end(move writes)
+    let next = from
+    // Where the pieces belong that are read.
+    let places: Vec<u64> = []
+    while next < p.bytes || !reads.all.is_empty_linear() || !writes.all.is_empty_linear() {
+        while next < p.bytes && reads.all.len_linear() < AHEAD {
+            let most = std.num.min(PIECE_OF_IT, p.bytes - next)
+            reads.all.push_linear(reads.way.begin("move.read", serde.obj([("id", serde.string(p.id)), ("at", serde.num(next)), ("most", serde.num(most))])))
+            places.push(next)
+            next += most
+        }
+        if !reads.all.is_empty_linear() {
+            let piece = t.next(mut reads)?
+            let at = places.remove(0) ?? 0
+            writes.all.push_linear(writes.way.begin("move.write", serde.obj([("id", serde.string(p.id)), ("at", serde.num(at)), ("data", piece.get("data") ?? .Null)])))
+        }
+        if (writes.all.len_linear() >= AHEAD || reads.all.is_empty_linear()) && !writes.all.is_empty_linear() {
+            t.tell(.Sending(num_at(t.next(mut writes)?, "at"), p.bytes))
+        }
+    }
+}
+
+/// Has both machines forget it, neither of which has changed anything.
+priv fn Trek.let_go<M: ?Discard + std.Portable + Hears>(t: Trek<M>, h: protocol.Haul) needs { rt.World } {
+    for m in [h.from.clone(), h.to.clone()] { t.drop_call(m, "move.drop", of_session(h.take.session)) }
+}
+
+/// Lets go of it on the one machine and takes it up on the other. All of it can be asked again.
+priv fn Trek.through<M: ?Discard + std.Portable + Hears>(t: Trek<M>, o: Open) needs { rt.World } fails { Broke } {
+    let ask = serde.obj([("id", serde.string(o.parcel)), ("session", serde.string(o.session)), ("to", serde.string(o.name))])
+    let kept = file_of(t.fleet.home(), o)
+    match try t.insist(o.from, "move.leave", ask, false, .None) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if e is .Wrong(w) && w.code == protocol.RpcError.GONE { fail e }
+            // It stays there, so nothing of it may stay here.
+            for m in [o.to.clone(), o.from.clone()] { let _ = t.insist(m, "move.drop", ask, false, .None)? }
+            let _ = try std.sys.Fs.remove(kept)
+            fail e
+        }
+    }
+    let _ = t.insist(o.to, "move.settle", ask, false, .None)?
+    let _ = try std.sys.Fs.remove(kept)
+    t.drop_call(o.from, "move.drop", ask)
+}

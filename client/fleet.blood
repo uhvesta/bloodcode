@@ -45,53 +45,529 @@ pub enum News {
 }
 
 /// The connections. Others may have a share of it. All of it can be used on any thread.
-pub linear struct Fleet<M> { priv to: std.sync.Sink<M> }
+pub linear struct Fleet<M> { inner: std.sync.Shared<std.sync.Mutex<Inner<M>>> }
+
+/// How often a server may end within a minute before that is said.
+const TRIES: u64 = 3
+/// The pause before this machine's server is started again, and the shortest and the longest one
+/// before another machine is tried again.
+const PAUSE: u64 = 3 * rt.SECOND
+const FIRST: u64 = rt.SECOND
+const LONGEST_WAIT: u64 = 60 * rt.SECOND
+
+/// What a person wants done with a machine that isn't there.
+@derive(Copy, Eq)
+enum Wish {
+    Again
+    /// Puts there what it needs.
+    Mend
+}
+
+linear struct Member {
+    name: str
+    /// Tells it from one of the same name that was let go, whose thread may still be at its end.
+    token: u64
+    way: Option<Way> = .None
+    wish: Option<Wish> = .None
+    /// Whom `ssh` may ask then, and whom it may be asking now.
+    then: Option<Asker>
+    asker: Option<Asker> = .None
+    /// What it lacked the last time.
+    need: Option<Need> = .None
+    /// The way to its thread.
+    words: std.sync.Sink<Word>
+}
+
+fn Member.end(move m: Member) {
+    let Member { way, then, asker, words, name: _, token: _, wish: _, need: _ } = move m
+    if move then is .Some(a) { Asker.release(move a) }
+    if move way is .Some(w) { Way.release(move w) }
+    if move asker is .Some(a) { Asker.release(move a) }
+    std.sync.Sink.release(move words)
+}
+
+linear struct Inner<M> {
+    home: str
+    program: str
+    log: str
+    own: Option<Own>
+    to: std.sync.Sink<M>
+    all: Vec<Member>
+    /// The settings of this machine as they were read last.
+    settings: Option<protocol.SettingsView> = .None
+    last: u64 = 0
+    numbers: std.sync.Shared<std.sync.Mutex<u64>>
+    /// Threads that end by themselves once they are told, or have nothing more to do.
+    crew: rt.Crew
+    /// The sessions on their way that somebody wants to be stopped.
+    stopped: Vec<u64> = []
+}
+
+fn Inner.end<M: ?Discard + std.Portable + Hears>(move i: Inner<M>) {
+    let Inner { own, to, all, numbers, crew, home: _, program: _, log: _, settings: _, last: _, stopped: _ } = move i
+    if move own is .Some(o) { Own.release(move o) }
+    std.sync.Sink.release(move to)
+    all.drain_with { move m => Member.end(move m) }
+    std.sync.Shared.release_mutex(move numbers)
+    rt.Crew.end(move crew)
+}
 
 /// `home` is cheaphand's folder here, and `program` its program. Without `own` the settings of the
 /// window are asked of this machine's server. `log` is the file that takes what a server says that
 /// is started here, or nothing. What comes goes to `to`, as in `Fleet.new(.., mail.sink())`.
-pub fn Fleet.new<M: ?Discard + std.Portable + Hears>(home: str, program: str, move own: Option<Own>, log: str, move to: std.sync.Sink<M>) -> Fleet<M> { let _ = (home.clone(), program.clone(), log.clone()); if move own is .Some(o) { Own.release(move o) }; Fleet { to: move to } } // TODO(port)
+pub fn Fleet.new<M: ?Discard + std.Portable + Hears>(home: str, program: str, move own: Option<Own>, log: str, move to: std.sync.Sink<M>) -> Fleet<M> {
+    Fleet { inner: std.sync.Shared.new_mutex(Inner<M> {
+        home: home.clone(), program: program.clone(), log: log.clone(), own: move own, to: move to,
+        all: Vec.new_linear<Member>(), numbers: std.sync.Shared.new_mutex(0u64), crew: rt.Crew.new(),
+    }) }
+}
 
-pub fn Fleet.share<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> Fleet<M> { Fleet { to: f.to.share() } }
+pub fn Fleet.share<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> Fleet<M> { Fleet { inner: f.inner.share() } }
 
-/// Lets go of a share.
-pub fn Fleet.release<M: ?Discard + std.Portable + Hears>(move f: Fleet<M>) { let Fleet { to } = move f; std.sync.Sink.release(move to) }
+/// Lets go of a share. The connections go on until [[Fleet.end]].
+pub fn Fleet.release<M: ?Discard + std.Portable + Hears>(move f: Fleet<M>) {
+    let Fleet { inner } = move f
+    std.sync.Shared.release_mutex_with(move inner) { move i => Inner.end(move i) }
+}
 
 /// Keeps up a connection to `place` under this name, beginning with `first` if there is one. `asks`
 /// lets `ssh` ask the user at once.
-pub fn Fleet.join<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, place: Place, move first: Option<Client>, asks: bool) needs { rt.World } { if move first is .Some(c) { Client.end(move c) } } // TODO(port)
+pub fn Fleet.join<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, place: Place, move first: Option<Client>, asks: bool) needs { rt.World } {
+    f.part(name, false)
+    let old = client.known.read(f.home(), name)
+    if name != "" && !old.is_empty() { f.tell(name, .Known(old)) }
+    let asker: Option<Asker> = if asks { f.asker(name) } else { .None }
+    let words: std.sync.Channel<Word> = std.sync.Channel.new(0)
+    let way = words.sink()
+    let token = f.fresh()
+    f.inner.with_mutex { mut i =>
+        i.all.push_linear(Member { name: name.clone(), token, words: move way, then: move asker, wish: if asks { .Some(.Again) } else { .None } })
+    }
+    let k = Keeper<M> { fleet: f.share(), name: name.clone(), token, place: place.clone(), words: move words, first: move first }
+    match std.sys.Thread.spawn(move k, rt.named("machine"), { move k => keep<M>(move k) }) {
+        .Ok(t) => f.keep_thread(move t)
+        .Err(e) => {
+            Keeper.end(rt.arg_of(move e))
+            f.tell(name, .Away("There is no room for another thread."))
+        }
+    }
+}
+
+fn Fleet.keep_thread<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, move t: std.sys.Thread<()>) { f.inner.with_mutex { mut i => i.crew.keep(move t) } }
+
+fn Fleet.fresh<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> u64 { f.inner.with_mutex { mut i => i.last += 1; i.last } }
 
 /// Lets a machine go. With `forget` nothing of it stays here.
-pub fn Fleet.part<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, forget: bool) needs { rt.World } {} // TODO(port)
+pub fn Fleet.part<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, forget: bool) needs { rt.World } {
+    let gone: Option<Member> = f.inner.with_mutex { mut i =>
+        let at: Option<u64> = .None
+        for n in 0..i.all.len_linear() { if i.all[n].name == name { at = .Some(n) } }
+        let .Some(n) = at else { return .None }
+        match try i.all.swap_remove(n) { .Ok(m) => .Some(move m), .Err(_) => .None }
+    }
+    if move gone is .Some(m) {
+        let _ = m.words.send(.Knock)
+        if m.way is .Some(w) { leave(w.common, LAST_WORDS) }
+        Member.end(move m)
+    }
+    if forget { client.known.forget(f.home(), name) }
+}
 
-pub fn Fleet.has<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> bool { false } // TODO(port)
-pub fn Fleet.names<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> Vec<str> { [] } // TODO(port)
+fn Fleet.home<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> str { f.inner.with_mutex { mut i => i.home.clone() } }
+
+pub fn Fleet.has<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> bool {
+    f.inner.with_mutex { mut i => for n in 0..i.all.len_linear() { if i.all[n].name == name { return true } }; false }
+}
+
+pub fn Fleet.names<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> Vec<str> {
+    f.inner.with_mutex { mut i =>
+        let out: Vec<str> = []
+        for n in 0..i.all.len_linear() { out.push(i.all[n].name.clone()) }
+        out
+    }
+}
 
 /// Whether there is a connection to it now, be its wire cut or not: `client(name).is_some()`.
-pub fn Fleet.is_up<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> bool { false } // TODO(port)
+pub fn Fleet.is_up<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> bool {
+    match f.way(name) { .Some(w) => { Way.release(move w); true }, .None => false }
+}
 
-/// Whether that server is on another machine.
-pub fn Fleet.is_far<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> bool { false } // TODO(port)
+/// Whether that server is on another machine. Without a connection nobody knows.
+pub fn Fleet.is_far<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> bool {
+    match f.way(name) { .Some(w) => { let far = w.far is .Some; Way.release(move w); far }, .None => false }
+}
+
+/// The connection to a machine, if there is one now.
+fn Fleet.way<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> Option<Way> {
+    f.inner.with_mutex { mut i =>
+        for n in 0..i.all.len_linear() { if i.all[n].name == name { return if i.all[n].way is .Some(w) { .Some(w.share()) } else { .None } } }
+        .None
+    }
+}
 
 /// Tries a machine again now; `ssh` may ask the user.
-pub fn Fleet.again<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) needs { rt.World } {} // TODO(port)
+pub fn Fleet.again<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) needs { rt.World } { f.wish(name, .Again) }
 
 /// Puts there what it needs: this machine's own program, or the runtime.
-pub fn Fleet.mend<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) needs { rt.World } {} // TODO(port)
+pub fn Fleet.mend<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) needs { rt.World } { f.wish(name, .Mend) }
+
+priv fn Fleet.wish<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, w: Wish) needs { rt.World } {
+    if !f.has(name) { return }
+    let asker = f.asker(name)
+    let way = f.way(name)
+    let ours: Option<Asker> = if asker is .Some(a) { .Some(a.share()) } else { .None }
+    let old: Option<Asker> = f.inner.with_mutex { mut i =>
+        for n in 0..i.all.len_linear() {
+            if i.all[n].name != name { continue }
+            if way is .Some { return std.mem.replace(mut i.all[n].asker, move ours) }
+            i.all[n].wish = .Some(w)
+            let _ = i.all[n].words.send(.Knock)
+            return std.mem.replace(mut i.all[n].then, move ours)
+        }
+        move ours
+    }
+    if move old is .Some(a) { Asker.release(move a) }
+    match move way {
+        .Some(c) => { knock(c.common, move asker); Way.release(move c) }
+        .None => if move asker is .Some(a) { Asker.release(move a) }
+    }
+}
 
 /// Gives `ssh` the answer to a question, or none.
-pub fn Fleet.answer<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, id: u64, says: Option<Hush>) {} // TODO(port)
+pub fn Fleet.answer<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, id: u64, says: Option<Hush>) {
+    f.inner.with_mutex { mut i =>
+        for n in 0..i.all.len_linear() { if i.all[n].asker is .Some(a) && a.answer(id, says) { return } }
+    }
+}
+
+priv fn Fleet.asker<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) -> Option<Asker> needs { rt.World } {
+    let program = ""
+    let (numbers, to) = f.inner.with_mutex { mut i => program = i.program.clone(); (i.numbers.share(), i.to.share()) }
+    let r = try Asker.begin<M>(program, name, numbers, to)
+    std.sync.Shared.release_mutex(move numbers)
+    std.sync.Sink.release(move to)
+    match move r {
+        .Ok(p) => { let (a, t) = move p; f.keep_thread(move t); .Some(move a) }
+        .Err(_) => .None
+    }
+}
+
+/// Tells the front end something.
+fn Fleet.hear<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, move h: Heard) {
+    let to = f.inner.with_mutex { mut i => i.to.share() }
+    say<M>(to, h)
+    std.sync.Sink.release(move to)
+}
+
+fn Fleet.tell<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, move news: News) { f.hear(.Told { machine: name.clone(), news }) }
 
 /// The machine that a session was last begun on.
-pub fn Fleet.last<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> str needs { rt.World } { "" } // TODO(port)
+pub fn Fleet.last<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> str needs { rt.World } { client.known.last(f.home()) }
+
+/// What there is to do about a request besides sending it, and what it is.
+priv fn Fleet.look_at<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, method: str, params: std.json.Value) -> Sent needs { rt.World } {
+    if method == "session.open" && text_at(params, "resume") == "" && text_at(params, "parent") == "" && text_at(params, "beside") == "" {
+        client.known.keep_last(f.home(), name)
+    }
+    let all = params.get("cwd") ?? .Null
+    Sent { lists: method == "session.list" && all == .Str(""), sets: name == "" && method.starts_with("settings.") }
+}
+
+priv fn away(name: str) -> protocol.RpcError {
+    protocol.RpcError { code: protocol.RpcError.GONE, message: if name == "" { "The server is gone." } else { "$name is away. Nothing was done." } }
+}
+
+/// Takes in an answer: what was asked for may be of use later.
+fn Fleet.learn<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, of: Sent, v: std.json.Value) needs { rt.World } {
+    if of.lists && name != "" { client.known.keep(f.home(), name, v) }
+    else if of.sets {
+        let all = (try serde.from_value<protocol.SettingsView>(v)).ok()
+        f.inner.with_mutex { mut i => i.settings = all.clone() }
+    }
+}
 
 /// Sends a request to a machine before it returns, so that requests keep their order. The answer
 /// comes as [[Heard.Answer]] with the number that this gives, which is never 0.
-pub fn Fleet.ask<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, method: str, params: std.json.Value) -> u64 needs { rt.World } { 0 } // TODO(port)
+pub fn Fleet.ask<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, method: str, params: std.json.Value) -> u64 needs { rt.World } {
+    let of = f.look_at(name, method, params)
+    of.id = f.fresh()
+    let id = of.id
+    match f.way(name) {
+        .Some(w) => { w.ask(method, params, of); Way.release(move w) }
+        .None => f.hear(.Answer { id, machine: name.clone(), result: .Err(away(name)) })
+    }
+    id
+}
 
 /// The same for one that waits for the answer, for so many nanoseconds at most. Only for threads
 /// that may.
-pub fn Fleet.call<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, method: str, params: std.json.Value, within: Option<u64>) -> std.json.Value needs { rt.World } fails { protocol.RpcError } { fail gone() } // TODO(port)
+pub fn Fleet.call<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, method: str, params: std.json.Value, within: Option<u64>) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let of = f.look_at(name, method, params)
+    let .Some(w) = f.way(name) else { fail away(name) }
+    let r = try w.call(method, params, within)
+    Way.release(move w)
+    let v = r?
+    f.learn(name, of, v)
+    v
+}
 
 /// Leaves all, once everything that was asked for is said, which this waits for, 4 seconds at most.
-pub fn Fleet.end<M: ?Discard + std.Portable + Hears>(move f: Fleet<M>) needs { rt.World } { Fleet.release(move f) } // TODO(port)
+pub fn Fleet.end<M: ?Discard + std.Portable + Hears>(move f: Fleet<M>) needs { rt.World } {
+    for name in f.names() { f.part(name, false) }
+    // Its threads have shares of their own, and let go of them as they end. Some start another
+    // before they hear of it.
+    loop {
+        let crew = f.inner.with_mutex { mut i => std.mem.replace(mut i.crew, rt.Crew.new()) }
+        let n = crew.len()
+        rt.Crew.end(move crew)
+        if n == 0 { break }
+    }
+    Fleet.release(move f)
+}
+
+/// The settings of this machine, for a connection to another: those that somebody gave, or a thread
+/// that asks this machine's own server.
+priv fn Fleet.own<M: ?Discard + std.Portable + Hears>(f: Fleet<M>) -> Option<Own> needs { rt.World } {
+    let given: Option<Own> = f.inner.with_mutex { mut i => if i.own is .Some(o) { .Some(o.share()) } else { .None } }
+    if given is .Some { return move given }
+    if move given is .Some(o) { Own.release(move o) }
+    let ch: std.sync.Channel<OwnAsk> = std.sync.Channel.new(0)
+    let own = Own.new(ch.sink())
+    match std.sys.Thread.spawn(Mine<M> { fleet: f.share(), asks: move ch }, rt.named("settings"), { move m => Mine.run(move m) }) {
+        .Ok(t) => { f.keep_thread(move t); .Some(move own) }
+        .Err(e) => { Mine.end(rt.arg_of(move e)); Own.release(move own); .None }
+    }
+}
+
+/// Gives the settings of this machine, through its own server.
+priv linear struct Mine<M> { fleet: Fleet<M>, asks: std.sync.Channel<OwnAsk> }
+
+priv fn Mine.end<M: ?Discard + std.Portable + Hears>(move m: Mine<M>) {
+    let Mine { fleet, asks } = move m
+    std.sync.Channel.close_drain(move asks) { move a => OwnAsk.release(move a) }
+    Fleet.release(move fleet)
+}
+
+/// Until the connection that asks is gone.
+priv fn Mine.run<M: ?Discard + std.Portable + Hears>(move m: Mine<M>) needs { rt.World } {
+    loop {
+        let .Some(a) = rt.next(m.asks, .None) else { break }
+        let set = a.set.clone()
+        let known: Option<protocol.SettingsView> = m.fleet.inner.with_mutex { mut i =>
+            if set is .Some((key, value)) && i.settings is .Some(all) {
+                let new = all.clone()
+                for s in mut new.settings { if s.key == key { s.value = value.clone() } }
+                i.settings = .Some(new)
+            }
+            i.settings.clone()
+        }
+        if set is .Some((key, value)) {
+            let of = Sent { sets: true }
+            if m.fleet.way("") is .Some(w) {
+                // The answer has the number of nobody.
+                w.ask("settings.set", serde.obj([("key", serde.string(key)), ("value", serde.string(value))]), of)
+                Way.release(move w)
+            }
+            let _ = a.back.send(.Ok(protocol.SettingsView { path: "", settings: [] }))
+        } else { let _ = a.back.send(match known { .Some(v) => .Ok(v), .None => .Err("The settings of this machine aren't known yet.") }) }
+        OwnAsk.release(move a)
+    }
+    Mine.end(move m)
+}
+
+// ── One machine ────────────────────────────────────────────────────────────────────────────
+
+/// What the thread of a machine has.
+priv linear struct Keeper<M> {
+    fleet: Fleet<M>
+    name: str
+    token: u64
+    place: Place
+    words: std.sync.Channel<Word>
+    first: Option<Client>
+}
+
+priv fn Keeper.end<M: ?Discard + std.Portable + Hears>(move k: Keeper<M>) {
+    let Keeper { fleet, words, first, name: _, token: _, place: _ } = move k
+    if move first is .Some(c) { Client.end(move c) }
+    std.sync.Channel.release(move words)
+    Fleet.release(move fleet)
+}
+
+/// Changes what is known of the machine, unless it was let go.
+priv fn Keeper.with<M: ?Discard + std.Portable + Hears>(k: Keeper<M>, f: |mut Member| -> () from { f }) -> bool {
+    k.fleet.inner.with_mutex { mut i =>
+        for n in 0..i.all.len_linear() { if i.all[n].token == k.token { f(mut i.all[n]); return true } }
+        false
+    }
+}
+
+/// Whether it was let go.
+priv fn Keeper.over<M: ?Discard + std.Portable + Hears>(k: Keeper<M>) -> bool { !k.with({ mut _m => () }) }
+
+priv fn Keeper.tell<M: ?Discard + std.Portable + Hears>(k: Keeper<M>, move news: News) {
+    k.fleet.inner.with_mutex { mut i =>
+        for n in 0..i.all.len_linear() { if i.all[n].token == k.token { return say<M>(i.to, .Told { machine: k.name.clone(), news }) } }
+    }
+}
+
+/// Waits until somebody wants something of it, or for so long. Whether somebody did.
+priv fn Keeper.rest<M: ?Discard + std.Portable + Hears>(k: Keeper<M>, within: Option<u64>) -> bool needs { rt.World } {
+    let until: Option<u64> = if within is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None }
+    loop {
+        if k.over() { return true }
+        match rt.next(k.words, until) {
+            .Some(.Knock) => return true
+            .Some(_) => {}
+            .None => return false
+        }
+    }
+}
+
+/// Keeps up the connection to one machine until it is let go.
+priv fn keep<M: ?Discard + std.Portable + Hears>(move k: Keeper<M>) needs { rt.World } {
+    let far = !(k.place is .Here)
+    let ends: Vec<u64> = []
+    let pause = FIRST
+    let again = false
+    while !k.over() {
+        let wish: Option<Wish> = .None
+        let need: Option<Need> = .None
+        let asks = Asks.Nobody
+        let _ = k.with { mut m =>
+            wish = m.wish
+            m.wish = .None
+            need = m.need
+            m.need = .None
+            let then = std.mem.replace(mut m.then, .None)
+            if then is .Some(a) { Asks.release(std.mem.replace(mut asks, .Window(a.share()))) }
+            if std.mem.replace(mut m.asker, move then) is .Some(a) { Asker.release(move a) }
+        }
+        if wish == .Some(.Mend) && k.place is .Host(h) && need is .Some(need) {
+            if (try k.mend(h, need, asks)) is .Err(e) {
+                Asks.release(move asks)
+                let _ = k.with { mut m => m.need = .Some(need) }
+                k.tell(.Stuck(need, e.why.clone()))
+                let _ = k.rest(.None)
+                continue
+            }
+        }
+        k.tell(.Joining)
+        let there = k.connect(asks, again)
+        Asks.release(move asks)
+        k.no_asker()
+        match move there {
+            .Ok(client) => {
+                pause = FIRST
+                again = true
+                k.run(move client)
+                k.tell(.Lost)
+                let now = std.sys.Clock.now()
+                ends = ends.filter { t => now - t < 60 * rt.SECOND }
+                ends.push(now)
+                if ends.len() <= TRIES { continue }
+                k.tell(.Away(if far { "The server of ${k.name} keeps ending. Run `cheaphand serve` there to see why." } else { "The server keeps ending. Run `cheaphand serve` to see why." }))
+                pause = LONGEST_WAIT / 4
+            }
+            .Err(e) => {
+                let why = e.text()
+                let met = !far || client.known.met(k.fleet.home(), k.name)
+                let need: Option<Need> = if far { need_of(e, met) } else { .None }
+                if need is .Some(need) {
+                    let _ = k.with { mut m => m.need = .Some(need) }
+                    k.tell(.Stuck(need, why))
+                    // Where it was well before, such as while cheaphand is put there anew, it may
+                    // be so again without anybody here. Only a door isn't knocked at for nothing.
+                    let waits = again && need != .SignIn
+                    pause = if k.rest(if waits { .Some(pause) } else { .None }) { FIRST } else { std.num.min(pause * 2, LONGEST_WAIT) }
+                    continue
+                }
+                if !met { why.push(" It was never reached from here.") }
+                k.tell(.Away(why))
+            }
+        }
+        let _ = k.rest(.Some(if far { pause } else { PAUSE }))
+        pause = std.num.min(pause * 2, LONGEST_WAIT)
+    }
+    Keeper.end(move k)
+}
+
+priv fn need_of(e: NoServer, met: bool) -> Option<Need> {
+    match e {
+        .Door(_) | .Changed(_) => .Some(.SignIn)
+        .NoProgram(_) => .Some(.Program)
+        .Version { older, .. } => .Some(if older { .Program } else { .Other })
+        .NoRuntime(_) => .Some(.Runtime)
+        // One that was there before is so again once there is a network.
+        .NoName(_) => if met { .None } else { .Some(.Name) }
+        .Far(_) => .Some(.Other)
+        _ => .None
+    }
+}
+
+/// Nobody answers the questions of a try that is over.
+priv fn Keeper.no_asker<M: ?Discard + std.Portable + Hears>(k: Keeper<M>) {
+    let _ = k.with { mut m => if std.mem.replace(mut m.asker, .None) is .Some(a) { Asker.release(move a) } }
+}
+
+priv fn Keeper.connect<M: ?Discard + std.Portable + Hears>(mut k: Keeper<M>, asks: Asks, again: bool) -> Result<Client, NoServer> needs { rt.World } {
+    if std.mem.replace(mut k.first, .None) is .Some(c) { return .Ok(move c) }
+    let own: Option<Own> = if k.place is .Here { .None } else { k.fleet.own() }
+    let log = k.fleet.inner.with_mutex { mut i => i.log.clone() }
+    try join_with(k.place, move own, asks, log, again) { => k.over() }
+}
+
+/// Passes on what happens on a connection until it ends.
+priv fn Keeper.run<M: ?Discard + std.Portable + Hears>(k: Keeper<M>, move c: Client) needs { rt.World } {
+    let far = c.far()
+    if far is .Some { client.known.meet(k.fleet.home(), k.name) }
+    let _ = k.with { mut m => if std.mem.replace(mut m.way, .Some(c.way.share())) is .Some(w) { Way.release(move w) } }
+    if k.name == "" && far is .None && k.fleet.inner.with_mutex({ mut i => i.own is .None }) {
+        // What sessions elsewhere take of them has to be there before those are.
+        let _ = try k.fleet.call("", "settings.get", serde.none(), .None)
+    }
+    k.tell(.Up(if far is .Some(f) { f.made.home.clone() } else { "" }))
+    if c.says() is .Some(what) { k.tell(.Says(what)) }
+    k.fleet.go_on_carrying()
+    // What came before that waited, and comes now.
+    listen(c.way.common, k.words.sink())
+    loop {
+        if k.over() { break }
+        let .Some(w) = rt.next(k.words, .None) else { break }
+        match w {
+            .Event { session, happened } => k.tell(.Happened(session, happened))
+            .Answer { of, result } => k.answered(c.way, of, result)
+            .Cut { why, door } => k.tell(.Cut(why, door))
+            .Over => break
+            .Knock => {}
+        }
+    }
+    let _ = k.with { mut m => if std.mem.replace(mut m.way, .None) is .Some(w) { Way.release(move w) } }
+    Client.end(move c)
+}
+
+priv fn Keeper.answered<M: ?Discard + std.Portable + Hears>(k: Keeper<M>, w: Way, of: Sent, move r: Result<std.json.Value, protocol.RpcError>) needs { rt.World } {
+    let done: Result<std.json.Value, protocol.RpcError> = match r { .Ok(v) => try w.finish(of.after, v), .Err(e) => .Err(e) }
+    if done is .Ok(v) { k.fleet.learn(k.name, of, v) }
+    if of.id != 0 && !k.over() { k.fleet.hear(.Answer { id: of.id, machine: k.name.clone(), result: done }) }
+}
+
+/// Puts on a machine what it lacks.
+priv fn Keeper.mend<M: ?Discard + std.Portable + Hears>(k: Keeper<M>, h: Host, need: Need, asks: Asks) needs { rt.World } fails { protocol.No } {
+    let name = k.name.clone()
+    match need {
+        .SignIn | .Name | .Other => {}
+        .Program => {
+            k.tell(.Doing("Putting cheaphand on $name"))
+            h.put_program(k.fleet.inner.with_mutex({ mut i => i.program.clone() }), asks)?
+        }
+        .Runtime => {
+            k.tell(.Doing("Installing the Copilot runtime on $name"))
+            let (ran, said) = h.set_up(asks) catch { e => fail protocol.No { why: "ssh can't be started: ${rt.io_text(e)}." } }
+            if ran is .Code { code: 0 } { return }
+            let last = "ssh ended"
+            for l in text.lines(said) { if !text.is_blank(l) { last = l.to_owned() } }
+            fail protocol.No { why: "The runtime can't be installed on $name: ${text.one_line(last)}" }
+        }
+    }
+}

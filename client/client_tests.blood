@@ -1,6 +1,7 @@
 namespace client
 
-/// A server that takes one connection. It answers each line that comes, until the other end is gone.
+/// A server that takes one connection. It answers each line that comes, but for the method that
+/// `says` names, until the other end is gone. Without a generation it only says that, once.
 priv linear struct Stub { listener: std.os.Fd, says: str, protocol: u64, heard: std.sync.Sink<str> }
 
 priv fn stub(at: str, says: str, protocol: u64, heard: std.sync.Sink<str>) -> std.sys.Thread<()> needs { rt.World } fails { std.sys.IoError } {
@@ -32,6 +33,7 @@ priv fn serve(move s: Stub) needs { rt.World } {
                 let v = serde.parse(l) ?? .Null
                 let method = text_at(v, "method").to_owned()
                 let _ = s.heard.send(method.clone())
+                if method == s.says { continue }
                 let answer = if method == "server.info" { serde.obj([("version", serde.string("9")), ("build", serde.string("x")), ("protocol", serde.num(s.protocol))]) } else { serde.obj([("stopped", serde.flag(false))]) }
                 let _ = try std.sys.Net.send(fd, protocol.reply_line(v.get("id") ?? .Null, answer))
             }
@@ -113,5 +115,93 @@ test "two versions that dont understand each other" {
         assert met(made(protocol.PROTOCOL, false))?.contains("runtime isn't on THERE yet")
         assert met("HTTP/1.1 400 Bad Request\n")? == "What answers there isn't cheaphand's server."
         assert met("")? == "The connection was closed."
+    }
+}
+
+test "what was said last gets there whoever waits" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let m: rt.Mail<str> = rt.Mail.new()
+        let heard = m.sink()
+        let server = try stub(protocol.socket_path(t.path()), "", protocol.PROTOCOL, heard)
+        std.sync.Sink.release(move heard)
+        let .Ok(server) = move server else { let _ = rt.Mail.close(move m); assert false; return }
+        let mail: rt.Mail<Heard> = rt.Mail.new()
+        let fleet = Fleet.new<Heard>(t.path(), "/nowhere", .None, "", mail.sink())
+        // Nobody is asked where nobody is.
+        let none = fleet.ask("", "the.first", serde.none())
+        let first = (try connect(t.path())).ok()
+        fleet.join("", .Socket(protocol.socket_path(t.path())), move first, false)
+        while !fleet.is_up("") { std.sys.Clock.sleep(std.time.millis(1)) }
+        let id = fleet.ask("", "the.other", serde.obj([("a", serde.num(1))]))
+        let _ = fleet.ask("", "the.last", serde.none())
+        Fleet.end(move fleet)
+        std.sys.Thread.join(move server)
+        let methods = rt.Mail.close(move m)
+        assert methods.contains("the.last") && methods.contains("the.other") && !methods.contains("the.first")
+        let came = rt.Mail.close(move mail)
+        assert came[0] == .Answer { id: none, machine: "", result: .Err(gone()) }
+        assert came.contains(.Told { machine: "", news: .Joining })
+        assert id > none
+    }
+}
+
+/// Moves a session between two servers that say yes to everything, or to all but `silent`, where it
+/// is stopped. What was asked of both, and what came of it.
+priv fn carried(silent: str) -> (Vec<str>, Vec<Heard>) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    let heard = m.sink()
+    let mail: rt.Mail<Heard> = rt.Mail.new()
+    let fleet = Fleet.new<Heard>(t.path(), "/nowhere", .None, "", mail.sink())
+    let crew = rt.Crew.new()
+    for name in ["a", "b"] {
+        let at = std.path.join(t.path(), name)
+        if (try stub(at, silent, protocol.PROTOCOL, heard)) is .Ok(s) { crew.keep(move s) }
+        let first: Option<Client> = if (try rt.Sockets.connect(at)) is .Ok(fd) {
+            let ear = Ear.new()
+            let .Ok(w) = try Wire.socket(move fd, mut ear) else { Ear.close(move ear); continue }
+            (try begin(move ear, move w, .None, .None, .None)).ok()
+        } else { .None }
+        fleet.join(name, .Socket(at), move first, false)
+    }
+    std.sync.Sink.release(move heard)
+    while !fleet.is_up("a") || !fleet.is_up("b") { std.sys.Clock.sleep(std.time.millis(1)) }
+    let id = fleet.carry(protocol.Haul { from: "a", to: "b", take: protocol.Take { session: "s" } })
+    let asked: Vec<str> = []
+    if silent != "" {
+        while !asked.contains(silent) { if m.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) is .Some(x) { asked.push(x) } else { break } }
+        fleet.stop(id)
+    }
+    let came: Vec<Heard> = []
+    loop {
+        let .Some(h) = mail.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) else { break }
+        if h is .Leg { .. } | .Carried { .. } { came.push(h.clone()) }
+        if h is .Carried { .. } { break }
+    }
+    Fleet.end(move fleet)
+    rt.Crew.end(move crew)
+    let _ = rt.Mail.close(move mail)
+    asked.append_move(rt.Mail.close(move m))
+    (asked, came)
+}
+
+test "a session is carried" {
+    provide { rt.Real } {
+        let (asked, came) = carried("")?
+        assert asked.filter({ m => m.starts_with("move.") }) == ["move.pack", "move.begin", "move.place", "move.leave", "move.settle", "move.drop"]
+        assert came.len() == 5 && came[4] is .Carried { result: .Ok(_), .. }
+        assert came[0] is .Leg { leg: .Packing, .. } && came[1] is .Leg { leg: .Sending(0, 0), .. } && came[2] is .Leg { leg: .Placing, .. } && came[3] is .Leg { leg: .Settling, .. }
+    }
+}
+
+test "stopping is heard while something is waited for" {
+    provide { rt.Real } {
+        let (asked, came) = carried("move.pack")?
+        assert came[came.len() - 1] is .Carried { result: .Err(.Stopped), .. }
+        // Both forget it.
+        assert asked.filter({ m => m == "move.drop" }).len() == 2 && !asked.contains("move.leave")
     }
 }
