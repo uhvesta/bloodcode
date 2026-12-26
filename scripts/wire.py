@@ -1457,6 +1457,8 @@ def out_of_the_archive(s):
     d.ask("session.list")
     d.ask("session.archive", session=b)
     d.ask("session.shell", session=b, command="echo mine", share=False)
+    # Whether it is through by then shows in how much there is to tell.
+    c.quiet()
     d.ask("session.open", resume=b)
     d.quiet()
     d.ask("session.shell", session=b, command="echo mine", share=False)
