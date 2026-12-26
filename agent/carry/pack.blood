@@ -1,0 +1,505 @@
+/// Puts all that goes along into one file, and says later whether it is still as it was then.
+namespace agent.carry
+
+/// The names in the folder of a move: what was made here, and the parcel.
+priv const MADE: str = "made.json"
+priv const PARCEL: str = "parcel"
+/// Says that the sessions in the parcel are let go of.
+const GONE: str = "gone"
+/// What a session left behind here at an earlier move.
+const LEFT: str = "left.json"
+/// Files of the runtime's that belong to whoever has the session open, or that count once.
+priv const NOT_TALK: [str; 3] = [".lock", ".hold", "-survival-pending.json"]
+
+/// What a parcel was made of, to tell whether another one would be the same.
+@derive(serde.Json, Eq, Show)
+priv struct Made {
+    take: protocol.Take = protocol.Take {}
+    ids: Vec<str> = []
+    known: Vec<Vec<protocol.Known>> = []
+    parcel: protocol.Parcel = protocol.Parcel {}
+    index: Index = Index {}
+    /// The files of the sessions, with their length and when they were written.
+    files: Vec<(str, u64, i64, i64)> = []
+    /// What was staged in each checkout, in short.
+    staged: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// A parcel while it is written.
+priv struct Writer {
+    out: std.os.Fd
+    wait: std.bytes.Bytes
+    sum: std.crypto.Sha256
+    at: u64
+    parts: Vec<Part>
+}
+
+priv fn Writer.put(mut w: Writer, all: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.sum.update(all)
+    w.at += all.len()
+    w.wait.push_bytes(all)
+    if w.wait.len() >= HELD { w.flush()? }
+}
+
+priv fn Writer.flush(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(w.out, w.wait)?
+    w.wait.clear()
+}
+
+priv fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+    let Writer { out, .. } = move w
+    std.sys.Fs.close_quiet(move out)
+}
+
+priv fn Writer.file(mut w: Writer, what: What, from: str) needs { std.sys.Fs } fails { agent.Why } {
+    let at = w.at
+    w.take_in(from) catch { e => fail io_at(from, e) }
+    w.parts.push(Part { what: what.clone(), at, len: w.at - at })
+}
+
+priv fn Writer.take_in(mut w: Writer, from: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let piece = std.bytes.Bytes.with_capacity(HELD)
+    while true {
+        piece.clear()
+        if std.sys.Fs.read_some_max(fd, mut piece, HELD)? == 0 { return }
+        w.put(piece)?
+    }
+}
+
+priv fn Writer.words(mut w: Writer, what: What, all: str) needs { std.sys.Fs } fails { agent.Why } {
+    let at = w.at
+    w.put(all) catch { e => fail io_at("the parcel", e) }
+    w.parts.push(Part { what: what.clone(), at, len: w.at - at })
+}
+
+/// The files below a folder that can be copied, by their paths in it. Links could lead anywhere.
+priv fn below(dir: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(in_root(dir, at)) ?? [] {
+        let path = if at == "" { e.name.clone() } else { "$at/${e.name}" }
+        if e.kind is .Dir { below(dir, path, mut out) } else if e.kind is .File { out.push(path) }
+    }
+}
+
+priv fn mark(at: str) -> Option<(str, u64, i64, i64)> needs { std.sys.Fs } {
+    let .Ok(m) = try rt.stat(at) else { return .None }
+    let ns = m.modified.ns
+    // Seconds and what is over, as the system has them, also before 1970.
+    let over = (ns % 1_000_000_000 + 1_000_000_000) % 1_000_000_000
+    .Some((at.clone(), m.len, (ns - over) / 1_000_000_000, over))
+}
+
+/// The files of a session: its record here, and what the runtime has of it.
+priv fn files_of(home: str, env: Map<str, str>, id: str) -> Vec<(What, str)> needs { std.sys.Fs } {
+    let out: Vec<(What, str)> = []
+    let (dir, all) = (agent.session_dir(home, id), Vec.new<str>())
+    below(dir, "", mut all)
+    all.sort()
+    for path in all { if path != LEFT { out.push((.Record { session: id.clone(), path: path.clone() }, std.path.join(dir, path))) } }
+    let (dir, all) = (std.path.join(agent.elsewhere.kept_in(env), id), Vec.new<str>())
+    below(dir, "", mut all)
+    all.sort()
+    for path in all {
+        if NOT_TALK.any({ n => path.ends_with(n) }) { continue }
+        out.push((.Talk { session: id.clone(), path: path.clone() }, std.path.join(dir, path)))
+    }
+    out
+}
+
+priv fn staged(dir: str) -> str needs { rt.World } {
+    let sum = std.crypto.Sha256.new()
+    sum.update(agent.carry.git.git(dir, ["ls-files", "--stage", "-v"]) ?? "")
+    hex(sum.finish())
+}
+
+fn hex(sum: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in sum { let (h, l) = ((b >> 4).to_u64(), (b & 15).to_u64()); out.push(digits[h..h + 1]); out.push(digits[l..l + 1]) }
+    out
+}
+
+/// Where `path` is in `root`, empty for that itself.
+priv fn within(root: str, path: str) -> str { agent.paths.within(path, root) ?? "" }
+
+/// A folder whose copies go along, with those of the sessions there.
+priv struct Copied {
+    root: u64
+    at: str
+    /// The folder itself.
+    of: str
+    trees: Vec<str> = []
+    /// Names that stay, in all of them.
+    hidden: Vec<str> = []
+}
+
+/// Finds the names that stay among those that only earlier copies have.
+priv fn Copied.hide(mut c: Copied, s: agent.snapshot.Shadow, chosen: Vec<str>) needs { rt.World } fails { agent.Why } {
+    let found: Vec<str> = []
+    for i in 0..c.trees.len() {
+        if i == 0 {
+            for f in secrets(c.of, s, c.trees[0]) catch { e => fail say(e) } { found.push(f.clone()) }
+            continue
+        }
+        for x in s.changes(c.trees[i - 1], c.trees[i]) catch { e => fail say(e) } {
+            if x.kind != "deleted" && agent.shell.is_kept(x.path, std.path.join(c.of, x.path)) { found.push(x.path.clone()) }
+        }
+    }
+    let known = agent.carry.git.tracked(c.of)
+    for f in found { if !known.contains(f) && !chosen.contains(std.path.join(c.of, f)) { c.hidden.push(f.clone()) } }
+    c.hidden.sort()
+    c.hidden.dedup()
+}
+
+priv fn Copied.bared(c: Copied, s: agent.snapshot.Shadow, tree: str) -> str needs { rt.World } fails { agent.Why } {
+    if c.hidden.is_empty() { return tree.clone() }
+    s.without(tree, c.hidden) catch { e => fail say(e) }
+}
+
+/// Writes them into the file `to`. Those of which something is gone can't be had any more.
+priv fn write_copies(s: agent.snapshot.Shadow, trees: Vec<str>, known: Vec<str>, to: str) needs { rt.World } fails { agent.Why } {
+    let own = trees.clone()
+    own.sort()
+    own.dedup()
+    let all = try s.pack(own, known, to)
+    if all is .Err(_) && own.len() >= 2 {
+        let good: Vec<str> = []
+        for t in own { if (try s.pack([t.clone()], known, to)).is_ok() { good.push(t.clone()) } }
+        all = try s.pack(good, known, to)
+    }
+    if all is .Err(e) { fail say(e) }
+}
+
+/// Makes the parcel for the sessions `ids`, the first of which was asked for. `room` is what the
+/// other machine said. One that was made before is as good, if nothing has changed since. Fails with
+/// why it can't be made, in words for the user.
+pub fn pack(home: str, env: Map<str, str>, ids: Vec<str>, take: protocol.Take, room: protocol.Room) -> protocol.Parcel needs { rt.World } fails { agent.Why } {
+    let known = room.roots.map { r => r.plots.clone() }
+    for name in moves_in(home) {
+        let dir = std.path.join(moves(home), name)
+        let .Some(m) = made(dir) else { continue }
+        let new = age(dir) is .Some(a) && a < STAYS && !rt.exists(std.path.join(dir, GONE))
+        if new && m.take == take && m.ids == ids && m.known == known && (try still(home, m)).is_ok() { return m.parcel.clone() }
+        if m.take.session == take.session { std.sys.Fs.remove_tree(dir) ?? () }
+    }
+    let id = agent.new_id()
+    let dir = dir_of(home, id)?
+    make_own(dir)?
+    match try wrote(home, env, ids, take, room, dir, id) {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sys.Fs.remove_tree(dir) ?? ()
+            fail e
+        }
+    }
+}
+
+priv fn wrote(home: str, env: Map<str, str>, ids: Vec<str>, take: protocol.Take, room: protocol.Room, dir: str, id: str) -> protocol.Parcel
+    needs { rt.World } fails { agent.Why } {
+    let m = write(home, env, ids, take, room, dir, id)?
+    agent.write_whole(std.path.join(dir, MADE), serde.encode(m)) catch { e => fail io_at(dir, e) }
+    m.parcel.clone()
+}
+
+priv fn made(dir: str) -> Option<Made> needs { std.sys.Fs } {
+    let .Ok(t) = try std.sys.Fs.read(std.path.join(dir, MADE)) else { return .None }
+    (try serde.decode_bytes<Made>(t)).ok()
+}
+
+/// One piece after the other.
+priv fn write(home: str, env: Map<str, str>, ids: Vec<str>, take: protocol.Take, room: protocol.Room, dir: str, id: str) -> Made
+    needs { rt.World } fails { agent.Why } {
+    let c = agent.Config.load(env) catch { e => fail agent.said("${e.text()}.") }
+    let all = all_of(home, ids)
+    let at = std.path.join(dir, PARCEL)
+    let out = rt.open_mode(at, .CreateNew, 0o600) catch { e => fail io_at(at, e) }
+    let w = Writer { out: move out, wait: std.bytes.Bytes.new(), sum: std.crypto.Sha256.new(), at: 0, parts: [] }
+    defer Writer.close(move w)
+    let folder = real_home(home)
+    let (host, system) = this()
+    let index = Index {
+        format: FORMAT, session: take.session.clone(), host, system, home: c.user_home.clone(), folder: folder.clone(),
+        own_provider: !c.provider.is_null(),
+    }
+    let m = Made { take: take.clone(), ids: ids.clone(), known: room.roots.map { r => r.plots.clone() } }
+
+    // The folders, in the order that the other machine was told of them.
+    let roots: Vec<str> = []
+    for x in all {
+        let r = root_of(home, x.s.cwd)
+        if !roots.contains(r) { roots.push(r) }
+    }
+    let copied: Vec<Copied> = []
+    for n in 0..roots.len() {
+        let root = roots[n].clone()
+        let bare = n >= room.roots.len() || room.roots[n].how is .Bare
+        let r = Root { path: root.clone(), space: agent.space_of(home, root) is .Some(_), bare }
+        if !bare {
+            lay_root(home, root, n, room.roots[n].plots, take, mut r, mut copied, mut w, mut index.left, dir)?
+            for p in r.plots { if p.git is .Some(_) { m.staged.insert("${p.at}\n${r.path}", staged(in_root(root, p.at))) } }
+        }
+        index.roots.push(r)
+    }
+
+    // The copies of files that rewinds need.
+    let turns: Vec<Option<agent.turns.Turns>> = []
+    for x in all {
+        let root = root_of(home, x.s.cwd)
+        let n: u64 = 0
+        for i in 0..roots.len() { if roots[i] == root { n = i } }
+        let t = agent.turns.Turns.load(home, x.s.id).0
+        index.sessions.push(Packed { id: x.s.id.clone(), root: n, within: within(root, x.s.cwd) })
+        let trees = t.trees()
+        if index.roots[n].bare || trees.is_empty() {
+            turns.push(.None)
+            continue
+        }
+        let of = copied_at(x.s.cwd)
+        let at = within(root, of)
+        let .Ok(has) = try those_there(home, of, trees) else {
+            turns.push(.None)
+            continue
+        }
+        let k = copied.len()
+        for i in 0..copied.len() { if copied[i].root == n && copied[i].at == at { k = i } }
+        if k == copied.len() { copied.push(Copied { root: n, at, of }) }
+        for h in has { copied[k].trees.push(h.clone()) }
+        turns.push(.Some(t))
+    }
+    let new_names: Map<str, agent.turns.Other> = Map.new()
+    for i in 0..copied.len() {
+        let s = agent.snapshot.Shadow.open(home, copied[i].of) catch { e => fail say(e) }
+        defer agent.snapshot.Shadow.close(move s)
+        copied[i].hide(s, take.files)?
+        let c = copied[i].clone()
+        let trees: Vec<str> = []
+        for t in c.trees {
+            let bare = c.bared(s, t)?
+            new_names.insert(t.clone(), agent.turns.Other { tree: bare.clone(), without: c.hidden.clone() })
+            trees.push(bare)
+        }
+        let known: Vec<str> = []
+        for j in 0..index.roots[c.root].plots.len() {
+            if index.roots[c.root].plots[j].at != c.at { continue }
+            let tree = c.bared(s, index.roots[c.root].plots[j].whole)?
+            trees.push(tree.clone())
+            index.roots[c.root].plots[j].tree = tree
+            if index.roots[c.root].plots[j].git is .Some(g) && g.head != "" {
+                let head = agent.carry.git.git(c.of, ["rev-parse", "--verify", "-q", "${g.head}^{tree}"])?
+                if head != "" { known.push(head) }
+            }
+            for h in c.hidden {
+                let full = std.path.join(c.of, h)
+                if rt.exists(full) { index.left.push(full) }
+            }
+            break
+        }
+        let file = std.path.join(dir, "copies")
+        write_copies(s, trees, known, file)?
+        w.file(.Copies { root: c.root, at: c.at.clone() }, file)?
+        rt.remove_file(file) ?? ()
+    }
+
+    let received: Vec<str> = []
+    for i in 0..all.len() {
+        for (what, from) in files_of(home, env, all[i].s.id) {
+            if mark(from) is .Some(x) { m.files.push(x) }
+            if what is .Record { path, .. } && path == "turns.json" && turns[i] is .Some(t) {
+                w.words(what, serde.encode(t.renamed(new_names)))?
+                continue
+            }
+            if what is .Talk { path, .. } && path == "events.jsonl" { names_received(from, folder, mut received) catch { e => fail io_at(from, e) } }
+            w.file(what, from)?
+        }
+        add_named(all[i].s, folder, mut received)
+    }
+    received.sort()
+    received.dedup()
+    for name in received {
+        let from = std.path.join(std.path.join(home, "received"), name)
+        // It stays for a while only.
+        if rt.is_file(from) { w.file(.Received { name: name.clone() }, from)? }
+    }
+
+    index.parts = std.mem.replace(mut w.parts, [])
+    let start = w.at
+    let end = std.bytes.Bytes.new()
+    end.push_str(serde.encode(index))
+    // Where that begins is what whoever reads it looks at first.
+    end.push_u64_be(start)
+    w.put(end) catch { e => fail io_at(at, e) }
+    w.flush() catch { e => fail io_at(at, e) }
+    m.parcel = protocol.Parcel { session: take.session.clone(), id: id.clone(), bytes: w.at, sum: hex(w.sum.finish()) }
+    m.index = index
+    agent.room_in(dir) catch { e => fail io_at(dir, e) }
+    m
+}
+
+/// Those of the trees that are still there.
+priv fn those_there(home: str, of: str, trees: Vec<str>) -> Vec<str> needs { rt.World } fails { agent.snapshot.SnapError } {
+    let s = agent.snapshot.Shadow.open(home, of)?
+    defer agent.snapshot.Shadow.close(move s)
+    let out: Vec<str> = []
+    for t in trees { if s.has(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Pictures that a front end had sent, which the conversation names by where they are.
+priv fn names_received(from: str, folder: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let within = "$folder/received/"
+    let read = rt.Lines.open(from, 0, u64.MAX)?
+    defer rt.Lines.close(move read)
+    let line = std.bytes.Bytes.new()
+    while read.next(mut line)? {
+        if std.bytes.find(line, 0, line.len(), within) >= line.len() { continue }
+        let parts = std.text.from_utf8_lossy(line.view_of()).split(within)
+        for i in 1..parts.len() {
+            let name = ""
+            for c in parts[i].chars() { if text.is_word(c) || c == '-' || c == '_' || c == '.' { name.push_scalar(c) } else { break } }
+            out.push(name)
+        }
+    }
+    out.retain { n => n != "" && !n.starts_with(".") }
+    out.sort()
+    out.dedup()
+}
+
+priv fn add_named(s: agent.SessionInfo, folder: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let within = std.path.join(folder, "received")
+    for a in agent.load_about(folder, s.id).attachments { if agent.paths.within(a.target, within) is .Some(name) { out.push(name) } }
+}
+
+/// A folder with all in it, but for the copies that rewinds need.
+priv fn lay_root(home: str, root: str, n: u64, known: Vec<protocol.Known>, take: protocol.Take, mut r: Root, mut copied: Vec<Copied>, mut w: Writer, mut left: Vec<str>, dir: str)
+    needs { rt.World } fails { agent.Why } {
+    let plots = plots_of(home, root) catch { e => fail say(e) }
+    let commons: Vec<(str, u64)> = []
+    // Where the repository itself is comes before its other checkouts.
+    let order: Vec<u64> = []
+    for further in [false, true] {
+        for i in 0..plots.len() { if rt.is_file(std.path.join(in_root(root, plots[i]), ".git")) == further { order.push(i) } }
+    }
+    for i in order {
+        let at = plots[i].clone()
+        let of = in_root(root, at)
+        let snap = taken_now(home, of) catch { e => fail say(e) }
+        let plot = r.plots.len()
+        let laid = Laid { at: at.clone(), whole: snap.tree.clone() }
+        if agent.carry.git.is_one(of) {
+            let common = agent.carry.git.common_dir(of)
+            for c in commons { if c.0 == common && laid.of is .None { laid.of = .Some(c.1) } }
+            let s = agent.carry.git.stands(of, r.space && rt.is_dir(std.path.join(of, ".git")))?
+            let has: Vec<str> = if i < known.len() { known[i].tips.clone() } else { [] }
+            if laid.of is .Some(f) && r.plots[f].git is .Some(g) { for (_, id) in g.refs.entries_cloned() { has.push(id.clone()) } }
+            let file = std.path.join(dir, "objects")
+            agent.carry.git.pack(of, s, has, file)?
+            w.file(.Objects { root: n, plot }, file)?
+            rt.remove_file(file) ?? ()
+            agent.carry.git.copy_index(of, file)?
+            if rt.exists(file) {
+                w.file(.GitIndex { root: n, plot }, file)?
+                rt.remove_file(file) ?? ()
+            }
+            if laid.of is .None { commons.push((common, plot)) }
+            laid.git = .Some(s)
+        }
+        for path in snap.skipped {
+            let from = std.path.join(of, path)
+            let .Ok(meta) = try std.sys.Fs.stat(from) else { continue }
+            if !(meta.kind is .File) { continue }
+            let mode = meta.mode.to_u32() & 0o777
+            laid.large.push(path.clone())
+            // One that is as it is in a commit is there with that.
+            let same: Option<str> = if laid.git is .Some(_) { agent.carry.git.same_blob(of, path) } else { .None }
+            match same {
+                .Some(id) => w.words(.Blob { root: n, plot, path: path.clone(), mode, id }, "")?
+                .None => w.file(.File { root: n, plot, path: path.clone(), mode, large: true }, from)?
+            }
+        }
+        let ignored: Vec<str> = if laid.git is .Some(_) { agent.carry.git.ignored(of) } else { [] }
+        for path in ignored {
+            let full = "${dir_with_slash(of)}$path"
+            if take.files.contains(full) { lay_chosen(of, path[0..path.rskip_bytes(path.len(), { c => c == '/' })].clone(), n, plot, mut w)? }
+            else if !agent.spaces.is_made(path) { left.push(full) }
+        }
+        r.plots.push(laid)
+        copied.push(Copied { root: n, at, of, trees: [snap.tree.clone()] })
+    }
+}
+
+priv fn taken_now(home: str, of: str) -> agent.snapshot.Snap needs { rt.World } fails { agent.snapshot.SnapError } {
+    let s = agent.snapshot.Shadow.open(home, of)?
+    defer agent.snapshot.Shadow.close(move s)
+    s.take()?
+}
+
+/// Adds a file, a link or all in a folder that Git ignores and that was picked.
+priv fn lay_chosen(of: str, path: str, root: u64, plot: u64, mut w: Writer) needs { std.sys.Fs } fails { agent.Why } {
+    let from = std.path.join(of, path)
+    let m = std.sys.Fs.stat(from) catch { e => fail io_at(from, e) }
+    if m.kind is .Dir {
+        // A name that isn't text can't be written down.
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list(from) catch { e => fail io_at(from, e) } { names.push(e.name.clone()) }
+        names.sort()
+        for n in names { lay_chosen(of, "$path/$n", root, plot, mut w)? }
+    } else if m.kind is .Symlink {
+        let to = std.sys.Fs.read_link(from) catch { e => fail io_at(from, e) }
+        w.words(.Link { root, plot, path: path.clone() }, to)?
+    } else if m.kind is .File {
+        w.file(.File { root, plot, path: path.clone(), mode: m.mode.to_u32() & 0o777, large: false }, from)?
+    }
+}
+
+/// Whether all is still as it is in the parcel. If not, it says what has changed since.
+pub fn is_same(home: str, id: str) needs { rt.World } fails { agent.Why } {
+    let dir = dir_of(home, id)?
+    let .Some(m) = made(dir) else { fail agent.said("What was packed is gone") }
+    if !rt.exists(std.path.join(dir, GONE)) { still(home, m)? }
+}
+
+priv fn still(home: str, m: Made) needs { rt.World } fails { agent.Why } {
+    for f in m.files { if !(mark(f.0) is .Some(now) && now == f) { fail agent.said("Something was said in the session meanwhile") } }
+    for r in m.index.roots {
+        if r.bare { continue }
+        for p in r.plots {
+            let of = in_root(r.path, p.at)
+            let now = tree_now(home, of) catch { e => fail agent.said("$of: ${e.text()}") }
+            let same = now == p.whole
+            if same && p.git is .Some(g) {
+                same = agent.carry.git.head(of) == g.head && agent.carry.git.branch(of) == g.branch
+                    && m.staged.get_cloned("${p.at}\n${r.path}") == .Some(staged(of))
+            }
+            if !same { fail agent.said("$of has changed meanwhile") }
+        }
+    }
+}
+
+/// Whether a folder of a move has the parcel of a session that is let go of by nobody yet.
+fn packed_is_of(dir: str, session: str) -> bool needs { std.sys.Fs } {
+    !rt.exists(std.path.join(dir, GONE)) && made(dir) is .Some(m) && m.take.session == session
+}
+
+/// How the folders stand that a parcel was made of, and whose sessions it has.
+fn made_of(home: str, id: str) -> (Index, Vec<str>) needs { std.sys.Fs } fails { agent.Why } {
+    let .Some(m) = made(dir_of(home, id)?) else { fail agent.said("What was packed is gone") }
+    let ids = m.index.sessions.map { s => s.id.clone() }
+    (m.index, ids)
+}
+
+/// Reads a piece of a parcel, and which sessions it is of. Fails if there is no such parcel any more.
+pub fn read_parcel(home: str, id: str, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { agent.Why } {
+    let path = std.path.join(dir_of(home, id)?, PARCEL)
+    piece_of(path, at, most) catch { e => fail io_at(path, e) }
+}
+
+priv fn piece_of(path: str, at: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let end = std.num.min(at.saturating_add(most), size)
+    let out = std.bytes.Bytes.new()
+    while at + out.len() < end { if std.sys.Fs.read_at(fd, at + out.len(), end - at - out.len(), mut out)? == 0 { break } }
+    std.bytes.Bytes.into_vec(move out)
+}

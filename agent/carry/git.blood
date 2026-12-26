@@ -1,0 +1,548 @@
+/// A checkout as it stands: what of it goes to another machine, and making another one the same.
+/// Commits, branches and the index go as Git has them; the files themselves are a matter of
+/// [[agent.snapshot]].
+namespace agent.carry.git
+
+/// Most commits that are told of a repository that is there, and most files in one that is there.
+priv const MOST_TIPS: u64 = 4000
+/// What Git keeps of a merge that isn't committed yet, or the like.
+priv const HALFWAY: [str; 6] = ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "CHERRY_PICK_HEAD", "REVERT_HEAD", "SQUASH_MSG"]
+/// And of what goes on in steps, which has more to it than can go along.
+priv const STEPS: [(str, str); 5] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("sequencer", "cherry-pick or revert"),
+    ("BISECT_LOG", "bisect"),
+    ("index.lock", "command of Git's"),
+]
+/// Settings of a repository that say whose commits these are.
+priv const WHOSE: [str; 2] = ["user.name", "user.email"]
+
+/// How a checkout stood, so that another one can be made like it.
+@derive(serde.Json, Eq, Show)
+pub struct Stands {
+    pub head: str = ""
+    pub branch: str = ""
+    /// Branches, tags and the like that go along, with what each stands for.
+    pub refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub remotes: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// The main branch of each remote.
+    pub mains: std.BTreeMap<str, str> = std.BTreeMap.new()
+    /// Which branch of which remote it follows.
+    pub follows: Option<(str, str)> = .None
+    pub whose: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub halfway: std.BTreeMap<str, str> = std.BTreeMap.new()
+    pub shallow: str = ""
+    pub format: str = ""
+}
+
+/// Whether a folder is a checkout, and not one that only looks like it.
+pub fn is_one(at: str) -> bool needs { std.sys.Fs } {
+    let own = std.path.join(at, ".git")
+    rt.is_file(own) || rt.exists(std.path.join(own, "HEAD"))
+}
+
+/// Git in the repository at `at`, with these words behind.
+priv fn asked(at: str, args: Vec<str>) -> rt.Program needs { rt.World } {
+    let p = agent.spaces.git_in(at)
+    for a in args { p.args.push(a.clone()) }
+    p
+}
+
+/// Runs Git in the repository at `at`, and gives what it wrote.
+pub fn git(at: str, args: Vec<str>) -> str needs { rt.World } fails { agent.Why } {
+    let r = asked(at, args).run() catch { e => fail agent.said("git can't be started: ${rt.io_text(e)}") }
+    if r.ok { return text.trim_end(r.out).to_owned() }
+    fail agent.said("git ${args[0]}: ${agent.snapshot.last_said(r.err)}")
+}
+
+/// The same, with something on its input.
+priv fn git_with(at: str, args: Vec<str>, input: str) needs { rt.World } fails { agent.Why } {
+    let p = asked(at, args)
+    p.input = input.clone()
+    agent.snapshot.run_with(p) catch { e => fail agent.said("git ${args[0]}: ${e.text}") }
+}
+
+priv fn ask(at: str, args: Vec<str>) -> str needs { rt.World } { (try git(at, args)).ok() ?? "" }
+
+/// Its lines, but for empty ones.
+priv fn lines(all: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines(all) { if !l.is_empty() { out.push(l.to_owned()) } }
+    out
+}
+
+/// What stands between zeros.
+priv fn pieces(all: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in std.text.split_views(all, "\0") { if !p.is_empty() { out.push(p.to_owned()) } }
+    out
+}
+
+pub fn git_dir(at: str) -> str needs { rt.World } { ask(at, ["rev-parse", "--absolute-git-dir"]) }
+
+/// Where the repository itself is that this is a checkout of.
+pub fn common_dir(at: str) -> str needs { rt.World } { ask(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) }
+
+/// What is going on in the checkout that has to be over first, or nothing.
+pub fn is_in(at: str) -> Option<str> needs { rt.World } {
+    let dir = git_dir(at)
+    for (f, what) in STEPS { if rt.exists(std.path.join(dir, f)) { return .Some(what.clone()) } }
+    .None
+}
+
+/// An address without what one signs in with.
+priv fn bare_url(url: str) -> str {
+    let .Some((kind, rest)) = text.split_once(url, "://") else { return url.clone() }
+    let end = rest.find("/") catch { _ => rest.len() }
+    let front: view str = rest[0..end]
+    let path: view str = rest[end..rest.len()]
+    let .Some((user, host)) = text.rsplit_once(front, "@") else { return url.clone() }
+    if kind.starts_with("http") { return "$kind://$host$path" }
+    // The name of an account is needed to get in, and says nothing.
+    let to = user.find(":") catch { _ => user.len() }
+    "$kind://${user[0..to]}@$host$path"
+}
+
+pub fn remotes(at: str) -> std.BTreeMap<str, str> needs { rt.World } {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for l in lines(ask(at, ["config", "--local", "--get-regexp", r"^remote\..*\.url$$"])) {
+        let .Some((key, url)) = text.split_once(l, " ") else { continue }
+        let .Some(rest) = text.strip_prefix(key, "remote.") else { continue }
+        let .Some(name) = text.strip_suffix(rest, ".url") else { continue }
+        if !out.contains(name.to_owned()) { out.insert(name.to_owned(), bare_url(url.to_owned())) }
+    }
+    out
+}
+
+/// The same for all ways to write the address of one repository.
+priv fn address(url: str) -> str {
+    let end = url.rskip_bytes(url.len(), { c => c == '/' })
+    let plain = url[0..end].clone()
+    let url = (text.strip_suffix(plain, ".git") ?? plain[0..plain.len()]).to_owned()
+    let rest = match text.split_once(url, "://") {
+        .Some((_, rest)) => rest.to_owned()
+        // me@host:owner/repo
+        .None => match text.split_once(url, ":") {
+            .Some((host, path)) => {
+                if host.contains("/") { return url.clone() }
+                "$host/${path[path.skip_bytes(0, { c => c == '/' })..path.len()]}"
+            }
+            .None => return url.clone()
+        }
+    }
+    let end = rest.find("/") catch { _ => rest.len() }
+    let host = rest[0..end].clone()
+    let path = rest[end..rest.len()].clone()
+    if text.rsplit_once(host, "@") is .Some((_, h)) { host = h.to_owned() }
+    if text.split_once(host, ":") is .Some((h, _)) { host = h.to_owned() }
+    text.lower("$host$path")
+}
+
+/// The first commits of a repository, which tell it from any other.
+pub fn first(at: str) -> Vec<str> needs { rt.World } { lines(ask(at, ["rev-list", "--max-parents=0", "HEAD"])) }
+
+/// Whether the repository at `at` is the one with these remotes, or else with these first commits.
+pub fn is_same(at: str, urls: std.BTreeMap<str, str>, firsts: Vec<str>) -> bool needs { rt.World } {
+    let here = remotes(at)
+    if !here.is_empty() && !urls.is_empty() {
+        let known: Vec<str> = []
+        for (_, u) in here.entries_cloned() { known.push(address(u)) }
+        return urls.entries_cloned().any { u => known.contains(address(u.1)) }
+    }
+    // One of them has none to go by.
+    !firsts.is_empty() && first(at).any { f => firsts.contains(f) }
+}
+
+/// What another machine needn't send of the repository at `at`.
+pub fn known(at: str) -> protocol.Known needs { rt.World } {
+    let args: Vec<str> = ["for-each-ref", "--sort=-creatordate", "--format=%(objectname)", "--count=$MOST_TIPS", "refs/heads", "refs/remotes"]
+    let tips = lines(ask(at, args))
+    let now = head(at)
+    if now != "" { tips.push(now) }
+    tips.sort()
+    tips.dedup()
+    protocol.Known { path: at.clone(), tips }
+}
+
+pub fn head(at: str) -> str needs { rt.World } { ask(at, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]) }
+
+pub fn branch(at: str) -> str needs { rt.World } { ask(at, ["symbolic-ref", "-q", "--short", "HEAD"]) }
+
+/// How many commits no remote has.
+pub fn ahead(at: str) -> u64 needs { rt.World } { rt.whole(ask(at, ["rev-list", "--count", "HEAD", "--not", "--remotes"])) ?? 0 }
+
+/// The folders of repositories that belong to this one and are checked out in it.
+pub fn modules(at: str) -> Vec<str> needs { rt.World } {
+    let out: Vec<str> = []
+    for l in pieces(ask(at, ["ls-files", "--stage", "-z"])) {
+        if l.starts_with("160000 ") && text.split_once(l, "\t") is .Some((_, path)) { out.push(path.to_owned()) }
+    }
+    out
+}
+
+/// What Git ignores there, folders as a whole with a slash at their end.
+pub fn ignored(at: str) -> Vec<str> needs { rt.World } {
+    pieces(ask(at, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]))
+}
+
+/// How the checkout at `at` stands. All branches and tags go along where it is `whole`, and else
+/// only what the branch in it needs.
+pub fn stands(at: str, whole: bool) -> Stands needs { rt.World } fails { agent.Why } {
+    if is_in(at) is .Some(what) { fail agent.said("A $what is under way in $at. Finish it or stop it first.") }
+    let s = Stands { head: head(at), branch: branch(at), remotes: remotes(at), format: ask(at, ["rev-parse", "--show-object-format"]) }
+    let format = "--format=%(objectname) %(refname)"
+    let refs: Vec<str> = []
+    if whole { refs = lines(git(at, ["for-each-ref", format, "refs/heads", "refs/remotes", "refs/tags"])?) }
+    else if s.head != "" {
+        // The main branch as it was is what one compares with.
+        refs = lines(ask(at, ["for-each-ref", format, "--merged", "HEAD", "refs/tags", "refs/heads/main", "refs/heads/master"]))
+    }
+    for l in refs { if text.split_once(l, " ") is .Some((id, name)) { s.refs.insert(name.to_owned(), id.to_owned()) } }
+    // The branch that this one follows, and the main ones.
+    if s.branch != "" {
+        let (remote, merge) = (own_setting(at, "branch.${s.branch}.remote"), own_setting(at, "branch.${s.branch}.merge"))
+        if remote != "" && merge != "" { s.follows = .Some((remote, merge)) }
+        if s.head != "" { s.refs.insert("refs/heads/${s.branch}", s.head.clone()) }
+    }
+    let names: Vec<str> = [ask(at, ["rev-parse", "-q", "--symbolic-full-name", "@{u}"])]
+    for r in s.remotes.keys_cloned() {
+        let main = ask(at, ["symbolic-ref", "-q", "refs/remotes/$r/HEAD"])
+        if main != "" { s.mains.insert(r.clone(), main.clone()) }
+        names.push(main)
+        for b in ["main", "master"] { names.push("refs/remotes/$r/$b") }
+    }
+    for name in names {
+        if !name.starts_with("refs/remotes/") { continue }
+        let id = ask(at, ["rev-parse", "-q", "--verify", name.clone()])
+        if id != "" { s.refs.insert(name.clone(), id) }
+    }
+    // It only names another one.
+    for n in s.refs.keys_cloned() { if n.ends_with("/HEAD") { let _ = s.refs.remove(n) } }
+    for k in WHOSE {
+        let v = own_setting(at, k)
+        if v != "" { s.whose.insert(k.clone(), v) }
+    }
+    let dir = git_dir(at)
+    for f in HALFWAY { if agent.text_of_file(std.path.join(dir, f)) is .Some(t) { s.halfway.insert(f.clone(), t) } }
+    s.shallow = agent.text_of_file(std.path.join(common_dir(at), "shallow")) ?? ""
+    s
+}
+
+priv fn own_setting(at: str, key: str) -> str needs { rt.World } { ask(at, ["config", "--local", "--get", key.clone()]) }
+
+/// Copies the index, whole and without what only holds for this machine.
+pub fn copy_index(at: str, to: str) needs { rt.World } fails { agent.Why } {
+    let from = std.path.join(git_dir(at), "index")
+    rt.copy_into(from, to) catch { e => {
+        if e.kind is .NotFound { return }
+        fail agent.said("$from can't be copied: ${rt.io_text(e)}")
+    } }
+    if ask(at, ["rev-parse", "--shared-index-path"]) == "" { return }
+    // It is in two parts, of which this is one.
+    let p = asked(at, ["update-index", "--no-split-index", "--force-write-index"])
+    p.set("GIT_INDEX_FILE", to)
+    agent.snapshot.run_with(p) catch { e => fail agent.said("git update-index: ${e.text}") }
+}
+
+/// Which of these objects the repository has.
+priv fn there(at: str, ids: Vec<str>) -> Vec<str> needs { rt.World } fails { agent.Why } {
+    let out: Vec<str> = []
+    if ids.is_empty() { return out }
+    let p = asked(at, ["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+    for i in ids { p.input.push(i); p.input.push("\n") }
+    let r = p.run() catch { e => fail agent.said("git can't be started: ${rt.io_text(e)}") }
+    for l in lines(r.out) {
+        if l.ends_with(" missing") { continue }
+        if text.split_once(l, " ") is .Some((id, _)) { out.push(id.to_owned()) }
+    }
+    out
+}
+
+/// Writes what the checkout at `at` is made of into one file, but for what the commits `known` have.
+pub fn pack(at: str, s: Stands, known: Vec<str>, to: str) needs { rt.World } fails { agent.Why } {
+    let has = there(at, known)?
+    // What is staged and in no commit.
+    let staged = if s.head == "" { ask(at, ["ls-files", "--stage"]) }
+        else { ask(at, ["diff-index", "--cached", "--raw", "--no-renames", "--abbrev=64", "HEAD"]) }
+    let ids: Vec<str> = []
+    for l in lines(staged) {
+        let words = l.replace("\t", " ").split(" ")
+        // `MODE ID STAGE`, or `:MODE MODE ID ID KIND`.
+        let i: u64 = if l.starts_with(":") { 1 } else { 0 }
+        // Of the second it is the one that is staged, two further on.
+        let j = if i == 1 { 3 } else { 1 }
+        if words.len() > j && words[i] != "160000" { ids.push(words[j].clone()) }
+    }
+    for l in lines(ask(at, ["ls-files", "--unmerged"])) {
+        let words = l.split(" ")
+        if words.len() > 1 { ids.push(words[1].clone()) }
+    }
+    for f in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+        if s.halfway.get_cloned(f) is .Some(t) { for w in text.words(t) { ids.push(w.to_owned()) } }
+    }
+    let list = ""
+    for (_, id) in s.refs.entries_cloned() { list.push("$id\n") }
+    if s.head != "" { list.push("${s.head}\n") }
+    for id in there(at, ids)? { list.push("$id\n") }
+    for k in has { list.push("^$k\n") }
+    if list == "" { list = "\n" }
+    let args = agent.snapshot.pack_args()
+    if s.shallow != "" { args.push("--shallow") }
+    args.push("--stdout")
+    rt.write_into(to, "") catch { e => fail agent.said("$to can't be written: ${rt.io_text(e)}") }
+    let p = asked(at, args)
+    p.input = list
+    p.out_to = to.clone()
+    agent.snapshot.run_with(p) catch { e =>
+        fail agent.said("Git can't give all of $at: ${e.text}. If parts of it were never fetched, fetch them first")
+    }
+}
+
+/// A name that Git takes for a branch or the like, and nothing else.
+priv fn is_ref(at: str, name: str) -> bool needs { rt.World } {
+    (name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") || name.starts_with("refs/tags/"))
+        && (try git(at, ["check-ref-format", name.clone()])).is_ok()
+}
+
+priv fn is_id(id: str) -> bool {
+    if id.len() != 40 && id.len() != 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn wrong(what: str) -> agent.Why { agent.said("What came names ${text.quoted(what)}, which can't be") }
+
+/// Whether what came from the other machine names only what it should.
+priv fn check(at: str, s: Stands) needs { rt.World } fails { agent.Why } {
+    if s.head != "" && !is_id(s.head) { fail wrong(s.head) }
+    let own = "refs/heads/${s.branch}"
+    if s.branch != "" && !is_ref(at, own) { fail wrong(own) }
+    let all = s.refs.entries_cloned()
+    for (name, _) in all { if !is_ref(at, name) { fail wrong(name) } }
+    for (_, id) in all { if !is_id(id) { fail wrong(id) } }
+    for f in s.halfway.keys_cloned() { if !agent.paths.among(f, HALFWAY) { fail wrong(f) } }
+}
+
+/// Makes a repository at `at`, a folder that is there and empty. What the one at `like` has needn't
+/// come from elsewhere.
+pub fn make(at: str, s: Stands, like: str) needs { rt.World } fails { agent.Why } {
+    let format = if s.format == "sha256" { "sha256" } else { "sha1" }
+    let _ = git(at, ["init", "-q", "--object-format=$format", "--template="])?
+    if like == "" { return }
+    let (from, to) = (std.path.join(common_dir(like), "objects"), std.path.join(git_dir(at), "objects"))
+    link(from, to) catch { e => fail agent.said("What $like has can't be taken along: ${rt.io_text(e)}") }
+}
+
+/// Takes in all objects of another repository of this machine, as `git clone` does: a file of them
+/// never changes, so both can have the same one.
+priv fn link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rt.make_dirs(to, 0o777)?
+    for e in std.sys.Fs.list(from)? {
+        let (own, at) = (std.path.join(from, e.name), std.path.join(to, e.name))
+        if e.kind is .Dir { link(own, at)? }
+        else if !rt.exists(at) {
+            let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(own), std.path.OsPath.from_str(at))
+            if linked.is_err() { rt.copy_into(own, at)? }
+        }
+    }
+}
+
+/// Whether others can take from its objects all that belongs to its commits.
+pub fn is_full(at: str) -> bool needs { rt.World } {
+    let dir = common_dir(at)
+    own_setting(at, "extensions.partialclone") == ""
+        && !rt.exists(std.path.join(dir, "objects/info/alternates"))
+        && !rt.exists(std.path.join(dir, "shallow"))
+}
+
+/// Makes a further checkout of the repository at `of`, with no files in it yet.
+pub fn make_beside(of: str, at: str, s: Stands) needs { rt.World } fails { agent.Why } {
+    if s.head == "" { fail agent.said("A checkout without a commit can't be made anew") }
+    let _ = git(of, ["worktree", "add", "-q", "--detach", "--no-checkout", at.clone(), s.head.clone()])?
+}
+
+/// Takes in what [[pack]] wrote elsewhere.
+pub fn unpack(at: str, from: str) needs { rt.World } fails { agent.Why } {
+    let fd = std.sys.Fs.open(from, .Read) catch { e => fail agent.said("$from can't be read: ${rt.io_text(e)}") }
+    std.sys.Fs.close_quiet(move fd)
+    let p = asked(at, agent.snapshot.unpack_args())
+    p.input_from = from.clone()
+    agent.snapshot.run_with(p) catch { e => fail agent.said("git index-pack: ${e.text}") }
+}
+
+/// What a checkout was before it was made another.
+@derive(serde.Json, Eq, Show)
+pub struct Before {
+    head: str = ""
+    branch: str = ""
+    /// What the branch that came was here, or nothing.
+    refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+/// What a name stands for in the repository, or nothing.
+priv fn stands_for(at: str, name: str) -> str needs { rt.World } { ask(at, ["rev-parse", "-q", "--verify", name.clone()]) }
+
+pub fn before(at: str, s: Stands) -> Before needs { rt.World } {
+    let refs: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for n in s.refs.keys_cloned() { refs.insert(n.clone(), stands_for(at, n)) }
+    Before { head: head(at), branch: branch(at), refs }
+}
+
+/// Puts what `s` says in place, with the index from the file `index`: the branches and tags, what is
+/// checked out, and whom it follows. `new` says that nobody has the repository yet; in one that
+/// was there other branches and tags stay as they are.
+pub fn become_like(at: str, s: Stands, index: str, new: bool) needs { rt.World } fails { agent.Why } {
+    check(at, s)?
+    let own = "refs/heads/${s.branch}"
+    if s.shallow != "" && new {
+        for l in text.lines(s.shallow) { if !is_id(l.to_owned()) { fail agent.said("What came of a shallow repository can't be read") } }
+        rt.write_into(std.path.join(common_dir(at), "shallow"), s.shallow) catch { e => fail agent.said(rt.io_text(e)) }
+    }
+    let list = ""
+    for (name, id) in s.refs.entries_cloned() {
+        let had = stands_for(at, name)
+        let far = name.starts_with("refs/remotes/")
+        if new || had == "" || name == own || (far && (try git(at, ["merge-base", "--is-ancestor", had.clone(), id.clone()])).is_ok()) {
+            list.push("update $name $id\n")
+        }
+    }
+    git_with(at, ["update-ref", "--stdin"], list)?
+    if s.branch == "" { let _ = git(at, ["update-ref", "--no-deref", "HEAD", s.head.clone()])? }
+    else { let _ = git(at, ["symbolic-ref", "HEAD", own.clone()])? }
+    if new {
+        for (name, url) in s.remotes.entries_cloned() { let _ = git(at, ["remote", "add", "--", name.clone(), url.clone()])? }
+        for (name, main) in s.mains.entries_cloned() {
+            let far = "refs/remotes/$name/HEAD"
+            if is_ref(at, far) && is_ref(at, main) { let _ = git(at, ["symbolic-ref", far.clone(), main.clone()])? }
+        }
+        for (k, v) in s.whose.entries_cloned() { if agent.paths.among(k, WHOSE) { set(at, k, v)? } }
+    }
+    if s.follows is .Some((remote, merge)) && s.branch != "" && remotes(at).contains(remote) {
+        set(at, "branch.${s.branch}.remote", remote)?
+        set(at, "branch.${s.branch}.merge", merge)?
+    }
+    let dir = git_dir(at)
+    put_index(at, if rt.exists(index) { index } else { "" })?
+    for (f, words) in s.halfway.entries_cloned() { rt.write_into(std.path.join(dir, f), words) catch { e => fail agent.said(rt.io_text(e)) } }
+}
+
+priv fn set(at: str, k: str, v: str) needs { rt.World } fails { agent.Why } { let _ = git(at, ["config", "--local", k.clone(), v.clone()])? }
+
+/// Puts the file `from` in place of the index, or takes that away.
+priv fn put_index(at: str, from: str) needs { rt.World } fails { agent.Why } {
+    let to = std.path.join(git_dir(at), "index")
+    let put = if from == "" { try rt.remove_file(to) } else { try moved_in(from, agent.paths.beside(to, "index.cheaphand"), to) }
+    if put is .Err(e) && !(from == "" && e.kind is .NotFound) { fail agent.said("$to can't be written: ${rt.io_text(e)}") }
+}
+
+priv fn moved_in(from: str, new: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rt.copy_into(from, new)?
+    std.sys.Fs.rename(new, to)?
+}
+
+/// Puts a checkout back to what it was.
+pub fn go_back(at: str, b: Before, index: str) needs { rt.World } fails { agent.Why } {
+    // One that is checked out can't be taken away.
+    if b.branch == "" { let _ = git(at, ["update-ref", "--no-deref", "HEAD", b.head.clone()])? }
+    else { let _ = git(at, ["symbolic-ref", "HEAD", "refs/heads/${b.branch}"])? }
+    let list = ""
+    for (name, id) in b.refs.entries_cloned() { list.push(if id == "" { "delete $name\n" } else { "update $name $id\n" }) }
+    git_with(at, ["update-ref", "--stdin"], list)?
+    let dir = git_dir(at)
+    for f in HALFWAY { rt.remove_file(std.path.join(dir, f)) ?? () }
+    put_index(at, index)?
+}
+
+/// Whether all is there that the checkout is made of. `known` was there before.
+pub fn is_whole(at: str, s: Stands, known: Vec<str>) needs { rt.World } fails { agent.Why } {
+    if head(at) != s.head || branch(at) != s.branch { fail agent.said("$at isn't at the commit that came") }
+    let has = there(at, known)?
+    let args: Vec<str> = ["rev-list", "--objects", "--quiet"]
+    for (_, id) in s.refs.entries_cloned() { args.push(id.clone()) }
+    if s.head != "" { args.push(s.head.clone()) }
+    if args.len() > 3 {
+        args.push("--not")
+        for i in 0..std.num.min(has.len(), 200) { args.push(has[i].clone()) }
+        let _ = git(at, args)?
+    }
+}
+
+/// Has Git look at the files once, so that it needn't later.
+pub fn refresh(at: str) needs { rt.World } { let _ = ask(at, ["update-index", "-q", "--refresh"]) }
+
+/// The last commits of the branch that is checked out.
+pub fn line(at: str) -> Vec<str> needs { rt.World } { lines(ask(at, ["rev-list", "--max-count=2000", "HEAD"])) }
+
+/// Whether the branch `name` may become another commit, `id`, in the repository at `at` and nothing of it
+/// is lost: it isn't there, or `id` came after what it is, by its `line` of commits. If not, why.
+pub fn may_move(at: str, name: str, line: Vec<str>) needs { rt.World } fails { agent.Why } {
+    let full = "refs/heads/$name"
+    let had = stands_for(at, full)
+    if had == "" { return }
+    let all = lines(ask(at, ["worktree", "list", "--porcelain"]))
+    if branch(at) != name && all.contains("branch $full") { fail agent.said("$name is checked out elsewhere there") }
+    if !line.contains(had) { fail agent.said("$name has commits of its own there") }
+}
+
+/// The files that Git knows of.
+pub fn tracked(at: str) -> Map<str, bool> needs { rt.World } {
+    let out: Map<str, bool> = Map.new()
+    for p in pieces(ask(at, ["ls-files", "-z"])) { out.insert(p.clone(), true) }
+    out
+}
+
+pub fn stashes(at: str) -> u64 needs { rt.World } { lines(ask(at, ["stash", "list"])).len() }
+
+/// How many files are changed or new.
+pub fn changed(at: str) -> u64 needs { rt.World } { lines(ask(at, ["status", "--porcelain", "--untracked-files=all"])).len() }
+
+/// Whether something is changed, staged or new. What can't be known counts as such.
+pub fn is_changed(at: str) -> bool needs { rt.World } {
+    match try git(at, ["status", "--porcelain"]) { .Ok(t) => t != "", .Err(_) => true }
+}
+
+/// Whether some branch or tag has the commit that is checked out.
+pub fn is_reached(at: str) -> bool needs { rt.World } { ask(at, ["for-each-ref", "--contains", "HEAD", "--count=1"]) != "" }
+
+/// How many branches but the one that is checked out have commits that no remote has.
+pub fn other_branches(at: str) -> u64 needs { rt.World } {
+    let own = branch(at)
+    let (seen, n) = (0u64, 0u64)
+    for b in lines(ask(at, ["for-each-ref", "--format=%(refname:short)", "refs/heads"])) {
+        if b == own { continue }
+        // More of them take too long to go through.
+        if seen == 100 { break }
+        seen += 1
+        if ask(at, ["rev-list", "--max-count=1", "refs/heads/$b", "--not", "--remotes", "HEAD"]) != "" { n += 1 }
+    }
+    n
+}
+
+/// The object that a file is, if it is as the index has it and nothing is done to it on the way.
+pub fn same_blob(at: str, path: str) -> Option<str> needs { rt.World } {
+    let .Ok(entry) = try git(at, ["ls-files", "--stage", "--", ":(literal)$path"]) else { return .None }
+    let words = entry.split(" ")
+    if words.len() < 2 { return .None }
+    let .Ok(own) = try git(at, ["hash-object", "--no-filters", "--", path.clone()]) else { return .None }
+    if own == words[1] { .Some(own) } else { .None }
+}
+
+/// Writes an object of the repository into a file.
+pub fn write_blob(at: str, id: str, to: str) needs { rt.World } fails { agent.Why } {
+    if !is_id(id) { fail wrong(id) }
+    rt.write_into(to, "") catch { e => fail agent.said("$to: ${rt.io_text(e)}") }
+    let p = asked(at, ["cat-file", "blob", id.clone()])
+    p.out_to = to.clone()
+    agent.snapshot.run_with(p) catch { e => fail agent.said("git cat-file: ${e.text}") }
+}
+
+/// Whether a branch here can become `new` without losing a commit, now that all of those are here.
+pub fn comes_after(at: str, name: str, new: str) needs { rt.World } fails { agent.Why } {
+    let had = stands_for(at, "refs/heads/$name")
+    if had == "" || (try git(at, ["merge-base", "--is-ancestor", had.clone(), new.clone()])).is_ok() { return }
+    fail agent.said("$name has commits of its own in $at")
+}

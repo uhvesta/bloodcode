@@ -1,0 +1,525 @@
+/// What a session is that is to go elsewhere, and how it would stand here.
+namespace agent.carry
+
+/// How deep repositories in repositories are looked for.
+priv const DEEP: u64 = 6
+/// Most files that somebody is asked about.
+priv const MOST_ASKED: u64 = 200
+/// Most names of something that is missing in one line.
+priv const FEW: u64 = 4
+/// How much of a conversation's end is looked through for the programs that it uses.
+priv const MOST_READ: u64 = 8_388_608
+/// Programs that every machine has, or that are the shell's own.
+priv const COMMON: [str; 62] = [
+    ".", ":", "[", "alias", "awk", "bash", "break", "cat", "cd", "chmod", "command", "continue",
+    "cp", "curl", "cut", "date", "diff", "dirname", "basename", "echo", "env", "eval", "exec",
+    "exit", "export", "false", "find", "git", "grep", "head", "kill", "ln", "ls", "mkdir", "mv",
+    "printf", "ps", "pwd", "read", "rm", "rmdir", "sed", "set", "sh", "sleep", "sort", "source",
+    "tail", "tar", "tee", "test", "time", "touch", "tr", "trap", "true", "uniq", "unset", "wait",
+    "wc", "which", "xargs",
+]
+
+/// The folder of the checkout that `cwd` is in, or that itself.
+fn copied_at(cwd: str) -> str needs { std.sys.Fs } {
+    for d in agent.paths.ancestors(cwd) { if rt.exists(std.path.join(d, ".git")) { return d.clone() } }
+    cwd.clone()
+}
+
+/// The folder whose files go with a session that works in `cwd`.
+fn root_of(home: str, cwd: str) -> str needs { std.sys.Fs } { agent.space_of(home, cwd) ?? copied_at(cwd) }
+
+/// The sessions that a rewind left behind on the way to this one.
+priv fn left_behind(home: str, id: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let .Some(b) = agent.turns.Turns.load(home, id).0.back else { return }
+    if b.session == "" { return }
+    if !out.contains(b.session) && agent.load_session(home, b.session) is .Some(_) {
+        out.push(b.session.clone())
+        left_behind(home, b.session, mut out)
+    }
+}
+
+/// One that goes, and whether a rewind left it behind.
+struct Goes { s: agent.SessionInfo, left: bool }
+
+/// All that goes with the sessions `ids`: also what rewinds left behind, and the chats beside them.
+fn all_of(home: str, ids: Vec<str>) -> Vec<Goes> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    for id in ids { if !all.contains(id) { all.push(id.clone()) } }
+    let shown = all.len()
+    for id in ids { left_behind(home, id, mut all) }
+    let left = all.slice(shown, all.len())
+    for b in agent.sessions_beside(home) { if all.contains(b.origin.from) && !all.contains(b.id) { all.push(b.id.clone()) } }
+    let out: Vec<Goes> = []
+    for id in all { if agent.load_session(home, id) is .Some(s) { out.push(Goes { left: left.contains(s.id), s }) } }
+    out
+}
+
+/// Why the files of a folder don't go along, if so.
+priv fn too_much(home: str, user_home: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    if rt.is_in(user_home, root) { return .Some("It works in your home directory, whose files stay") }
+    if rt.is_in(root, home) && agent.space_of(home, root) is .None { return .Some("It works in cheaphand's own folder, which stays") }
+    if rt.is_dir(root) { .None } else { .Some("Its folder is gone") }
+}
+
+/// The plots in a folder: itself, and the repositories in it.
+priv fn plots(home: str, root: str, at: str, deep: u64, mut out: Vec<str>) needs { rt.World } fails { agent.snapshot.SnapError } {
+    let dir = in_root(root, at)
+    let inner = inner_of(home, dir)?
+    if agent.carry.git.is_one(dir) { for m in agent.carry.git.modules(dir) { inner.push(m.clone()) } }
+    out.push(at.clone())
+    inner.sort()
+    inner.dedup()
+    for i in inner {
+        let below = if at == "" { i.clone() } else { "$at/$i" }
+        if deep > 0 && agent.carry.git.is_one(std.path.join(root, below)) { plots(home, root, below, deep - 1, mut out)? }
+    }
+}
+
+priv fn inner_of(home: str, dir: str) -> Vec<str> needs { rt.World } fails { agent.snapshot.SnapError } {
+    let s = agent.snapshot.Shadow.open(home, dir)?
+    defer agent.snapshot.Shadow.close(move s)
+    s.inner()?
+}
+
+/// The folders whose files are kept together in `root`, by their paths in it. The Rust app keeps the
+/// copies of all of them open; here whoever needs one opens it.
+fn plots_of(home: str, root: str) -> Vec<str> needs { rt.World } fails { agent.snapshot.SnapError } {
+    let out: Vec<str> = []
+    plots(home, root, "", DEEP, mut out)?
+    out
+}
+
+/// The files of a tree that keys are kept in and that no commit has.
+fn secrets(dir: str, shadow: agent.snapshot.Shadow, tree: str) -> Vec<str> needs { rt.World } fails { agent.snapshot.SnapError } {
+    let kept: Vec<str> = []
+    for f in shadow.files(tree)? { if agent.shell.is_kept(f, std.path.join(dir, f)) { kept.push(f.clone()) } }
+    if !kept.is_empty() && agent.carry.git.is_one(dir) {
+        let known = agent.carry.git.tracked(dir)
+        kept.retain { f => !known.contains(f) }
+    }
+    kept
+}
+
+priv fn size_of(at: str, mut left: u64) -> u64 needs { std.sys.Fs } {
+    let .Ok(m) = try std.sys.Fs.stat(at) else { return 0 }
+    if !(m.kind is .Dir) { return m.len }
+    let sum: u64 = 0
+    for e in std.sys.Fs.list(at) ?? [] {
+        if left == 0 { break }
+        left -= 1
+        sum += size_of(std.path.join(at, e.name), mut left)
+    }
+    sum
+}
+
+/// Which files somebody has to decide about.
+priv fn asked(dir: str, secret: Vec<str>) -> Vec<protocol.GoingFile> needs { rt.World } {
+    let left: u64 = 50_000
+    let out: Vec<protocol.GoingFile> = []
+    for p in secret {
+        let at = std.path.join(dir, p)
+        out.push(protocol.GoingFile { bytes: size_of(at, mut left), path: at, secret: true })
+    }
+    if agent.carry.git.is_one(dir) {
+        for p in agent.carry.git.ignored(dir) {
+            if agent.spaces.is_made(p) { continue }
+            let plain = p[0..p.rskip_bytes(p.len(), { c => c == '/' })].clone()
+            let at = "${dir_with_slash(dir)}$p"
+            out.push(protocol.GoingFile { bytes: size_of(at, mut left), secret: agent.shell.is_kept(plain, std.path.join(dir, plain)), path: at })
+        }
+    }
+    // The ones that matter most come first.
+    out.sort_by { a, b => if a.secret != b.secret { b.secret.cmp(a.secret) } else { a.path.cmp(b.path) } }
+    out
+}
+
+/// `/a` and `/a/b`: joined as they are, so that a folder keeps the slash at its end.
+fn dir_with_slash(dir: str) -> str { if dir.ends_with("/") { dir.clone() } else { "$dir/" } }
+
+/// The names of what the model ran last.
+priv fn programs_of(env: Map<str, str>, id: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let at = std.path.join(std.path.join(agent.elsewhere.kept_in(env), id), "events.jsonl")
+    let .Ok(st) = try rt.stat(at) else { return }
+    let .Ok(f) = try rt.Lines.open(at, st.len.saturating_sub(MOST_READ), MOST_READ.saturating_mul(2)) else { return }
+    defer rt.Lines.close(move f)
+    let line = std.bytes.Bytes.new()
+    while f.next(mut line) ?? false {
+        if std.bytes.find(line, 0, std.num.min(line.len(), 64), "{\"type\":\"tool.execution_start\"") != 0 { continue }
+        let .Ok(v) = try serde.parse_bytes(line) else { continue }
+        let command = v.under("data").under("arguments").text("command").to_owned()
+        for c in agent.shell.parse(command).commands {
+            let words = agent.shell.unwrapped(c.words)
+            if words.is_empty() || !words[0].plain() { continue }
+            let n = words[0].text.clone()
+            if !n.contains("/") && !agent.paths.among(n, COMMON) && !out.contains(n) { out.push(n) }
+        }
+    }
+}
+
+priv fn is_on_path(env: Map<str, str>, name: str) -> bool needs { std.sys.Fs } {
+    for d in (agent.var_of(env, "PATH") ?? "").split(":") { if rt.is_file(std.path.join(d, name)) { return true } }
+    false
+}
+
+/// The version of the runtime that is installed, as its package says.
+priv fn runtime_of(c: agent.Config, env: Map<str, str>) -> str needs { std.sys.Fs } {
+    let .Some(found) = agent.find_runtime(c, env) else { return "" }
+    let at = rt.canonical(found) ?? found.clone()
+    let all = agent.paths.ancestors(at)
+    for i in 1..std.num.min(all.len(), 5) {
+        let .Ok(t) = try std.sys.Fs.read(std.path.join(all[i], "package.json")) else { continue }
+        if (try serde.parse_bytes(t)) is .Ok(v) { return v.text("version").to_owned() }
+    }
+    ""
+}
+
+priv fn add(name: str, mut to: Vec<str>) { if name != "" && !to.contains(name) { to.push(name.clone()) } }
+
+/// What is told of the sessions `ids`, the first of which was asked for. With `bare` their files stay.
+/// Fails with why they can't go, in words for the user.
+pub fn look(home: str, env: Map<str, str>, ids: Vec<str>, bare: bool) -> protocol.Going needs { rt.World } fails { agent.Why } {
+    let c = agent.Config.load(env) catch { e => fail agent.said("${e.text()}.") }
+    let all = all_of(home, ids)
+    if all.is_empty() || ids.is_empty() || ids[0] != all[0].s.id { fail agent.said("There is no such session, or nothing was said in it yet.") }
+    for x in all { if x.s.damaged is .Some(_) { fail agent.said(x.s.damage() ?? "") } }
+    let (host, system) = this()
+    let g = protocol.Going {
+        session: all[0].s.id.clone(), title: all[0].s.title.clone(), host, system,
+        home: c.user_home.clone(), folder: real_home(home), version: protocol.VERSION, runtime: runtime_of(c, env),
+    }
+    let roots: Vec<str> = []
+    let programs: Vec<str> = []
+    let wants = protocol.Needs { own_provider: !c.provider.is_null() }
+    for x in all {
+        let root = root_of(home, x.s.cwd)
+        if !roots.contains(root) { roots.push(root) }
+        add(x.s.model, mut wants.models)
+        add(x.s.profile, mut wants.profiles)
+        add(x.s.agent, mut wants.agents)
+        if !x.left { programs_of(env, x.s.id, mut programs) }
+        g.sessions.push(protocol.GoingSession {
+            id: x.s.id.clone(), title: x.s.title.clone(), cwd: x.s.cwd.clone(), model: x.s.model.clone(),
+            profile: x.s.profile.clone(), beside: x.s.origin.is_beside(), left: x.left,
+        })
+    }
+    programs.retain { p => is_on_path(env, p) }
+    programs.sort()
+    wants.programs = programs
+    let kit = agent.Kit.gather(c, env, c.user_home)
+    for s in kit.skills { if !(s.from is .Own) { wants.skills.push(s.name.clone()) } }
+    for p in kit.plugins { wants.plugins.push(p.name.clone()) }
+    wants.mcp_servers = keys_of(kit.mcp)
+    g.needs = wants
+    for root in roots { g.roots.push(look_at(home, c, root, bare, mut g.asks, mut g.stays)?) }
+    if g.asks.len() > MOST_ASKED { g.asks = g.asks.slice(0, MOST_ASKED) }
+    g
+}
+
+/// The names in an object.
+fn keys_of(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}
+
+/// cheaphand's folder as sessions write it down.
+fn real_home(home: str) -> str needs { std.sys.Fs } { rt.canonical(home) ?? home.clone() }
+
+priv fn look_at(home: str, c: agent.Config, root: str, bare: bool, mut asks: Vec<protocol.GoingFile>, mut stays: Vec<str>) -> protocol.GoingRoot
+    needs { rt.World } fails { agent.Why } {
+    let r = protocol.GoingRoot { path: root.clone(), space: agent.space_of(home, root) is .Some(_) }
+    if bare {
+        r.bare = "You want it so"
+        return r
+    }
+    if too_much(home, c.user_home, root) is .Some(why) {
+        r.bare = why
+        return r
+    }
+    let all = plots_of(home, root) catch { why => {
+        r.bare = "The files of ${text.tilde(root, c.user_home)} can't go along: ${why.text()}"
+        return r
+    } }
+    for at in all {
+        let dir = in_root(root, at)
+        let short = text.tilde(dir, c.user_home)
+        let took = match try taken(home, dir) {
+            .Ok(t) => t
+            .Err(why) => {
+                r.bare = "The files of $short can't go along: ${why.text()}"
+                r.plots = []
+                return r
+            }
+        }
+        let hidden = match took.hidden { .Ok(h) => h, .Err(e) => fail say(e) }
+        for a in asked(dir, hidden) { asks.push(a.clone()) }
+        if !agent.carry.git.is_one(dir) {
+            let files = took.files.saturating_sub(hidden.len()) + took.snap.skipped.len()
+            r.plots.push(protocol.Plot { at: at.clone(), files })
+            continue
+        }
+        if agent.carry.git.is_in(dir) is .Some(what) { fail agent.said("A $what is under way in $short. Finish it or stop it first.") }
+        let remotes = agent.carry.git.remotes(dir)
+        let stashes = agent.carry.git.stashes(dir)
+        if stashes > 0 { stays.push("${if stashes == 1 { "1 stash" } else { "$stashes stashes" }} of $short") }
+        let whole = r.space && rt.is_dir(std.path.join(dir, ".git"))
+        let others = if whole { 0 } else { agent.carry.git.other_branches(dir) }
+        if others > 0 {
+            stays.push("${if others == 1 { "1 other branch" } else { "$others other branches" }} of $short with commits that are pushed nowhere")
+        }
+        let first: Vec<str> = if remotes.is_empty() { agent.carry.git.first(dir) } else { [] }
+        r.plots.push(protocol.Plot { at: at.clone(), git: .Some(protocol.Checkout {
+            first, remotes, branch: agent.carry.git.branch(dir), head: agent.carry.git.head(dir), ahead: agent.carry.git.ahead(dir),
+            changed: agent.carry.git.changed(dir), line: agent.carry.git.line(dir),
+        }) })
+    }
+    r
+}
+
+/// The files of a folder as they are now, how many there are, and those that keys are kept in.
+priv struct Took { snap: agent.snapshot.Snap, files: u64, hidden: Result<Vec<str>, agent.snapshot.SnapError> }
+
+priv fn taken(home: str, dir: str) -> Took needs { rt.World } fails { agent.snapshot.SnapError } {
+    let s = agent.snapshot.Shadow.open(home, dir)?
+    defer agent.snapshot.Shadow.close(move s)
+    let snap = s.take()?
+    let hidden = try secrets(dir, s, snap.tree)
+    let files = if agent.carry.git.is_one(dir) { 0 } else { match try s.files(snap.tree) { .Ok(f) => f.len(), .Err(_) => 0 } }
+    Took { snap, files, hidden }
+}
+
+/// Where a folder of another machine belongs here: at the same place in the user's home directory.
+priv fn wanted(home: str, user_home: str, g: protocol.Going, r: protocol.GoingRoot) -> str needs { std.sys.Fs, rt.Machine } {
+    let name = agent.paths.name_of(r.path)
+    if r.space { return in_root(agent.spaces.spaces(home), name) }
+    if g.home != "" && agent.paths.within(r.path, g.home) is .Some(rest) { return in_root(user_home, rest) }
+    // Such as /srv/shop, if there is something like it here.
+    let up = std.path.parent(r.path) ?? "/"
+    if up != "/" && is_ours(up) { return r.path.clone() }
+    in_root(user_home, name)
+}
+
+/// Whether new folders can be made in this one.
+priv fn is_ours(dir: str) -> bool needs { std.sys.Fs, rt.Machine } { rt.is_dir(dir) && rt.Machine.takes(dir) }
+
+/// Where these sessions worked when they were here before.
+priv fn worked_at(home: str, g: protocol.Going, r: protocol.GoingRoot) -> Option<str> needs { std.sys.Fs } {
+    for s in g.sessions {
+        let .Some(within) = agent.paths.within(s.cwd, r.path) else { continue }
+        let .Some(own) = agent.load_session(home, s.id) else { continue }
+        if within == "" { return .Some(own.cwd.clone()) }
+        // A folder that was made for it is made again if it is gone.
+        let (all, end) = (rt.parts_of(own.cwd), rt.parts_of(within))
+        if end.len() > all.len() || all.slice(all.len() - end.len(), all.len()) != end { continue }
+        let up = agent.paths.ancestors(own.cwd)
+        if up.len() > end.len() { return .Some(up[end.len()].clone()) }
+    }
+    .None
+}
+
+/// Whether a folder is as the sessions left it when they went from here.
+fn is_as_left(home: str, ids: Vec<str>, dir: str) -> bool needs { rt.World } {
+    for id in ids {
+        let .Ok(t) = try std.sys.Fs.read(std.path.join(agent.session_dir(home, id), LEFT)) else { continue }
+        let .Ok(l) = try serde.decode_bytes<Left>(t) else { continue }
+        for p in l.plots {
+            if p.path != dir { continue }
+            return (try tree_now(home, dir)) is .Ok(tree) && tree == p.tree
+                && agent.carry.git.head(dir) == p.head && agent.carry.git.branch(dir) == p.branch
+        }
+    }
+    false
+}
+
+/// The tree of the files in a folder as they are.
+fn tree_now(home: str, dir: str) -> str needs { rt.World } fails { agent.snapshot.SnapError } {
+    let s = agent.snapshot.Shadow.open(home, dir)?
+    defer agent.snapshot.Shadow.close(move s)
+    s.take()?.tree.clone()
+}
+
+/// Whether it is a folder with nothing in it.
+fn is_empty_dir(dir: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list_lossless(dir)) is .Ok(l) && l.entries.is_empty() && l.invalid.is_empty() }
+
+/// Why what is in a folder that is here can't become what comes, if so.
+priv fn in_the_way(home: str, ids: Vec<str>, p: protocol.Plot, dir: str) -> Option<str> needs { rt.World } {
+    if !rt.exists(dir) || is_as_left(home, ids, dir) || is_empty_dir(dir) { return .None }
+    let .Some(g) = p.git else { return .Some("has files of its own") }
+    if !agent.carry.git.is_one(dir) { return .Some("is another folder") }
+    if !agent.carry.git.is_same(dir, g.remotes, g.first) { return .Some("is another repository") }
+    if agent.carry.git.is_in(dir) is .Some(_) || agent.carry.git.is_changed(dir) { return .Some("has changes of its own") }
+    if agent.carry.git.branch(dir) == "" && !agent.carry.git.is_reached(dir) { return .Some("has commits that no branch has") }
+    if g.branch == "" { return .None }
+    match try agent.carry.git.may_move(dir, g.branch, g.line) { .Ok(_) => .None, .Err(why) => .Some(why.text.clone()) }
+}
+
+/// A folder beside `at` that isn't there yet.
+priv fn beside(at: str, branch: str) -> str needs { std.sys.Fs } {
+    let name = agent.paths.name_of(at)
+    let word = ""
+    let n: u64 = 0
+    for c in branch.chars() {
+        if n == 40 { break }
+        n += 1
+        if text.is_word(c) { word.push_scalar(c) } else { word.push("-") }
+    }
+    if word != "" {
+        let p = agent.paths.beside(at, "$name-$word")
+        if (try std.sys.Fs.stat(p)).is_err() { return p }
+    }
+    let i: u64 = 2
+    while true {
+        let p = agent.paths.beside(at, "$name-$i")
+        if (try std.sys.Fs.stat(p)).is_err() { return p }
+        i += 1
+    }
+    ""
+}
+
+/// The folders of repositories that are known here, to look for one in.
+priv fn repositories(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for s in agent.list_sessions(home) {
+        for d in agent.paths.ancestors(s.cwd) {
+            if !rt.exists(std.path.join(d, ".git")) { continue }
+            if !out.contains(d) { out.push(d.clone()) }
+            break
+        }
+        if out.len() >= 200 { break }
+    }
+    out
+}
+
+/// How what is told of in `g` would stand here. `live` are the folders of open sessions.
+pub fn room(home: str, env: Map<str, str>, g: protocol.Going, live: Vec<str>) -> protocol.Room needs { rt.World } {
+    let (host, _) = this()
+    let out = protocol.Room { host }
+    let c = match try agent.Config.load(env) {
+        .Ok(c) => c
+        .Err(e) => {
+            out.no = "${e.text()}."
+            return out
+        }
+    }
+    out.home = c.user_home.clone()
+    for s in g.sessions {
+        if agent.load_session(home, s.id) is .Some(_) && agent.load_about(home, s.id).went is .None {
+            out.no = "${out.host} has this session already. It is the same machine, or somebody copied it there."
+            return out
+        }
+    }
+    if is_older(runtime_of(c, env), g.runtime) || is_older(protocol.VERSION, g.version) {
+        out.no = "cheaphand on ${out.host} is older than the one that the session comes from, and may not be able to read it. Bring that one up to date first."
+        return out
+    }
+    // What was laid out here earlier waits for nothing: the session is still there.
+    drop_waiting(home, g.session)
+    let known = repositories(home)
+    for r in g.roots { out.roots.push(room_for(home, c, g, r, live, known)) }
+    out.misses = misses(c, env, g)
+    out
+}
+
+/// By the numbers in them; what can't be read is no reason.
+fn is_older(a: str, b: str) -> bool {
+    let (.Some(x), .Some(y)) = (numbers(a), numbers(b)) else { return false }
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return x[i] < y[i] } }
+    x.len() < y.len()
+}
+
+priv fn numbers(t: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for n in t.split(".") { out.push((try rt.whole(n)).ok() ?? return .None) }
+    .Some(out)
+}
+
+priv fn room_for(home: str, c: agent.Config, g: protocol.Going, r: protocol.GoingRoot, live: Vec<str>, known: Vec<str>) -> protocol.RoomRoot
+    needs { rt.World } {
+    let was = worked_at(home, g, r) ?? wanted(home, c.user_home, g, r)
+    let want = rt.canonical(was) ?? was.clone()
+    // Whatever is there is where it goes on.
+    if r.bare != "" { return protocol.RoomRoot { path: if rt.is_dir(want) { want } else { "" }, how: .Bare } }
+    let short = text.tilde(want, c.user_home)
+    let ids = g.sessions.map { s => s.id.clone() }
+    let why = ""
+    if rt.exists(want) && live.any({ l => rt.is_in(l, want) }) { why = "Another session works in $short there" }
+    for p in r.plots {
+        if why != "" { break }
+        if in_the_way(home, ids, p, in_root(want, p.at)) is .Some(w) { why = "${if p.at == "" { short.clone() } else { "$short/${p.at}" }} there $w" }
+    }
+    // A repository in a folder that is there otherwise would have to be put into it.
+    let (path, how) = if why != "" {
+        let branch = if !r.plots.is_empty() && r.plots[0].git is .Some(x) { x.branch.clone() } else { "" }
+        (beside(want, branch), protocol.How.Beside)
+    } else { (want.clone(), if rt.exists(want) { protocol.How.There } else { protocol.How.New }) }
+    let plots: Vec<protocol.Known> = []
+    for p in r.plots { plots.push(has_of(p, in_root(want, p.at), how, known)) }
+    protocol.RoomRoot { path, how, why, plots }
+}
+
+/// What is here of the repository of a plot, whose folder would be `own`.
+priv fn has_of(p: protocol.Plot, own: str, how: protocol.How, known: Vec<str>) -> protocol.Known needs { rt.World } {
+    let .Some(g) = p.git else { return protocol.Known {} }
+    // One that stays as it is has to be known by itself.
+    if how is .There && agent.carry.git.is_one(own) { return agent.carry.git.known(own) }
+    let all: Vec<str> = [own.clone()]
+    for k in known { all.push(k.clone()) }
+    for d in all {
+        if agent.carry.git.is_one(d) && agent.carry.git.is_same(d, g.remotes, g.first) && agent.carry.git.is_full(d) { return agent.carry.git.known(d) }
+    }
+    protocol.Known {}
+}
+
+/// A few names, and how many more there are.
+priv fn some(names: Vec<str>) -> str {
+    let few = std.text.join(names.slice(0, std.num.min(names.len(), FEW)), ", ")
+    if names.len() > FEW { "$few and ${names.len() - FEW} more" } else { few }
+}
+
+/// One line for all that aren't here of those.
+priv fn miss(all: Vec<str>, has: Vec<str>, one: str, many: str, mut out: Vec<str>) {
+    let gone: Vec<str> = []
+    for x in all { if !has.contains(x) { gone.push(x.clone()) } }
+    if gone.len() == 1 { out.push("$one ${gone[0]}") } else if gone.len() > 1 { out.push("$many ${some(gone)}") }
+}
+
+/// What the sessions have where they are and wouldn't have here.
+priv fn misses(c: agent.Config, env: Map<str, str>, g: protocol.Going) -> Vec<str> needs { rt.World } {
+    let kit = agent.Kit.gather(c, env, c.user_home)
+    let out: Vec<str> = []
+    if agent.find_runtime(c, env) is .None { out.push("The Copilot runtime") }
+    for m in models_gone(c, g.needs) {
+        out.push(if c.model == "" { "The model $m: it goes on with the account's own there" } else { "The model $m: it goes on with ${c.model}" })
+    }
+    let programs: Vec<str> = []
+    for p in g.needs.programs { if is_on_path(env, p) { programs.push(p.clone()) } }
+    miss(g.needs.programs, programs, "The program", "The programs", mut out)
+    let profiles: Vec<str> = []
+    for p in g.needs.profiles { if (try kit.profiles.get(p)).is_ok() { profiles.push(p.clone()) } }
+    miss(g.needs.profiles, profiles, "The profile", "The profiles", mut out)
+    miss(g.needs.agents, kit.agents.map { k => k.name.clone() }, "The agent", "The agents", mut out)
+    miss(g.needs.skills, kit.skills.map { k => k.name.clone() }, "The skill", "The skills", mut out)
+    miss(g.needs.plugins, kit.plugins.map { k => k.name.clone() }, "The plugin", "The plugins", mut out)
+    miss(g.needs.mcp_servers, keys_of(kit.mcp), "The MCP server", "The MCP servers", mut out)
+    out
+}
+
+/// A model without what says that it has a long context.
+priv fn plain_model(m: str) -> str {
+    let end = m.len()
+    while m[0..end].ends_with(protocol.LONG) { end -= protocol.LONG.len() }
+    m[0..end].clone()
+}
+
+/// The models that can't be had here, as far as that is known.
+fn models_gone(c: agent.Config, n: protocol.Needs) -> Vec<str> needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    for k in agent.load_sizes(c.home).keys_view() { known.push(plain_model(k)) }
+    let out: Vec<str> = []
+    for m in n.models {
+        // Whose names mean the same only where the same provider is meant.
+        let has = if n.own_provider || !c.provider.is_null() { n.own_provider && !c.provider.is_null() } else { known.is_empty() || known.contains(plain_model(m)) }
+        if !has { out.push(m.clone()) }
+    }
+    out
+}

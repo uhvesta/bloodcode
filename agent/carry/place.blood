@@ -1,0 +1,673 @@
+/// Takes a parcel in and lays it out: first the folders, then the sessions, which nobody sees before
+/// the other machine has let go of them. What was here and is changed can be put back.
+namespace agent.carry
+
+priv const PART: str = "part"
+priv const COMES: str = "parcel.json"
+priv const STATE: str = "state.json"
+
+/// What was done here so far, written down before it is.
+@derive(serde.Json, Eq, Show)
+priv struct State {
+    /// All of it is laid out, and only waits for the word.
+    done: bool = false
+    ids: Vec<str> = []
+    /// Where the runtime's records lie until then.
+    talks: str = ""
+    /// Folders that weren't there.
+    made: Vec<str> = []
+    changed: Vec<Changed> = []
+    /// What was said once it was.
+    placed: protocol.Placed = protocol.Placed {}
+    /// How each folder was when it was laid out.
+    stood: Vec<(str, str)> = []
+}
+
+/// A checkout that was here, as it was.
+@derive(serde.Json, Eq, Show)
+priv struct Changed {
+    path: str = ""
+    git: Option<agent.carry.git.Before> = .None
+    tree: str = ""
+    /// Its index, in the folder of the move.
+    index: Option<str> = .None
+}
+
+priv fn state(dir: str) -> Option<State> needs { std.sys.Fs } {
+    let .Ok(t) = try std.sys.Fs.read(std.path.join(dir, STATE)) else { return .None }
+    (try serde.decode_bytes<State>(t)).ok()
+}
+
+priv fn save(dir: str, s: State) needs { rt.Disk } fails { agent.Why } {
+    agent.write_whole(std.path.join(dir, STATE), serde.encode(s)) catch { e => fail io_at(dir, e) }
+}
+
+/// Whether what lies in this folder of a move only waits for the word.
+fn waits(dir: str) -> bool needs { std.sys.Fs } { state(dir) is .Some(s) && s.done }
+
+priv fn parcel_in(dir: str) -> Option<protocol.Parcel> needs { std.sys.Fs } {
+    let .Ok(t) = try std.sys.Fs.read(std.path.join(dir, COMES)) else { return .None }
+    (try serde.decode_bytes<protocol.Parcel>(t)).ok()
+}
+
+/// Whether a folder of a move has this session, which is laid out or was to be.
+fn laid_is_of(dir: str, session: str) -> bool needs { std.sys.Fs } { parcel_in(dir) is .Some(p) && p.session == session }
+
+/// Whether something has this name, be it a link to nowhere.
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).is_ok() }
+
+/// Makes room for a parcel, and says how much of it is here from an earlier time. Fails with why there
+/// is none, in words for the user.
+pub fn begin_part(home: str, p: protocol.Parcel) -> u64 needs { rt.World } fails { agent.Why } {
+    let dir = dir_of(home, p.id)?
+    make_own(dir)?
+    let part = std.path.join(dir, PART)
+    let len = match try rt.stat(part) { .Ok(m) => m.len, .Err(_) => 0 }
+    if parcel_in(dir) is .Some(had) && had == p && len <= p.bytes { return len }
+    // Once as it comes, and once laid out.
+    let takes = p.bytes.saturating_mul(2)
+    if rt.Machine.free(dir) is .Some(free) && free < takes {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        fail agent.said("It takes ${text.bytes(takes)}, and the disk there has ${text.bytes(free)} left")
+    }
+    let fd = rt.open_mode(part, .Truncate, 0o600) catch { e => fail io_at(part, e) }
+    std.sys.Fs.close_quiet(move fd)
+    let at = std.path.join(dir, COMES)
+    agent.write_whole(at, serde.encode(p)) catch { e => fail io_at(at, e) }
+    0
+}
+
+/// Adds a piece that belongs at `at`, and says how much there is then. One that was here before
+/// changes nothing. Fails if it can't be written, or something before it is missing.
+pub fn write_part(home: str, id: str, at: u64, data: [u8]) -> u64 needs { std.sys.Fs } fails { agent.Why } {
+    let path = std.path.join(dir_of(home, id)?, PART)
+    // It is there since `begin_part`.
+    let len = (rt.stat(path) catch { e => fail io_at(path, e) }).len
+    if at > len { fail agent.said("A piece of it is missing") }
+    let skip = std.num.min(len - at, data.len())
+    let fd = std.sys.Fs.open(path, .Append) catch { e => fail io_at(path, e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data[skip..data.len()]) catch { e => fail io_at(path, e) }
+    len + (data.len() - skip)
+}
+
+/// How long a file is, and the SHA-256 of it.
+priv fn summed(path: str) -> (u64, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sum = std.crypto.Sha256.new()
+    let len: u64 = 0
+    let piece = std.bytes.Bytes.with_capacity(HELD)
+    while true {
+        piece.clear()
+        if std.sys.Fs.read_some_max(fd, mut piece, HELD)? == 0 { return (len, hex(sum.finish())) }
+        sum.update(piece)
+        len += piece.len()
+    }
+    (len, "")
+}
+
+/// The `len` bytes from `at` on, all of them.
+priv fn bytes_at(path: str, at: u64, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let out = std.bytes.Bytes.new()
+    while out.len() < len {
+        if std.sys.Fs.read_at(fd, at + out.len(), std.num.min(len - out.len(), HELD), mut out)? == 0 { fail std.sys.io(.UnexpectedEof, path) }
+    }
+    out
+}
+
+/// Reads what is in the parcel, once it is known to be whole.
+priv fn open(dir: str) -> Index needs { std.sys.Fs } fails { agent.Why } {
+    let gone = "What came is gone"
+    let .Some(p) = parcel_in(dir) else { fail agent.said(gone) }
+    let part = std.path.join(dir, PART)
+    if !rt.is_file(part) { fail agent.said(gone) }
+    let (len, sum) = summed(part) catch { e => fail io_at(dir, e) }
+    if len != p.bytes || sum != p.sum {
+        // Going on with it would bring the same.
+        rt.remove_file(std.path.join(dir, COMES)) ?? ()
+        fail agent.said("What came isn't what was sent. Try it again")
+    }
+    let unread = "What came can't be read"
+    if len < 8 { fail agent.said(unread) }
+    let end = bytes_at(part, len - 8, 8) catch { _ => fail agent.said(unread) }
+    let at: u64 = 0
+    for i in 0..8u64 { at = (at << 8) | end.byte(i).to_u64() }
+    let all = bytes_at(part, at, len.saturating_sub(at).saturating_sub(8)) catch { _ => fail agent.said(unread) }
+    let index = serde.decode_bytes<Index>(all) catch { e => fail agent.said("$unread: ${serde.text(e)}") }
+    check(index, len)?
+    index
+}
+
+priv fn odd_name(what: str) -> agent.Why { agent.said("What came names ${text.quoted(what)}, which can't be") }
+
+/// Everything in it has to stay in the places that are meant for it, whatever the other machine is.
+priv fn check(index: Index, len: u64) needs {} fails { agent.Why } {
+    if index.format != FORMAT { fail agent.said("It was packed by another version of cheaphand. Bring both up to date") }
+    for s in index.sessions {
+        if !is_plain(s.id) || s.root >= index.roots.len() { fail odd_name(s.id) }
+        if s.within != "" && !is_below(s.within) { fail odd_name(s.within) }
+    }
+    for r in index.roots {
+        for i in 0..r.plots.len() {
+            let p = r.plots[i]
+            if (p.at != "" && is_odd(p.at)) || (p.of is .Some(o) && o >= i) { fail odd_name(p.at) }
+        }
+    }
+    for p in index.parts {
+        if p.at > len || p.len > len - p.at { fail agent.said("What came can't be read") }
+        if !fits(index, p.what) { fail odd_name(told(p.what)) }
+    }
+}
+
+/// No folder in another, or Git's own.
+priv fn is_odd(path: str) -> bool { !is_below(path) || path.split("/").any { c => std.text.ascii_lower_str(c) == ".git" } }
+
+priv fn fits(index: Index, w: What) -> bool {
+    let plot = match w {
+        .Record { session, path } | .Talk { session, path } => return index.sessions.any({ s => s.id == session }) && is_below(path)
+        .Received { name } => return is_below(name) && !name.contains("/") && !name.starts_with(".")
+        .Copies { root, at } => return root < index.roots.len() && (at == "" || is_below(at))
+        .Objects { root, plot } | .GitIndex { root, plot } => return has_plot(index, root, plot)
+        .File { root, plot, .. } | .Link { root, plot, .. } | .Blob { root, plot, .. } => has_plot(index, root, plot)
+    }
+    // A checkout's own `.git` is Git's to write; one in a folder that was picked isn't.
+    let path = path_in(w)
+    plot && is_below(path) && !text.lower(path).starts_with(".git/")
+}
+
+priv fn has_plot(index: Index, root: u64, plot: u64) -> bool { root < index.roots.len() && plot < index.roots[root].plots.len() }
+
+/// The path of a file, a link or a blob in its plot.
+priv fn path_in(w: What) -> str { if w is .File { path, .. } | .Link { path, .. } | .Blob { path, .. } { path.clone() } else { "" } }
+
+/// As Rust writes it.
+priv fn told(w: What) -> str {
+    match w {
+        .Record { session, path } => "Record { session: ${text.quoted(session)}, path: ${text.quoted(path)} }"
+        .Talk { session, path } => "Talk { session: ${text.quoted(session)}, path: ${text.quoted(path)} }"
+        .Received { name } => "Received { name: ${text.quoted(name)} }"
+        .Objects { root, plot } => "Objects { root: $root, plot: $plot }"
+        .Copies { root, at } => "Copies { root: $root, at: ${text.quoted(at)} }"
+        .GitIndex { root, plot } => "GitIndex { root: $root, plot: $plot }"
+        .File { root, plot, path, mode, large } => "File { root: $root, plot: $plot, path: ${text.quoted(path)}, mode: $mode, large: $large }"
+        .Link { root, plot, path } => "Link { root: $root, plot: $plot, path: ${text.quoted(path)} }"
+        .Blob { root, plot, path, mode, id } => "Blob { root: $root, plot: $plot, path: ${text.quoted(path)}, mode: $mode, id: ${text.quoted(id)} }"
+    }
+}
+
+/// A parcel that is laid out.
+priv struct Laying {
+    home: str
+    dir: str
+    /// The file that it is in.
+    file: str
+    index: Index
+    state: State
+    notes: Vec<str> = []
+    user_home: str
+}
+
+/// Lays out the parcel `id` as `room` says. The sessions wait for [[settle]]. Fails with why it can't
+/// be, in words for the user, and then all is as it was.
+pub fn place(home: str, env: Map<str, str>, id: str, room: protocol.Room) -> protocol.Placed needs { rt.World } fails { agent.Why } {
+    let dir = dir_of(home, id)?
+    let held = hold(home)
+    defer agent.let_go(move held)
+    // It was asked before, and the answer got lost.
+    if state(dir) is .Some(s) && s.done { return s.placed.clone() }
+    let c = agent.Config.load(env) catch { e => fail agent.said("${e.text()}.") }
+    // One that was broken off in the middle is no beginning.
+    undo(home, dir)
+    let index = open(dir)?
+    let l = Laying {
+        home: home.clone(), file: std.path.join(dir, PART),
+        state: State { ids: index.sessions.map { s => s.id.clone() }, talks: std.path.join(agent.elsewhere.kept_in(env), ".cheaphand-$id") },
+        user_home: c.user_home.clone(), dir, index,
+    }
+    match try l.lay(c, env, room) {
+        .Ok(_) => {
+            rt.remove_file(l.file) ?? ()
+            l.state.placed.clone()
+        }
+        .Err(why) => {
+            undo(home, l.dir)
+            fail why
+        }
+    }
+}
+
+priv fn Laying.save(l: Laying) needs { rt.Disk } fails { agent.Why } { save(l.dir, l.state)? }
+
+priv fn Laying.lay(mut l: Laying, c: agent.Config, env: Map<str, str>, room: protocol.Room) needs { rt.World } fails { agent.Why } {
+    if room.roots.len() != l.index.roots.len() { fail agent.said("The folders aren't those that were asked about") }
+    for id in l.state.ids {
+        if agent.load_session(l.home, id) is .Some(_) && agent.load_about(l.home, id).went is .None { fail agent.said("The session is here already") }
+    }
+    l.save()?
+    let paths: Vec<str> = []
+    for n in 0..room.roots.len() {
+        let r = room.roots[n].clone()
+        if !(r.how is .Bare || l.index.roots[n].bare) {
+            l.lay_root(n, r)?
+            paths.push(r.path.clone())
+        } else if r.path == "" || !rt.is_dir(r.path) {
+            let new = agent.make_space(l.home) catch { e => fail io_at(l.home, e) }
+            l.state.made.push(new.clone())
+            l.save()?
+            paths.push(new)
+        } else { paths.push(r.path.clone()) }
+    }
+    let pairs: Vec<(str, str)> = []
+    for n in 0..paths.len() { pairs.push((l.index.roots[n].path.clone(), paths[n].clone())) }
+    let m = Moved.new(pairs, (l.index.folder.clone(), real_home(l.home)))
+    let cwd = l.lay_sessions(c, env, m, paths)?
+    l.state.placed = protocol.Placed { cwd, notes: std.mem.replace(mut l.notes, []) }
+    l.state.done = true
+    l.save()?
+}
+
+priv fn Laying.short(l: Laying, p: str) -> str { text.tilde(p, l.user_home) }
+
+/// Writes a part into a file of the move's.
+priv fn Laying.take(l: Laying, part: Part, to: str) needs { std.sys.Fs } fails { agent.Why } {
+    let whole = taken_out(l.file, part, to) catch { e => fail io_at(to, e) }
+    if !whole { fail agent.said("$to: unexpected end of file") }
+}
+
+priv fn taken_out(from: str, part: Part, to: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let input = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let out = rt.open_mode(to, .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move out)
+    let done: u64 = 0
+    let piece = std.bytes.Bytes.with_capacity(HELD)
+    while done < part.len {
+        piece.clear()
+        let n = std.sys.Fs.read_at(input, part.at + done, std.num.min(part.len - done, HELD), mut piece)?
+        if n == 0 { return false }
+        std.sys.Fs.write_all(out, piece)?
+        done += n
+    }
+    true
+}
+
+/// The parts of a plot that are files, or that are what goes before them.
+priv enum Kind { Objects, GitIndex, Files }
+
+priv fn Laying.parts(l: Laying, n: u64, i: u64, kind: Kind) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in l.index.parts {
+        let fits = match p.what {
+            .Objects { root, plot } => kind is .Objects && root == n && plot == i
+            .GitIndex { root, plot } => kind is .GitIndex && root == n && plot == i
+            .File { root, plot, .. } | .Link { root, plot, .. } | .Blob { root, plot, .. } => kind is .Files && root == n && plot == i
+            _ => false
+        }
+        if fits { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn Laying.lay_root(mut l: Laying, n: u64, r: protocol.RoomRoot) needs { rt.World } fails { agent.Why } {
+    let root = r.path.clone()
+    if !root.starts_with("/") { fail agent.said("${text.quoted(root)} is no folder") }
+    let is = is_there(root)
+    if !(r.how is .There) && is && !is_empty_dir(root) { fail agent.said("${l.short(root)} is there by now") }
+    if !is { l.make(root)? }
+    let plots = l.index.roots[n].plots.clone()
+    for i in 0..plots.len() {
+        let p = plots[i].clone()
+        let known = ""
+        for k in r.plots {
+            if known == "" && k.path != "" && p.git is .Some(g) && agent.carry.git.is_one(k.path)
+                && agent.carry.git.is_same(k.path, g.remotes, []) && agent.carry.git.is_full(k.path) { known = k.path.clone() }
+        }
+        // The one that it would have been, or has no remotes to go by.
+        if known == "" && i < r.plots.len() { known = r.plots[i].path.clone() }
+        let of: Option<str> = if p.of is .Some(o) { .Some(in_root(root, plots[o].at)) } else { .None }
+        l.lay_plot(n, i, p, in_root(root, p.at), of, known)?
+    }
+}
+
+/// Makes a folder that wasn't there, and writes that down first.
+priv fn Laying.make(mut l: Laying, at: str) needs { rt.Disk } fails { agent.Why } {
+    l.state.made.push(at.clone())
+    l.save()?
+    make_all(at)?
+}
+
+/// Lays out one folder with its files, and the repository that it is.
+priv fn Laying.lay_plot(mut l: Laying, n: u64, i: u64, p: Laid, at: str, of: Option<str>, known: str) needs { rt.World } fails { agent.Why } {
+    let was_git = agent.carry.git.is_one(at)
+    if !is_there(at) { l.make(at)? }
+    let fresh = is_empty_dir(at)
+    // How it is before anything is done to it.
+    let tracked: Map<str, bool> = Map.new()
+    let left = is_as_left(l.home, l.state.ids, at)
+    if !fresh {
+        if was_git != p.git.is_some() { fail agent.said("${l.short(at)} is something else by now") }
+        if was_git {
+            if !left && (agent.carry.git.is_in(at) is .Some(_) || agent.carry.git.is_changed(at)) { fail agent.said("${l.short(at)} has changes of its own by now") }
+            tracked = agent.carry.git.tracked(at)
+        } else if !left && p.at != "" { fail agent.said("${l.short(at)} has files of its own by now") }
+        let c = Changed { path: at.clone(), tree: tree_now(l.home, at) catch { e => fail say(e) } }
+        if p.git is .Some(g) {
+            c.git = .Some(agent.carry.git.before(at, g))
+            let index = std.path.join(l.dir, "index-$n-$i")
+            agent.carry.git.copy_index(at, index)?
+            if rt.exists(index) { c.index = .Some(index) }
+        }
+        l.state.changed.push(c)
+        l.save()?
+    }
+
+    let incoming = std.path.join(l.dir, "incoming")
+    if p.git is .Some(g) {
+        if !fresh {
+            l.unpack(n, i, at, incoming)?
+            if !left && g.branch != "" { agent.carry.git.comes_after(at, g.branch, g.head)? }
+        } else if of is .Some(main) {
+            rt.remove_dir(at) catch { e => fail io_at(at, e) }
+            // Its commits have to be there first.
+            l.unpack(n, i, main, incoming)?
+            agent.carry.git.make_beside(main, at, g)?
+        } else {
+            agent.carry.git.make(at, g, known)?
+            l.unpack(n, i, at, incoming)?
+        }
+        rt.remove_file(incoming) ?? ()
+        for part in l.parts(n, i, .GitIndex) { l.take(part, incoming)? }
+        agent.carry.git.become_like(at, g, incoming, fresh && of is .None)?
+        rt.remove_file(incoming) ?? ()
+    }
+
+    // The files, by way of cheaphand's own copies.
+    let shadow = agent.snapshot.Shadow.open(l.home, at) catch { e => fail say(e) }
+    defer agent.snapshot.Shadow.close(move shadow)
+    for part in l.index.parts.clone() {
+        if !(part.what is .Copies { root, at: where_ } && root == n && where_ == p.at) { continue }
+        l.take(part, incoming)?
+        shadow.unpack(incoming) catch { e => fail say(e) }
+        rt.remove_file(incoming) ?? ()
+    }
+    let now = shadow.take() catch { e => fail say(e) }
+    let paths: Vec<str> = []
+    for c in shadow.changes(now.tree, p.tree) catch { e => fail say(e) } {
+        // Keys didn't go along, so that none came says nothing of them.
+        let key = c.kind == "deleted" && !tracked.contains(c.path) && agent.shell.is_kept(c.path, std.path.join(at, c.path))
+        if !key { paths.push(c.path.clone()) }
+    }
+    let done = shadow.restore(p.tree, now.tree, paths) catch { e => fail say(e) }
+    for f in done.failed {
+        // What Git ignores here for its user isn't seen.
+        if !shadow.is_at(p.tree, f) {
+            fail agent.said("${l.short(std.path.join(at, f))} can't be written as it is on ${l.index.host}. A disk that takes two names for one, or not every name, can't hold it")
+        }
+    }
+    for f in now.skipped { if tracked.contains(f) && !p.large.contains(f) { rt.remove_file(std.path.join(at, f)) ?? () } }
+    l.lay_files(n, i, at)?
+    if p.git is .Some(g) {
+        // One that isn't there counts as deleted, and an empty one as not fetched.
+        for m in agent.carry.git.modules(at) { rt.make_dirs(std.path.join(at, m), 0o777) ?? () }
+        agent.carry.git.refresh(at)
+        agent.carry.git.is_whole(at, g, [])?
+    }
+    let stood = shadow.take() catch { e => fail say(e) }
+    l.state.stood.push((at.clone(), stood.tree.clone()))
+    l.save()?
+}
+
+priv fn Laying.unpack(l: Laying, n: u64, i: u64, to: str, by: str) needs { rt.World } fails { agent.Why } {
+    for part in l.parts(n, i, .Objects) {
+        l.take(part, by)?
+        agent.carry.git.unpack(to, by)?
+    }
+}
+
+/// Files that came as they are.
+priv fn Laying.lay_files(mut l: Laying, n: u64, i: u64, at: str) needs { rt.World } fails { agent.Why } {
+    for part in l.parts(n, i, .Files) {
+        let path = path_in(part.what)
+        let large = part.what is .Blob { .. } || (part.what is .File { large, .. } && large)
+        let to = std.path.join(at, path)
+        if behind_link(at, path) { fail agent.said("A folder on the way to ${l.short(to)} is a link here") }
+        if !large && is_there(to) {
+            l.notes.push("${l.short(to)} was there already, and stays as it was.")
+            continue
+        }
+        if (try std.path.parent(to)) is .Ok(d) { make_all(d)? }
+        let new = std.path.join(l.dir, "file")
+        let bits: u32 = 0
+        match part.what {
+            .Blob { id, mode, .. } => {
+                bits = mode
+                agent.carry.git.write_blob(at, id, new)?
+            }
+            .File { mode, .. } => {
+                bits = mode
+                l.take(part, new)?
+            }
+            _ => {
+                l.take(part, new)?
+                let .Some(target) = agent.text_of_file(new) else { fail agent.said("$new: ${agent.NO_TEXT}") }
+                std.sys.Fs.symlink(target, to) catch { e => fail io_at(to, e) }
+                continue
+            }
+        }
+        put_file(new, to, bits) catch { e => fail io_at(to, e) }
+    }
+}
+
+priv fn Laying.lay_sessions(mut l: Laying, c: agent.Config, env: Map<str, str>, m: Moved, paths: Vec<str>) -> str needs { rt.World } fails { agent.Why } {
+    let kit = agent.Kit.gather(c, env, c.user_home)
+    let main = ""
+    for s in l.index.sessions.clone() {
+        let records = std.path.join(l.records(), s.id)
+        make_own(records)?
+        // One that nothing was said in yet has no conversation.
+        if l.index.parts.any({ p => p.what is .Talk { session, .. } && session == s.id }) { make_own(std.path.join(l.state.talks, s.id))? }
+        for p in l.index.parts.clone() {
+            if p.what is .Record { session, .. } | .Talk { session, .. } && session == s.id { l.lay_record(p, m)? }
+        }
+        let within = in_root(paths[s.root], s.within)
+        let cwd = if rt.is_dir(within) { within } else { paths[s.root].clone() }
+        l.record(records, c, kit, m, cwd, l.index.roots[s.root].bare)?
+        if s.id == l.index.session { main = cwd }
+    }
+    for p in l.index.parts {
+        let .Received { name } = p.what else { continue }
+        let to = std.path.join(std.path.join(l.home, "received"), name)
+        if rt.exists(to) { continue }
+        make_own(std.path.parent(to) ?? l.home.clone())?
+        l.take(p, to)?
+    }
+    main
+}
+
+priv fn Laying.records(l: Laying) -> str { std.path.join(l.dir, "records") }
+
+priv fn Laying.lay_record(l: Laying, part: Part, m: Moved) needs { std.sys.Fs } fails { agent.Why } {
+    let (base, session, path, talk) = match part.what {
+        .Record { session, path } => (l.records(), session.clone(), path.clone(), false)
+        .Talk { session, path } => (l.state.talks.clone(), session.clone(), path.clone(), true)
+        _ => return
+    }
+    let to = std.path.join(std.path.join(base, session), path)
+    if (try std.path.parent(to)) is .Ok(d) { make_all(d)? }
+    if talk && path == "events.jsonl" {
+        copy_talk(l.file, part.at, part.len, to, m) catch { e => fail io_at(to, e) }
+        return
+    }
+    if talk && path != "workspace.yaml" { return l.take(part, to)? }
+    let all = bytes_at(l.file, part.at, part.len) catch { e => fail io_at(to, e) }
+    if talk {
+        let .Ok(words) = try all.to_str() else { fail agent.said("$to: ${agent.NO_TEXT}") }
+        put(to, workspace(words, m)) catch { e => fail io_at(to, e) }
+        return
+    }
+    if path == "notes.json" {
+        match notes(all, m) {
+            .Some(new) => put(to, new) catch { e => fail io_at(to, e) }
+            .None => put(to, all) catch { e => fail io_at(to, e) }
+        }
+        return
+    }
+    put(to, m.kept(all)) catch { e => fail io_at(to, e) }
+}
+
+/// Has the record of a session say what holds for it here.
+priv fn Laying.record(l: Laying, dir: str, c: agent.Config, kit: agent.Kit, m: Moved, cwd: str, bare: bool) needs { rt.World } fails { agent.Why } {
+    let at = std.path.join(dir, "session.json")
+    let all = std.sys.Fs.read(at) catch { e => fail io_at(at, e) }
+    let s = serde.decode_bytes<agent.SessionInfo>(all) catch { e => fail agent.said("The record of the session can't be read: ${serde.text(e)}") }
+    let was = s.cwd.clone()
+    s.cwd = cwd.clone()
+    if s.about != "" { s.about = m.path(s.about) }
+    // What ran there without a question was said of that machine.
+    s.rules.retain { r => !(r.verdict is .Allow) }
+    if s.permissions == .Some(protocol.Permissions.All) { s.permissions = .None }
+    if s.profile != "" && (try kit.profiles.get(s.profile)).is_err() { s.profile = "" }
+    let wants = protocol.Needs { own_provider: l.index.own_provider, models: [s.model.clone()] }
+    if s.model != "" && !models_gone(c, wants).is_empty() {
+        s.model = ""
+        s.effort = ""
+    }
+    s.came = l.came(was, cwd, bare)
+    agent.write_whole(at, serde.encode(s)) catch { e => fail io_at(at, e) }
+    let at = std.path.join(dir, "about.json")
+    if (try std.sys.Fs.read(at)) is .Ok(t) {
+        let a = serde.decode_bytes<protocol.About>(t) ?? protocol.About {}
+        a.went = .None
+        for i in 0..a.attachments.len() { a.attachments[i].target = m.path(a.attachments[i].target) }
+        agent.write_whole(at, serde.encode(a)) catch { e => fail io_at(at, e) }
+    }
+}
+
+/// What the agent hears with the next message, since all it knows is of the other machine.
+priv fn Laying.came(l: Laying, was: str, cwd: str, bare: bool) -> str needs { rt.Machine } {
+    let i = l.index
+    let (host, system) = this()
+    if bare {
+        return "This session has moved from the machine ${i.host} (${i.system}) to $host ($system), without its files. It worked in $was there and is in $cwd here. What ran there doesn't run here."
+    }
+    let out = "This session has moved from the machine ${i.host} (${i.system}) to $host ($system). What was $was there is $cwd here, and paths before this are of the old machine. What ran there doesn't run here."
+    if !i.left.is_empty() {
+        let few = std.text.join(i.left.slice(0, std.num.min(i.left.len(), 5)), ", ")
+        out.push(" The user left these there: $few${if i.left.len() > 5 { " and more" } else { "" }}.")
+    }
+    out
+}
+
+/// Whether a folder on the way to `path` in `root` is a link.
+priv fn behind_link(root: str, path: str) -> bool needs { std.sys.Fs } {
+    let at = root.clone()
+    let parts = rt.parts_of(path)
+    for i in 0..parts.len().saturating_sub(1) {
+        at = std.path.join(at, parts[i])
+        if rt.is_link(at) { return true }
+    }
+    false
+}
+
+/// Puts a file where it belongs, at once and with who may read it.
+priv fn put_file(from: str, to: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // It may be on another disk.
+    let new = agent.paths.beside(to, ".${agent.paths.name_of(to)}.cheaphand")
+    let fd = rt.open_mode(new, .Truncate, 0o600)?
+    std.sys.Fs.close_quiet(move fd)
+    rt.copy_into(from, new)?
+    rt.set_mode(new, mode & 0o777)?
+    std.sys.Fs.rename(new, to)?
+    rt.remove_file(from)?
+}
+
+/// Shows the sessions of a move that is laid out, once the other machine has let go of them. Says
+/// which these are. Fails if they can't be put in their place; asking again goes on with it.
+pub fn settle(home: str, env: Map<str, str>, id: str) -> Vec<str> needs { std.sys.Fs } fails { agent.Why } {
+    let dir = dir_of(home, id)?
+    let held = hold(home)
+    defer agent.let_go(move held)
+    let .Some(s) = state(dir) else { fail agent.said("There is nothing here that waits to be taken up") }
+    if !s.done { fail agent.said("There is nothing here that waits to be taken up") }
+    let old = std.path.join(dir, "old")
+    make_all(old)?
+    let talks = agent.elsewhere.kept_in(env)
+    make_all(std.path.parent(agent.session_dir(home, "x")) ?? home.clone())?
+    make_all(talks)?
+    for id in s.ids {
+        // The conversation comes first, since the record is what shows it. What was there may be on
+        // another disk than the rest.
+        swap(std.path.join(s.talks, id), std.path.join(talks, id), std.path.join(s.talks, "old-$id"))?
+        swap(std.path.join(std.path.join(dir, "records"), id), agent.session_dir(home, id), std.path.join(old, id))?
+    }
+    std.sys.Fs.remove_tree(s.talks) ?? ()
+    std.sys.Fs.remove_tree(dir) ?? ()
+    s.ids.clone()
+}
+
+/// Puts `new` in the place `to`, if it is there, and what was in that aside.
+priv fn swap(new: str, to: str, aside: str) needs { std.sys.Fs } fails { agent.Why } {
+    if !rt.exists(new) { return }
+    if rt.exists(to) { std.sys.Fs.rename(to, aside) catch { e => fail io_at(to, e) } }
+    std.sys.Fs.rename(new, to) catch { e => fail io_at(to, e) }
+}
+
+/// Whether somebody has worked in a folder since it was laid out.
+priv fn is_new(home: str, s: State, at: str) -> bool needs { rt.World } {
+    for (path, was) in s.stood { if path == at { return (try tree_now(home, at)) is .Ok(now) && now != was } }
+    false
+}
+
+/// Puts back what was changed here for a move that came to nothing.
+fn undo(home: str, dir: str) needs { rt.World } {
+    let .Some(s) = state(dir) else { return }
+    if agent.paths.name_of(s.talks).starts_with(".cheaphand-") { std.sys.Fs.remove_tree(s.talks) ?? () }
+    std.sys.Fs.remove_tree(std.path.join(dir, "records")) ?? ()
+    for i in 0..s.changed.len() {
+        let c = s.changed[s.changed.len() - 1 - i].clone()
+        if s.made.any({ m => rt.is_in(c.path, m) }) || is_new(home, s, c.path) { continue }
+        if c.git is .Some(b) { let _ = try agent.carry.git.go_back(c.path, b, c.index ?? "") }
+        let _ = try files_back(home, c.path, c.tree)
+    }
+    let new: Vec<str> = []
+    for (path, _) in s.stood { if is_new(home, s, path) { new.push(path.clone()) } }
+    for i in 0..s.made.len() {
+        let m = s.made[s.made.len() - 1 - i].clone()
+        if !new.any({ n => rt.is_in(n, m) }) { std.sys.Fs.remove_tree(m) ?? () }
+    }
+    rt.remove_file(std.path.join(dir, STATE)) ?? ()
+}
+
+priv fn files_back(home: str, at: str, tree: str) needs { rt.World } fails { agent.snapshot.SnapError } {
+    let x = agent.snapshot.Shadow.open(home, at)?
+    defer agent.snapshot.Shadow.close(move x)
+    let now = x.take()?
+    let all: Vec<str> = []
+    for c in x.changes(now.tree, tree)? { all.push(c.path.clone()) }
+    let _ = x.restore(tree, now.tree, all)?
+}
+
+/// Writes down with each session how its folders are as it goes, so that it is known when it comes
+/// back whether anything has changed. Says which sessions go. Fails if what was packed is gone.
+pub fn left_at(home: str, id: str) -> Vec<str> needs { rt.World } fails { agent.Why } {
+    let (index, ids) = made_of(home, id)?
+    // From here on it is on its way, whatever changes.
+    let gone = std.path.join(dir_of(home, id)?, GONE)
+    agent.write_whole(gone, "") catch { e => fail io_at(gone, e) }
+    let left = Left {}
+    for r in index.roots {
+        for p in r.plots {
+            let (head, branch) = if p.git is .Some(g) { (g.head.clone(), g.branch.clone()) } else { ("", "") }
+            left.plots.push(LeftPlot { path: in_root(r.path, p.at), tree: p.whole.clone(), head, branch })
+        }
+    }
+    let words = serde.encode(left)
+    for s in ids {
+        let at = std.path.join(agent.session_dir(home, s), LEFT)
+        agent.write_whole(at, words) catch { e => fail io_at(at, e) }
+    }
+    ids
+}
