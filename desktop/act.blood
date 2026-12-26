@@ -1,0 +1,646 @@
+/// What changes the [[Desk]]: the reducer of the app, over what is done and what comes in.
+namespace desktop
+
+/// How often the list of sessions is asked for again, since other windows make some too, in
+/// nanoseconds.
+const RELIST: u64 = 15_000_000_000
+/// How long what isn't sent yet may wait to be written down, in nanoseconds.
+const JOT: u64 = 400_000_000
+
+/// Carries out what is done to a [[Desk]].
+pub fn reduce(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request>) {
+    if !d.is_unseen(a) { d.rev += 1 }
+    let now = d.now
+    for t in mut d.talks {
+        t.chat.tick(now)
+        t.each_beside(true, { mut b => b.chat.tick(now) })
+    }
+    d.act(a, mut fx)
+    d.show_wanted(mut fx)
+    let wanted = d.in_view().chat.setting("pair").to_owned()
+    d.pair.mind_setting(wanted)
+    for t in mut d.talks {
+        // What stands beside belongs to the session that it was opened from.
+        t.mind_sides()
+        t.mind_intent()
+    }
+    let clear = d.archive is .None && !d.plan.inbox
+    let paged = d.page is .Some(_)
+    let ends = d.at_end && d.settings is .None
+    let bare = !paged && d.settings is .None && d.archive is .None
+    let front = d.front
+    for t in mut d.talks {
+        // Beside the changes only the answers to comments on them show.
+        let there = t.id == front
+        let shows = clear && (if paged { t.chat.answers_comments() } else { ends })
+        t.chat.sees(shows && there)
+        // What only now comes into view takes no key or click that was for what was there. A list
+        // stands in its place, unless it is that of the pane beside, or a pasted text does.
+        let beside = if t.beside is .Some(b) { b.picks() } else { false }
+        let covered = t.chat.menu is .Some(_) && !beside || t.chat.opened_paste() is .Some(_)
+        t.chat.shows_question(there && bare && !covered)
+        let _ = t.change_beside({ mut b => b.chat.shows_question(there) })
+        for b in mut t.kept { b.chat.shows_question(false) }
+    }
+    d.mind_place()
+    d.mind_changed()
+    d.ask_changed(mut fx)
+    if d.mind_page() is .Some(of) { d.read_page(of, mut fx) }
+    d.look_at_review(mut fx)
+    d.carry_out(mut fx)
+    d.mind_pair(mut fx)
+    d.mind_drafts(mut fx)
+}
+
+/// Has the server tell what the session in view changed, which comes as an event. It is asked
+/// for unseen, so a server that doesn't know says so to nobody.
+fn Desk.ask_changed(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let i = d.front_at()
+    if !d.talks[i].wants_changed() { return }
+    call(mut fx, d.host_in_view(), "session.diff", serde.obj([("session", serde.string(d.talks[i].chat.session)), ("turn", serde.string("")), ("since", serde.flag(true))]), .Tick)
+}
+
+/// Shows what was wanted of the session in view, once that is there.
+fn Desk.show_wanted(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let i = d.front_at()
+    if d.talks[i].chat.session.is_empty() { return }
+    match move std.mem.replace(mut d.talks[i].wants, .None) {
+        .Some(.Review(id)) => d.act(.Review(id), mut fx)
+        .Some(.Beside(what)) => d.put_beside(.Some(what))
+        .Some(.Talk) => d.put_beside(.None)
+        .None => {}
+    }
+}
+
+/// Asks for the list again after a while.
+priv fn again(mut fx: tca.Effect<Action, Request>) { fx.debounce("relist", RELIST, .Now(.Relist)) }
+
+/// Does something of which nobody waits for the answers.
+fn Desk.act_unheard(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request>) {
+    let own = tca.Effect.new<Action, Request>()
+    d.act(a, mut own)
+    for op in move own.ops { if move op is .Run { request, .. } { fx.run(if request is .Call { machine, method, params, .. } { .Call { machine: machine.clone(), method: method.clone(), params: params.clone(), then: .Nothing } } else { request }) } }
+}
+
+priv fn checkouts_in(move answer: Result<std.json.Value, str>) -> Result<Vec<str>, str> {
+    match move answer {
+        .Ok(v) => match (try serde.from_value<Vec<str>>(value_at(v, "checkouts"))) { .Ok(all) => .Ok(all), .Err(e) => .Err(serde.text(e)) }
+        .Err(why) => .Err(why)
+    }
+}
+
+/// The settings, asked for so that they are known.
+fn Desk.know_settings(mut d: Desk) {
+    let i = d.front_at()
+    d.talks[i].chat.ask_about(.Settings { show: false })
+    d.talks[i].chat.with_kinds(.See, .None)
+}
+
+fn Desk.with_settings(mut d: Desk, how: (mut SettingsPage) -> ()) {
+    if move std.mem.replace(mut d.settings, .None) is .Some(s) {
+        how(mut s)
+        d.settings = .Some(s)
+    }
+}
+
+fn Desk.act(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request>) {
+    let i = d.front_at()
+    match move a {
+        .Start(drafts) => {
+            d.look()
+            d.drafts = drafts
+            d.begin(d.front, "", mut fx)
+            fx.run(.Link)
+        }
+        .Link(l) => d.link("", l, mut fx)
+        .Far(machine, news) => d.news(machine, news, mut fx)
+        .Fleet(it) => d.with_fleet(it, mut fx)
+        .Carry(it) => d.with_carry(it, mut fx)
+        .Intents(it) => d.with_intents(it, mut fx)
+        .Places { last, names } => {
+            d.last_on = last
+            d.ssh_names = names
+        }
+        .Answered { talk, machine, ask, answer } => d.answered(talk, machine, ask, answer, mut fx)
+        .Relist => if d.active { d.list_all(mut fx) } else { again(mut fx) }
+        .Listed { machine, of, answer } => {
+            // An older one was overtaken.
+            if d.lists.lookup(machine) != .Some(of) { return }
+            // A list that can't be had stays as it was.
+            if answer is .Ok(v) && read_list(v) is .Some(list) {
+                d.listed_on(machine, list.clone(), d.now)
+                d.heard.insert(machine.clone(), d.now)
+                if machine.is_empty() { d.listed_at = d.now }
+            }
+            if machine.is_empty() { again(mut fx) }
+        }
+        .App(session) => {
+            let pull: Option<str> = if d.about(session).pull is .Some(p) { .Some(p.name.clone()) } else { .None }
+            fx.run(.OpenApp { talk: d.front, link: view.app_link(session, pull), says: "Opening \"${d.title_of(session)}\" in the GitHub Copilot app.", note: false })
+        }
+        .AppOpened { talk, says, note, why } => {
+            let at = d.at(talk) ?? i
+            if why is .Some(w) { d.talks[at].chat.note(w) } else if note { d.talks[at].chat.note(says) } else { d.talks[at].chat.flash(says) }
+        }
+        .SaidBefore { talk, said } => if d.at(talk) is .Some(at) {
+            // What was sent meanwhile comes after it.
+            let all = move said
+            let since = d.talks[at].chat.history.latest()
+            since.reverse()
+            for s in since { if all.is_empty() || all[all.len() - 1] != s { all.push(s.clone()) } }
+            d.talks[at].chat.history = view.History.new(all)
+        }
+        .Deleted(r) => {
+            if r is .Err(why) { d.talks[i].chat.error(why) }
+            d.list_all(mut fx)
+        }
+        .Tick => {}
+        .AtEnd(on) => d.at_end = on
+        .Unread { session, on } => if on && d.talks[i].chat.session == session { d.talks[i].chat.mark_unread() } else { d.talks[i].chat.ask_about(.Unread { session, on }) }
+        .Active(on) => {
+            d.active = on
+            d.look()
+            if on { d.list_all(mut fx) }
+        }
+        .Away { session, on } => {
+            let title = "\"${d.title_of(session)}\""
+            d.talks[i].chat.ask_about(.Archive { session, title, on, force: false })
+        }
+        .Remove(session) => {
+            let title = "\"${d.title_of(session)}\""
+            d.archive = .None
+            d.talks[i].chat.ask_about(.Losses { session, title })
+        }
+        .Rename { session, title } => {
+            let cwd = if d.entry_of(session) is .Some(s) { s.cwd.clone() } else { "" }
+            d.go(session, cwd, mut fx)
+            let now = d.front_at()
+            d.talks[now].chat.command("rename $title")
+        }
+        .Say(words) => d.flash(words)
+        .Row(session) => d.palette = .Some(Palette { purpose: .Row, of: session })
+        .New(cwd) => d.new_talk(cwd ?? "", "", "", mut fx)
+        .Add => if d.machines.is_empty() { d.new_talk("", "", "", mut fx) } else { d.act(.Palette(.Some(.New)), mut fx) }
+        .Under(session) => {
+            let cwd = if d.open_at(session) is .Some(at) { d.talks[at].chat.cwd.clone() } else if d.entry_of(session) is .Some(s) { s.cwd.clone() } else { "" }
+            d.new_talk(cwd, session, d.host_of(session), mut fx)
+            if !d.shows(session) { d.act(.Fold(session), mut fx) }
+        }
+        .On(machine) => {
+            d.new_talk("", "", machine, mut fx)
+            d.last_on = machine
+        }
+        .Go { session, cwd } => d.go(session, cwd, mut fx)
+        .Front(id) => if d.at(id) is .Some(_) { d.show(id) }
+        .Delete(sessions) => {
+            let shut: Vec<u64> = [t.id for t in d.talks if sessions.contains(t.chat.session)]
+            for id in shut { d.shut(id, mut fx) }
+            let by: Vec<(str, Vec<str>)> = []
+            for s in sessions {
+                let host = d.host_of(s)
+                if by.find_index({ b => b.0 == host }) is .Some(at) { by[at].1.push(s.clone()) } else { by.push((host, [s.clone()])) }
+                if d.drafts.forget(s) { d.jotted = true }
+            }
+            d.sessions.retain({ s => !sessions.contains(s.id) })
+            d.listed += 1
+            for (host, all) in by { call(mut fx, host, "session.delete", serde.obj([("sessions", serde.texts(all))]), .Deleted) }
+        }
+        .Sidebar => d.sidebar = !d.sidebar
+        .Panel => if d.intent_in_view() is .Some(_) { d.plan.shut = !d.plan.shut } else { d.panel = !d.panel }
+        .Search(words) => d.sought = words
+        .Archive => {
+            d.settings = .None
+            d.plan.inbox = false
+            d.archive = if d.archive is .None { .Some("") } else { .None }
+        }
+        .SeekArchive(words) => if d.archive is .Some(_) { d.archive = .Some(words) }
+        .Only(group) => d.only = if d.only == .Some(group) { .None } else { .Some(group) }
+        .Fold(key) => {
+            d.folds += 1
+            if d.folded.contains(key) { let _ = d.folded.remove(key) } else { let _ = d.folded.insert(key) }
+        }
+        .Machines(all) => {
+            d.folds += 1
+            d.machines = all
+            d.list_all(mut fx)
+        }
+        .OnlyOn(name) => {
+            d.folds += 1
+            d.machine = if d.machine == .Some(name.clone()) { .None } else { .Some(name) }
+        }
+        .Change { session, change } => {
+            if session.is_empty() { return d.flash("This session is still starting. Try again in a moment.") }
+            call(mut fx, d.host_of(session), "about.change", serde.obj([("session", serde.string(session)), ("change", serde.to_value(change))]), .Changed { session })
+        }
+        .Changed { session, answer } => match move answer {
+            .Ok(v) => match (try serde.from_value<protocol.About>(v)) { .Ok(about) => d.keep(session, about), .Err(e) => d.flash("about.change: ${serde.text(e)}.") }
+            .Err(why) => d.flash(why)
+        }
+        .Palette(purpose) => {
+            let of = if d.palette is .Some(p) { p.of.clone() } else { "" }
+            d.palette = if purpose is .Some(p) { .Some(Palette { purpose: p, of }) } else { .None }
+            if purpose == .Some(.Go) { d.list_everywhere(mut fx) }
+        }
+        .Everywhere { machine, answer } => if answer is .Ok(v) && read_list(v) is .Some(list) {
+            let all = list.clone()
+            for s in mut all { s.host = machine.clone() }
+            d.everywhere = all
+        }
+        .Words(words) => if d.palette is .Some(p) && p.text != words { d.palette = .Some(Palette { purpose: p.purpose, of: p.of.clone(), text: words }) }
+        .StepOffer { back } => {
+            let n = d.offers().len()
+            if n > 0 && d.palette is .Some(p) { d.palette = .Some(Palette { purpose: p.purpose, of: p.of.clone(), text: p.text.clone(), at: (p.at + (if back { n - 1 } else { 1 })) % n }) }
+        }
+        .Take(at) => {
+            let offers = d.offers()
+            if at >= offers.len() { return }
+            let go = offers[at].go.clone()
+            // One that asks for more does so about the same session.
+            let more = go.len() == 1 && go[0] is .Palette(.Some(_))
+            if !more { d.palette = .None }
+            for a in move go { d.act(a, mut fx) }
+        }
+        .Pull { attachment, again } => {
+            let is = protocol.pull_of(attachment.target)
+            let page = Page.new(.Pull(attachment.id), attachment.name, attachment.about)
+            page.url = attachment.target.clone()
+            page.head.status = "open"
+            if is is .Some((repo, n)) {
+                page.head.number = n
+                page.head.pull = "$repo#$n"
+            }
+            d.turn_to(.Some(page))
+            call(mut fx, d.host_in_view(), "pull.read", serde.obj([("url", serde.string(attachment.target)), ("again", serde.flag(again))]), .PullRead { session: d.talks[i].chat.session.clone(), id: attachment.id })
+        }
+        .PullRead { session, id, answer } => {
+            if d.talks[i].chat.session != session { return }
+            let here = d.checkout_of_pull(if answer is .Ok(v) { .Some(v.clone()) } else { .None })
+            d.with_page({ mut p => if p.of == .Pull(id) { p.read_pull(answer, here) } })
+        }
+        .Changes(key) => {
+            let .Some(at) = d.talks[i].chat.entries.find_index({ e => e.key == key }) else { return }
+            d.talks[i].chat.want_diff(at)
+            let last: u64 = 0
+            for e in d.talks[i].chat.entries { if e.changed() { last = e.key } }
+            let page = Page.new(.Turn(key), "What changed", "")
+            page.follows = last == key
+            page.seen = Seen { key, busy: d.talks[i].chat.busy }
+            d.turn_to(.Some(page))
+        }
+        .SessionChanges => {
+            let now = d.talks[i].changed.text.clone()
+            d.turn_to(.Some(Page.new(.Session, "What changed", "in this session")))
+            d.with_page({ mut p => p.show(now) })
+        }
+        .AllChanges => call(mut fx, d.host_in_view(), "review.list", serde.obj([("cwd", serde.string(d.talks[i].chat.cwd))]), .Checkouts)
+        .Checkouts(answer) => match move checkouts_in(answer) {
+            .Ok(all) => {
+                if all.is_empty() { return d.flash("There is no Git checkout in this folder.") }
+                if all.len() == 1 { return d.act(.Checkout(all[0].clone()), mut fx) }
+                d.checkouts = all
+                d.act(.Palette(.Some(.Checkout)), mut fx)
+            }
+            .Err(why) => d.flash(why)
+        }
+        .Define(g) => call(mut fx, d.host_in_view(), "review.list", serde.obj([("cwd", serde.string(d.talks[i].chat.cwd))]), .DefineIn(g))
+        .DefineIn(g, answer) => match move checkouts_in(answer) {
+            .Ok(all) => {
+                let at = if g.path.starts_with("/") { g.path.clone() } else { std.path.join(d.talks[i].chat.cwd, g.path) }
+                // The innermost one that it is in.
+                let root: Option<str> = .None
+                for r in all { if is_within(at, r) && (if root is .Some(best) { r.len() >= best.len() } else { true }) { root = .Some(r.clone()) } }
+                let .Some(found) = root else { return d.flash("This file is in no Git checkout, so nothing leads on from it.") }
+                let path = at[found.len()..].clone()
+                while path.starts_with("/") { path = path[1..].clone() }
+                let n = if d.define is .Some(was) { was.at + 1 } else { 1 }
+                d.define = .Some(Define { at: n, root: found.clone(), path, line: g.line, col: g.col, word: g.word.clone() })
+                d.act(.Checkout(found), mut fx)
+            }
+            .Err(why) => d.flash(why)
+        }
+        .Checkout(root) => {
+            let about = text.tilde(root, d.talks[i].chat.home)
+            d.palette = .None
+            let page = Page.new(.Checkout(root.clone()), "All changes", about)
+            d.turn_to(.Some(page))
+            d.with_page({ mut p => {
+                p.head.by = "You"
+                p.head.status = "open"
+            } })
+            let _ = d.mind_page()
+            d.read_page(.Checkout(root), mut fx)
+        }
+        .Review(id) => {
+            let session = d.talks[i].chat.session.clone()
+            let .Some(a) = d.review_of(session, id) else { return d.flash("There is no review in this session.") }
+            d.show_review(a, mut fx)
+        }
+        .ReviewNamed(title) => {
+            let id: u64 = 0
+            for a in d.about(d.talks[i].chat.session).attachments { if a.review is .Some(_) && a.name == title { id = a.id; break } }
+            d.act(.Review(id), mut fx)
+        }
+        .ReviewRead { session, id, answer } => {
+            if d.session_in_view() != session { return }
+            let now = d.review_of(session, id)
+            d.with_page({ mut p => if p.of == .Review(id) {
+                if now is .Some(a) {
+                    p.title = a.name.clone()
+                    if a.review is .Some(r) { p.head.body = r.body.clone() }
+                }
+                let said: Vec<str> = []
+                p.read_or(answer.clone(), mut said)
+            } })
+        }
+        .Unsent => {
+            let root = ""
+            for n in d.talks[i].chat.notes { if n.stands == .Unsent { root = n.root.clone(); break } }
+            let sent: Option<u64> = .None
+            for a in d.about(d.talks[i].chat.session).attachments { if a.kind == .Review && (root.is_empty() || a.target == root) { sent = .Some(a.id); break } }
+            let go: Action = if sent is .Some(id) { .Review(id) } else if d.talks[i].chat.pull is .Some(_) { .PullChanges } else if root.is_empty() { .AllChanges } else { .Checkout(root) }
+            d.act(go, mut fx)
+        }
+        .CheckoutRead { root, answer } => {
+            let said: Vec<str> = []
+            d.with_page({ mut p => if p.of == .Checkout(root.clone()) { p.read_or(answer.clone(), mut said) } })
+            for why in said { d.flash(why) }
+        }
+        .ClosePage => d.close_page()
+        .Into { session, cwd, of } => {
+            d.go(session, cwd, mut fx)
+            let now = d.front_at()
+            d.talks[now].wants = .Some(of)
+        }
+        .Alone => {
+            d.show(d.front)
+            d.put_beside(.None)
+        }
+        .WayBack => for a in d.way_back() { d.act(a.clone(), mut fx) }
+        .Pair(it) => d.pair.act(it)
+        .Note { ticket, change, send } => {
+            let only: Option<u64> = if change is .Reply { id, .. } && send { .Some(id) } else { .None }
+            let session = d.talks[i].chat.session.clone()
+            call(mut fx, d.host_in_view(), "notes.change", serde.obj([("session", serde.string(session)), ("change", serde.to_value(change))]), .Noted { session, ticket, send: only })
+        }
+        .SendNotes => {
+            if d.in_view().unsent() == 0 { return }
+            let session = d.talks[i].chat.session.clone()
+            call(mut fx, d.host_in_view(), "notes.send", serde.obj([("session", serde.string(session))]), .NotesSent { session })
+        }
+        .Noted { session, ticket, answer, unsent } => {
+            if d.open_at(session) is .Some(at) {
+                if answer is .Ok(v) && read_at<Vec<protocol.Thread>>(v, "threads") is .Some(all) { d.talks[at].chat.notes_are(all.clone()) }
+                d.talks[at].unsent_why = unsent ?? ""
+            }
+            if ticket == 0 { d.comments_went(!d.in_view().unsent_why.is_empty()) }
+            d.noted.push((ticket, if answer is .Err(why) { .Some(why.clone()) } else { .None }))
+            // They are taken note of at once.
+            let old = d.noted.len().saturating_sub(16)
+            if old > 0 { d.noted.drop_front(old) }
+        }
+        .Terminals => {
+            let session = d.talks[i].chat.session.clone()
+            if d.terminal.contains(session) { let _ = d.terminal.remove(session); return }
+            for t in d.terminals { if t.session == session { d.terminal.insert(session, t.id); return } }
+            d.new_terminal(mut fx)
+        }
+        .NewTerminal => d.new_terminal(mut fx)
+        .FrontTerminal(id) => d.terminal.insert(d.talks[i].chat.session.clone(), id)
+        .CloseTerminal(id) => d.close_terminal(id, mut fx)
+        .Terminal(it) => d.with_terminal(it, mut fx)
+        .Shell { id, bytes } => for t in mut d.terminals { if t.id == id { t.screen.write(bytes) } }
+        .Do(it) => {
+            // The list of the pane beside goes first while there is one.
+            if it.is_for_menu() && d.picks_beside() { return do_beside(mut d.talks[i], it) }
+            if it is .Typed { text: words, .. } {
+                let new = d.talks[i].chat.draft() != words
+                let _ = d.talks[i].change_beside({ mut b => drop_menu(mut b.chat, { m => m.typed || new }) })
+            }
+            d.do_it(it, mut fx)
+        }
+        .Command { name, asks } => d.command(name, asks, mut fx)
+        .Beside(what) => d.put_beside(what)
+        .Visit(session) => {
+            let cwd = if d.entry_of(session) is .Some(s) { s.cwd.clone() } else { d.talks[i].chat.cwd.clone() }
+            d.go(session, cwd, mut fx)
+        }
+        .Back => {
+            let up: Option<What> = .None
+            if d.talks[i].beside is .Some(b) && b.what is .Agent(of) { up = d.talks[i].up_from(of) }
+            d.put_beside(up)
+        }
+        .NextTo { back } => {
+            let to: Option<str> = .None
+            if d.talks[i].beside is .Some(b) && b.what is .Agent(of) { to = d.talks[i].next_to(of, back) }
+            if to is .Some(of) { d.put_beside(.Some(.Agent(of.clone()))) }
+        }
+        .SendOver(key) => {
+            let said: Option<str> = .None
+            if d.talks[i].beside is .Some(b) { for e in b.chat.entries { if e.key == key { said = .Some(e.source().0) } } }
+            let .Some(words) = said else { return }
+            // Its owner sees it, and sends it.
+            let had = text.trim_end(d.talks[i].chat.message()).to_owned()
+            d.talks[i].chat.fill("$had${if had.is_empty() { "" } else { "\n\n" }}$words")
+            d.talks[i].refill += 1
+        }
+        .DoBeside(it) => {
+            if it is .Typed { .. } { drop_menu(mut d.talks[i].chat, { m => m.typed }) }
+            if it is .Submit { .. } { d.talks[i].keep_intent() }
+            do_beside(mut d.talks[i], it)
+        }
+        .Intend { text: words, typed } => {
+            let _ = d.talks[i].change_beside({ mut b => {
+                b.intent = words.clone()
+                b.by_hand = b.by_hand || typed
+                if !typed { b.refill += 1 }
+            } })
+        }
+        .WriteIntent => { let _ = d.talks[i].change_beside({ mut b => b.by_hand = true }) }
+        .MakeIntent => {
+            // It goes on from what stands in the box.
+            d.talks[i].keep_intent()
+            let _ = d.talks[i].change_beside({ mut b => b.chat.write_intent("") })
+        }
+        .PinIntent => {
+            let words = if d.talks[i].beside is .Some(b) { text.trim(b.intent).to_owned() } else { "" }
+            if words.is_empty() { return }
+            let _ = d.talks[i].change_beside({ mut b => b.has_it() })
+            d.talks[i].chat.tell(.Intent { to: .Pin, text: words })
+            d.talks[i].close_beside()
+        }
+        .Intent(to) => {
+            if to == .Clear { d.talks[i].intent_open = false }
+            // The one in the line, and not a draft.
+            let words = if to == .Pin { d.talks[i].chat.intent.text.clone() } else { "" }
+            d.talks[i].chat.tell(.Intent { to, text: words })
+        }
+        .ShowIntent => d.talks[i].intent_open = !d.talks[i].intent_open
+        .OpenPull(url) => {
+            d.palette = .None
+            let id = d.make("", d.host_in_view())
+            let new = d.at(id) ?? 0
+            d.talks[new].wanted_by = d.front
+            fx.run(.SaidBefore { talk: id, cwd: "" })
+            d.talks[new].chat.open_pull(url)
+            d.talks[i].chat.fetching(url)
+        }
+        .InFolder(cwd) => {
+            d.palette = .None
+            let host = d.host_in_view()
+            if cwd is .Some(to) && !d.talks[i].chat.has_talk() && !d.talks[i].chat.busy { return d.talks[i].chat.command("cd $to") }
+            d.new_talk(cwd ?? "", "", host, mut fx)
+        }
+        .Browse(on) => {
+            d.palette = .None
+            d.browses = on
+        }
+        .OpenFolder(folder) => d.opens = folder
+        .Jot { at, text: words } => if d.drafts.set_comment(at, words) { d.jotted = true }
+        .Settings => {
+            d.settings = if d.settings is .Some(_) { .None } else { .Some(SettingsPage {}) }
+            d.archive = .None
+            d.plan.inbox = false
+            d.talks[i].chat.menu = .None
+            d.know_settings()
+        }
+        .Kind(name) => {
+            let own: Option<str> = if name is .Some(n) && !n.is_empty() { .Some(n.clone()) } else { .None }
+            if d.settings is .None { d.settings = .Some(SettingsPage {}) }
+            d.with_settings({ mut s => {
+                s.writes = .None
+                s.sent = false
+                s.kind = own.clone()
+            } })
+            d.archive = .None
+            d.talks[i].chat.menu = .None
+            if d.talks[i].chat.kinds.kinds.is_empty() { d.know_settings() }
+        }
+        .KindSent => d.with_settings({ mut s => s.sent = !s.sent })
+        .KindModel(name) => d.talks[i].chat.pick(.Kind(.Key(name, "model")))
+        .SetKind { name, key, value } => d.talks[i].chat.set_kind(name, key, value, .None)
+        .AddKind { of, name, models } => d.talks[i].chat.command(if models.is_empty() { "kinds add $name of $of" } else { "kinds $of for $models" })
+        .RemoveKind(name) => {
+            // One that came from elsewhere is still there.
+            let k = d.talks[i].chat.kind(name) ?? protocol.KindView {}
+            d.talks[i].chat.with_kinds(.Remove(name), .None)
+            if !k.given { d.with_settings({ mut s => s.kind = if k.leads() { .None } else { .Some(k.kind.clone()) } }) }
+        }
+        .SeekSettings(words) => d.with_settings({ mut s => s.sought = words.clone() })
+        .MoreSettings => d.with_settings({ mut s => s.more = !s.more })
+        .WriteSetting(at) => d.with_settings({ mut s => s.writes = at.clone() })
+        .SetSetting { key, value } => {
+            let to = text.trim(value).to_owned()
+            let of = key.clone()
+            // With nothing to tell of there is nothing to tell.
+            if to.is_empty() { if key == "notify_on" { of = "notify"; to = "off" } else { to = "default" } }
+            if !view.settings.is_look(of) || d.host_in_view().is_empty() { return d.talks[i].chat.set(of, to) }
+            // How this window looks is no matter of the machine that the session is on.
+            call(mut fx, "", "settings.set", serde.obj([("key", serde.string(of)), ("value", serde.string(to))]), .OwnSettings)
+        }
+        .OwnSettings(answer) => match move answer { .Ok(v) => d.settings_are("", v), .Err(why) => d.flash(why) }
+        .KeepDrafts => {
+            d.jots = false
+            fx.run(.Keep(d.drafts.clone()))
+        }
+        .PostNotes => {
+            d.turn_to(.None)
+            d.talks[i].chat.command("pr post")
+        }
+        .PullChanges => {
+            let url = if d.talks[i].chat.pull is .Some(p) { p.url() } else { return }
+            let own: Option<protocol.Attachment> = .None
+            for a in d.about(d.talks[i].chat.session).attachments { if a.target == url { own = .Some(a.clone()); break } }
+            if own is .None { own = protocol.Attachment.read(url) }
+            if own is .Some(a) { d.act(.Pull { attachment: a.clone(), again: false }, mut fx) }
+        }
+    }
+}
+
+/// Takes over what was read of a pull request, which is checked out in `here` or nowhere.
+priv fn Page.read_pull(mut p: Page, answer: Result<std.json.Value, str>, here: str) {
+    match answer {
+        .Ok(v) => {
+            p.show(said_at(v, "diff"))
+            let r = (try serde.from_value<protocol.Pulled>(v)).ok() ?? protocol.Pulled {}
+            for first in r.about.split(" · ") { p.head.status = text.lower(first); break }
+            if !r.title.is_empty() { p.title = r.title.clone() }
+            p.head.by = r.by.clone()
+            p.head.at = 0
+            p.head.body = r.body.clone()
+            p.head.branch = r.branch.clone()
+            p.head.base = r.base.clone()
+            p.head.commits = r.commits.clone()
+            p.head.commit = r.head.clone()
+            p.root = here.clone()
+        }
+        .Err(why) => p.state = .Failed(why.clone())
+    }
+}
+
+fn Desk.answered(mut d: Desk, talk: u64, host: str, move ask: view.Ask, move answer: Result<std.json.Value, str>, mut fx: tca.Effect<Action, Request>) {
+    // What an old connection didn't answer was asked again.
+    if !d.takes(host) { return }
+    if ask is .Settings { .. } | .Set { .. } && answer is .Ok(v) {
+        if host.is_empty() { d.mind_list(v, mut fx) }
+        d.settings_are(host, v)
+    }
+    let .Some(i) = d.at(talk) else { return d.with_chat_beside(talk, { mut c => c.answered(ask.clone(), answer.clone()) }) }
+    let opens = ask is .Open(_) | .Archive { .. } | .Delete { .. }
+    let gone = if ask is .Delete { session } && answer is .Ok(_) { session.clone() } else { "" }
+    let pull = ask is .OpenPull(_)
+    let why: Option<str> = if answer is .Err(w) { .Some(w.clone()) } else { .None }
+    let by = d.talks[i].wanted_by
+    d.talks[i].chat.answered(ask, answer)
+    if pull { return d.pull_came(talk, by, why, host, mut fx) }
+    if !gone.is_empty() {
+        if d.open_at(gone) is .Some(at) { d.forget(d.talks[at].id, mut fx) }
+        d.sessions.retain({ s => s.id != gone })
+        if d.drafts.forget(gone) { d.jotted = true }
+    }
+    let sure = if d.in_view().chat.menu is .Some(m) { m.sure } else { false }
+    if d.front == talk && sure { d.choose(mut fx) }
+    if opens { d.list(host, mut fx) }
+}
+
+/// Opens the page of a review that the session in view has.
+fn Desk.show_review(mut d: Desk, a: protocol.Attachment, mut fx: tca.Effect<Action, Request>) {
+    let .Some(r) = a.review else { return }
+    let of: PageOf = .Review(a.id)
+    let page = Page.new(of.clone(), a.name, "")
+    page.root = a.target.clone()
+    page.head = Head { number: r.number, status: "open", by: "cheaphand", at: r.first, body: r.body.clone(), branch: r.branch.clone(), base: r.base.clone() }
+    d.turn_to(.Some(page))
+    let _ = d.mind_page()
+    d.read_page(of, mut fx)
+}
+
+fn Desk.read_page(d: Desk, of: PageOf, mut fx: tca.Effect<Action, Request>) {
+    match of {
+        .Checkout(root) => call(mut fx, d.host_in_view(), "review.diff", serde.obj([("root", serde.string(root))]), .CheckoutRead { root: root.clone() })
+        .Review(id) => {
+            let session = d.session_in_view()
+            call(mut fx, d.host_in_view(), "review.read", serde.obj([("session", serde.string(session)), ("id", serde.num(id))]), .ReviewRead { session, id })
+        }
+        _ => {}
+    }
+}
+
+/// A review counts as seen once its page is open.
+fn Desk.look_at_review(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let id = if d.page is .Some(p) && p.of is .Review(id) { id } else { return }
+    let session = d.session_in_view()
+    let about = d.about(session).to_owned()
+    let new = false
+    for a in mut about.attachments {
+        if a.id != id || new { continue }
+        if a.review is .Some(r) && r.new {
+            let seen = r.clone()
+            seen.new = false
+            a.review = .Some(seen)
+            new = true
+        }
+    }
+    if !new { return }
+    d.keep(session, about)
+    d.act(.Change { session, change: .Looked { id } }, mut fx)
+}

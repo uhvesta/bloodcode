@@ -1,0 +1,321 @@
+/// What comes of the servers, what the conversations want done, and which of them are open.
+namespace desktop
+
+/// How many sessions stay open that nobody looks at and that have nothing to do.
+priv const WARM: u64 = 6
+
+/// Something of the connection to a machine; this one has no name.
+fn Desk.link(mut d: Desk, host: str, move l: Link, mut fx: tca.Effect<Action, Request>) {
+    match move l {
+        .Up => {
+            if host.is_empty() { d.linked = .Up }
+            let home = d.home_on(host)
+            for t in mut d.talks {
+                if t.chat.host != host { continue }
+                t.chat.cut = .None
+                t.chat.home = home.clone()
+            }
+            let later: Vec<Held> = []
+            for h in std.mem.replace(mut d.held, []) { if h.host == host { d.send(h.talk, h.host, h.ask.clone(), mut fx) } else { later.push(Held { talk: h.talk, host: h.host.clone(), ask: h.ask.clone() }) } }
+            d.held = later
+            d.list(host, mut fx)
+            if host.is_empty() {
+                d.save_words(mut fx)
+                d.get_intents(mut fx)
+            }
+        }
+        .Says(what) => d.note(what)
+        .Happened(session, h) => d.happened(host, session, h, mut fx)
+        .Lost => d.lost(host)
+        .Cut(why) => for t in mut d.talks { if t.chat.host == host { t.chat.cut = why.clone() } }
+        .Unreachable(why) => d.linked = .Failed(why)
+    }
+}
+
+fn Desk.happened(mut d: Desk, host: str, session: str, h: protocol.Happened, mut fx: tca.Effect<Action, Request>) {
+    match h.event {
+        .Sessions => return d.list(host, mut fx)
+        .Intents => { if host.is_empty() { d.get_intents(mut fx) }; return }
+        .Settings => {
+            // One asks for all of them.
+            if d.talks.find_index({ t => t.chat.host == host }) is .Some(i) { d.talks[i].chat.ask_about(.Settings { show: false }) }
+            return
+        }
+        _ => {}
+    }
+    if d.shell_said(host, h.event, mut fx) { return }
+    if d.pair.session == session {
+        let cwd = if d.open_at(session) is .Some(i) { d.talks[i].chat.cwd.clone() } else { "" }
+        d.pair.happened(h, cwd)
+    }
+    if h.event is .Writing { .. } | .Wrote { .. } { return }
+    // The checkout went on, and what shows of it with it.
+    let renew = false
+    if h.event is .Pull { pull } && d.in_view().chat.session == session {
+        let went = if d.in_view().chat.pull is .Some(p) { p.head != pull.head } else { false }
+        renew = went && (if d.page is .Some(p) { p.url == pull.url() } else { false })
+    }
+    let last = d.last
+    let ended = false
+    for t in mut d.talks {
+        if t.chat.host != host { continue }
+        let busy = t.chat.busy
+        t.pass_on(session, h, mut last)
+        t.chat.happened(session, h.clone())
+        ended = ended || busy && !t.chat.busy
+    }
+    d.last = last
+    if renew { d.act(.PullChanges, mut fx) } else if ended { d.list(host, mut fx) }
+}
+
+fn Desk.lost(mut d: Desk, host: str) {
+    if host.is_empty() { d.linked = .Starting }
+    let kept: Vec<Held> = []
+    for h in std.mem.replace(mut d.held, []) {
+        if h.host != host { kept.push(Held { talk: h.talk, host: h.host.clone(), ask: h.ask.clone() }) }
+        else if d.at(h.talk) is .Some(i) { d.talks[i].chat.unsent(h.ask.clone()) }
+    }
+    d.held = kept
+    if d.pair.host == host { d.pair.session = "" }
+    for t in mut d.terminals { if t.host == host { t.over = true } }
+    for t in mut d.talks {
+        if t.chat.host != host { continue }
+        // One in which nothing was said is gone with its session, and what stands beside goes
+        // along to the one that takes its place.
+        let talks = t.chat.has_talk()
+        if !talks { t.each_beside(false, { mut b => b.main = "" }) }
+        t.chat.lost()
+        t.chat.reconnect()
+        t.each_beside(false, { mut b => if talks || b.chat.has_talk() {
+            b.chat.lost()
+            b.chat.reconnect()
+        } })
+    }
+}
+
+/// Does what the chats want done.
+fn Desk.carry_out(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let leaves: Vec<(u64, view.Leaving)> = []
+    let asks: Vec<Held> = []
+    let wanted: Vec<(u64, view.Wanted)> = []
+    let machines: Vec<view.MachineWish> = []
+    let carries: Vec<(u64, view.CarryWish)> = []
+    let goes: Vec<(str, str)> = []
+    let pulls: Vec<Action> = []
+    let handed: Vec<str> = []
+    for t in mut d.talks {
+        for w in t.chat.effects() {
+            match w {
+                .Ask(a) => asks.push(Held { talk: t.id, host: t.chat.host.clone(), ask: a.clone() })
+                .Draft(_) => t.refill += 1
+                .Put { at, text: words } => {
+                    t.put = .Some(Put { at, text: words.clone() })
+                    t.puts += 1
+                }
+                .Copy(words) => fx.run(.Copy(words.clone()))
+                .Notify(n) => fx.run(.Notify { talk: t.id, notice: n.clone() })
+                .Remember(words) => fx.run(.Say { cwd: t.chat.cwd.clone(), text: words.clone() })
+                .Leave(how) => leaves.push((t.id, how))
+                .Beside(w) => wanted.push((t.id, w.clone()))
+                .Machine(w) => machines.push(w.clone())
+                .Carry(w) => carries.push((t.id, w.clone()))
+                .Elsewhere { session, cwd, .. } => goes.push((session.clone(), cwd.clone()))
+                .Pull(url) => pulls.push(.OpenPull(url.clone()))
+                .PullChanges => pulls.push(.PullChanges)
+                .Review(id) => pulls.push(.Review(id))
+                .KindPrompt(name) => pulls.push(.Kind(.Some(name.clone())))
+                .Agent { call, .. } => handed.push(call.clone())
+                .Pair => pulls.push(.Pair(.Toggle))
+                .Intents(wish) => pulls.push(.Intents(.Wish { session: t.chat.session.clone(), wish: wish.clone() }))
+                .App { link, says } => fx.run(.OpenApp { talk: t.id, link: link.clone(), says: says.clone(), note: true })
+                .Inbox => pulls.push(.Intents(.Inbox))
+            }
+        }
+    }
+    for of in handed { pulls.push(d.to_handed(of)) }
+    for a in move pulls { d.act(a, mut fx) }
+    for (id, w) in wanted { d.opens_side(id, w, mut fx) }
+    for w in machines { d.act(d.of_wish(w), mut fx) }
+    for (id, w) in move carries { d.wants_carry(id, w, mut fx) }
+    for (session, cwd) in goes { d.go(session, cwd, mut fx) }
+    for t in mut d.talks {
+        let host = t.chat.host.clone()
+        for (id, w) in t.wishes_beside() {
+            match w {
+                .Ask(a) => asks.push(Held { talk: id, host: host.clone(), ask: a.clone() })
+                .Copy(words) => fx.run(.Copy(words.clone()))
+                _ => {}
+            }
+        }
+    }
+    for (id, how) in leaves {
+        if how == .Close { d.shut(id, mut fx); continue }
+        let .Some(i) = d.at(id) else { continue }
+        let session = d.talks[i].chat.session.clone()
+        if session.is_empty() { continue }
+        asks.push(Held { talk: id, host: d.talks[i].chat.host.clone(), ask: .Leave(session) })
+        d.forget(id, mut fx)
+    }
+    // Shutting one down asks for more.
+    for t in mut d.talks {
+        for w in t.chat.effects() {
+            match w {
+                .Ask(a) => asks.push(Held { talk: t.id, host: t.chat.host.clone(), ask: a.clone() })
+                .Draft(_) => t.refill += 1
+                _ => {}
+            }
+        }
+    }
+    for a in move asks {
+        // One conversation can ask about a session that is elsewhere.
+        let session = a.ask.session()
+        let host = if session is .Some(s) { d.host_of(s) } else { a.host.clone() }
+        if d.is_up(host) || session is .None && d.takes(host) { d.send(a.talk, host, a.ask.clone(), mut fx) }
+        else if session is .Some(_) && !host.is_empty() { d.flash("${short(host)} is away. Nothing was done.") }
+        else { d.held.push(Held { talk: a.talk, host, ask: a.ask.clone() }) }
+    }
+}
+
+fn Desk.send(d: Desk, talk: u64, machine: str, move ask: view.Ask, mut fx: tca.Effect<Action, Request>) {
+    let (method, params) = ask.request()
+    call(mut fx, machine, method, params, .Answered { talk, ask })
+}
+
+fn Desk.list(mut d: Desk, host: str, mut fx: tca.Effect<Action, Request>) {
+    if !d.is_up(host) { return }
+    let of = (d.lists.lookup(host) ?? 0) + 1
+    d.lists.insert(host.clone(), of)
+    call(mut fx, host, "session.list", serde.obj([("cwd", serde.string(""))]), .Listed { of })
+}
+
+/// Asks for the sessions of other programs too, and how near all of them are to the folder of
+/// the session in view.
+fn Desk.list_everywhere(d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let c = d.in_view().chat
+    if !d.is_up(c.host) { return }
+    call(mut fx, c.host, "session.list", serde.obj([("cwd", serde.string("")), ("elsewhere", serde.flag(true)), ("near", serde.string(c.cwd))]), .Everywhere)
+}
+
+fn Desk.list_all(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    for name in d.names_on_list() { d.list(name, mut fx) }
+    d.list("", mut fx)
+}
+
+// ------------------------------------------------------------ sessions
+
+fn Desk.begin(mut d: Desk, id: u64, resume: str, mut fx: tca.Effect<Action, Request>) {
+    let .Some(i) = d.at(id) else { return }
+    fx.run(.SaidBefore { talk: id, cwd: d.talks[i].chat.cwd.clone() })
+    d.talks[i].chat.open(resume)
+}
+
+/// With no folder it gets one of its own.
+fn Desk.new_talk(mut d: Desk, cwd: str, parent: str, host: str, mut fx: tca.Effect<Action, Request>) {
+    // One that nothing was said in is as good as new.
+    for t in d.talks {
+        let there = t.chat.cwd == cwd || cwd.is_empty() && t.chat.folder.space
+        if there && t.chat.host == host && t.parent == parent && !t.chat.has_talk() && !t.chat.busy { return d.show(t.id) }
+    }
+    let id = d.make(cwd, host)
+    if d.at(id) is .Some(i) {
+        d.talks[i].parent = parent.clone()
+        d.talks[i].chat.stand_under(parent)
+    }
+    d.begin(id, "", mut fx)
+    d.show(id)
+    d.let_go(mut fx)
+}
+
+/// Begins a session that works where and as the one in view does, and shows it. The one there
+/// was stays in the tree, and goes on if it is at work.
+fn Desk.start_afresh(mut d: Desk, says: str, mut fx: tca.Effect<Action, Request>) {
+    let i = d.front_at()
+    if d.talks[i].chat.has_talk() || d.talks[i].chat.busy {
+        let as_here = d.talks[i].chat.as_here()
+        // One that has a folder of its own gets another one.
+        let cwd = if d.talks[i].chat.folder.space { "" } else { d.talks[i].chat.cwd.clone() }
+        let id = d.make(cwd, d.host_in_view())
+        if d.at(id) is .Some(new) {
+            fx.run(.SaidBefore { talk: id, cwd })
+            d.talks[new].chat.open_as(as_here)
+        }
+        d.show(id)
+        d.let_go(mut fx)
+    }
+    if says.is_empty() { return }
+    let now = d.front_at()
+    let _ = d.talks[now].chat.typed(says, says.len())
+    d.talks[now].chat.submit(false)
+}
+
+fn Desk.go(mut d: Desk, session: str, cwd: str, mut fx: tca.Effect<Action, Request>) {
+    if d.open_at(session) is .Some(i) { return d.show(d.talks[i].id) }
+    d.go_at(session, cwd, d.host_of(session), mut fx)
+}
+
+fn Desk.go_at(mut d: Desk, session: str, cwd: str, host: str, mut fx: tca.Effect<Action, Request>) {
+    let id = d.make(cwd, host)
+    d.begin(id, session, mut fx)
+    d.show(id)
+    d.let_go(mut fx)
+}
+
+fn Desk.is_idle(d: Desk, t: Talk) -> bool { t.id != d.front && !t.chat.busy && t.chat.questions.is_empty() && t.chat.draft().is_empty() }
+
+/// Leaves sessions that are open for nothing, those first that weren't looked at for longest.
+fn Desk.let_go(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    // A new one that nothing was said in isn't worth keeping at all.
+    let empty: Vec<u64> = [t.id for t in d.talks if d.is_idle(t) && !t.chat.has_talk() && t.chat.ready]
+    for id in empty { d.shut(id, mut fx) }
+    while d.talks.len() > WARM {
+        let oldest: Option<(u64, u64)> = .None
+        for t in d.talks { if d.is_idle(t) && (if oldest is .Some(o) { t.shown < o.0 } else { true }) { oldest = .Some((t.shown, t.id)) } }
+        let .Some(o) = oldest else { return }
+        d.shut(o.1, mut fx)
+    }
+}
+
+/// The session about a pull request is there, or isn't for a reason. It shows where it was
+/// wanted, and one that isn't there changes nothing.
+fn Desk.pull_came(mut d: Desk, id: u64, by: u64, why: Option<str>, host: str, mut fx: tca.Effect<Action, Request>) {
+    let to = if d.at(by) is .Some(_) { by } else { d.front }
+    if d.at(to) is .Some(i) { d.talks[i].chat.fetched(why) }
+    if why is .Some(_) { d.talks.retain({ t => t.id != id }) } else if d.front == to {
+        d.show(id)
+        d.let_go(mut fx)
+    }
+    d.list(host, mut fx)
+}
+
+priv fn leave(mut fx: tca.Effect<Action, Request>, host: str, session: str) {
+    let ask: view.Ask = .Leave(session.clone())
+    let (method, params) = ask.request()
+    call(mut fx, host, method, params, .Nothing)
+}
+
+/// Closes a session here; one that somebody else watches goes on.
+fn Desk.shut(mut d: Desk, id: u64, mut fx: tca.Effect<Action, Request>) {
+    if d.at(id) is .Some(i) && !d.talks[i].chat.session.is_empty() && d.takes(d.talks[i].chat.host) { leave(mut fx, d.talks[i].chat.host, d.talks[i].chat.session) }
+    d.forget(id, mut fx)
+}
+
+/// Takes a talk away, and shows another if it was in view.
+fn Desk.forget(mut d: Desk, id: u64, mut fx: tca.Effect<Action, Request>) {
+    let cwd = ""
+    let host = ""
+    if d.at(id) is .Some(i) {
+        cwd = d.talks[i].chat.cwd.clone()
+        host = d.talks[i].chat.host.clone()
+        // The chats beside it stay with the server, for the next time.
+        if d.takes(host) { d.talks[i].each_beside(false, { mut b => if !b.chat.session.is_empty() { leave(mut fx, host, b.chat.session) } }) }
+    }
+    d.talks.retain({ t => t.id != id })
+    d.held.retain({ h => h.talk != id })
+    if d.front != id { return }
+    let next: Option<(u64, u64)> = .None
+    for t in d.talks { if (if next is .Some(n) { t.shown >= n.0 } else { true }) { next = .Some((t.shown, t.id)) } }
+    if next is .Some(n) { return d.show(n.1) }
+    let new = d.make(if host.is_empty() { cwd } else { "" }, "")
+    d.begin(new, "", mut fx)
+    d.show(new)
+}

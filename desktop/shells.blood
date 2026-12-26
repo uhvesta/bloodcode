@@ -1,0 +1,217 @@
+/// What the pair view and the terminals want of the server, and what comes back.
+namespace desktop
+
+/// Something done to a terminal, or what the server says of it.
+@derive(Eq, Show)
+pub enum Typing {
+    Opened { id: u64, host: str, answer: Result<std.json.Value, str> }
+    /// Keys for the terminal in view.
+    Keys(Vec<u8>)
+    Size { columns: u32, rows: u32 }
+    Scroll(i64)
+    /// What runs in it, asked before it is closed.
+    Runs { id: u64, answer: Result<std.json.Value, str> }
+    /// Closes the one that was asked about, or not.
+    Close(bool)
+    Done
+}
+
+/// Where the terminal in view is among them.
+fn Desk.terminal_at(d: Desk) -> Option<u64> {
+    let front = d.terminal.lookup(d.in_view().chat.session)?
+    d.terminals.find_index({ t => t.id == front })
+}
+
+/// The terminal in view.
+pub fn Desk.terminal_in_view(d: Desk) -> Option<view Terminal> from { d } {
+    if d.terminal_at() is .Some(i) { return .Some(d.terminals[i]) }
+    .None
+}
+
+fn Desk.drop_terminal(mut d: Desk, id: u64) -> Option<Terminal> {
+    let at = d.terminals.find_index({ t => t.id == id })?
+    let t = d.terminals.try_remove(at)?
+    if d.terminal.lookup(t.session) == .Some(id) {
+        let next: Option<u64> = .None
+        for o in d.terminals { if o.session == t.session { next = .Some(o.id) } }
+        if next is .Some(o) { d.terminal.insert(t.session.clone(), o) } else { let _ = d.terminal.remove(t.session) }
+    }
+    .Some(t)
+}
+
+/// Asks for something whose answer doesn't matter.
+priv fn ask_only(mut fx: tca.Effect<Action, Request>, host: str, method: str, move params: std.json.Value) { call(mut fx, host, method, params, .Terminal) }
+
+/// Has the server send what the agent of the session in view writes, while somebody looks, and
+/// the files that show.
+fn Desk.mind_pair(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let host = d.host_in_view()
+    let want = if d.pair.open && d.takes(host) { d.in_view().chat.session.clone() } else { "" }
+    if d.pair.session != want {
+        let was = d.pair.session.clone()
+        let was_on = d.pair.host.clone()
+        if d.pair.open { d.pair.turn_to(want) } else { d.pair.session = "" }
+        d.pair.host = host.clone()
+        if !was.is_empty() && d.takes(was_on) { ask_only(mut fx, was_on, "session.pair", serde.obj([("session", serde.string(was)), ("on", serde.flag(false))])) }
+        if !want.is_empty() && d.takes(host) { ask_only(mut fx, host, "session.pair", serde.obj([("session", serde.string(want)), ("on", serde.flag(true))])) }
+    }
+    let wants = std.mem.take(mut d.pair.wants)
+    let cwd = d.in_view().chat.cwd.clone()
+    for path in move wants { call(mut fx, host, "file.read", serde.obj([("cwd", serde.string(cwd)), ("path", serde.string(path))]), .PairRead { path }) }
+}
+
+fn Desk.new_terminal(mut d: Desk, mut fx: tca.Effect<Action, Request>) {
+    let session = d.in_view().chat.session.clone()
+    let cwd = d.in_view().chat.cwd.clone()
+    let host = d.host_in_view()
+    let name = name_of(cwd)
+    let n: u64 = 0
+    for t in d.terminals { if t.session == session { n += 1 } }
+    if n > 0 { name = "$name ${n + 1}" }
+    // The size of one that isn't drawn yet.
+    let (columns, rows): (u32, u32) = if d.terminal_in_view() is .Some(t) { t.screen.columns_and_rows() } else { (100, 12) }
+    d.last += 1
+    let id = d.last
+    d.terminals.push(Terminal { id, session: session.clone(), host: host.clone(), name, screen: Screen.new(columns, rows) })
+    d.terminal.insert(session.clone(), id)
+    call(mut fx, host, "shell.open", serde.obj([("session", serde.string(session)), ("cwd", serde.string(cwd)), ("cols", serde.num(columns.to_u64())), ("rows", serde.num(rows.to_u64()))]), .Opened { id })
+}
+
+/// Closes a terminal, or asks first if something runs in it.
+fn Desk.close_terminal(mut d: Desk, id: u64, mut fx: tca.Effect<Action, Request>) {
+    let .Some(i) = d.terminals.find_index({ t => t.id == id }) else { return }
+    if d.terminals[i].shell.is_empty() || d.terminals[i].over { return d.closed(id, mut fx) }
+    let host = d.terminals[i].host.clone()
+    call(mut fx, host, "shell.list", serde.obj([]), .Runs { id })
+}
+
+fn Desk.closed(mut d: Desk, id: u64, mut fx: tca.Effect<Action, Request>) {
+    if d.drop_terminal(id) is .Some(t) && !t.shell.is_empty() && !t.over { ask_only(mut fx, t.host, "shell.close", serde.obj([("shell", serde.string(t.shell))])) }
+}
+
+priv fn size_of_shell(shell: str, columns: u32, rows: u32) -> std.json.Value { serde.obj([("shell", serde.string(shell)), ("cols", serde.num(columns.to_u64())), ("rows", serde.num(rows.to_u64()))]) }
+
+fn Desk.with_terminal(mut d: Desk, move it: Typing, mut fx: tca.Effect<Action, Request>) {
+    match move it {
+        .Opened { id, host, answer } => {
+            let info: Result<protocol.ShellInfo, str> = match move answer {
+                .Ok(v) => match (try serde.from_value<protocol.ShellInfo>(v)) { .Ok(i) => .Ok(i), .Err(e) => .Err(serde.text(e)) }
+                .Err(why) => .Err(why)
+            }
+            let .Some(at) = d.terminals.find_index({ t => t.id == id }) else {
+                // It was closed before it was there.
+                ask_only(mut fx, host, "shell.close", serde.obj([("shell", serde.string(if info is .Ok(i) { i.id.clone() } else { "" }))]))
+                return
+            }
+            match move info {
+                .Ok(i) => {
+                    // Meanwhile it may have got another size than it was asked for with.
+                    let (columns, rows) = d.terminals[at].screen.columns_and_rows()
+                    d.terminals[at].shell = i.id.clone()
+                    for e in std.mem.take(mut d.early) { let _ = d.shell_said(e.0, e.1, mut fx) }
+                    ask_only(mut fx, host, "shell.size", size_of_shell(i.id, columns, rows))
+                }
+                .Err(why) => {
+                    d.terminals[at].screen.write(why.replace("\n", "\r\n"))
+                    d.terminals[at].over = true
+                }
+            }
+        }
+        .Keys(bytes) => {
+            let .Some(at) = d.terminal_at() else { return }
+            d.terminals[at].screen.scroll(0 - 1_000_000)
+            // Any key closes what is over.
+            if d.terminals[at].over { return d.closed(d.terminals[at].id, mut fx) }
+            let host = d.terminals[at].host.clone()
+            ask_only(mut fx, host, "shell.write", serde.obj([("shell", serde.string(d.terminals[at].shell)), ("data", serde.string(std.enc.base64_str(bytes, .Standard)))]))
+        }
+        .Size { columns, rows } => {
+            let .Some(at) = d.terminal_at() else { return }
+            let was = d.terminals[at].screen.columns_and_rows()
+            if was.0 == columns && was.1 == rows { return }
+            d.terminals[at].screen.resize(columns, rows)
+            if !d.terminals[at].shell.is_empty() && !d.terminals[at].over {
+                let host = d.terminals[at].host.clone()
+                ask_only(mut fx, host, "shell.size", size_of_shell(d.terminals[at].shell, columns, rows))
+            }
+        }
+        .Scroll(lines) => if d.terminal_at() is .Some(at) { d.terminals[at].screen.scroll(lines) }
+        .Runs { id, answer } => {
+            let shell = if d.terminals.find_index({ t => t.id == id }) is .Some(i) { d.terminals[i].shell.clone() } else { "" }
+            if answer is .Ok(v) && read_at<Vec<protocol.ShellInfo>>(v, "shells") is .Some(all) {
+                for s in all { if s.id == shell && !s.runs.is_empty() { d.closing = .Some((id, s.runs.clone())); return } }
+            }
+            d.closed(id, mut fx)
+        }
+        .Close(yes) => {
+            let was = std.mem.replace(mut d.closing, .None)
+            if yes && was is .Some(c) { d.closed(c.0, mut fx) }
+        }
+        .Done => {}
+    }
+}
+
+/// Takes in what a shell wrote. Says whether the event is about one.
+fn Desk.shell_said(mut d: Desk, host: str, e: protocol.Event, mut fx: tca.Effect<Action, Request>) -> bool {
+    let shell = match e { .ShellOutput { shell, .. } => shell.clone(), .ShellEnded { shell } => shell.clone(), _ => return false }
+    let .Some(at) = d.terminals.find_index({ t => t.shell == shell && t.host == host }) else { d.early.push((host.clone(), e.clone())); return true }
+    let .ShellOutput { at: upto, anew, data, .. } = e else {
+        d.terminals[at].over = true
+        d.terminals[at].screen.write("\r\n\x1b[2mThe shell ended. Any key closes this.\x1b[0m")
+        return true
+    }
+    if anew && d.terminals[at].screen.used() {
+        let (columns, rows) = d.terminals[at].screen.columns_and_rows()
+        d.terminals[at].screen = Screen.new(columns, rows)
+    }
+    if (try std.enc.base64_decode_vec(data, .Standard)).ok() is .Some(bytes) { d.terminals[at].screen.write(bytes) }
+    ask_only(mut fx, host, "shell.got", serde.obj([("shell", serde.string(shell)), ("at", serde.num(upto))]))
+    true
+}
+
+priv fn esc(s: str) -> str { "\x1b$s" }
+
+/// What a terminal sends for a key: its name, the letters that it makes, and what is held with it.
+pub fn keys(key: str, typed: Option<str>, m: boxes.Held, w: Ways) -> Option<str> {
+    if m.cmd { return .None }
+    // How xterm counts what is held.
+    let held: u64 = 1 + (if m.shift { 1 } else { 0 }) + (if m.alt { 2 } else { 0 }) + (if m.ctrl { 4 } else { 0 })
+    let arrow = match key { "up" => "A", "down" => "B", "right" => "C", "left" => "D", "home" => "H", "end" => "F", _ => "" }
+    if !arrow.is_empty() { return .Some(if held > 1 { esc("[1;${held}$arrow") } else if w.arrows { esc("O$arrow") } else { esc("[$arrow") }) }
+    let tilde: u64 = match key {
+        "insert" => 2, "delete" => 3, "pageup" => 5, "pagedown" => 6
+        "f5" => 15, "f6" => 17, "f7" => 18, "f8" => 19, "f9" => 20, "f10" => 21, "f11" => 23, "f12" => 24
+        _ => 0
+    }
+    if tilde > 0 { return .Some(if held > 1 { esc("[$tilde;$held~") } else { esc("[$tilde~") }) }
+    let own = match key {
+        "enter" => "\r"
+        "backspace" => if m.ctrl { "\x08" } else { "\x7f" }
+        "tab" => return .Some(if m.shift { esc("[Z") } else { "\t" })
+        "escape" => return .Some("\x1b")
+        "f1" => return .Some(esc("OP"))
+        "f2" => return .Some(esc("OQ"))
+        "f3" => return .Some(esc("OR"))
+        "f4" => return .Some(esc("OS"))
+        _ => ""
+    }
+    if own.is_empty() {
+        if key == "space" && m.ctrl { return .Some("\x00") }
+        if m.ctrl && key.len() == 1 {
+            let b = key.byte(0)
+            if b >= 'a' && b <= 'z' { b -= 32 }
+            if b >= '@' && b <= '_' { own.push_char(std.text.Char((b & 0x1f).to_u32())) } else if b == '/' { own = "\x1f" } else { return .None }
+        } else {
+            own = if typed is .Some(t) { t.clone() } else { "" }
+            if own.is_empty() { return .None }
+        }
+    }
+    .Some(if m.alt { esc(own) } else { own })
+}
+
+/// What is pasted, as the program wants it.
+pub fn pasted(words: str, w: Ways) -> str {
+    let own = words.replace("\r\n", "\r").replace("\n", "\r")
+    // The mark that ends it can't be part of it.
+    if w.paste { "\x1b[200~${own.replace("\x1b[201~", "")}\x1b[201~" } else { own }
+}
