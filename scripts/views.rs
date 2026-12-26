@@ -104,7 +104,7 @@ fn body(b: &Body) -> Value {
         Body::Error(t) => json!(["error", t]),
         Body::Changed { turn, files, diff } => json!(["changed", turn, files, diff]),
         Body::Summary { head, text } => json!(["summary", head, text]),
-        Body::Pill(p) => json!(["pill", p.id, p.label, p.before, p.after, p.inner.as_ref().map(|i| i.iter().map(entry).collect::<Vec<_>>())]),
+        Body::Pill(p) => json!(["pill", p.id, p.head(), p.before, p.after, p.asked]),
         Body::Compacted(s) => json!(["compacted", s.id, s.n, s.title, s.text]),
         Body::Aside { question, answer } => json!(["aside", question, answer]),
         Body::Context { parts, loaded, limit, compact_at, profile } => json!(["context", parts, loaded, limit, compact_at, profile]),
@@ -143,6 +143,8 @@ impl D {
             c.work_line(), c.still_at_work(), c.covers(), c.flashed(), c.draft(), c.takes(), c.moves_to(), c.agents_at_work(), c.news(),
             c.usage.context, c.usage.input, c.usage.millicredits, c.intent.text, c.intent.state, c.intent.draft, c.reveal, c.found.map(|f| (f.entry, f.nth)),
             c.goal.as_ref().map(|g| json!([g.text, g.state, g.turns, g.why])), c.in_tree, c.escape_folds(), c.runs_own(), c.hints(), c.about_chosen()])];
+        let aside: Vec<_> = c.entries.iter().filter_map(|e| Some(json!([e.key, e.aside.as_deref()?, e.live]))).collect();
+        out.push(json!(["behind", c.before(), c.usage.brief(), c.usage.told(), c.usage.near(), aside]));
         if !c.line().is_empty() {
             let line: Vec<_> = c.line().iter().map(|w| json!([which(w.which), w.text, w.when.name(), w.own])).collect();
             let (what, now) = c.waits_for();
@@ -151,11 +153,11 @@ impl D {
         if !c.questions.is_empty() {
             let q: Vec<_> = c.questions.iter().map(|q| json!([q.id, q.agent, q.title("box"), q.subject.in_a_line(), q.since])).collect();
             let a: Vec<_> = c.answers().iter().map(|a| json!([a.key.map(String::from), a.label, a.about, a.writes, a.scopes, a.scope, a.ticked, a.several, a.is_own(), a.with_words(), a.asks_for()])).collect();
-            let f = c.form().map(|f| json!([f.names(), f.has_pages(), f.pages().map(|p| json!([p.0, p.1])).collect::<Vec<_>>()]));
+            let f = c.form().map(|f| json!([f.names(), f.has_pages(), f.pages().map(|p| json!([p.0, p.1])).collect::<Vec<_>>(), f.has_answer()]));
             out.push(json!(["asked", q, a, f, c.answer_at, c.amends(), c.answers_now(), c.takes_answers(), c.box_is_for(), c.answer_keys(), c.ticks()]));
         }
         if let Some(m) = &c.menu {
-            out.push(json!(["menu", m.title, m.at, m.about, m.typed, m.sought, m.writes, m.back, m.works, m.sure, m.keys(), m.any_levels(), m.has_sessions()]));
+            out.push(json!(["menu", m.title, m.at, m.about, m.typed, m.sought, m.writes, m.back, m.works, m.sure, m.keys(), m.any_levels(), m.has_sessions(), m.says_empty()]));
             for i in m.shown() {
                 out.push(json!(["item", i.label, i.hint, i.group, i.also, i.about, i.plain, i.unread, i.levels, i.level, i.sizes, i.size,
                     i.row.as_ref().map(|r| json!([r.id, r.used, r.created, r.from, r.place, r.near, r.used_said, r.created_said]))]));
@@ -290,7 +292,16 @@ impl D {
             "fold" => c.fold(n(1), on(2)),
             "thoughts" => c.turn_thoughts(false),
             "unfold" => c.unfold_all(),
-            "inside" => c.fold_inside(n(1) as u64),
+            "scrolls" => c.scrolls_up(n(1)..n(2)),
+            "back" => { c.back_a_list(); }
+            "close menu" => c.close_menu(),
+            "take" => {
+                let trail = c.trail();
+                if let Some(p) = c.menu.as_ref().and_then(|m| m.chosen()).map(|i| i.pick.clone()) {
+                    c.pick(p);
+                }
+                c.came_by(trail);
+            }
             "since" => c.want_since(n(1)),
             "background" => c.to_background(),
             "mode" => c.next_mode(),

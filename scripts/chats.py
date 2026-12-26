@@ -503,7 +503,8 @@ def event(sub=False):
                 "list": [
                     {"name": "db", "status": R.choice(["connected", "failed", "needs-auth"]), "error": "", "tools": ["query"]},
                     {"name": "kb", "status": "disabled", "off": True},
-                ][: R.randint(0, 2)],
+                    {"name": "wiki", "status": "unused", "tools": ["look"]},
+                ][: R.randint(0, 3)],
                 "off": R.random() < 0.2,
             },
         ),
@@ -518,6 +519,7 @@ def event(sub=False):
                 "after": 10,
                 "summary": R.choice(["", "<title>Cart</title><overview>\nSo.\n</overview>", "plain"]),
                 "n": R.randint(0, 2),
+                "used": {"requests": 1, "nano": R.choice([0, 1_230_000_000]), "input": R.choice([0, 12])},
             },
         ),
         (
@@ -530,6 +532,7 @@ def event(sub=False):
                 "after": 10,
                 "text": R.choice(["", "<overview>So</overview>"]),
                 "n": R.randint(0, 2),
+                "used": {"requests": 1, "nano": R.choice([0, 1_230_000_000]), "input": R.choice([0, 12])},
                 **({"place": [R.randint(0, 3), R.randint(0, 3)]} if R.random() < 0.7 else {}),
             },
         ),
@@ -666,7 +669,7 @@ def step():
         ["fold", R.randint(0, 12), False],
         ["thoughts"],
         ["unfold"],
-        ["inside", R.randint(1, 30)],
+        ["scrolls", R.randint(0, 3), R.randint(1, 30)],
         ["since", R.randint(0, 9)],
         ["background"],
         ["mode"],
@@ -957,7 +960,7 @@ def scene():
             ),
             ["fold", R.randint(0, 5), False],
             said({"event": "pill_read", "id": "p%d" % COUNT[0], "events": events_past()}),
-            ["inside", R.randint(1, 30)],
+            ["scrolls", R.randint(0, 3), R.randint(1, 30)],
             R.choice([said({"event": "pill_gone", "id": "p%d" % COUNT[0]}), ["tick", 1]]),
         ],
         lambda: [
