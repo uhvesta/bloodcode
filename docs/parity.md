@@ -140,9 +140,30 @@ The code is read by the grammars of tree-sitter for Go, Python, Rust, TypeScript
 
 ## The pages of the desktop app
 
-The Rust app's tests take pictures of its window, from what a scripted server tells and from keys and clicks. The scenes in `desktop/scene` go through the same days with the same events, keys and clicks, hold the same values against what they find, and take the same pictures by `scenes`. `scripts/shots.py` lays each over that of the Rust app and says how many points differ. 229 were held against each other: 1.9 % of the points differ on the average, and at most 4.4 %. Most of them were also looked at side by side, and what differs there is the edges of letters.
+The Rust app's tests take pictures of its window, from what a scripted server tells and from keys and clicks. The scenes in `desktop/scene` go through the same days with the same events, keys and clicks, hold the same values against what they find, and take the same pictures by `scenes`. `scripts/shots.py` lays each over that of the Rust app and says how many points differ, and how many still do once each point is the mean of the 7 by 7 around it, which leaves out the edges of letters.
 
-The window itself, its notices, its clipboard and its dialogs were only tried by hand.
+All 232 pictures of `95e387d` were held against ours of `09836e9`: 1.53 % of the points differ on the average, and at most 4.24 % (`kind-ask`); smoothed, 0.28 % and at most 1.96 % (`found-in-long`). Those that differ most were looked at side by side. Everything stands at the same place. What is left is JetBrains Mono, which gpui draws on Linux with its hints, so taller and bolder, and Blood's `ui` as the font has it; in `found-in-long` the Rust app leaves the entry above out of the one frame that is pictured, and in `larger` one title is cut a letter later. The pictures are taken without a display, so they say nothing of a graphics card.
+
+The program itself, with our server and a scripted model behind it, went through a day under a virtual display (Xvfb), by real keys and presses of the mouse: a message, tools and a sub-agent, a question about a command, one of the agent with three tabs, a review from the tree with a comment that the agent then worked on, the terminal, the inbox, the archive, marking and copying, a fork, the settings, all of it larger and smaller, a second session, closed and opened again with the draft still there, and the offer to install a runtime that is missing. It found that keys with Ctrl did nothing in the real window on Linux, which is mended (`easel/hear_tests.blood`). The Rust app wasn't run beside it. Notices, the dialogs of the system and other machines were not part of it.
+
+How long our pages take to lay out, by `scenes --speed` at `a6d1ca6` in a release build, on a machine with much else to do. The limits are those of the Rust app's tests. Its own numbers are what its `docs/performance.md` says, **from another machine, and with the painting**, which ours leave out, so the two columns don't say which is quicker.
+
+| | At most | The Rust app's own | Ours |
+|---|---|---|---|
+| Opening a session of 10,000 entries | 1 s | 0.34 s | 0.57 s |
+| A key there | 16 ms | 6 ms | 1.0 ms |
+| A step of the wheel there | 8 ms | 3 ms | 0.7 ms |
+| A piece of an answer there | 60 ms | 13 ms | 1.1 ms |
+| A piece of an answer after 3,000 paragraphs of it | 32 ms | 10 ms | 0.8 ms |
+| Showing 2,000 sessions | 60 ms | 22 ms | 11 ms |
+| A key, with 2,000 sessions | 16 ms | 6 ms | 0.2 ms |
+| Opening a diff of 60,000 lines | 400 ms | 130 ms | 122 ms |
+| A step of the wheel in it | 32 ms | 6 ms | 0.7 ms |
+| Opening all changes, 20,000 lines | 400 ms | | 61 ms |
+| Showing 3,000 sessions and 500 intents | 200 ms | | 26 ms |
+| A list of them that changed | 60 ms | | 20 ms |
+
+None of the 40 numbers that it prints was over its limit. What memory the window takes wasn't measured.
 
 ## The window in the terminal
 

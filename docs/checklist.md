@@ -462,46 +462,48 @@ Each does what the one behind it does, and is offered once it is typed.
 
 ## Keys in the desktop app
 
+The third mark has `~` where a scene of the Rust app's tests presses the key, and ours comes to the same values and the same picture. The two programs weren't given keys side by side.
+
 | Key | P | T | C |
 |---|---|---|---|
-| `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over | x | x |  |
-| `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message | x | x |  |
-| `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them | x | x |  |
-| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn | x | x |  |
-| `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking | x | x |  |
-| `Ctrl-Shift-M` · the model | x | x |  |
-| `Ctrl-F` · finds words in the conversation | x | x |  |
+| `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over | x | x | ~ |
+| `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message | x | x | ~ |
+| `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them | x | x | ~ |
+| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn | x | x | ~ |
+| `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking | x | x | ~ |
+| `Ctrl-Shift-M` · the model | x | x | ~ |
+| `Ctrl-F` · finds words in the conversation | x | x | ~ |
 | `Ctrl-Shift-B` · puts the command that runs into the background | x | x |  |
-| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long | x | x |  |
-| `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels | x | x |  |
-| `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets | x | x |  |
-| `Ctrl-K` · goes to a session, a review, a command or a setting | x | x |  |
+| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long | x | x | ~ |
+| `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels | x | x | ~ |
+| `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets | x | x | ~ |
+| `Ctrl-K` · goes to a session, a review, a command or a setting | x | x | ~ |
 | `Ctrl-N`, `Ctrl-O` · a new session, or one in another folder | x | x |  |
 | `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next session and the one before | x | x |  |
-| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them | x | x |  |
-| `Ctrl-Alt-Left` · back to where you were, and there again | x | x |  |
-| `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x |  |
-| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x |  |
-| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | x | x |  |
-| `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | x | x |  |
+| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them | x | x | ~ |
+| `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
+| `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
+| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
+| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | x | x | ~ |
+| `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | x | x | ~ |
 | `Ctrl-W`, `Ctrl-Q` · close the window, and leave | x | x |  |
 | `Ctrl-Shift-R` · all changes of the checkout | x | x |  |
 | `Ctrl-Shift-Enter` · sends your comments on the changes | x | x |  |
-| `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | x | x |  |
-| `Ctrl-Shift-E` · what the agent writes, as it writes it | x | x |  |
-| `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | x | x |  |
-| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | x | x |  |
+| `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | x | x | ~ |
+| `Ctrl-Shift-E` · what the agent writes, as it writes it | x | x | ~ |
+| `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | x | x | ~ |
+| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | x | x | ~ |
 | `Ctrl-Shift-U` · marks the session as unread | x | x |  |
-| `PageUp`, `PageDown` · scroll the conversation, with Ctrl-Home and Ctrl-End to its ends | x | x |  |
-| `Ctrl +`, `Ctrl -` · everything larger, or smaller | x | x |  |
-| `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | x | x |  |
+| `PageUp`, `PageDown` · scroll the conversation, with Ctrl-Home and Ctrl-End to its ends | x | x | ~ |
+| `Ctrl +`, `Ctrl -` · everything larger, or smaller | x | x | ~ |
+| `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | x | x | ~ |
 | `Alt-Enter` · a new line | x | x |  |
 | `Alt-P` · the model | x | x |  |
 | `Ctrl--` · back from a definition | x | x |  |
-| `X` · stops one in the list of what is at work | x | x |  |
-| `Shift-F10` and the right button · the menu of a session | x | x |  |
-| Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | x | x |  |
-| Arrows and `Enter` in the box over the window | x | x |  |
+| `X` · stops one in the list of what is at work | x | x | ~ |
+| `Shift-F10` and the right button · the menu of a session | x | x | ~ |
+| Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | x | x | ~ |
+| Arrows and `Enter` in the box over the window | x | x | ~ |
 | `Enter`, `Shift-Enter` in an answer in the inbox | x | x |  |
 | Ctrl-click · a name in code: where it is defined | x | x |  |
 | `Ctrl-Shift-C`, `Ctrl-Shift-V` in the terminal below · with all other keys for what runs in it | x | x |  |
@@ -857,7 +859,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The menu of a session · open, rename, under it, move, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
 | The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | x | x | ~ |
 | The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took | x | x | ~ |
-| Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | x | x |  |
+| Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | x | x | ~ |
 | The first line of what is open stays at the top | x | x | ~ |
 | The message box · grows, pills, pictures, files dropped on it, the list of commands and files, the mode, the permissions, the model, send and stop | ~ | x | ~ |
 | What waits · over the box: take back, take away, send now, held | x | x | ~ |
@@ -883,11 +885,11 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The box for `Place` · Folder: Where this session works | x | x | ~ |
 | The box for `New` · New session on: Pick where the session runs | x | x | ~ |
 | The box for `Attach` · Attach: Paste a link, like a pull request | x | x | ~ |
-| The panel at the right · title, status, tags, links, attachments, pull requests, reviews, sub-agents, chats, files, usage; Add, folding its parts | ~ | x | ~ |
+| The panel at the right · title, status, tags, links, attachments, pull requests, reviews, sub-agents, chats, files, usage; Add, folding its parts | x | x | ~ |
 | The archive · search, only one group, bring back, delete | x | x | ~ |
 | The settings · see above; Left, Right and Enter on a line, a list of models | x | x | ~ |
 | A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over | x | x | ~ |
-| An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history | ~ | x | ~ |
+| An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history | x | x | ~ |
 | An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear | x | x | ~ |
 | The tree of intents and Run · how many at once, paused and why | x | x | ~ |
 | The inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one | x | x | ~ |

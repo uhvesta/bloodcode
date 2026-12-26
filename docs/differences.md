@@ -65,7 +65,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - Letters are drawn by other means, so their edges differ. In code of 13 points small letters are a pixel lower, and light text on dark is a little thinner. Places and colours are the same; of a page between 0.2 and 2 of a hundred points differ, all of them of letters and icons.
 - `ui` can't turn off the joined letters of a font on every platform, so the fonts come without them. It doesn't slant a font either, as GPUI does for comments, so there is a slanted JetBrains Mono, made by `scripts/fonts.py`.
 - Icons are letters of a font and not drawings, since `ui` draws no SVG. They stand up to half a pixel elsewhere.
-- The pointer looks the same everywhere: `ui` has no other pointers. What it should look like is known (`Frame.cursor_at`).
 - On Linux the page is one thing for the window, which reads no names of buttons or lines to somebody who can't see it. On a Mac it names them, as the Rust app does.
 - What an input method has not finished yet isn't shown in the page's own fields. What it sends in the end is taken.
 - Lines are broken by the rules of UAX #14 that matter to prose and code, and words are marked by those of UAX #29, not by all of both. Text that is cut ends after a whole character, not a whole cluster.
@@ -76,6 +75,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## The desktop app
 
+- JetBrains Mono is drawn as the font has it. On Linux gpui draws it with its hints, which makes it a little taller and bolder.
+- What is found in a long conversation shows at once with what stands above it. The Rust app draws the entry above a frame later.
 - A list of sessions or intents that was asked for again before the first answer came counts only once: each asking has a number, and an answer to an older one is dropped. The Rust app stops waiting for it.
 - The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.

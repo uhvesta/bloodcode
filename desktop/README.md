@@ -45,6 +45,10 @@ What a key does stands in one table, `bindings` in `shell/binds.blood`, with the
 - `Shell.scrolls()` says whether something moves by itself, such as a mark that is drawn past the edge. Only then does the window come back every 16 ms.
 - `chat_in(d, beside)` gives a look at a conversation. `d.in_view().chat` in a `let` copies all of it.
 
+### Places and sizes
+
+gpui puts every box on a whole dot of the screen, and `boxes` does the same, by `Page.dots` and `Page.zoom`. Lengths grow with `text_size`, but for those that gpui-base counts in `rem`: they are written `R + n` here, with `R` for `boxes.REM`.
+
 ### Text
 
 - A field is a `boxes.Field`, kept in `Sight`. When the state wants another text in it, a number changes (`refill`, `puts`), and `Shell.keep_step` puts it there.
@@ -101,6 +105,7 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 | (gpui-base's text views) | `prose.blood` | |
 | (gpui's list) | `shell/rows.blood` | |
 | (gpui's key bindings) | `shell/binds.blood` | |
+| (gpui-base's scroll bars) | `shell/bar.blood` | |
 | `tests/scene/mod.rs` | `scene/scene.blood` | |
 | `tests/speed.rs` | `scene/speed.blood` | run by `scenes --speed`; the one that needs no clock is a test |
 | | `scene/rest.blood` | keys and boxes that the Rust app has no tests for |
@@ -119,7 +124,7 @@ BLOOD_CC=$PWD/scripts/cc blood build scenes -o /tmp/scenes
 scripts/shots.py /tmp/shots PATH/TO/CheapHand/crates/desktop/tests/pictures
 ```
 
-`shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise. The 229 pictures differ in 1.9 % of their points on the average, and small windows with much text in up to 4.4 %.
+`shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise. The second number says how much is left once each point is the mean of those around it, which is where to look for a mistake of ours. [parity.md](../docs/parity.md#the-pages-of-the-desktop-app) has what the 232 came to.
 
 ## How quick it is
 
