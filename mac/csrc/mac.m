@@ -94,6 +94,16 @@ int32_t ch_mac_place(float *out, size_t n) {
     return 1;
 }
 
+// Puts the window there, once it shows: AppKit has a place of its own for it until then. 0 until it
+// shows.
+int32_t ch_mac_put(float x, float y, float w, float h) {
+    NSWindow *it = window_now();
+    if (!it || !it.isVisible) return 0;
+    float at[2];
+    if (ch_mac_origin(x, y, w, h, at, 2)) [it setFrame:NSMakeRect(at[0], at[1], w, h) display:YES];
+    return 1;
+}
+
 void ch_mac_zoom(void) {
     NSWindow *w = window_now();
     if (w && !w.isZoomed) [w zoom:nil];

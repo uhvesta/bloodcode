@@ -41,8 +41,8 @@ start() {
   for _ in $(seq 60); do hand window > "$work/where" 2>/dev/null && break; sleep 0.5; done
   say "The window of $pid: $(cat "$work/where")"
   sleep 2
-  say "In front: $(osascript -e 'tell application "System Events" to get {name, unix id} of first process whose frontmost is true')"
-  osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true'
+  # A program that a shell starts isn't always given the keys, until somebody clicks into it.
+  hand click $(box)
   sleep 1
 }
 ended() { for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.3; done; return 1; }
@@ -132,6 +132,7 @@ menu cheaphand "Quit cheaphand"
 holds "the menu ends it" ended
 start
 holds "it opens where it was ($was)" [ "$was" = "$(hand window)" ]
+say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
 hand key cmd+w
 holds "Cmd-W ends it" ended
 cat "$work/log"
@@ -141,6 +142,8 @@ open -n "$app"; sleep 8
 pid=$(pgrep -nf "$app/Contents/MacOS/cheaphand-desktop")
 holds "the Finder opens it" [ -n "$pid" ]
 screencapture -x "$pictures/finder.png"
+hand type "without a click"
+holds "keys come to it without a click" until_reads '= "without a click"' 6
 see 15-finder
 osascript -e 'tell application "cheaphand" to quit' || hand key cmd+q
 holds "it quits when it is told to" ended
