@@ -19,78 +19,78 @@ Each line has three marks:
 | Option | P | T | C |
 |---|---|---|---|
 | `MESSAGE` · the first message | ~ | ~ |  |
-| `-p`, `--print MESSAGE` · one task, the answer on standard output; what is piped in goes along, or is the message with `-` | ~ | ~ |  |
-| `--output text` · the answer alone | ~ | ~ |  |
-| `--output json` · one object at the end: the answer, whether it went well, what it used | ~ | ~ |  |
-| `--output stream` · every event as a JSON line while it happens | ~ | ~ |  |
-| `--json` · hidden: the same as `--output stream` | ~ | ~ |  |
-| `-c`, `--continue` · the last session here | ~ | ~ |  |
-| `-r`, `--resume ID` · a session by the start of its id, one of Copilot CLI too | ~ | ~ |  |
+| `-p`, `--print MESSAGE` · one task, the answer on standard output; what is piped in goes along, or is the message with `-` | x | ~ |  |
+| `--output text` · the answer alone | x | ~ |  |
+| `--output json` · one object at the end: the answer, whether it went well, what it used | x | ~ |  |
+| `--output stream` · every event as a JSON line while it happens | x | ~ |  |
+| `--json` · hidden: the same as `--output stream` | x | ~ |  |
+| `-c`, `--continue` · the last session here | x | ~ |  |
+| `-r`, `--resume ID` · a session by the start of its id, one of Copilot CLI too | x | ~ |  |
 | `--resume` · without an id: the list of all | ~ | ~ |  |
-| `-m`, `--model NAME` · the model | ~ | ~ |  |
-| `--effort LEVEL` · how hard it thinks | ~ | ~ |  |
-| `--mode MODE` · chat, plan or autopilot | ~ | ~ |  |
-| `--plan` | ~ | ~ |  |
-| `--autopilot` | ~ | ~ |  |
-| `--goal GOAL` · work until it is met | ~ | ~ |  |
-| `--agent NAME` · follow a named agent's instructions | ~ | ~ |  |
-| `--profile NAME` · its prompt and tools | ~ | ~ |  |
-| `-w`, `--worktree BRANCH` · a folder of its own beside the repository, with `.worktreeinclude` | ~ | ~ |  |
-| `--max-turns N` · of autopilot or a goal | ~ | ~ |  |
-| `--max-credits N` · for each message or goal | ~ | ~ |  |
-| `--permissions MODE` · ask, edits, auto, all, never | ~ | ~ |  |
-| `--yolo` · the same as `--permissions all` | ~ | ~ |  |
-| `--allow RULE` | ~ | ~ |  |
-| `--ask RULE` | ~ | ~ |  |
-| `--deny RULE` | ~ | ~ |  |
-| `--add-dir DIR` · another folder of the work | ~ | ~ |  |
+| `-m`, `--model NAME` · the model | x | ~ |  |
+| `--effort LEVEL` · how hard it thinks | x | ~ |  |
+| `--mode MODE` · chat, plan or autopilot | x | ~ |  |
+| `--plan` | x | ~ |  |
+| `--autopilot` | x | ~ |  |
+| `--goal GOAL` · work until it is met | x | ~ |  |
+| `--agent NAME` · follow a named agent's instructions | x | ~ |  |
+| `--profile NAME` · its prompt and tools | x | ~ |  |
+| `-w`, `--worktree BRANCH` · a folder of its own beside the repository, with `.worktreeinclude` | x | ~ |  |
+| `--max-turns N` · of autopilot or a goal | x | ~ |  |
+| `--max-credits N` · for each message or goal | x | ~ |  |
+| `--permissions MODE` · ask, edits, auto, all, never | x | ~ |  |
+| `--yolo` · the same as `--permissions all` | x | ~ |  |
+| `--allow RULE` | x | ~ |  |
+| `--ask RULE` | x | ~ |  |
+| `--deny RULE` | x | ~ |  |
+| `--add-dir DIR` · another folder of the work | x | ~ |  |
 | `--host HOST` · `user@box` or `user@box:FOLDER`, over ssh | ~ | ~ |  |
 | `--connect PORT\|PATH` · through a port or socket that was forwarded by hand | ~ | ~ |  |
-| `--trust` · trust the folder from now on | ~ | ~ |  |
-| `-C`, `--cd DIR` · work there | ~ | ~ |  |
-| `--help`, `-h` · in the words of clap, also for each command | ~ | ~ |  |
-| `--version`, `-V` | ~ | ~ |  |
-| Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | ~ | ~ |  |
-| A message that begins like a command · `cheaphand stop the timer when …` is a message | ~ | x |  |
-| What is piped in · read to its end, with a word after 3 seconds of silence |  |  |  |
-| Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break |  |  |  |
-| The first start · offers to fetch the runtime, asks to trust the folder where it brings something |  |  |  |
+| `--trust` · trust the folder from now on | x | ~ |  |
+| `-C`, `--cd DIR` · work there | x | ~ |  |
+| `--help`, `-h` · in the words of clap, also for each command | x | ~ |  |
+| `--version`, `-V` | x | ~ |  |
+| Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | x | ~ |  |
+| A message that begins like a command · `cheaphand stop the timer when …` is a message | x | x |  |
+| What is piped in · read to its end, with a word after 3 seconds of silence | x |  |  |
+| Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x |  |  |
+| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | ~ |  |  |
 
 ## Command line: commands
 
 | Command | P | T | C |
 |---|---|---|---|
-| `serve` · the local server alone | ~ | ~ |  |
-| `serve --leave` · ends once nobody needs it | ~ | ~ |  |
-| `serve --port N` · listens there too, with the token | ~ | ~ |  |
-| `bridge` · hidden: joins input and output to the server, for another machine | ~ | ~ |  |
-| `names` · hidden: where names in code are defined, for the server | ~ | ~ |  |
-| `stop` · ends the server and every session | ~ | ~ |  |
-| `login` · signs in to Copilot by a code | ~ | ~ |  |
-| `setup` · installs the runtime from npm, or with curl | ~ | ~ |  |
-| `doctor` · what is missing, every copy of the program with its version, what a bug report needs | ~ | ~ |  |
-| `sessions` · this folder's | ~ | ~ |  |
-| `sessions --all` · every folder's | ~ | ~ |  |
-| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:cheaphand`, `-n COUNT` | ~ | x | ~ |
-| `sessions read SESSION [WORDS]` · `ID#N`, `--all`, `-n COUNT` | ~ | x | ~ |
-| `sessions remove ID` · with `--older DAYS` those not used for so long | ~ | ~ |  |
-| `sessions archive SESSION` · for an agent: what it handed off and no longer needs | ~ | ~ |  |
-| `skills` · also `skill`; `list`, `on NAME`, `off NAME`, `add SOURCE`, `update [NAME]`, `remove NAME` | ~ | ~ |  |
-| `plugin` · also `plugins`; `list`, `add SOURCE` (`install`), `update [NAME]`, `remove NAME` (`uninstall`), `on NAME` (`enable`), `off NAME` (`disable`) | ~ | ~ |  |
-| `mcp` · the servers that a session here starts | ~ | ~ |  |
-| `mcp add NAME COMMAND...` · or an address; `-e`, `--env NAME=VALUE`, `-H`, `--header` | ~ | ~ |  |
-| `mcp remove NAME` | ~ | ~ |  |
-| `mcp on NAME` · also `enable`; `all` | ~ | ~ |  |
-| `mcp off NAME` · also `disable`; `all` | ~ | ~ |  |
-| `mcp import` · those of Copilot CLI and Claude Code | ~ | ~ |  |
-| `config` · all settings, `config KEY` one, `config KEY VALUE` changes it, `default` takes it back | ~ | ~ | ~ |
-| `intents` · also `todo`: the tree, with how far each is; `--json` | ~ | ~ |  |
-| `intents lay -` · for an agent: lays out a goal as drafts | ~ | ~ | ~ |
-| `models` · those that the account can use | ~ | ~ |  |
-| `prompt` · the system prompt of a session here; `--profile NAME` | ~ | ~ |  |
-| `profiles` · also `profile`; `profiles NAME` prints the whole file | ~ | ~ |  |
-| `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | ~ | ~ |  |
-| `completions SHELL` · bash, zsh, fish, elvish, powershell | ~ | ~ |  |
+| `serve` · the local server alone | x | ~ |  |
+| `serve --leave` · ends once nobody needs it | x | ~ |  |
+| `serve --port N` · listens there too, with the token | x | ~ |  |
+| `bridge` · hidden: joins input and output to the server, for another machine | x | ~ |  |
+| `names` · hidden: where names in code are defined, for the server | x | ~ |  |
+| `stop` · ends the server and every session | x | ~ |  |
+| `login` · signs in to Copilot by a code | x | ~ |  |
+| `setup` · installs the runtime from npm, or with curl | x | ~ |  |
+| `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | ~ |  |
+| `sessions` · this folder's | x | ~ |  |
+| `sessions --all` · every folder's | x | ~ |  |
+| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:cheaphand`, `-n COUNT` | x | x | ~ |
+| `sessions read SESSION [WORDS]` · `ID#N`, `--all`, `-n COUNT` | x | x | ~ |
+| `sessions remove ID` · with `--older DAYS` those not used for so long | x | ~ |  |
+| `sessions archive SESSION` · for an agent: what it handed off and no longer needs | x | ~ |  |
+| `skills` · also `skill`; `list`, `on NAME`, `off NAME`, `add SOURCE`, `update [NAME]`, `remove NAME` | x | ~ |  |
+| `plugin` · also `plugins`; `list`, `add SOURCE` (`install`), `update [NAME]`, `remove NAME` (`uninstall`), `on NAME` (`enable`), `off NAME` (`disable`) | x | ~ |  |
+| `mcp` · the servers that a session here starts | x | ~ |  |
+| `mcp add NAME COMMAND...` · or an address; `-e`, `--env NAME=VALUE`, `-H`, `--header` | x | ~ |  |
+| `mcp remove NAME` | x | ~ |  |
+| `mcp on NAME` · also `enable`; `all` | x | ~ |  |
+| `mcp off NAME` · also `disable`; `all` | x | ~ |  |
+| `mcp import` · those of Copilot CLI and Claude Code | x | ~ |  |
+| `config` · all settings, `config KEY` one, `config KEY VALUE` changes it, `default` takes it back | x | ~ | ~ |
+| `intents` · also `todo`: the tree, with how far each is; `--json` | x | ~ |  |
+| `intents lay -` · for an agent: lays out a goal as drafts | x | ~ | ~ |
+| `models` · those that the account can use | x | ~ |  |
+| `prompt` · the system prompt of a session here; `--profile NAME` | x | ~ |  |
+| `profiles` · also `profile`; `profiles NAME` prints the whole file | x | ~ |  |
+| `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | ~ |  |
+| `completions SHELL` · bash, zsh, fish, elvish, powershell | x | ~ |  |
 
 ## Environment and files
 
@@ -457,291 +457,291 @@ Each does what the one behind it does, and is offered once it is typed.
 
 | Key | P | T | C |
 |---|---|---|---|
-| `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over |  |  |  |
-| `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message |  |  |  |
-| `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them |  |  |  |
-| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn |  |  |  |
-| `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking |  |  |  |
-| `Ctrl-Shift-M` · the model |  |  |  |
-| `Ctrl-F` · finds words in the conversation |  |  |  |
-| `Ctrl-Shift-B` · puts the command that runs into the background |  |  |  |
-| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long |  |  |  |
-| `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels |  |  |  |
-| `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets |  |  |  |
-| `Ctrl-K` · goes to a session, a review, a command or a setting |  |  |  |
-| `Ctrl-N`, `Ctrl-O` · a new session, or one in another folder |  |  |  |
-| `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next session and the one before |  |  |  |
-| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them |  |  |  |
-| `Ctrl-Alt-Left` · back to where you were, and there again |  |  |  |
-| `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back |  |  |  |
-| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … |  |  |  |
-| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one |  |  |  |
-| `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings |  |  |  |
-| `Ctrl-W`, `Ctrl-Q` · close the window, and leave |  |  |  |
-| `Ctrl-Shift-R` · all changes of the checkout |  |  |  |
-| `Ctrl-Shift-Enter` · sends your comments on the changes |  |  |  |
-| `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl |  |  |  |
-| `Ctrl-Shift-E` · what the agent writes, as it writes it |  |  |  |
-| `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next |  |  |  |
-| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it |  |  |  |
-| `Ctrl-Shift-U` · marks the session as unread |  |  |  |
-| `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation |  |  |  |
-| `Alt-Enter` · a new line |  |  |  |
-| `Alt-P` · the model |  |  |  |
-| `Ctrl--` · back from a definition |  |  |  |
-| `X` · stops one in the list of what is at work |  |  |  |
-| `Shift-F10` and the right button · the menu of a session |  |  |  |
-| Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings |  |  |  |
-| Arrows and `Enter` in the box over the window |  |  |  |
-| `Enter`, `Shift-Enter` in an answer in the inbox |  |  |  |
-| Ctrl-click · a name in code: where it is defined |  |  |  |
-| `Ctrl-Shift-C`, `Ctrl-Shift-V` in the terminal below · with all other keys for what runs in it |  |  |  |
-| Cmd in place of Ctrl on a Mac · but for `Ctrl-Tab` and `` Ctrl-` `` |  |  |  |
-| The menu of the app on a Mac |  |  |  |
+| `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over | ~ |  |  |
+| `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message | ~ |  |  |
+| `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them | ~ |  |  |
+| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn | ~ |  |  |
+| `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking | ~ |  |  |
+| `Ctrl-Shift-M` · the model | ~ |  |  |
+| `Ctrl-F` · finds words in the conversation | ~ |  |  |
+| `Ctrl-Shift-B` · puts the command that runs into the background | ~ |  |  |
+| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long | ~ |  |  |
+| `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels | ~ |  |  |
+| `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets | ~ |  |  |
+| `Ctrl-K` · goes to a session, a review, a command or a setting | ~ |  |  |
+| `Ctrl-N`, `Ctrl-O` · a new session, or one in another folder | ~ |  |  |
+| `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next session and the one before | ~ |  |  |
+| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them | ~ |  |  |
+| `Ctrl-Alt-Left` · back to where you were, and there again | ~ |  |  |
+| `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | ~ |  |  |
+| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | ~ |  |  |
+| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | ~ |  |  |
+| `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | ~ |  |  |
+| `Ctrl-W`, `Ctrl-Q` · close the window, and leave | ~ |  |  |
+| `Ctrl-Shift-R` · all changes of the checkout | ~ |  |  |
+| `Ctrl-Shift-Enter` · sends your comments on the changes | ~ |  |  |
+| `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | ~ |  |  |
+| `Ctrl-Shift-E` · what the agent writes, as it writes it | ~ |  |  |
+| `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | ~ |  |  |
+| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | ~ |  |  |
+| `Ctrl-Shift-U` · marks the session as unread | ~ |  |  |
+| `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | ~ |  |  |
+| `Alt-Enter` · a new line | ~ |  |  |
+| `Alt-P` · the model | ~ |  |  |
+| `Ctrl--` · back from a definition | ~ |  |  |
+| `X` · stops one in the list of what is at work | ~ |  |  |
+| `Shift-F10` and the right button · the menu of a session | ~ |  |  |
+| Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | ~ |  |  |
+| Arrows and `Enter` in the box over the window | ~ |  |  |
+| `Enter`, `Shift-Enter` in an answer in the inbox | ~ |  |  |
+| Ctrl-click · a name in code: where it is defined | ~ |  |  |
+| `Ctrl-Shift-C`, `Ctrl-Shift-V` in the terminal below · with all other keys for what runs in it | ~ |  |  |
+| Cmd in place of Ctrl on a Mac · but for `Ctrl-Tab` and `` Ctrl-` `` | ~ |  |  |
+| The menu of the app on a Mac | ~ |  |  |
 
 ## The server: methods
 
-`~` where the types that go over the wire are here, read and written as the Rust app does, and the server doesn't answer yet.
+The third mark has `~` where the types that go over the wire are read and written as the Rust app does, and the answers of the two servers weren't held against each other.
 
 | Method | P | T | C |
 |---|---|---|---|
-| `server.info` · `version`, `build`, `protocol`, `pid`, `sessions` (how many are open) | ~ |  |  |
-| `server.stop` · `stopped`: without `force` it is `false`, and the server stays, while a session is at work | ~ |  |  |
-| `file.put` · `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in … | ~ |  |  |
-| `file.read` · `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most | ~ |  |  |
-| `file.write` · the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is … | ~ |  |  |
-| `folder.files` · `files`: the paths in it that Git doesn't ignore, those that it has before new ones, 100,000 at most | ~ |  |  |
-| `folder.github` · `repo`, as `OWNER/REPO`, and `branch`, the one that is checked out if GitHub has it. Both are empty for a folder that … | ~ |  |  |
-| `folder.info` · `root`, `trusted`, `has_files` (whether trust would load anything), `skills`, `agents`, `profiles`, `kinds` (the … | ~ |  |  |
-| `folder.trust` · the same, after trusting the folder. Sessions opened from then on load its instructions, skills and MCP servers | ~ |  |  |
-| `folder.worktree` · `cwd`: the folder of a Git worktree on the branch `name`, beside the repository, and `known`: whether it was there … | ~ |  |  |
-| `settings.get` · `path`, and `settings`: for each its `key`, `kind` (`text`, `flag`, `number`, `list`, `object`), `value` as text … | ~ |  |  |
-| `settings.set` · the same, after the change. An empty value or `default` takes the setting out of the file. Open sessions keep what they … | ~ |  |  |
-| `kinds.add` · the same, with the new one | ~ |  |  |
-| `kinds.get` · `dir` (where your own files are), `tools` to pick from (`name`, `about`) and `kinds`: the kinds of chats and what they … | ~ |  |  |
-| `kinds.remove` · the same. Your own file goes, so one that is `given` is as it was | ~ |  |  |
-| `kinds.set` · the same, after the change. Without a value it is taken back. It is an error, and nothing changes, if the kind couldn't … | ~ |  |  |
-| `plugin.add` · `plugin`, as in the list, and `notes`: what its user should know, such as that it runs programs. If `source` is a … | ~ |  |  |
-| `plugin.list` · `plugins`, those that are switched off too: `name`, `description`, `version`, `root`, `project` (it comes with the … | ~ |  |  |
-| `plugin.remove` · `name` | ~ |  |  |
-| `plugin.switch` · `name`, `on` | ~ |  |  |
-| `plugin.update` · the names of those that were `updated` and of those that are the `same`, and `failed`: why the others are as they were | ~ |  |  |
-| `skill.list` · `skills`, those that are switched off too: `name`, `description`, `path`, `on`, `told` (the model is told of it) … | ~ |  |  |
-| `skill.switch` · `name`, `on` | ~ |  |  |
-| `intents.add` · `session`. It is a draft, and nothing starts for it before it is opened or taken up | ~ | ~ | ~ |
-| `intents.change` · `session`, `change`: `{"do": ...}` with `title` (`text`), `text` (`text`), `ready` (`under`: with all under it that say … | ~ | ~ | ~ |
-| `intents.get` · `intents`, `run` (whether agents take what is next), `at_once` (how many may work at the same time), `paused` (why it … | ~ | ~ | ~ |
-| `intents.laid` · Lays out what the command `cheaphand intents lay` of its agent left for it by this name, and gives `told`, which says … | ~ | ~ | ~ |
-| `intents.run` · Has agents take what is next, or no more of it. Those at work finish, also when `at_once` is less than there are. … | ~ | ~ | ~ |
-| `intents.start` · Has an agent begin this one, or go on with it, whether the others run or not | ~ | ~ | ~ |
-| `intents.stop` · Stops its agent, and what that has in the background unless somebody watches the session. What was said and done stays | ~ | ~ | ~ |
-| `intents.undo` · Takes back what the agent of this session laid out last, and gives `said`, which says what that came to | ~ | ~ | ~ |
-| `link.begin` · The connection's name, the same on each wire, how many lines came so far, and the token if this is the port | ~ |  |  |
-| `link.end` · It leaves for good | ~ |  |  |
-| `link.made` · How many lines the server has. `known` is `false` for a name that is new to it. The rest is the server's version, the … | ~ |  |  |
-| `link.ping` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | ~ |  |  |
-| `link.pong` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | ~ |  |  |
-| `move.back` · Goes on with one that went, as it was then. The other one stays where it is | ~ |  |  |
-| `move.begin` · `at`: how many bytes of it are there from an earlier time | ~ |  |  |
-| `move.drop` · Forgets the move. At B everything is as it was before it. After `move.settle` it only clears up at A | ~ |  |  |
-| `move.leave` · Lets go of them: they are archived, and `about` has `went`. It fails if something has changed since they were packed. … | ~ |  |  |
-| `move.look` · What goes: `sessions`, `roots` (folders, with the state of each repository in them), `asks` (files that only go if they … | ~ |  |  |
-| `move.pack` · The parcel: its `id`, `bytes` and `sum`. The sessions are closed for it, and can't be opened before the move is over or … | ~ |  |  |
-| `move.place` · Checks the parcel and lays it out: `cwd`, and `notes` for the user. The sessions aren't in the list yet | ~ |  |  |
-| `move.read` · `data`, or up to where it is there now | ~ |  |  |
-| `move.room` · How it would stand there: `no` (why it can't go there, or empty), `roots` (each with its `path` and `how`: `new` … | ~ |  |  |
-| `move.settle` · The sessions are in the list, and can be opened | ~ |  |  |
-| `move.write` · `data`, or up to where it is there now | ~ |  |  |
-| `session.abort` · Stops the turn and every command it runs, but those in the background | ~ | ~ | ~ |
-| `session.add_dir` · Another folder that belongs to the work | ~ | ~ | ~ |
-| `session.answer` · Answers a `permission` event. `feedback` goes to the model with a refusal. With `always`, `rule` is what runs without … | ~ | ~ | ~ |
-| `session.archive` · `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at … | ~ |  |  |
-| `session.background` · Moves the command of this tool call into the background | ~ | ~ | ~ |
-| `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | ~ | ~ | ~ |
-| `session.checkpoints` · Asks for a `checkpoints` event: the summary of each compaction | ~ | ~ | ~ |
-| `session.close` · Stops its work and closes it. While another client watches it, that is the same as `session.leave` | ~ |  |  |
-| `session.compact` · Puts the conversation aside, with a summary that keeps what `focus` says, or with the text `with`, in its place. `from` … | ~ | ~ | ~ |
-| `session.context` · Asks for a `context` event: what fills the context | ~ | ~ | ~ |
-| `session.delete` · Deletes them with all that was said in them, and with the folder that was made for them once nobody else works there. … | ~ |  |  |
-| `session.diff` · Asks for a `diff` event. With `since` it has what came after the turn too, and with no `turn` then all that the session … | ~ | ~ | ~ |
-| `session.done` · Says that what was due is done. Nothing after it goes on before that | ~ | ~ | ~ |
-| `session.export` · `path`: the Markdown file that was written. A file that is there already is never replaced. With `inline` no file is … | ~ |  |  |
-| `session.find` · `sessions` in which that was said, at most 50, the last used first: `id`, and `text`, the place in one line | ~ |  |  |
-| `session.force` · Goes on with what waits right now: the turn is stopped with its commands, and so is a summary that is being written. … | ~ | ~ | ~ |
-| `session.fork` · Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy | ~ | ~ | ~ |
-| `session.goal` · Works toward it until a check finds it met. Without `text`, gives the goal up | ~ | ~ | ~ |
-| `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | ~ | ~ | ~ |
-| `session.halt` · Stops a sub-agent, and those under it. | ~ | ~ | ~ |
-| `session.intent` · What the user wants of the session. `pin`: the agent hears it once, has it put back word for word after a summary, and … | ~ | ~ | ~ |
-| `session.kill` · Ends one command, in the background or not: `id` is that of the `tasks`, or of its `tool_start`. The turn goes on, and … | ~ | ~ | ~ |
-| `session.later` · Does something once all that was said before it is done: the commands in `then`, or without any, `due` tells the client … | ~ | ~ | ~ |
-| `session.leave` · Stops this client's events. A session nobody watches finishes its turn and is then closed | ~ |  |  |
-| `session.list` · `sessions`, latest first: `id`, `cwd`, `title`, `model`, `used` and `created` (milliseconds of Unix time; `created` is … | ~ |  |  |
-| `session.login` · Signs in to GitHub Copilot: a `device` event, then `signed_in` | ~ | ~ | ~ |
-| `session.look` · Says that the user has the end of this session before their eyes, or no more. That makes it a read one. A turn that … | ~ |  |  |
-| `session.losses` · `folders`: those that would go with them, and `losses`: what is in them and nowhere else | ~ |  |  |
-| `session.mcp` · Asks for an `mcp` event: the MCP servers and how they are | ~ | ~ | ~ |
-| `session.mcp_login` · Signs in to a server that wants it: a `device` event has the address | ~ | ~ | ~ |
-| `session.mcp_switch` · Turns a server on or off for good, in every session, or with an empty `name` all of them. The settings `mcp_off` and … | ~ | ~ | ~ |
-| `session.mode` · How it goes about a message | ~ | ~ | ~ |
-| `session.model` · Changes the model. `:long` behind the `id` means its long context | ~ | ~ | ~ |
-| `session.models` · Asks for a `models` event | ~ | ~ | ~ |
-| `session.open` · `session`, `joined`, and `intent` for one that has an intent | ~ |  |  |
-| `session.pair` · This client gets the events `writing` and `wrote` of the session, or no longer. Nothing is sent or worked out for them … | ~ | ~ | ~ |
-| `session.permissions` · What runs without asking | ~ | ~ | ~ |
-| `session.plan` · Asks for a `plan` event: what going back would do to the files. `at` is a message, or `back` for the last rewind | ~ | ~ | ~ |
-| `session.points` · Asks for a `points` event: the messages to go back to | ~ | ~ | ~ |
-| `session.prompt` · Sends a message. While the model works, it reaches the model at its next step, or with `queue` once the turn is over. … | ~ | ~ | ~ |
-| `session.quota` · Asks for a `quota` event: what the account has used | ~ | ~ | ~ |
-| `session.read_pill` · What a pill holds, answered by `pill_read` | ~ | ~ | ~ |
-| `session.rename` · `title` | ~ | ~ | ~ |
-| `session.reply` · Answers a `question` event | ~ | ~ | ~ |
-| `session.report` · Gives whoever started a sub-agent what it said last. | ~ | ~ | ~ |
-| `session.resume` · Goes on with a goal that is paused | ~ | ~ | ~ |
-| `session.retry` · Goes on from where the model failed. A message that never reached the model is sent again, and nothing that was done is … | ~ | ~ | ~ |
-| `session.rewind` · Goes back to before the message `at`. With `files`, the files become what the last plan for `at` said, but not those … | ~ | ~ | ~ |
-| `session.rule` · Adds a rule, or takes one away | ~ | ~ | ~ |
-| `session.rules` · Asks for a `rules` event | ~ | ~ | ~ |
-| `session.run` · Sends the message that a command of `folder.info` stands for. `intent` in a chat of that kind starts the skill of that … | ~ | ~ | ~ |
-| `session.say` · A message to the sub-agent that the call `agent` started: at its next step while it works, and otherwise it goes on … | ~ | ~ | ~ |
-| `session.schedule` · Sends `text` every so many seconds, or once after them | ~ | ~ | ~ |
-| `session.shell` · Runs a command for the user. With `share` the model gets it and its output with the next message | ~ | ~ | ~ |
-| `session.stir` · The user is about to say something. A session that let go of its runtime gets it back now, so the message doesn't wait … | ~ | ~ | ~ |
-| `session.take_back` · The same, and `taken_back` brings its text to the client that asked. Without `id` it is what the user said last | ~ | ~ | ~ |
-| `session.uncompact` · Puts back what a pill holds, or the last one | ~ | ~ | ~ |
-| `session.unqueue` · Takes away something that waits | ~ | ~ | ~ |
-| `session.unschedule` · `id` | ~ | ~ | ~ |
-| `session.usage` · Asks for a `spending` event: what this session used, part by part | ~ | ~ | ~ |
-| `session.within` · What waits for a sub-agent that works is taken back, taken away or sent now: `command` is `Command.TakeBack` … | ~ | ~ | ~ |
-| `session.wrap_up` · Has the agent say where things stand and stop, as when its credits are used up | ~ | ~ | ~ |
-| `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | ~ | ~ | ~ |
-| `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | ~ | ~ | ~ |
-| `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | ~ |  |  |
-| `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | ~ |  |  |
-| `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | ~ |  |  |
-| `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | ~ |  |  |
-| `pull.update` · The same, once the checkout has all that is new. It fails where that would lose something: changes that aren't … | ~ |  |  |
-| `review.diff` · `diff`: all that a checkout changed since its branch left the main one, with what isn't committed and new files; the … | ~ |  |  |
-| `review.list` · `checkouts`: the Git checkout that the folder is in, or those up to three folders below it | ~ |  |  |
-| `review.read` · The same for a change that the session's agent sent for review, which is an attachment in `about`, of the `kind` … | ~ |  |  |
-| `code.names` · Where names in the code of a checkout are defined. `get` is `names`, for the names in the files `paths` with their … | ~ |  |  |
-| `notes.change` · The same. They are kept with the session, and nobody but its clients sees them until they are sent. A text that begins … | ~ | ~ | ~ |
-| `notes.list` · `threads`: the comments on lines of the changes, each where its line is now. A thread has `id`, `root` (its checkout … | ~ | ~ | ~ |
-| `notes.send` · The same. The agent gets one message with all that wasn't sent yet, at its next step if it works. What it answers comes … | ~ | ~ | ~ |
-| `shell.close` · Ends it with all that runs in it. The same happens once no client has it open | ~ |  |  |
-| `shell.got` · Says how much of it was taken in. A program that writes faster waits for it, for two seconds at most | ~ |  |  |
-| `shell.list` · `shells`: `id`, `session`, `cwd`, and `runs`, the program in front if it isn't the shell | ~ |  |  |
-| `shell.open` · `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it | ~ |  |  |
-| `shell.size` · `shell`, `cols`, `rows` | ~ |  |  |
-| `shell.watch` · Gets what it wrote so far (1 MB at most) and what it writes | ~ |  |  |
-| `shell.write` · `shell`, `data` in Base64 | ~ |  |  |
-| A wrong method, bad parameters, a line that isn't JSON · the errors in the words of the Rust app | ~ | ~ | ~ |
-| The version and the build · a front end that is newer than the server has it replaced |  |  |  |
+| `server.info` · `version`, `build`, `protocol`, `pid`, `sessions` (how many are open) | x |  |  |
+| `server.stop` · `stopped`: without `force` it is `false`, and the server stays, while a session is at work | x |  |  |
+| `file.put` · `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in … | x |  |  |
+| `file.read` · `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most | x |  |  |
+| `file.write` · the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is … | x |  |  |
+| `folder.files` · `files`: the paths in it that Git doesn't ignore, those that it has before new ones, 100,000 at most | x |  |  |
+| `folder.github` · `repo`, as `OWNER/REPO`, and `branch`, the one that is checked out if GitHub has it. Both are empty for a folder that … | x |  |  |
+| `folder.info` · `root`, `trusted`, `has_files` (whether trust would load anything), `skills`, `agents`, `profiles`, `kinds` (the … | x |  |  |
+| `folder.trust` · the same, after trusting the folder. Sessions opened from then on load its instructions, skills and MCP servers | x |  |  |
+| `folder.worktree` · `cwd`: the folder of a Git worktree on the branch `name`, beside the repository, and `known`: whether it was there … | x |  |  |
+| `settings.get` · `path`, and `settings`: for each its `key`, `kind` (`text`, `flag`, `number`, `list`, `object`), `value` as text … | x |  |  |
+| `settings.set` · the same, after the change. An empty value or `default` takes the setting out of the file. Open sessions keep what they … | x |  |  |
+| `kinds.add` · the same, with the new one | x |  |  |
+| `kinds.get` · `dir` (where your own files are), `tools` to pick from (`name`, `about`) and `kinds`: the kinds of chats and what they … | x |  |  |
+| `kinds.remove` · the same. Your own file goes, so one that is `given` is as it was | x |  |  |
+| `kinds.set` · the same, after the change. Without a value it is taken back. It is an error, and nothing changes, if the kind couldn't … | x |  |  |
+| `plugin.add` · `plugin`, as in the list, and `notes`: what its user should know, such as that it runs programs. If `source` is a … | x |  |  |
+| `plugin.list` · `plugins`, those that are switched off too: `name`, `description`, `version`, `root`, `project` (it comes with the … | x |  |  |
+| `plugin.remove` · `name` | x |  |  |
+| `plugin.switch` · `name`, `on` | x |  |  |
+| `plugin.update` · the names of those that were `updated` and of those that are the `same`, and `failed`: why the others are as they were | x |  |  |
+| `skill.list` · `skills`, those that are switched off too: `name`, `description`, `path`, `on`, `told` (the model is told of it) … | x |  |  |
+| `skill.switch` · `name`, `on` | x |  |  |
+| `intents.add` · `session`. It is a draft, and nothing starts for it before it is opened or taken up | x | ~ | ~ |
+| `intents.change` · `session`, `change`: `{"do": ...}` with `title` (`text`), `text` (`text`), `ready` (`under`: with all under it that say … | x | ~ | ~ |
+| `intents.get` · `intents`, `run` (whether agents take what is next), `at_once` (how many may work at the same time), `paused` (why it … | x | ~ | ~ |
+| `intents.laid` · Lays out what the command `cheaphand intents lay` of its agent left for it by this name, and gives `told`, which says … | x | ~ | ~ |
+| `intents.run` · Has agents take what is next, or no more of it. Those at work finish, also when `at_once` is less than there are. … | x | ~ | ~ |
+| `intents.start` · Has an agent begin this one, or go on with it, whether the others run or not | x | ~ | ~ |
+| `intents.stop` · Stops its agent, and what that has in the background unless somebody watches the session. What was said and done stays | x | ~ | ~ |
+| `intents.undo` · Takes back what the agent of this session laid out last, and gives `said`, which says what that came to | x | ~ | ~ |
+| `link.begin` · The connection's name, the same on each wire, how many lines came so far, and the token if this is the port | x |  |  |
+| `link.end` · It leaves for good | x |  |  |
+| `link.made` · How many lines the server has. `known` is `false` for a name that is new to it. The rest is the server's version, the … | x |  |  |
+| `link.ping` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | x |  |  |
+| `link.pong` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | x |  |  |
+| `move.back` · Goes on with one that went, as it was then. The other one stays where it is | x |  |  |
+| `move.begin` · `at`: how many bytes of it are there from an earlier time | x |  |  |
+| `move.drop` · Forgets the move. At B everything is as it was before it. After `move.settle` it only clears up at A | x |  |  |
+| `move.leave` · Lets go of them: they are archived, and `about` has `went`. It fails if something has changed since they were packed. … | x |  |  |
+| `move.look` · What goes: `sessions`, `roots` (folders, with the state of each repository in them), `asks` (files that only go if they … | x |  |  |
+| `move.pack` · The parcel: its `id`, `bytes` and `sum`. The sessions are closed for it, and can't be opened before the move is over or … | x |  |  |
+| `move.place` · Checks the parcel and lays it out: `cwd`, and `notes` for the user. The sessions aren't in the list yet | x |  |  |
+| `move.read` · `data`, or up to where it is there now | x |  |  |
+| `move.room` · How it would stand there: `no` (why it can't go there, or empty), `roots` (each with its `path` and `how`: `new` … | x |  |  |
+| `move.settle` · The sessions are in the list, and can be opened | x |  |  |
+| `move.write` · `data`, or up to where it is there now | x |  |  |
+| `session.abort` · Stops the turn and every command it runs, but those in the background | x | ~ | ~ |
+| `session.add_dir` · Another folder that belongs to the work | x | ~ | ~ |
+| `session.answer` · Answers a `permission` event. `feedback` goes to the model with a refusal. With `always`, `rule` is what runs without … | x | ~ | ~ |
+| `session.archive` · `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at … | x |  |  |
+| `session.background` · Moves the command of this tool call into the background | x | ~ | ~ |
+| `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | x | ~ | ~ |
+| `session.checkpoints` · Asks for a `checkpoints` event: the summary of each compaction | x | ~ | ~ |
+| `session.close` · Stops its work and closes it. While another client watches it, that is the same as `session.leave` | x |  |  |
+| `session.compact` · Puts the conversation aside, with a summary that keeps what `focus` says, or with the text `with`, in its place. `from` … | x | ~ | ~ |
+| `session.context` · Asks for a `context` event: what fills the context | x | ~ | ~ |
+| `session.delete` · Deletes them with all that was said in them, and with the folder that was made for them once nobody else works there. … | x |  |  |
+| `session.diff` · Asks for a `diff` event. With `since` it has what came after the turn too, and with no `turn` then all that the session … | x | ~ | ~ |
+| `session.done` · Says that what was due is done. Nothing after it goes on before that | x | ~ | ~ |
+| `session.export` · `path`: the Markdown file that was written. A file that is there already is never replaced. With `inline` no file is … | x |  |  |
+| `session.find` · `sessions` in which that was said, at most 50, the last used first: `id`, and `text`, the place in one line | x |  |  |
+| `session.force` · Goes on with what waits right now: the turn is stopped with its commands, and so is a summary that is being written. … | x | ~ | ~ |
+| `session.fork` · Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy | x | ~ | ~ |
+| `session.goal` · Works toward it until a check finds it met. Without `text`, gives the goal up | x | ~ | ~ |
+| `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | x | ~ | ~ |
+| `session.halt` · Stops a sub-agent, and those under it. | x | ~ | ~ |
+| `session.intent` · What the user wants of the session. `pin`: the agent hears it once, has it put back word for word after a summary, and … | x | ~ | ~ |
+| `session.kill` · Ends one command, in the background or not: `id` is that of the `tasks`, or of its `tool_start`. The turn goes on, and … | x | ~ | ~ |
+| `session.later` · Does something once all that was said before it is done: the commands in `then`, or without any, `due` tells the client … | x | ~ | ~ |
+| `session.leave` · Stops this client's events. A session nobody watches finishes its turn and is then closed | x |  |  |
+| `session.list` · `sessions`, latest first: `id`, `cwd`, `title`, `model`, `used` and `created` (milliseconds of Unix time; `created` is … | x |  |  |
+| `session.login` · Signs in to GitHub Copilot: a `device` event, then `signed_in` | x | ~ | ~ |
+| `session.look` · Says that the user has the end of this session before their eyes, or no more. That makes it a read one. A turn that … | x |  |  |
+| `session.losses` · `folders`: those that would go with them, and `losses`: what is in them and nowhere else | x |  |  |
+| `session.mcp` · Asks for an `mcp` event: the MCP servers and how they are | x | ~ | ~ |
+| `session.mcp_login` · Signs in to a server that wants it: a `device` event has the address | x | ~ | ~ |
+| `session.mcp_switch` · Turns a server on or off for good, in every session, or with an empty `name` all of them. The settings `mcp_off` and … | x | ~ | ~ |
+| `session.mode` · How it goes about a message | x | ~ | ~ |
+| `session.model` · Changes the model. `:long` behind the `id` means its long context | x | ~ | ~ |
+| `session.models` · Asks for a `models` event | x | ~ | ~ |
+| `session.open` · `session`, `joined`, and `intent` for one that has an intent | x |  |  |
+| `session.pair` · This client gets the events `writing` and `wrote` of the session, or no longer. Nothing is sent or worked out for them … | x | ~ | ~ |
+| `session.permissions` · What runs without asking | x | ~ | ~ |
+| `session.plan` · Asks for a `plan` event: what going back would do to the files. `at` is a message, or `back` for the last rewind | x | ~ | ~ |
+| `session.points` · Asks for a `points` event: the messages to go back to | x | ~ | ~ |
+| `session.prompt` · Sends a message. While the model works, it reaches the model at its next step, or with `queue` once the turn is over. … | x | ~ | ~ |
+| `session.quota` · Asks for a `quota` event: what the account has used | x | ~ | ~ |
+| `session.read_pill` · What a pill holds, answered by `pill_read` | x | ~ | ~ |
+| `session.rename` · `title` | x | ~ | ~ |
+| `session.reply` · Answers a `question` event | x | ~ | ~ |
+| `session.report` · Gives whoever started a sub-agent what it said last. | x | ~ | ~ |
+| `session.resume` · Goes on with a goal that is paused | x | ~ | ~ |
+| `session.retry` · Goes on from where the model failed. A message that never reached the model is sent again, and nothing that was done is … | x | ~ | ~ |
+| `session.rewind` · Goes back to before the message `at`. With `files`, the files become what the last plan for `at` said, but not those … | x | ~ | ~ |
+| `session.rule` · Adds a rule, or takes one away | x | ~ | ~ |
+| `session.rules` · Asks for a `rules` event | x | ~ | ~ |
+| `session.run` · Sends the message that a command of `folder.info` stands for. `intent` in a chat of that kind starts the skill of that … | x | ~ | ~ |
+| `session.say` · A message to the sub-agent that the call `agent` started: at its next step while it works, and otherwise it goes on … | x | ~ | ~ |
+| `session.schedule` · Sends `text` every so many seconds, or once after them | x | ~ | ~ |
+| `session.shell` · Runs a command for the user. With `share` the model gets it and its output with the next message | x | ~ | ~ |
+| `session.stir` · The user is about to say something. A session that let go of its runtime gets it back now, so the message doesn't wait … | x | ~ | ~ |
+| `session.take_back` · The same, and `taken_back` brings its text to the client that asked. Without `id` it is what the user said last | x | ~ | ~ |
+| `session.uncompact` · Puts back what a pill holds, or the last one | x | ~ | ~ |
+| `session.unqueue` · Takes away something that waits | x | ~ | ~ |
+| `session.unschedule` · `id` | x | ~ | ~ |
+| `session.usage` · Asks for a `spending` event: what this session used, part by part | x | ~ | ~ |
+| `session.within` · What waits for a sub-agent that works is taken back, taken away or sent now: `command` is `Command.TakeBack` … | x | ~ | ~ |
+| `session.wrap_up` · Has the agent say where things stand and stop, as when its credits are used up | x | ~ | ~ |
+| `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | x | ~ | ~ |
+| `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | ~ | ~ |
+| `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x |  |  |
+| `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | x |  |  |
+| `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | x |  |  |
+| `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x |  |  |
+| `pull.update` · The same, once the checkout has all that is new. It fails where that would lose something: changes that aren't … | x |  |  |
+| `review.diff` · `diff`: all that a checkout changed since its branch left the main one, with what isn't committed and new files; the … | x |  |  |
+| `review.list` · `checkouts`: the Git checkout that the folder is in, or those up to three folders below it | x |  |  |
+| `review.read` · The same for a change that the session's agent sent for review, which is an attachment in `about`, of the `kind` … | x |  |  |
+| `code.names` · Where names in the code of a checkout are defined. `get` is `names`, for the names in the files `paths` with their … | x |  |  |
+| `notes.change` · The same. They are kept with the session, and nobody but its clients sees them until they are sent. A text that begins … | x | ~ | ~ |
+| `notes.list` · `threads`: the comments on lines of the changes, each where its line is now. A thread has `id`, `root` (its checkout … | x | ~ | ~ |
+| `notes.send` · The same. The agent gets one message with all that wasn't sent yet, at its next step if it works. What it answers comes … | x | ~ | ~ |
+| `shell.close` · Ends it with all that runs in it. The same happens once no client has it open | x |  |  |
+| `shell.got` · Says how much of it was taken in. A program that writes faster waits for it, for two seconds at most | x |  |  |
+| `shell.list` · `shells`: `id`, `session`, `cwd`, and `runs`, the program in front if it isn't the shell | x |  |  |
+| `shell.open` · `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it | x |  |  |
+| `shell.size` · `shell`, `cols`, `rows` | x |  |  |
+| `shell.watch` · Gets what it wrote so far (1 MB at most) and what it writes | x |  |  |
+| `shell.write` · `shell`, `data` in Base64 | x |  |  |
+| A wrong method, bad parameters, a line that isn't JSON · the errors in the words of the Rust app | x | ~ | ~ |
+| The version and the build · a front end that is newer than the server has it replaced | x |  |  |
 
 ## The server: events
 
 | Event | P | T | C |
 |---|---|---|---|
-| `ready` · A session is open. `resumed` says its earlier messages come before this. | ~ | ~ | ~ |
-| `user` · A message was sent, by any client | ~ | ~ | ~ |
-| `delta` · A piece of the answer being written, and of the model's reasoning. | ~ | ~ | ~ |
-| `thinking` · Pieces of the answer and of the model's reasoning | ~ | ~ | ~ |
-| `answer` · The whole message the pieces made. | ~ | ~ | ~ |
-| `tool_start` · A tool call; for `bash`, `args` is the command. The tool `!` is the user's own command | ~ | ~ | ~ |
-| `tool_output` · A piece of its output | ~ | ~ | ~ |
-| `tool_end` · Its result, whole, in place of the pieces | ~ | ~ | ~ |
-| `permission` · The turn waits for a `Command.Answer` with this id. `call` is the tool call it is about, `why` says why it is asked … | ~ | ~ | ~ |
-| `settled` · That question is answered, perhaps by another client | ~ | ~ | ~ |
-| `question` · The model asks the user something, or an MCP server does, and the turn waits for a `Command.Reply`. | ~ | ~ | ~ |
-| `answered` · That question is answered | ~ | ~ | ~ |
-| `usage` · `context` of `limit` tokens are in use, and at `compact_at` the conversation is summarized. The rest are totals of this … | ~ | ~ | ~ |
-| `spent` · What was used since the message `turn` of the user's, until the next one. It may come again, since work in the … | ~ | ~ | ~ |
-| `spending` · An answer to `Command.Usage`. | ~ | ~ | ~ |
-| `quota` · An answer to `Command.Quota`. | ~ | ~ | ~ |
-| `busy` · The model's turn begins and ends | ~ | ~ | ~ |
-| `idle` · The turn is over. | ~ | ~ | ~ |
-| `queue` · All that waits, in the order in which it is done. `held`: after a stop or a failure it stays until the user says … | ~ | ~ | ~ |
-| `taken_back` · What `to` took back, for its message box. Without a text it was too late: the model has it. | ~ | ~ | ~ |
-| `unsaid` · The model never answered this message, which was taken back just as it went in: the conversation is as if it hadn't … | ~ | ~ | ~ |
-| `due` · All that was said before this slash command of `to` is done, so it does it now, and says so with `Command.Done`. | ~ | ~ | ~ |
-| `title` · `text` | ~ | ~ | ~ |
-| `models` · Those that the account has, or why they can't be had. | ~ | ~ | ~ |
-| `model_changed` · With `waited` it was asked for a while ago. | ~ | ~ | ~ |
-| `mode` · Either has changed | ~ | ~ | ~ |
-| `rules` · The rules in force | ~ | ~ | ~ |
-| `goal` · The goal, how many turns it took so far, and what the last check found. | ~ | ~ | ~ |
-| `intent` · What the user wants of the session, in their words, and one that isn't pinned yet. | ~ | ~ | ~ |
-| `landed` · Why it goes on no further: autopilot is `done`, `blocked`, at its `limit` or `failed`, or the `credits` are used up … | ~ | ~ | ~ |
-| `aside` · An answer to `Command.Btw`. | ~ | ~ | ~ |
-| `schedules` · `list` of `id`, `text`, `seconds`, `once`, `due` (milliseconds from now) | ~ | ~ | ~ |
-| `tasks` · The commands and sub-agents in the background | ~ | ~ | ~ |
-| `mcp` · Also comes unasked, when the user turned some on or off elsewhere and the session has them running | ~ | ~ | ~ |
-| `context_edited` · The model edited its own context. | ~ | ~ | ~ |
-| `compacting` · The conversation is being summarized | ~ | ~ | ~ |
-| `compacted` · The runtime summarized by itself, because a single step ran far past the limit | ~ | ~ | ~ |
-| `pill` · A part of the conversation was put aside: `text` stands for it, after a line that says where it is. What was there is … | ~ | ~ | ~ |
-| `draft` · A summary to look over before it stands for anything. | ~ | ~ | ~ |
-| `pill_read` · What a pill holds, as it happened. | ~ | ~ | ~ |
-| `pill_gone` · What a pill held is back in its place. | ~ | ~ | ~ |
-| `checkpoints` · The summaries of all that was compacted, the oldest first. | ~ | ~ | ~ |
-| `context` · The profile is the one that the session keeps | ~ | ~ | ~ |
-| `pull` · The pull request that the session is about, and what is new there. | ~ | ~ | ~ |
-| `writing` · The model writes the arguments of a call that isn't made yet: the next `piece` of their JSON. Like `Event.Wrote` it … | ~ | ~ | ~ |
-| `wrote` · Files that a command changed, by their paths from `root`. | ~ | ~ | ~ |
-| `shell_output` · What a shell of the user's own wrote, in Base64, up to the byte `at` of all it ever wrote. With `anew` it doesn't go on … | ~ | ~ | ~ |
-| `shell_ended` · The shell is over. | ~ | ~ | ~ |
-| `changed` · Files that a turn changed. | ~ | ~ | ~ |
-| `diff` · Those changes as Git writes them | ~ | ~ | ~ |
-| `points` · The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or … | ~ | ~ | ~ |
-| `plan` · What a rewind would do to the files. `left` can't be put back; `why` says why there is nothing. | ~ | ~ | ~ |
-| `moved` · The conversation goes on in the session `to`. `how` is `fork`, `rewind` or `back`, and `text` the message a rewind went … | ~ | ~ | ~ |
-| `device` · Sign in by entering `code` at `url`. Without a code, opening `url` is enough. | ~ | ~ | ~ |
-| `signed_in` · `login` | ~ | ~ | ~ |
-| `note` · For the user to read | ~ | ~ | ~ |
-| `error` · `way` is what helps, once the turn is over. | ~ | ~ | ~ |
-| `sent` · The message before this was sent then, in milliseconds of Unix time. | ~ | ~ | ~ |
-| `waits` · Only an older server on another machine says it: the message before this is for the sub-agent's turn at work, and the … | ~ | ~ | ~ |
-| `heard` · The model reads the first of those messages now. | ~ | ~ | ~ |
-| `uncompacted` · No summary is being written any more, and the conversation is as it was. | ~ | ~ | ~ |
-| `again` · The model broke off and is asked again: what it had written of its answer is void. | ~ | ~ | ~ |
-| `child` · The call `call` of the `agent` tool started the session `child`, which goes its own way. With `handed` it works for … | ~ | ~ | ~ |
-| `agent` · More about the sub-agent that the call `call` of the `agent` tool started: a few words on what it is for, the named … | ~ | ~ | ~ |
-| `told` · A message that the agent of another session sent, because its user asked for it. | ~ | ~ | ~ |
-| `notes` · The comments on lines of the changes, all of them, whenever one of them is different. | ~ | ~ | ~ |
-| `stopped` · The session is closed; nothing more comes. | ~ | ~ | ~ |
-| `unheard` · These came too late for the session, which was ending. They go to whoever gave them, after `Event.Stopped`, and are for … | ~ | ~ | ~ |
-| `sessions` · Something in the list of sessions is different now, of whichever session: one came or went, began or ended to work or … | ~ | ~ | ~ |
-| `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | ~ | ~ | ~ |
-| `settings` · A setting was changed, here or in another window. It comes to the same people. | ~ | ~ | ~ |
+| `ready` · A session is open. `resumed` says its earlier messages come before this. | x | ~ | ~ |
+| `user` · A message was sent, by any client | x | ~ | ~ |
+| `delta` · A piece of the answer being written, and of the model's reasoning. | x | ~ | ~ |
+| `thinking` · Pieces of the answer and of the model's reasoning | x | ~ | ~ |
+| `answer` · The whole message the pieces made. | x | ~ | ~ |
+| `tool_start` · A tool call; for `bash`, `args` is the command. The tool `!` is the user's own command | x | ~ | ~ |
+| `tool_output` · A piece of its output | x | ~ | ~ |
+| `tool_end` · Its result, whole, in place of the pieces | x | ~ | ~ |
+| `permission` · The turn waits for a `Command.Answer` with this id. `call` is the tool call it is about, `why` says why it is asked … | x | ~ | ~ |
+| `settled` · That question is answered, perhaps by another client | x | ~ | ~ |
+| `question` · The model asks the user something, or an MCP server does, and the turn waits for a `Command.Reply`. | x | ~ | ~ |
+| `answered` · That question is answered | x | ~ | ~ |
+| `usage` · `context` of `limit` tokens are in use, and at `compact_at` the conversation is summarized. The rest are totals of this … | x | ~ | ~ |
+| `spent` · What was used since the message `turn` of the user's, until the next one. It may come again, since work in the … | x | ~ | ~ |
+| `spending` · An answer to `Command.Usage`. | x | ~ | ~ |
+| `quota` · An answer to `Command.Quota`. | x | ~ | ~ |
+| `busy` · The model's turn begins and ends | x | ~ | ~ |
+| `idle` · The turn is over. | x | ~ | ~ |
+| `queue` · All that waits, in the order in which it is done. `held`: after a stop or a failure it stays until the user says … | x | ~ | ~ |
+| `taken_back` · What `to` took back, for its message box. Without a text it was too late: the model has it. | x | ~ | ~ |
+| `unsaid` · The model never answered this message, which was taken back just as it went in: the conversation is as if it hadn't … | x | ~ | ~ |
+| `due` · All that was said before this slash command of `to` is done, so it does it now, and says so with `Command.Done`. | x | ~ | ~ |
+| `title` · `text` | x | ~ | ~ |
+| `models` · Those that the account has, or why they can't be had. | x | ~ | ~ |
+| `model_changed` · With `waited` it was asked for a while ago. | x | ~ | ~ |
+| `mode` · Either has changed | x | ~ | ~ |
+| `rules` · The rules in force | x | ~ | ~ |
+| `goal` · The goal, how many turns it took so far, and what the last check found. | x | ~ | ~ |
+| `intent` · What the user wants of the session, in their words, and one that isn't pinned yet. | x | ~ | ~ |
+| `landed` · Why it goes on no further: autopilot is `done`, `blocked`, at its `limit` or `failed`, or the `credits` are used up … | x | ~ | ~ |
+| `aside` · An answer to `Command.Btw`. | x | ~ | ~ |
+| `schedules` · `list` of `id`, `text`, `seconds`, `once`, `due` (milliseconds from now) | x | ~ | ~ |
+| `tasks` · The commands and sub-agents in the background | x | ~ | ~ |
+| `mcp` · Also comes unasked, when the user turned some on or off elsewhere and the session has them running | x | ~ | ~ |
+| `context_edited` · The model edited its own context. | x | ~ | ~ |
+| `compacting` · The conversation is being summarized | x | ~ | ~ |
+| `compacted` · The runtime summarized by itself, because a single step ran far past the limit | x | ~ | ~ |
+| `pill` · A part of the conversation was put aside: `text` stands for it, after a line that says where it is. What was there is … | x | ~ | ~ |
+| `draft` · A summary to look over before it stands for anything. | x | ~ | ~ |
+| `pill_read` · What a pill holds, as it happened. | x | ~ | ~ |
+| `pill_gone` · What a pill held is back in its place. | x | ~ | ~ |
+| `checkpoints` · The summaries of all that was compacted, the oldest first. | x | ~ | ~ |
+| `context` · The profile is the one that the session keeps | x | ~ | ~ |
+| `pull` · The pull request that the session is about, and what is new there. | x | ~ | ~ |
+| `writing` · The model writes the arguments of a call that isn't made yet: the next `piece` of their JSON. Like `Event.Wrote` it … | x | ~ | ~ |
+| `wrote` · Files that a command changed, by their paths from `root`. | x | ~ | ~ |
+| `shell_output` · What a shell of the user's own wrote, in Base64, up to the byte `at` of all it ever wrote. With `anew` it doesn't go on … | x | ~ | ~ |
+| `shell_ended` · The shell is over. | x | ~ | ~ |
+| `changed` · Files that a turn changed. | x | ~ | ~ |
+| `diff` · Those changes as Git writes them | x | ~ | ~ |
+| `points` · The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or … | x | ~ | ~ |
+| `plan` · What a rewind would do to the files. `left` can't be put back; `why` says why there is nothing. | x | ~ | ~ |
+| `moved` · The conversation goes on in the session `to`. `how` is `fork`, `rewind` or `back`, and `text` the message a rewind went … | x | ~ | ~ |
+| `device` · Sign in by entering `code` at `url`. Without a code, opening `url` is enough. | x | ~ | ~ |
+| `signed_in` · `login` | x | ~ | ~ |
+| `note` · For the user to read | x | ~ | ~ |
+| `error` · `way` is what helps, once the turn is over. | x | ~ | ~ |
+| `sent` · The message before this was sent then, in milliseconds of Unix time. | x | ~ | ~ |
+| `waits` · Only an older server on another machine says it: the message before this is for the sub-agent's turn at work, and the … | x | ~ | ~ |
+| `heard` · The model reads the first of those messages now. | x | ~ | ~ |
+| `uncompacted` · No summary is being written any more, and the conversation is as it was. | x | ~ | ~ |
+| `again` · The model broke off and is asked again: what it had written of its answer is void. | x | ~ | ~ |
+| `child` · The call `call` of the `agent` tool started the session `child`, which goes its own way. With `handed` it works for … | x | ~ | ~ |
+| `agent` · More about the sub-agent that the call `call` of the `agent` tool started: a few words on what it is for, the named … | x | ~ | ~ |
+| `told` · A message that the agent of another session sent, because its user asked for it. | x | ~ | ~ |
+| `notes` · The comments on lines of the changes, all of them, whenever one of them is different. | x | ~ | ~ |
+| `stopped` · The session is closed; nothing more comes. | x | ~ | ~ |
+| `unheard` · These came too late for the session, which was ending. They go to whoever gave them, after `Event.Stopped`, and are for … | x | ~ | ~ |
+| `sessions` · Something in the list of sessions is different now, of whichever session: one came or went, began or ended to work or … | x | ~ | ~ |
+| `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | ~ | ~ |
+| `settings` · A setting was changed, here or in another window. It comes to the same people. | x | ~ | ~ |
 
 ## The server: what a change can be
 
 | Change | P | T | C |
 |---|---|---|---|
-| `about.change: stand` | ~ | x | ~ |
-| `about.change: pin` | ~ | x | ~ |
-| `about.change: unread` · Marks it as unread, or as read. | ~ | x | ~ |
-| `about.change: looked` · The review with this id was opened. | ~ | x | ~ |
-| `about.change: dealt` · Its user is through with the review with this id, or isn't after all. | ~ | x | ~ |
-| `about.change: tag` | ~ | x | ~ |
-| `about.change: move` | ~ | x | ~ |
-| `about.change: link` | ~ | x | ~ |
-| `about.change: unlink` | ~ | x | ~ |
-| `about.change: attach` | ~ | x | ~ |
-| `about.change: detach` | ~ | x | ~ |
-| `about.change: prompt` · Instructions for its agent alone, or none any more without a text. | ~ | x | ~ |
-| `intents.change: title` | ~ | x | ~ |
-| `intents.change: text` · Without any text it is a draft again. | ~ | x | ~ |
-| `intents.change: ready` · An agent may begin. It has to say what done means. With `under`, all under it that say so are ready as well. | ~ | x | ~ |
-| `intents.change: draft` | ~ | x | ~ |
-| `intents.change: move` · Under another session, or to the top without `parent`; before another one there, or to the end. | ~ | x | ~ |
-| `intents.change: agree` · Yes, it is done. | ~ | x | ~ |
-| `intents.change: not_yet` · No, and what is missing. The agent goes on. | ~ | x | ~ |
-| `intents.change: reopen` · One that was done is open again. | ~ | x | ~ |
-| `notes.change: add` | ~ | x | ~ |
-| `notes.change: reply` | ~ | x | ~ |
-| `notes.change: resolve` | ~ | x | ~ |
-| `notes.change: remove` · Takes back what wasn't sent yet. | ~ | x | ~ |
+| `about.change: stand` | x | x | ~ |
+| `about.change: pin` | x | x | ~ |
+| `about.change: unread` · Marks it as unread, or as read. | x | x | ~ |
+| `about.change: looked` · The review with this id was opened. | x | x | ~ |
+| `about.change: dealt` · Its user is through with the review with this id, or isn't after all. | x | x | ~ |
+| `about.change: tag` | x | x | ~ |
+| `about.change: move` | x | x | ~ |
+| `about.change: link` | x | x | ~ |
+| `about.change: unlink` | x | x | ~ |
+| `about.change: attach` | x | x | ~ |
+| `about.change: detach` | x | x | ~ |
+| `about.change: prompt` · Instructions for its agent alone, or none any more without a text. | x | x | ~ |
+| `intents.change: title` | x | x | ~ |
+| `intents.change: text` · Without any text it is a draft again. | x | x | ~ |
+| `intents.change: ready` · An agent may begin. It has to say what done means. With `under`, all under it that say so are ready as well. | x | x | ~ |
+| `intents.change: draft` | x | x | ~ |
+| `intents.change: move` · Under another session, or to the top without `parent`; before another one there, or to the end. | x | x | ~ |
+| `intents.change: agree` · Yes, it is done. | x | x | ~ |
+| `intents.change: not_yet` · No, and what is missing. The agent goes on. | x | x | ~ |
+| `intents.change: reopen` · One that was done is open again. | x | x | ~ |
+| `notes.change: add` | x | x | ~ |
+| `notes.change: reply` | x | x | ~ |
+| `notes.change: resolve` | x | x | ~ |
+| `notes.change: remove` · Takes back what wasn't sent yet. | x | x | ~ |
 
 ## Screens in the terminal
 
@@ -842,19 +842,19 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Part | P | T | C |
 |---|---|---|---|
 | The window · its size and place kept, the title, close and leave, one window for a second start |  |  |  |
-| Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages |  |  |  |
-| A machine in the tree · its sessions, away, waiting, a question of ssh |  |  |  |
+| Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | ~ |  |  |
+| A machine in the tree · its sessions, away, waiting, a question of ssh | ~ |  |  |
 | Dragging a session · under another, onto a machine, an intent before another |  |  |  |
 | The menu of a session · open, rename, under it, move, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app |  |  |  |
-| The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine |  |  |  |
-| The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took |  |  |  |
-| Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge |  |  |  |
-| The first line of what is open stays at the top |  |  |  |
-| The message box · grows, pills, pictures, files dropped on it, the list of commands and files, the mode, the permissions, the model, send and stop |  |  |  |
-| What waits · over the box: take back, take away, send now, held |  |  |  |
-| A question about a command · the whole command, answers, for how long, words |  |  |  |
-| A question of the agent, a form of a server · tabs, choices, words, decline, cancel |  |  |  |
-| A new session · the folder, the machine, the kind, `/` and what it can do |  |  |  |
+| The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | ~ |  |  |
+| The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took | ~ |  |  |
+| Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | ~ |  |  |
+| The first line of what is open stays at the top | ~ |  |  |
+| The message box · grows, pills, pictures, files dropped on it, the list of commands and files, the mode, the permissions, the model, send and stop | ~ |  |  |
+| What waits · over the box: take back, take away, send now, held | ~ |  |  |
+| A question about a command · the whole command, answers, for how long, words | ~ |  |  |
+| A question of the agent, a form of a server · tabs, choices, words, decline, cancel | ~ |  |  |
+| A new session · the folder, the machine, the kind, `/` and what it can do | ~ |  |  |
 | No runtime, no sign-in, a server that is away · what to do about it |  |  |  |
 | The box over the window (Ctrl-K) · go to a session, a review, a pull request, a command, a setting; what was said |  |  |  |
 | The box for `Go` · Go to a session, or paste the link of a pull request |  |  |  |
@@ -877,7 +877,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The panel at the right · title, status, tags, links, attachments, pull requests, reviews, sub-agents, chats, files, usage; Add, folding its parts |  |  |  |
 | The archive · search, only one group, bring back, delete |  |  |  |
 | The settings · see above; Left, Right and Enter on a line, a list of models |  |  |  |
-| A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over |  |  |  |
+| A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over | ~ |  |  |
 | An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history |  |  |  |
 | An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear |  |  |  |
 | The tree of intents and Run · how many at once, paused and why |  |  |  |
@@ -892,10 +892,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What the agent writes · a file at a time, follow, code in colors |  |  |  |
 | The terminal below · several, in tabs, their titles, colors, scrolling, copying, the size | ~ | ~ |  |
 | The list of commands and keys (`/help`) |  |  |  |
-| Narrow and low windows · one thing at a time from 360 points on |  |  |  |
-| Light and dark, with the system |  |  |  |
+| Narrow and low windows · one thing at a time from 360 points on | ~ |  |  |
+| Light and dark, with the system | ~ |  |  |
 | Notices of the system |  |  |  |
-| Drafts · of messages, comments and intents are there the next time |  |  |  |
+| Drafts · of messages, comments and intents are there the next time | ~ |  |  |
 | Speed · a long session, a long answer, many sessions, a large diff, a huge paste, nothing drawn while nothing moves |  |  |  |
 
 ## What the agent can do
@@ -903,10 +903,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What | P | T | C |
 |---|---|---|---|
 | The tool `bash` · time limits, output that is cut and kept in a file, background, ending all that it started | x | x | ~ |
-| The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | ~ | ~ |  |
+| The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | x | x |  |
 | The tool `ask` · one question or several, choices, words | x | x |  |
 | The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
-| The tool `progress` · steps, a link, later, done: in a session with an intent | ~ | ~ |  |
+| The tool `progress` · steps, a link, later, done: in a session with an intent | x | x |  |
 | Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ |  |
 | Built-in tools of the runtime · such as `web_fetch`, `grep`; the search for tools where there are more than 20 | x | ~ | ~ |
 | Pictures · sent with a message, named in output as `image:PATH`, made smaller | x | x | ~ |
@@ -926,40 +926,40 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The sandbox · bubblewrap and `sandbox-exec` | x | x |  |
 | Chat, plan, autopilot · with `plan_model`, the plan carried out in either | x | x |  |
 | Goals · checked after each turn, paused, resumed, limits | x | x |  |
-| Credit limit · with all sub-agents, wrapping up, stopping those that go on | x | ~ |  |
+| Credit limit · with all sub-agents, wrapping up, stopping those that go on | x | x |  |
 | Steering and what waits · for the next step, for the end of the turn, held, taken back, sent now | x | x |  |
 | Trying again · after a failure, with the ways that help | x | x |  |
-| Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | ~ |  |
+| Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | x |  |
 | Context that the model edits · the conversation as a file | x | x |  |
-| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more | x | ~ |  |
-| Usage and credits · by turn, model, sub-agent, side chat; untold ones | ~ | ~ | ~ |
-| Sessions · new, resume, continue, rename, close, detach, archive, delete with what would be lost | ~ | ~ |  |
+| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more | x | x |  |
+| Usage and credits · by turn, model, sub-agent, side chat; untold ones | x | x | ~ |
+| Sessions · new, resume, continue, rename, close, detach, archive, delete with what would be lost | x | ~ |  |
 | Sessions of Copilot CLI · listed, searched, gone on with in a copy; ours kept out of its list | x | x | x |
-| Rewind, undo, fork, diff · the conversation, the files, both; taking a rewind back; `mine` | ~ | ~ |  |
+| Rewind, undo, fork, diff · the conversation, the files, both; taking a rewind back; `mine` | x | ~ |  |
 | Copies of files · before each message, shared by sessions, limits, cleaned up | x | x | ~ |
 | Worktrees and spaces · `.worktreeinclude`, folders of their own, what is lost with them | x | x |  |
-| Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | x | ~ |  |
-| A runtime that dies · is replaced, and the turn goes on | x | ~ |  |
-| Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | x | ~ |  |
-| Intents worked on by agents · run, at once, order, steps, later, three kills, pauses by itself | ~ | ~ |  |
-| The inbox | ~ | ~ |  |
-| Messages between sessions · asked about, never the user's word | ~ | ~ |  |
-| Side chats, intent chats · what they know, what they may | ~ | ~ |  |
-| Reviews · with `rb` and without, sections, threads, answers, drafts, what was kept | ~ | ~ |  |
-| Pull requests · read, checked out, what is new, update, post | ~ | ~ |  |
-| Names in code · definitions and uses in Rust, Go, Python, TypeScript, JavaScript; by `rb` or by name in others |  |  |  |
-| What the agent writes, as it writes it | ~ | ~ |  |
-| Shells of the user's own · on a terminal, watched, slowed down, closed |  |  |  |
+| Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | x | x |  |
+| A runtime that dies · is replaced, and the turn goes on | x | x |  |
+| Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | x | x |  |
+| Intents worked on by agents · run, at once, order, steps, later, three kills, pauses by itself | x | ~ |  |
+| The inbox | x | ~ |  |
+| Messages between sessions · asked about, never the user's word | x | ~ |  |
+| Side chats, intent chats · what they know, what they may | x | ~ |  |
+| Reviews · with `rb` and without, sections, threads, answers, drafts, what was kept | x | ~ |  |
+| Pull requests · read, checked out, what is new, update, post | x | ~ |  |
+| Names in code · definitions and uses in Rust, Go, Python, TypeScript, JavaScript; by `rb` or by name in others | ~ | ~ |  |
+| What the agent writes, as it writes it | x | ~ |  |
+| Shells of the user's own · on a terminal, watched, slowed down, closed | x |  |  |
 | Scheduled messages | x | x |  |
 | Searching other sessions · words, phrases, places, folders, days | x | x | x |
 | Export to Markdown | x | x |  |
-| Moving a session · look, room, pack, send, place, leave, settle, drop, back; a cut wire; what is asked | ~ | x | x |
-| Another machine over ssh · starts its server there, puts the program and the runtime there, a cut wire loses nothing, questions of ssh | ~ | ~ |  |
+| Moving a session · look, room, pack, send, place, leave, settle, drop, back; a cut wire; what is asked | x | x | x |
+| Another machine over ssh · starts its server there, puts the program and the runtime there, a cut wire loses nothing, questions of ssh | x | ~ |  |
 | Several machines in one window | ~ | ~ |  |
-| Sign-in · what is there already, a code, another account | ~ | ~ |  |
+| Sign-in · what is there already, a code, another account | x | ~ |  |
 | Notifications · away, always, off; done, question, error; by a command | x | x |  |
-| Installing the runtime · from npm, with curl, a check of what came |  |  |  |
-| One server for all windows · started when it is needed, ended when nobody needs it, replaced by a newer one |  |  |  |
+| Installing the runtime · from npm, with curl, a check of what came | x |  |  |
+| One server for all windows · started when it is needed, ended when nobody needs it, replaced by a newer one | x | ~ |  |
 | Nothing is sent about the user anywhere | x |  |  |
 
 ## Around the program
