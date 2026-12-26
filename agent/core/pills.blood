@@ -35,55 +35,554 @@ pub struct Kept {
 /// The file with the conversation that is to go in place when the session is opened.
 pub const START: str = "start.json"
 
-pub fn agent.Core.pill_path(c: agent.Core, name: str) -> str needs { rt.Disk } { agent.never("not yet: pill_path") } // TODO(port)
-pub fn agent.Core.idle_for_pills(c: agent.Core, mut fx: agent.Fx) -> bool needs { rt.Disk } { agent.never("not yet: idle_for_pills") } // TODO(port)
+/// The records that make up a conversation.
+fn lasts(kind: str) -> bool {
+    kind == "user.message" || kind == "assistant.message" || kind == "tool.execution_start" || kind == "tool.execution_complete"
+}
+
+/// The conversation for reading, each part under a line that can be searched for.
+fn readable(events: Vec<std.json.Value>) -> str {
+    let out = ""
+    for it in agent.swap.items_of(events) {
+        match it {
+            .User { text: t, .. } => out.push("## user\n\n$t\n\n")
+            .Assistant { text: t, calls } => {
+                if t != "" { out.push("## assistant\n\n$t\n\n") }
+                for one in calls {
+                    let command = one.arguments.text("command").to_owned()
+                    out.push("## ${one.name} ${if command == "" { one.arguments.encode() } else { command }}\n\n")
+                }
+            }
+            .Tool { text: t, .. } => out.push("$t\n\n")
+        }
+    }
+    out
+}
+
+fn record(kind: str, move data: Vec<(str, std.json.Value)>) -> std.json.Value { serde.obj([("type", serde.string(kind)), ("data", serde.obj(data))]) }
+
+fn result(id: str, content: str) -> std.json.Value {
+    record("tool.execution_complete", [("toolCallId", serde.string(id)), ("success", serde.flag(true)), ("result", serde.obj([("content", serde.string(content))]))])
+}
+
+/// The runtime's records as it takes them back, which is with fewer fields than it gives them.
+/// Pictures and files stay with their messages. A call that was cut off gets a result, since a
+/// model accepts none without.
+pub fn records(events: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Fs } {
+    let done: Set<str> = Set.new()
+    for e in events { if e.text("type") == "tool.execution_complete" { let _ = done.insert(e.under("data").text("toolCallId").to_owned()) } }
+    let out: Vec<std.json.Value> = []
+    for e in events {
+        let d = e.under("data")
+        let id = d.text("toolCallId").to_owned()
+        match e.text("type").to_owned() {
+            "user.message" => out.push(record("user.message", [
+                ("content", serde.string(d.text("content").to_owned())), ("attachments", serde.list(agent.transcript.pictures(agent.items_of(d.under("attachments")))))
+            ]))
+            "assistant.message" => {
+                let calls: Vec<std.json.Value> = []
+                for one in d.list("toolRequests") {
+                    calls.push(serde.obj([
+                        ("toolCallId", serde.string(one.text("toolCallId").to_owned())), ("name", serde.string(one.text("name").to_owned())), ("arguments", one.under("arguments"))
+                    ]))
+                }
+                out.push(record("assistant.message", [
+                    ("messageId", serde.string(d.text("messageId").to_owned())), ("content", serde.string(d.text("content").to_owned())), ("toolRequests", serde.list(calls))
+                ]))
+            }
+            "tool.execution_start" => {
+                out.push(record("tool.execution_start", [
+                    ("toolCallId", serde.string(id)), ("toolName", serde.string(d.text("toolName").to_owned())), ("arguments", d.under("arguments"))
+                ]))
+                if !done.contains(id) { out.push(result(id, "[stopped]")) }
+            }
+            _ => {
+                let content = d.under("result").text("content").to_owned()
+                out.push(result(id, if content == "" { d.under("error").text("message").to_owned() } else { content }))
+            }
+        }
+    }
+    serde.list(out)
+}
+
+const MARK: str = "{{compacted:"
+
+fn is_id(id: str) -> bool {
+    if id.len() != 6 { return false }
+    for i in 0..6 {
+        let b = id.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f' || b >= 'A' && b <= 'F') { return false }
+    }
+    true
+}
+
+/// The id of the pill that a message is, and what was written in its place.
+pub fn pill_in(message: str) -> Option<(str, str)> {
+    let .Some(rest) = text.strip_prefix(text.trim_start(message), MARK) else { return .None }
+    if rest.len() < 7 || !rest.is_char_boundary(6) || !rest[6..].starts_with("|") { return .None }
+    let id = rest[0..6].clone()
+    if !is_id(id) { return .None }
+    let whole = if text.split_once(rest, "\n\n") is .Some((_, t)) { text.trim(t).to_owned() } else { "" }
+    .Some((id, whole))
+}
+
+fn content_of(e: std.json.Value) -> str { e.under("data").text("content").to_owned() }
+
+fn is_message(e: std.json.Value) -> bool {
+    if e.text("type") != "user.message" { return false }
+    let whole = agent.core.said(content_of(e))
+    // What another session said isn't the user's.
+    whole != "" && agent.read_from_other(whole) is .None
+}
+
+pub fn conversation(r: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for e in r.list("events") {
+        if !lasts(e.text("type").to_owned()) { continue }
+        if e.get_view("data") is .Some(d) && d.text("parentToolCallId") != "" { continue }
+        out.push(e.to_owned())
+    }
+    out
+}
+
+fn slice(all: Vec<std.json.Value>, from: u64, to: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in from..to { out.push(all[i].clone()) }
+    out
+}
+
+/// `part`: the messages that it begins and ends before, or nothing for all of the conversation.
+fn question(want: Want, keep: str, part: Option<(str, str)>) -> str {
+    let which = if part is .Some((from, to)) {
+        if to == "" { "Summarize the part of this conversation that begins with my message \"$from\"" }
+        else { "Summarize only the part of this conversation from my message \"$from\" up to before my message \"$to\"" }
+    } else { "Summarize this conversation" }
+    let q = "$which. Your summary takes its place, so say what was asked, found, decided and changed, with the names of files, and what is still open. Reply with the summary and nothing else."
+    for k in [text.trim(keep).to_owned(), text.trim(want.focus).to_owned()] { if k != "" { q.push(" It has to keep: $k") } }
+    q
+}
+
+/// The first words of a message.
+fn begins(e: std.json.Value) -> str { text.first_line(agent.core.said(content_of(e)), 100) }
+
+/// The file or folder `name` of the pills.
+pub fn agent.Core.pill_path(c: agent.Core, name: str) -> str { std.path.join(std.path.join(agent.session_dir(c.opts.home, c.session), "pills"), name) }
+
+fn agent.Core.pills(c: agent.Core) -> str { std.path.join(agent.session_dir(c.opts.home, c.session), "pills") }
+
+fn agent.Core.idle_for_pills(c: agent.Core, mut fx: agent.Fx) -> bool {
+    if c.busy && !c.turning {
+        fx.note("The model is working; compact once it is done.")
+        return false
+    }
+    if c.items.is_empty() {
+        fx.note("There is nothing to compact yet.")
+        return false
+    }
+    c.ready && !c.compacting && c.stage is .None
+}
+
 /// `/compact`.
-pub fn agent.Core.compact_now(mut c: agent.Core, move want: agent.pills.Want, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: compact_now") } // TODO(port)
+pub fn agent.Core.compact_now(mut c: agent.Core, move want: Want, mut fx: agent.Fx) { if c.idle_for_pills(mut fx) { c.begin_pill(want, mut fx) } }
+
 /// Between turns. What is to be sent waits for it.
-pub fn agent.Core.begin_pill(mut c: agent.Core, move want: agent.pills.Want, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: begin_pill") } // TODO(port)
+pub fn agent.Core.begin_pill(mut c: agent.Core, move want: Want, mut fx: agent.Fx) {
+    c.compacting = true
+    fx.events.push(.Compacting)
+    fx.call("session.getMessages", c.own_id(), .PillKeep(want))
+}
+
 /// The conversation is known, and with it the part that is meant.
-pub fn agent.Core.keep_pill(mut c: agent.Core, r: std.json.Value, want: agent.pills.Want, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: keep_pill") } // TODO(port)
+pub fn agent.Core.keep_pill(mut c: agent.Core, r: std.json.Value, want: Want, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.given_up { return c.not_compacted("", now, mut fx) }
+    let .Some(put) = c.all_of(r) else { return c.not_compacted("there is nothing in it", now, mut fx) }
+    let from: Option<u64> = if want.from == "" { .Some(0) } else { put.now.find_index { e => e.text("id") == want.from } }
+    let to: Option<u64> = if want.to == "" { .Some(put.to) } else { put.now.find_index { e => e.text("id") == want.to } }
+    let .Some(from) = from else { return c.not_compacted("there is no such message any more", now, mut fx) }
+    let .Some(to) = to else { return c.not_compacted("there is no such message any more", now, mut fx) }
+    if from >= to { return c.not_compacted("it would end before it begins", now, mut fx) }
+    let whole = from == 0 && to == put.now.len()
+    put.from = from
+    put.to = to
+    put.label = want.label.clone()
+    if !whole {
+        let size: u64 = 1
+        for i in from..to { size += put.now[i].encode().len() + 1 }
+        put.before = size / 5
+    }
+    if !text.is_blank(want.with) { return c.put_aside(put, want.with, now, mut fx) }
+    if whole {
+        // The runtime puts its summary in place of the conversation by itself.
+        let kept = try c.keep(back_to(put.now, c.context))
+        if kept is .Err(why) { return c.not_compacted(why.text, now, mut fx) }
+        c.put = .Some(put)
+        fx.call("session.history.compact", c.summary_params(want.focus), .Compact)
+        return
+    }
+    let part = (begins(put.now[from]), if to < put.now.len() { begins(put.now[to]) } else { "" })
+    c.put = .Some(put)
+    c.pill_no += 1
+    c.wording = true
+    let q = question(want, c.opts.compact_keep, .Some(part))
+    fx.call("session.ui.ephemeralQuery", c.of(serde.obj([("question", serde.string(q))])), .PillWords(c.pill_no))
+}
+
+/// What goes back in place if something else has taken it.
+fn back_to(now: Vec<std.json.Value>, context: u64) -> agent.swap.Moving { agent.swap.Moving { all: now.clone(), context } }
+
 /// The summary of a part is written.
-pub fn agent.Core.pill_words(mut c: agent.Core, no: u64, whole: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: pill_words") } // TODO(port)
+pub fn agent.Core.pill_words(mut c: agent.Core, no: u64, whole: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if no != c.pill_no { return }
+    c.wording = false
+    if std.mem.take(mut c.put) is .Some(put) && !text.is_blank(whole) { return c.put_aside(put.clone(), whole, now, mut fx) }
+    c.not_compacted("", now, mut fx)
+}
+
 /// `/compact show`: writes the summary for the user to look over, and changes nothing.
-pub fn agent.Core.draft_summary(mut c: agent.Core, want: agent.pills.Want, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: draft_summary") } // TODO(port)
+pub fn agent.Core.draft_summary(mut c: agent.Core, want: Want, mut fx: agent.Fx) {
+    if !c.idle_for_pills(mut fx) { return }
+    let (from, to) = (c.point_words(want.from), c.point_words(want.to))
+    if from == "" && to != "" && !c.points.is_empty() { from = text.first_line(c.points[0].text, 100) }
+    let q = question(want, c.opts.compact_keep, if from == "" { .None } else { .Some((from, to)) })
+    fx.note("Writing a summary for you to look over.")
+    fx.call("session.ui.ephemeralQuery", c.of(serde.obj([("question", serde.string(q))])), .PillDraft)
+}
+
+/// How the message `id` begins.
+fn agent.Core.point_words(c: agent.Core, id: str) -> str {
+    for p in c.points { if p.id == id { return text.first_line(p.text, 100) } }
+    ""
+}
+
 /// All that the runtime has of the conversation, to be put aside.
-pub fn agent.Core.all_of(c: agent.Core, r: std.json.Value) -> Option<agent.pills.Put> needs { rt.Disk } { agent.never("not yet: all_of") } // TODO(port)
-/// Keeps the part, and puts a line that says where it is and `text` in its place.
-pub fn agent.Core.put_aside(mut c: agent.Core, move put: agent.pills.Put, whole: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: put_aside") } // TODO(port)
+pub fn agent.Core.all_of(c: agent.Core, r: std.json.Value) -> Option<Put> {
+    let now = conversation(r)
+    if now.is_empty() { return .None }
+    let to = now.len()
+    .Some(Put { label: "", now, from: 0, to, before: c.context })
+}
+
+/// Keeps the part, and puts a line that says where it is and `whole` in its place.
+pub fn agent.Core.put_aside(mut c: agent.Core, move put: Put, words: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let part = slice(put.now, put.from, put.to)
+    for e in mut part {
+        let data = e.under("data")
+        if !data.under("attachments").is_array() { continue }
+        let files = agent.transcript.pictures(agent.items_of(data.under("attachments")))
+        serde.put_key(mut data, "attachments", serde.list(files))
+        serde.put_key(mut e, "data", data)
+    }
+    // The same conversation gives the same id.
+    let id = hex6(std.hash.crc32(serde.list(part.clone()).encode()) & 0x00ff_ffff)
+    let words = text.trim(words).to_owned()
+    let label = text.trim(put.label).to_owned()
+    if label == "" {
+        // What was asked says best what it was about.
+        let asked = words.clone()
+        for e in part {
+            if !is_message(e) { continue }
+            let t = agent.core.said(content_of(e))
+            if pill_in(t) is .None { asked = t; break }
+        }
+        label = text.first_line(asked, 60)
+    } else {
+        label = text.first_line(label, 80)
+    }
+    label = label.replace("|", " ").replace("{", " ").replace("}", " ")
+    let path = c.pill_path("$id.md")
+    let read = readable(part)
+    let line = "$MARK$id|$label}} (what was said here, word for word in ${text.lines(read).len()} lines: $path)"
+    let new = (line.len() + words.len()) / 4
+    let whole = put.from == 0 && put.to == put.now.len()
+    let after = if whole && c.context < put.before {
+        // The runtime counted what its summary leaves.
+        c.context + line.len() / 4
+    } else if whole {
+        c.items.open()
+        c.context.saturating_sub(agent.transcript.encode(c.items.all).len() / 4) + new
+    } else {
+        c.context.saturating_sub(put.before) + new
+    }
+    let n = c.next_checkpoint()
+    let shown = if whole { after } else { new }
+    let file = serde.obj([
+        ("label", serde.string(label)), ("before", serde.num(put.before)), ("after", serde.num(shown)), ("events", serde.list(part)), ("n", serde.num(n))
+        ("lone", serde.to_value(c.lone))
+    ])
+    if (try write_both(c.pills(), id, file.encode(), read)) is .Err(e) {
+        return c.not_compacted("$path can't be written: ${rt.io_text(e)}", now, mut fx)
+    }
+    c.lone.clear()
+    let before_it = messages_in(put.now, 0, put.from)
+    let after_it = messages_in(put.now, put.to, put.now.len())
+    c.placed = [.Pill { id, label, before: put.before, after: shown, text: words.clone(), n, place: .Some((before_it, after_it)) }]
+    let stands = serde.obj([
+        ("type", serde.string("user.message"))
+        ("data", serde.obj([("content", serde.string(text.trim("$line\n\n$words").to_owned())), ("attachments", serde.list([]))]))
+    ])
+    let all = slice(put.now, 0, put.from)
+    all.push(stands)
+    all.append_move(slice(put.now, put.to, put.now.len()))
+    let context = std.mem.replace(mut c.context, after)
+    c.floor = after + after / 10
+    c.place(all, put.now.clone(), context, now, mut fx)
+}
+
+fn write_both(dir: str, id: str, records: str, read: str) needs { rt.Disk } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    agent.write_whole(std.path.join(dir, "$id.json"), records)?
+    agent.write_whole(std.path.join(dir, "$id.md"), read)?
+}
+
+fn messages_in(all: Vec<std.json.Value>, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if is_message(all[i]) { n += 1 } }
+    n
+}
+
+fn hex6(n: u32) -> str {
+    let out = ""
+    for i in 0..6 {
+        let d = (n >> (20 - 4 * i).to_u32()) & 15
+        out.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1])
+    }
+    out
+}
+
 /// Puts back what the pill holds, in its place.
-pub fn agent.Core.uncompact(mut c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: uncompact") } // TODO(port)
-pub fn agent.Core.kept(c: agent.Core, id: str) -> Option<Kept> needs { rt.Disk } { agent.never("not yet: kept") } // TODO(port)
+pub fn agent.Core.uncompact(mut c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.busy || c.compacting || !(c.stage is .None) { return fx.note("The model is working; uncompact once it is done.") }
+    let id = id[0..].clone()
+    if id == "" { for p in c.points { if pill_in(p.text) is .Some((last, _)) { id = last } } }
+    if id == "" { return fx.note("Nothing is compacted here.") }
+    if c.kept(id) is .None { return fx.note("What this pill holds can't be read any more.") }
+    c.compacting = true
+    fx.call("session.getMessages", c.own_id(), .PillBack { id })
+}
+
+fn agent.Core.kept(c: agent.Core, id: str) -> Option<Kept> needs { rt.Disk } {
+    if !is_id(id) { return .None }
+    let whole = agent.text_of_file(c.pill_path("$id.json")) ?? return .None
+    let v = serde.parse(whole) catch { _ => return .None }
+    .Some(Kept {
+        label: v.text("label").to_owned(), before: v.num("before"), after: v.num("after"), events: agent.items_of(v.under("events")), n: v.num("n")
+        lone: serde.from_value(v.under("lone")) ?? []
+    })
+}
+
+// ------------------------------------------------------------ checkpoints
+
 /// The summary of each compaction so far, the oldest first.
-pub fn agent.Core.checkpoints(c: agent.Core) -> Vec<protocol.Checkpoint> needs { rt.Disk } { agent.never("not yet: checkpoints") } // TODO(port)
-pub fn agent.Core.checkpoints_in(c: agent.Core, message: str, mut out: Vec<protocol.Checkpoint>) needs { rt.Disk } { agent.never("not yet: checkpoints_in") } // TODO(port)
-pub fn agent.Core.next_checkpoint(c: agent.Core) -> u64 needs { rt.Disk } { agent.never("not yet: next_checkpoint") } // TODO(port)
+pub fn agent.Core.checkpoints(c: agent.Core) -> Vec<protocol.Checkpoint> needs { rt.Disk } {
+    let all: Vec<protocol.Checkpoint> = []
+    for p in c.points { c.checkpoints_in(p.text, mut all) }
+    all.append_cloned(c.lone)
+    // Those from before they were counted come first, each after what it holds.
+    let n: u64 = 0
+    for one in mut all {
+        if one.n == 0 {
+            n += 1
+            one.n = n
+        }
+    }
+    all.sort_by { a, b => a.n.cmp(b.n) }
+    all
+}
+
+fn agent.Core.checkpoints_in(c: agent.Core, message: str, mut out: Vec<protocol.Checkpoint>) needs { rt.Disk } {
+    let .Some((id, whole)) = pill_in(message) else { return }
+    let .Some(kept) = c.kept(id) else { return }
+    for e in kept.events { if holds(e) is .Some(_) { c.checkpoints_in(content_of(e), mut out) } }
+    out.append_cloned(kept.lone)
+    out.push(protocol.Checkpoint { n: kept.n, label: kept.label.clone(), text: whole, before: kept.before })
+}
+
+fn agent.Core.next_checkpoint(c: agent.Core) -> u64 needs { rt.Disk } {
+    let all = c.checkpoints()
+    if all.is_empty() { 1 } else { all[all.len() - 1].n + 1 }
+}
+
 /// The runtime summarized the conversation by itself.
-pub fn agent.Core.summed_alone(mut c: agent.Core, data: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: summed_alone") } // TODO(port)
-pub fn agent.Core.put_back(mut c: agent.Core, r: std.json.Value, id: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: put_back") } // TODO(port)
+pub fn agent.Core.summed_alone(mut c: agent.Core, data: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    let (before, summary) = (data.num("preCompactionTokens"), data.text("summaryContent").to_owned())
+    let n: u64 = 0
+    if summary != "" {
+        n = c.next_checkpoint()
+        c.lone.push(protocol.Checkpoint { n, label: "", text: summary.clone(), before })
+    }
+    fx.events.push(.Compacted { before, after: data.num("postCompactionTokens"), summary, n })
+}
+
+pub fn agent.Core.put_back(mut c: agent.Core, r: std.json.Value, id: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let was = conversation(r)
+    let at = was.find_index({ e => holds(e) is .Some(h) && h == id }) ?? was.len()
+    let kept = c.kept(id)
+    if at == was.len() || kept is .None {
+        fx.note("This pill isn't in the conversation any more.")
+        return c.compacted(now, mut fx)
+    }
+    let .Some(kept) = kept else { return }
+    c.placed = [.PillRead { id: id.clone(), events: c.events_of(kept.events) }, .PillGone { id: id.clone() }]
+    let lone = kept.lone.clone()
+    lone.append_move(std.mem.take(mut c.lone))
+    c.lone = lone
+    let all = slice(was, 0, at)
+    all.append_cloned(kept.events)
+    all.append_move(slice(was, at + 1, was.len()))
+    let context = c.context
+    c.context += kept.before
+    c.place(all, was, context, now, mut fx)
+}
+
 /// Shows what a pill holds.
-pub fn agent.Core.read_pill(mut c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: read_pill") } // TODO(port)
-pub fn agent.Core.events_of(c: agent.Core, events: Vec<std.json.Value>) -> Vec<protocol.Event> needs { rt.Disk } { agent.never("not yet: events_of") } // TODO(port)
+pub fn agent.Core.read_pill(c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } {
+    let .Some(kept) = c.kept(id) else { return fx.note("What this pill holds can't be read any more.") }
+    fx.events.push(.PillRead { id: id.clone(), events: c.events_of(kept.events) })
+}
+
+/// The files that the turn changed, where it did.
+fn agent.Core.changed_in(c: agent.Core, turn: str, mut out: Vec<protocol.Event>) {
+    if c.known_files.get_view(turn) is .Some(f) && !f.is_empty() { out.push(.Changed { turn: turn.clone(), files: f.to_owned() }) }
+}
+
+fn agent.Core.events_of(c: agent.Core, events: Vec<std.json.Value>) -> Vec<protocol.Event> needs { rt.Disk } {
+    let then = agent.Fx {}
+    let turn = ""
+    let last: Option<str> = .None
+    for e in events {
+        if e.text("type") == "user.message" {
+            let id = e.text("id").to_owned()
+            if std.mem.replace(mut last, .Some(id.clone())) is .Some(b) { then.events.append_move(c.own_events(b)) }
+            if c.known_files.contains(id) {
+                then.events.append_move(c.own_events(id))
+                c.changed_in(turn, mut then.events)
+                turn = id
+            }
+        }
+        if c.pill_event(e) is .Some(p) {
+            then.events.push(p)
+            continue
+        }
+        agent.events.show(e.text("type").to_owned(), e.under("data"), mut then)
+        let n = then.events.len()
+        if n > 0 && then.events[n - 1] is .User { text: t } {
+            let whole = c.picked_up(t)
+            then.events[n - 1] = .User { text: whole }
+            agent.events.sent_at(e, mut then)
+        }
+    }
+    c.changed_in(turn, mut then.events)
+    then.events
+}
+
 /// The pill that a message of an earlier conversation is.
-pub fn agent.Core.pill_event(c: agent.Core, e: std.json.Value) -> Option<protocol.Event> needs { rt.Disk } { agent.never("not yet: pill_event") } // TODO(port)
+pub fn agent.Core.pill_event(c: agent.Core, e: std.json.Value) -> Option<protocol.Event> needs { rt.Disk } {
+    let id = holds(e) ?? return .None
+    let kept = c.kept(id) ?? return .None
+    let message = content_of(e)
+    let (_, whole) = pill_in(message) ?? return .None
+    let n = kept.n
+    if n == 0 {
+        let held: Vec<protocol.Checkpoint> = []
+        c.checkpoints_in(message, mut held)
+        n = held.len()
+    }
+    .Some(.Pill { id, label: kept.label.clone(), before: kept.before, after: kept.after, text: whole, n, place: .None })
+}
+
 /// Between turns or in one: empties the session's history, and puts this in place of what `was`
 /// there, which held `context` tokens.
-pub fn agent.Core.place(mut c: agent.Core, move all: Vec<std.json.Value>, move was: Vec<std.json.Value>, context: u64, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: place") } // TODO(port)
+fn agent.Core.place(mut c: agent.Core, move all: Vec<std.json.Value>, move was: Vec<std.json.Value>, context: u64, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let m = agent.swap.Moving { all, was, context }
+    let kept = try c.keep(m)
+    c.items = agent.Items.of(agent.swap.items_of(m.all))
+    c.moving = .Some(m)
+    // Nothing was touched yet.
+    if kept is .Err(why) { return c.swap_failed(.SwapAbort, why.text, now, mut fx) }
+    c.swap_stopped(mut fx)
+}
+
 /// Writes down what goes in place of the conversation, for whoever opens the session next.
-pub fn agent.Core.keep(c: agent.Core, m: agent.swap.Moving) needs { rt.Disk } fails { agent.Why } { agent.never("not yet: keep") } // TODO(port)
+pub fn agent.Core.keep(c: agent.Core, m: agent.swap.Moving) needs { rt.Disk } fails { agent.Why } {
+    let path = c.pill_path(START)
+    let whole = serde.obj([("events", serde.list(m.all.clone())), ("was", serde.list(m.was.clone()))]).encode()
+    if (try write_start(c.pills(), path, whole)) is .Err(e) { fail agent.said("$path can't be written: ${rt.io_text(e)}") }
+}
+
+fn write_start(dir: str, path: str, whole: str) needs { rt.Disk } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    agent.write_whole(path, whole)?
+}
+
 /// What was to go in place is there, or never had to, so the next one who opens the session
 /// finds the conversation with the runtime.
-pub fn agent.Core.in_place(mut c: agent.Core) needs { rt.Disk } { agent.never("not yet: in_place") } // TODO(port)
+pub fn agent.Core.in_place(mut c: agent.Core) needs { rt.Disk } {
+    c.starting = false
+    c.moving = .None
+    let path = c.pill_path(START)
+    // One that stays would take the place of all that is said from now on.
+    if (try rt.remove_file(path)) is .Err(_) && rt.exists(path) { let _ = try rt.write_into(path, []) }
+}
+
 /// Puts the file where nobody takes it for one that is to go in place.
-pub fn agent.Core.set_apart(c: agent.Core) -> str needs { rt.Disk } { agent.never("not yet: set_apart") } // TODO(port)
+pub fn agent.Core.set_apart(c: agent.Core) -> str needs { rt.Disk } {
+    let (from, to) = (c.pill_path(START), c.pill_path("conversation.json"))
+    if (try std.sys.Fs.rename(from, to)) is .Ok(_) { to } else { from }
+}
+
+// ------------------------------------------------------------ going back into one
+
 /// The messages to go back to, those that are put aside too.
-pub fn agent.Core.all_points(c: agent.Core) -> Vec<protocol.Point> needs { rt.Disk } { agent.never("not yet: all_points") } // TODO(port)
-pub fn agent.Core.points_in(c: agent.Core, id: str, mut out: Vec<protocol.Point>) needs { rt.Disk } { agent.never("not yet: points_in") } // TODO(port)
+pub fn agent.Core.all_points(c: agent.Core) -> Vec<protocol.Point> needs { rt.Disk } {
+    let out: Vec<protocol.Point> = []
+    for p in c.points { if pill_in(p.text) is .Some((id, _)) { c.points_in(id, mut out) } else { out.push(p.clone()) } }
+    out
+}
+
+fn agent.Core.points_in(c: agent.Core, id: str, mut out: Vec<protocol.Point>) needs { rt.Disk } {
+    let .Some(kept) = c.kept(id) else { return }
+    for e in kept.events {
+        if holds(e) is .Some(inner) { c.points_in(inner, mut out) }
+        else if is_message(e) { out.push(protocol.Point { id: e.text("id").to_owned(), text: agent.core.said(content_of(e)) }) }
+    }
+}
+
 /// The conversation before the message `at`, which may be put aside.
-pub fn agent.Core.up_to(c: agent.Core, r: std.json.Value, at: str) -> Option<Vec<std.json.Value>> needs { rt.Disk } { agent.never("not yet: up_to") } // TODO(port)
-pub fn agent.Core.cut(c: agent.Core, move all: Vec<std.json.Value>, at: str) -> Option<Vec<std.json.Value>> needs { rt.Disk } { agent.never("not yet: cut") } // TODO(port)
+pub fn agent.Core.up_to(c: agent.Core, r: std.json.Value, at: str) -> Option<Vec<std.json.Value>> needs { rt.Disk } { c.cut(conversation(r), at) }
+
+fn agent.Core.cut(c: agent.Core, all: Vec<std.json.Value>, at: str) -> Option<Vec<std.json.Value>> needs { rt.Disk } {
+    if all.find_index({ e => e.text("id") == at }) is .Some(i) { return .Some(slice(all, 0, i)) }
+    for i in 0..all.len() {
+        let id = holds(all[i]) ?? continue
+        let kept = c.kept(id) ?? continue
+        let inner = c.cut(kept.events, at) ?? continue
+        let out = slice(all, 0, i)
+        out.append_move(inner)
+        return .Some(out)
+    }
+    .None
+}
+
 /// The conversation that this session is to begin with, since it went back into a pill, or was
 /// cut off while another context went in.
-pub fn agent.Core.begins_with(c: agent.Core) -> Option<agent.swap.Moving> needs { rt.Disk } { agent.never("not yet: begins_with") } // TODO(port)
+pub fn agent.Core.begins_with(c: agent.Core) -> Option<agent.swap.Moving> needs { rt.Disk } {
+    let whole = agent.text_of_file(c.pill_path(START)) ?? return .None
+    let v = serde.parse(whole) catch { _ => return .None }
+    let all = if v.is_array() { agent.items_of(v) } else { agent.items_of(v.under("events")) }
+    if all.is_empty() { return .None }
+    .Some(agent.swap.Moving { all, was: agent.items_of(v.under("was")) })
+}
+
 /// Puts it in place of what the runtime `has`.
-pub fn agent.Core.begin_with(mut c: agent.Core, move m: agent.swap.Moving, has: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: begin_with") } // TODO(port)
+pub fn agent.Core.begin_with(mut c: agent.Core, move m: agent.swap.Moving, has: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    c.compacting = true
+    c.starting = true
+    c.moving = .Some(m)
+    c.empty(conversation(has), mut fx)
+}
+
+/// The id of the pill that a record is.
+fn holds(e: std.json.Value) -> Option<str> {
+    if e.text("type") != "user.message" { return .None }
+    if pill_in(content_of(e)) is .Some((id, _)) { .Some(id) } else { .None }
+}

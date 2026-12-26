@@ -5,16 +5,387 @@ namespace agent.events
 @derive(Eq, Show)
 pub struct Failing { status: u64 = 0, broke: str = "" }
 
+/// What is known of a sub-agent from the call that starts it.
+fn agent_of(data: std.json.Value) -> Option<protocol.Event> {
+    if data.text("toolName") != "agent" { return .None }
+    let args = data.under("arguments")
+    let (title, name) = (text.one_line(args.text("title")), args.text("agent").to_owned())
+    if title == "" && name == "" { return .None }
+    .Some(.Agent { call: data.text("toolCallId").to_owned(), title, name, model: "", used: protocol.Tally {} })
+}
+
+fn tool_start(data: std.json.Value) -> protocol.Event {
+    let tool = data.text("toolName").to_owned()
+    let args = agent.core.of_call(tool, data.under("arguments"))
+    .ToolStart { id: data.text("toolCallId").to_owned(), tool, args }
+}
+
+pub fn tool_end(data: std.json.Value) -> protocol.Event {
+    let output = data.under("result").text("content").to_owned()
+    if output == "" { output = data.under("error").text("message").to_owned() }
+    // In a session that is read back it is what the model was told.
+    if text.strip_prefix(output, REFUSED) is .Some(rest) {
+        let why = text.trim(rest).to_owned()
+        while text.strip_prefix(why, "User feedback:") is .Some(r) { why = r.to_owned() }
+        why = text.trim(why).to_owned()
+        output = if why == "" { "not run" } else { "not run: $why" }
+    }
+    // The runtime counts a command that ran as a success, however it ended.
+    let whole = text.trim_end(output).to_owned()
+    let last = if text.rsplit_once(whole, "\n") is .Some((_, l)) { l.to_owned() } else { whole.clone() }
+    let killed = last.starts_with("[killed") || last.starts_with("[lost")
+    let failed = killed || (last.starts_with("[exit ") && !last.starts_with("[exit 0"))
+    .ToolEnd { id: data.text("toolCallId").to_owned(), ok: data.flag("success") && !(failed && last.ends_with("]")), output, ms: 0 }
+}
+
+/// How the runtime tells the model that the user said no.
+const REFUSED: str = "The user rejected this tool call."
+
+/// A warning of the runtime, in plain words where they are known.
+pub fn warning(message: str) -> str {
+    if text.split_once(message, " ") is .Some((first, rest)) && rest.contains("no recorded result") {
+        let n = std.num.parse_u64(first) catch { _ => return message.clone() }
+        return "The last turn was cut off while ${if n == 1 { "a tool" } else { "$n tools" }} ran, so files may be changed only in part."
+    }
+    message.clone()
+}
+
+/// What the runtime tells of its own tries, before the error itself.
+const TRIED: str = "Last error: "
+
+const NOBODY: str = "You aren't signed in."
+
+/// The runtime's words without what only its makers can read.
+fn plain(message: str, status: u64) -> str {
+    let last = if text.rsplit_once(message, TRIED) is .Some((_, e)) { e.to_owned() } else { message.clone() }
+    if status == 0 {
+        for b in ["ECONNRESET", "reading a body", "error sending request", "connection closed", "missing finish_reason"] {
+            if last.contains(b) { return "The connection to the model broke off." }
+        }
+    }
+    if last.starts_with("Not authenticated") { return NOBODY }
+    if last.contains("No space left") { return "The disk is full, so the conversation can't be kept. Make room on it." }
+    if last.starts_with("Failed to persist") {
+        return "The conversation can't be kept: ${if text.rsplit_once(last, ": ") is .Some((_, why)) { why.to_owned() } else { last.clone() }}"
+    }
+    let lines: Vec<str> = []
+    // Its advice names settings that cheaphand doesn't have.
+    for l in text.lines(last) { if !text.trim_start(l).starts_with("Check ") { lines.push(l.to_owned()) } }
+    let whole = text.trim(std.text.join(lines, "\n")).to_owned()
+    // `500 Overloaded` is for programs.
+    if text.split_once(whole, " ") is .Some((code, rest)) && is_status(code) && !text.is_blank(rest) {
+        let who = match code.to_owned() {
+            "429" => "The model is over its rate limit"
+            "401" | "403" => "The model's provider doesn't let you in"
+            "402" => "The model's provider wants more credits"
+            _ => if code.starts_with("5") { "The model's provider has trouble" } else { "The model's provider refused" }
+        }
+        return "$who: ${text.trim(rest)}"
+    }
+    if whole == "" { "The model failed." } else { whole }
+}
+
+fn is_status(code: str) -> bool {
+    if code.len() != 3 || !(code.starts_with("4") || code.starts_with("5")) { return false }
+    for i in 1..3 { if code.byte(i) < '0' || code.byte(i) > '9' { return false } }
+    true
+}
+
+/// Where the runtime couldn't write the conversation, and why.
+fn unkept(message: str) -> Option<(str, str)> {
+    let .Some((_, rest)) = text.split_once(message, "JSONL file ") else { return .None }
+    let file = if text.split_once(rest, ": ") is .Some((f, _)) { f.to_owned() } else { rest.to_owned() }
+    let dir = std.path.parent(file) ?? return .None
+    .Some((dir, plain(message, 0)))
+}
+
+/// Why the model is asked once more.
+fn again_since(reason: str, f: Failing) -> str {
+    if f.status == 429 || reason == "rate_limit" { return "The model is over its rate limit for now" }
+    if f.status == 503 || f.status == 529 { return "The model is overloaded (${f.status})" }
+    if f.status >= 500 { return "The model's provider has trouble (${f.status})" }
+    match f.broke {
+        "timeout" => "The model took too long"
+        "dns" | "tls" | "connection_reset" => "The connection to the model broke"
+        _ => "The model didn't answer"
+    }
+}
+
+/// What went wrong with the model, and what the user can do about it.
+pub fn explain(data: std.json.Value, opts: agent.CoreOptions) -> (str, protocol.Way) {
+    let (kind, code, status) = (data.text("errorType").to_owned(), data.text("errorCode").to_owned(), data.num("statusCode"))
+    let whole = plain(data.text("message").to_owned(), status)
+    // Whoever started it hears of it, and decides.
+    if opts.child { return (whole, .None) }
+    let low = text.lower(whole)
+    let (hint, way): (str, protocol.Way) = if kind == "authentication" || status == 401 || code == "no_account" || data.text("remediation") == "sign_in" || whole == NOBODY {
+        if opts.own_provider {
+            ("Check the key in the environment variable that \"api_key_env\" of your provider names. Start cheaphand again after that, and go on with /retry.", .Retry)
+        } else {
+            ("Sign in with /login, then go on with /retry.", .Login)
+        }
+    } else if kind == "quota" || status == 402 {
+        ("Pick another model with /model, or look at your Copilot plan's allowance. Then go on with /retry.", .Model)
+    } else if kind == "rate_limit" || status == 429 {
+        ("Go on with /retry in a while, or pick another model with /model.", .Retry)
+    } else if code == "request_too_large" || status == 413 || has(low, ["too long", "context length", "too large", "prompt budget"]) {
+        ("Make room with /compact, then go on with /retry. Or go back with /rewind.", .Compact)
+    } else if status == 404 || code.contains("model") {
+        ("Pick another model with /model, then go on with /retry.", .Model)
+    } else if status == 0 && (kind == "connection" || kind == "network" || has(low, ["connect", "network", "timed out"])) {
+        ("Check the network, then go on with /retry.", .Retry)
+    } else {
+        ("Go on with /retry.", .Retry)
+    }
+    ("$whole\n$hint", way)
+}
+
+fn has(low: str, words: [str]) -> bool {
+    for w in words { if low.contains(w) { return true } }
+    false
+}
+
 /// The runtime names the session by the beginning of the first message. One that ends within
 /// what was pasted says less than the name it has.
-pub fn agent.Core.is_titled(mut c: agent.Core, title: str) needs { rt.Disk } { agent.never("not yet: is_titled") } // TODO(port)
+fn agent.Core.is_titled(mut c: agent.Core, title: str) {
+    let title = text.first_line(agent.core.said(title), 80)
+    // The path of a picture says little, and may fill all of it.
+    let asked = agent.core.said(c.sent)
+    if title.contains("@") {
+        let begins = title.clone()
+        while text.strip_suffix(begins, "…") is .Some(b) { begins = b.to_owned() }
+        if asked.starts_with(begins) { title = text.first_line(text.without_paths(asked), 80) }
+    }
+    if c.title == "" || !title.contains("<pasted") { c.title = title }
+}
+
 /// Takes an event into the conversation. Answers `false` for one that is in it already.
-pub fn agent.Core.known(mut c: agent.Core, kind: str, id: str, data: std.json.Value) -> bool needs { rt.Disk } { agent.never("not yet: known") } // TODO(port)
+pub fn agent.Core.known(mut c: agent.Core, kind: str, id: str, data: std.json.Value) -> bool {
+    let lasts = kind == "user.message" || kind == "assistant.message" || kind == "tool.execution_start" || kind == "tool.execution_complete" || kind == "session.compaction_complete"
+    if lasts && id != "" && !c.seen.insert(id[0..].clone()) { return false }
+    if kind != "user.message" { return true }
+    if c.first == "" { c.first = id[0..].clone() }
+    let whole = agent.core.said(data.text("content").to_owned())
+    if whole != "" {
+        if std.mem.replace(mut c.new_turn, false) { c.ledger.begin_turn(id) }
+        c.points.push(protocol.Point { id: id[0..].clone(), text: whole })
+    }
+    true
+}
+
 /// Shows the files that the turn before the message `id` changed, when that message began a turn.
-pub fn agent.Core.show_due(mut c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: show_due") } // TODO(port)
+pub fn agent.Core.show_due(mut c: agent.Core, id: str, mut fx: agent.Fx) {
+    if id != "" && !c.known_files.contains(id) { return }
+    let turn = std.mem.replace(mut c.due, id[0..].clone())
+    if c.known_files.get_view(turn) is .Some(f) && !f.is_empty() { fx.events.push(.Changed { turn: turn.clone(), files: f.to_owned() }) }
+}
+
 /// Tells what the turn before the message `id` cost, when that message began a turn.
-pub fn agent.Core.show_cost(mut c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: show_cost") } // TODO(port)
+pub fn agent.Core.show_cost(mut c: agent.Core, id: str, mut fx: agent.Fx) {
+    if id != "" && c.ledger.turn(id) is .None { return }
+    let turn = std.mem.replace(mut c.due_cost, id[0..].clone())
+    let .Some(t) = c.ledger.turn(turn) else { return }
+    let used = t.used.total()
+    if !used.is_empty() { fx.events.push(.Spent { turn, used }) }
+}
+
 /// One event of a resumed session: into the conversation, and shown.
-pub fn agent.Core.replay(mut c: agent.Core, e: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: replay") } // TODO(port)
-pub fn agent.Core.event(mut c: agent.Core, kind: str, id: str, data: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: event") } // TODO(port)
-pub fn agent.Core.compaction(mut c: agent.Core, data: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: compaction") } // TODO(port)
+pub fn agent.Core.replay(mut c: agent.Core, e: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
+    let nothing: std.json.Value = .Null
+    let data = e.get_view("data") ?? nothing
+    let (kind, id) = (e.text("type").to_owned(), e.text("id").to_owned())
+    if data.text("parentToolCallId") != "" || !c.known(kind, id, data) { return }
+    c.items.open()
+    agent.transcript.fold(mut c.items.all, kind, data)
+    match kind {
+        "user.message" => {
+            c.show_own(id, mut fx)
+            c.show_cost(id, mut fx)
+            c.show_due(id, mut fx)
+            if c.pill_event(e) is .Some(pill) { return fx.events.push(pill) }
+            let whole = agent.core.said(data.text("content").to_owned())
+            if whole == "" { return }
+            c.unfinished = true
+            let told = agent.read_from_other(whole)
+            // It may go on with that.
+            c.guest = told is .Some(_)
+            if told is .Some((title, said)) { return fx.events.push(.Told { from: "", title, text: said }) }
+            fx.events.push(.User { text: c.picked_up(whole) })
+            sent_at(e, mut fx)
+        }
+        "session.compaction_complete" => if data.flag("success") { c.summed_alone(data, mut fx) }
+        "session.title_changed" => if !c.named && !agent.is_from_other(data.text("title").to_owned()) { c.is_titled(data.text("title").to_owned()) }
+        "tool.execution_start" => {
+            let args = data.under("arguments")
+            fx.events.push(if agent.core.of_the_cli(data.text("toolName").to_owned(), args) is .Some((tool, shown)) {
+                .ToolStart { id: data.text("toolCallId").to_owned(), tool, args: shown }
+            } else { tool_start(data) })
+            if agent_of(data) is .Some(a) { fx.events.push(a) }
+        }
+        _ => {
+            if kind == "assistant.message" { c.unfinished = !data.list("toolRequests").is_empty() }
+            if kind == "abort" { c.unfinished = c.was_at_work }
+            show(kind, data, mut fx)
+        }
+    }
+}
+
+/// Something happened in the session.
+pub fn agent.Core.event(mut c: agent.Core, kind: str, id: str, data: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if kind == "assistant.usage" { return c.charge(.Talk, agent.plain_model(data.text("model").to_owned()), agent.tally_of(data), mut fx) }
+    // While another context goes in, the session replays itself; only its milestones matter.
+    if !(c.stage is .None) {
+        if kind == "session.idle" && c.stage is .Aborting { return c.swap_stopped(mut fx) }
+        if kind == "session.compaction_complete" && c.stage is .Squeezing { return c.compaction(data, now, mut fx) }
+        if kind == "session.error" && !(c.stage is .Aborting) {
+            let (whole, way) = explain(data, c.opts)
+            fx.failed(whole, way)
+        }
+        return
+    }
+    if data.text("parentToolCallId") != "" || !c.known(kind, id, data) { return }
+    // The summary is folded in where it is dealt with.
+    if is_said(kind) {
+        c.items.open()
+        agent.transcript.fold(mut c.items.all, kind, data)
+    }
+    match kind {
+        "user.message" => {
+            let whole = data.text("content").to_owned()
+            c.steered.retain { p => !whole.contains(p) }
+            if c.begins is .Some(p) && whole.contains(p) { c.begins = .None }
+            c.reads(data, now, mut fx)
+            c.read.push((id.clone(), whole))
+        }
+        "model.call_failure" => c.failing = Failing { status: data.num("statusCode"), broke: data.text("transportErrorKind").to_owned() }
+        "assistant.turn_start" => {
+            c.begin(now, mut fx)
+            c.running = true
+            c.calls_made += 1
+        }
+        "assistant.message_delta" => c.delta(data.text("deltaContent").to_owned(), mut fx)
+        "assistant.reasoning_delta" => fx.events.push(.Thinking { text: data.text("deltaContent").to_owned() })
+        "assistant.message" => {
+            c.unanswered = false
+            c.answered(data.text("content").to_owned(), mut fx)
+        }
+        "tool.execution_start" => {
+            c.open_calls.push(data.text("toolCallId").to_owned())
+            fx.events.push(tool_start(data))
+            if agent_of(data) is .Some(a) { fx.events.push(a) }
+        }
+        "tool.execution_complete" => {
+            let call = data.text("toolCallId").to_owned()
+            c.open_calls.retain { o => o != call }
+            c.mind_server(data, mut fx)
+            if !c.ended.contains(call) { fx.events.push(tool_end(data)) }
+            c.begin_swap(mut fx)
+        }
+        "external_tool.requested" => c.run_tool(data, mut fx)
+        "permission.requested" => c.ask_permission(data, mut fx)
+        "elicitation.requested" => c.server_asks(data, mut fx)
+        "elicitation.completed" => c.server_asked(data.text("requestId").to_owned(), mut fx)
+        "permission.completed" => c.settled(data.text("requestId").to_owned(), data.under("result").text("kind").starts_with("approved"), mut fx)
+        "session.usage_info" => {
+            c.context = data.num("currentTokens")
+            c.limit = data.num("tokenLimit")
+            c.push_usage(mut fx)
+        }
+        // One that ended for a failure wasn't stopped by the user.
+        "session.idle" => {
+            c.steered.clear()
+            // A stop can come before the runtime wrote down what the turn began with.
+            if c.calls_made == 0 && data.flag("aborted") { c.never_began(mut fx) }
+            c.begins = .None
+            c.turn_over(data.flag("aborted") && (c.stopping || !c.failed), now, mut fx)
+        }
+        "session.title_changed" => if !c.named && !agent.is_from_other(data.text("title").to_owned()) {
+            c.is_titled(data.text("title").to_owned())
+            fx.events.push(.Title { text: c.title.clone() })
+        }
+        "session.error" => c.has_failed(data, mut fx)
+        "session.info" => if data.text("infoType") == "persistence" { c.unkept = .None }
+        "assistant.turn_retry" => {
+            // What it wrote so far comes again, from the beginning.
+            if std.mem.replace(mut c.writing, false) { fx.events.push(.Again) }
+            // Once a turn is enough: the runtime may try for a while.
+            if std.mem.replace(mut c.retried, true) { return }
+            let failing = std.mem.replace(mut c.failing, Failing {})
+            fx.note("${again_since(data.text("reason").to_owned(), failing)}. Trying again…")
+        }
+        "session.warning" => if data.text("message") != "" { fx.note(warning(data.text("message").to_owned())) }
+        "session.model_change" => {
+            let m = c.with_tier(agent.plain_model(data.text("newModel").to_owned()), data)
+            // While a pick waits for its reply, the reply says it.
+            if m != "" && m != c.model && c.model_asked == 0 {
+                c.model = m.clone()
+                c.effort = std.mem.replace(mut c.next_effort, "")
+                fx.events.push(.ModelChanged { id: m, effort: c.effort.clone(), waited: false })
+            }
+        }
+        // With no turn at work it is late word of a summary that failed already.
+        "session.compaction_start" => if c.running && !c.compacting { fx.events.push(.Compacting) }
+        "session.compaction_complete" => c.compaction(data, now, mut fx)
+        "session.mcp_servers_loaded" => for s in data.list("servers") { c.mcp_note(s, mut fx) }
+        "session.mcp_server_status_changed" => c.mcp_note(data, mut fx)
+        "session.managed_settings_resolved" => if data.flag("bypassPermissionsDisabled") || data.flag("failClosed") { c.lock(mut fx) }
+        _ => {}
+    }
+}
+
+/// Whether an event is of the conversation itself, but for a summary.
+fn is_said(kind: str) -> bool { kind == "user.message" || kind == "assistant.message" || kind == "tool.execution_complete" }
+
+/// The model or the runtime failed.
+fn agent.Core.has_failed(mut c: agent.Core, data: std.json.Value, mut fx: agent.Fx) {
+    c.failed = true
+    c.writing = false
+    // Without a sign-in it takes the message, and says no before it writes that down.
+    if data.text("errorType") == "authentication" { c.never_began(mut fx) }
+    let (whole, way) = explain(data, c.opts)
+    fx.failed(whole, way)
+    // The runtime would leave the turn hanging, and all that is said to it after that.
+    if data.text("errorType") != "persistence" { return }
+    c.unkept = unkept(data.text("message").to_owned())
+    if c.running && !c.stopping {
+        fx.kill = true
+        fx.call("session.abort", c.own_id(), .Other)
+    }
+}
+
+fn agent.Core.compaction(mut c: agent.Core, data: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let took = data.under("compactionTokensUsed")
+    if took.is_object() {
+        let model = agent.plain_model(took.text("model").to_owned())
+        if model == "" { model = c.model.clone() }
+        c.charge(.Compacting, model, agent.tally_of(took), mut fx)
+    }
+    if data.flag("success") { c.summarized(data, now, mut fx) } else { c.not_summarized(data.text("error").to_owned(), now, mut fx) }
+}
+
+/// Says when the message `e` was sent, where that is known.
+pub fn sent_at(e: std.json.Value, mut fx: agent.Fx) {
+    let at = agent.time_of(e.text("timestamp").to_owned())
+    if at > 0 { fx.events.push(.Sent { at }) }
+}
+
+/// Shows one record of a conversation as it did when it happened.
+pub fn show(kind: str, data: std.json.Value, mut fx: agent.Fx) {
+    match kind {
+        "user.message" => {
+            let whole = agent.core.said(data.text("content").to_owned())
+            if whole != "" { fx.events.push(.User { text: whole }) }
+        }
+        "assistant.message" => {
+            let whole = data.text("content").to_owned()
+            // It was a word to the harness.
+            if whole != "" && text.trim(whole) != "DONE" { fx.events.push(.Answer { text: whole }) }
+        }
+        "tool.execution_start" => {
+            fx.events.push(tool_start(data))
+            if agent_of(data) is .Some(a) { fx.events.push(a) }
+        }
+        "tool.execution_complete" => fx.events.push(tool_end(data))
+        _ => {}
+    }
+}

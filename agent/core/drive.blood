@@ -40,63 +40,476 @@ pub struct Landing {
 @derive(Eq, Show)
 pub struct Timer { id: u64, text: str, seconds: u64, once: bool, due: u64 }
 
-pub fn agent.Core.set_mode(mut c: agent.Core, mode: protocol.AgentMode, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: set_mode") } // TODO(port)
+/// So many turns without a single command, and a goal is given up on for now.
+const MOST_IDLE_ROUNDS: u64 = 3
+
+const PLAN: str = "Plan mode: look around as much as you need and change nothing. Answer with a plan: what you would do, where and in what order, and how you would check it. Ask what only the user can decide."
+const PLAN_OVER: str = "Plan mode is over: you can change things now."
+const AUTOPILOT: str = "Autopilot: nobody is there to answer. Decide open questions yourself and say what you assumed. Go on until the task is done and checked."
+const AUTOPILOT_OVER: str = "Autopilot is off: the user is there again."
+const LANDED: str = "Is the task done and checked? If not, go on with it. If it is, reply with only DONE. If you can't go on without the user, reply with only BLOCKED: and what you need."
+/// So many requests after that, of all and of its own, and it is stopped.
+const MOST_PAST: u64 = 20
+const MOST_PAST_OWN: u64 = 5
+const SPENT: str = "The credits for this are used up. Stop here and say where things stand."
+const FAILED: str = "The model failed."
+pub const AGAIN: str = "You were cut off by an error that had nothing to do with the task. Go on from where the conversation stands. What was done is done: look before you do anything again."
+
+/// Whether this only says which mode the session is in.
+pub fn is_mode(notice: str) -> bool { notice.contains(PLAN) || notice.contains(AUTOPILOT) }
+
+/// What the model says to the harness when it is asked whether it is done.
+@derive(Eq, Show)
+pub enum Said { Done, Blocked(str) }
+
+pub fn word_of(answer: str) -> Option<Said> {
+    let t = trimmed(text.trim(answer), "*`.")
+    if t == "DONE" { return .Some(.Done) }
+    let .Some(why) = text.strip_prefix(t, "BLOCKED") else { return .None }
+    if why == "" { return .Some(.Blocked("")) }
+    let .Some(why) = text.strip_prefix(why, ":") else { return .None }
+    .Some(.Blocked(text.trim(why).to_owned()))
+}
+
+/// `s` without any of the ASCII letters `these` at its beginning.
+fn trimmed_start(s: str, these: str) -> view str from { s } {
+    let from: u64 = 0
+    while from < s.len() && has(these, s.byte(from)) { from += 1 }
+    s[from..s.len()]
+}
+
+/// The same at both ends.
+fn trimmed(s: str, these: str) -> view str from { s } {
+    let from: u64 = 0
+    while from < s.len() && has(these, s.byte(from)) { from += 1 }
+    let to = s.len()
+    while to > from && has(these, s.byte(to - 1)) { to -= 1 }
+    s[from..to]
+}
+
+fn has(these: str, b: u8) -> bool {
+    for i in 0..these.len() { if these.byte(i) == b { return true } }
+    false
+}
+
+/// Whether what is written so far can still become such a word.
+pub fn may_be_word(start: str) -> bool {
+    let t = trimmed_start(text.trim_start(start), "*`")
+    "DONE".starts_with(t) || "BLOCKED".starts_with(t) || (t.starts_with("DONE") && t.len() < 8) || t.starts_with("BLOCKED")
+}
+
+/// What a check found.
+@derive(Eq, Show)
+pub enum Check { Met(str), NotMet(str), Impossible(str) }
+
+pub fn check_of(answer: str) -> Check {
+    let t = trimmed_start(text.trim(answer), "*`# ")
+    if after(t, "MET") is .Some(why) { return .Met(why) }
+    if after(t, "IMPOSSIBLE") is .Some(why) { return .Impossible(why) }
+    if after(t, "NOT MET") is .Some(why) { return .NotMet(why) }
+    // Whatever else it says doesn't say that it is met.
+    .NotMet(t.to_owned())
+}
+
+/// What comes after `word`, if it begins with that.
+fn after(t: str, word: str) -> Option<str> {
+    let .Some(rest) = text.strip_prefix(t, word) else { return .None }
+    for ch in rest.chars() { if text.is_word(ch) { return .None } else { break } }
+    .Some(text.trim(trimmed_start(rest, "*:., `")).to_owned())
+}
+
+pub fn agent.Core.set_mode(mut c: agent.Core, mode: protocol.AgentMode, mut fx: agent.Fx) needs { rt.Disk } {
+    if mode == c.mode { return c.push_mode(mut fx) }
+    let old = c.mode
+    c.mode = mode
+    // Only the last word counts.
+    c.notices.retain { n => n != PLAN && n != PLAN_OVER && n != AUTOPILOT && n != AUTOPILOT_OVER }
+    c.notices.push(match (old, mode) {
+        (.Plan, .Chat) => PLAN_OVER.clone()
+        (.Autopilot, .Chat) => AUTOPILOT_OVER.clone()
+        (_, .Plan) => PLAN.clone()
+        (.Plan, .Autopilot) => "$PLAN_OVER $AUTOPILOT"
+        _ => AUTOPILOT.clone()
+    })
+    c.landing.turns = 0
+    c.push_mode(mut fx)
+    c.judge_again(mut fx)
+    c.plan_with(old, mut fx)
+}
+
 /// Changes to the model for planning, or back from it.
-pub fn agent.Core.plan_with(mut c: agent.Core, old: protocol.AgentMode, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: plan_with") } // TODO(port)
+fn agent.Core.plan_with(mut c: agent.Core, old: protocol.AgentMode, mut fx: agent.Fx) {
+    let to: Option<agent.Using> = if old is .Plan && c.mode is .Plan { .None }
+        else if old is .Plan { std.mem.take(mut c.after_plan) }
+        else if c.mode is .Plan { c.leave_for_plan() }
+        else { .None }
+    if to is .Some(u) { c.switch_model(u.model, u.effort, mut fx) }
+}
+
 /// The session's own model, and not one that only plans.
-pub fn agent.Core.own_model(c: agent.Core) -> agent.Using needs { rt.Disk } { agent.never("not yet: own_model") } // TODO(port)
+pub fn agent.Core.own_model(c: agent.Core) -> agent.Using {
+    if c.after_plan is .Some(u) { u.clone() } else { agent.Using { model: c.model.clone(), effort: c.effort.clone() } }
+}
+
 /// The model for planning, if there is one of its own, once the present one is remembered.
-pub fn agent.Core.leave_for_plan(mut c: agent.Core) -> Option<agent.Using> needs { rt.Disk } { agent.never("not yet: leave_for_plan") } // TODO(port)
+fn agent.Core.leave_for_plan(mut c: agent.Core) -> Option<agent.Using> {
+    if c.opts.plan_model == "" || c.opts.plan_model == c.model { return .None }
+    c.after_plan = .Some(agent.Using { model: c.model.clone(), effort: c.effort.clone() })
+    .Some(agent.Using { model: c.opts.plan_model.clone() })
+}
+
 /// The mode that the session begins in.
-pub fn agent.Core.begin_in(mut c: agent.Core, mode: protocol.AgentMode) needs { rt.Disk } { agent.never("not yet: begin_in") } // TODO(port)
-pub fn agent.Core.push_mode(c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: push_mode") } // TODO(port)
+pub fn agent.Core.begin_in(mut c: agent.Core, mode: protocol.AgentMode) {
+    c.mode = mode
+    match mode {
+        .Chat => {}
+        .Plan => {
+            c.notices.push(PLAN.clone())
+            if c.leave_for_plan() is .Some(u) {
+                c.model = u.model.clone()
+                c.effort = u.effort.clone()
+            }
+        }
+        .Autopilot => c.notices.push(AUTOPILOT.clone())
+    }
+}
+
+pub fn agent.Core.push_mode(c: agent.Core, mut fx: agent.Fx) { fx.events.push(.Mode { mode: c.mode, permissions: c.permissions }) }
+
+// ------------------------------------------------------------ the end of a turn
+
 /// A piece of the answer, or nothing while it may be a word to the harness.
-pub fn agent.Core.delta(mut c: agent.Core, whole: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: delta") } // TODO(port)
+pub fn agent.Core.delta(mut c: agent.Core, whole: str, mut fx: agent.Fx) {
+    let whole = if std.mem.take(mut c.held) is .Some(held) { "$held$whole" } else {
+        c.writing = true
+        return fx.events.push(.Delta { text: whole.clone() })
+    }
+    if may_be_word(whole) {
+        c.held = .Some(whole)
+        return
+    }
+    c.writing = true
+    fx.events.push(.Delta { text: whole })
+}
+
 /// A whole message of the model's.
-pub fn agent.Core.answered(mut c: agent.Core, whole: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: answered") } // TODO(port)
-pub fn agent.Core.turn_over(mut c: agent.Core, aborted: bool, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: turn_over") } // TODO(port)
+pub fn agent.Core.answered(mut c: agent.Core, whole: str, mut fx: agent.Fx) needs { rt.Disk } {
+    c.held = .None
+    c.writing = false
+    c.last_answer = whole.clone()
+    c.find_intent(whole, mut fx)
+    if whole != "" && !(c.landing.asked && word_of(whole) is .Some(_)) { fx.events.push(.Answer { text: whole.clone() }) }
+}
+
+pub fn agent.Core.turn_over(mut c: agent.Core, aborted: bool, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.stopping = false
+    c.edited = .None
+    c.squeeze = false
+    c.withheld.clear()
+    c.open_calls.clear()
+    c.running = false
+    c.landing.checking = false
+    c.settle_all(mut fx)
+    if !c.busy { return }
+    if !aborted && !c.failed && !c.opts.child && c.does_between(mut fx) { return }
+    let forced = aborted && std.mem.replace(mut c.forced, false)
+    c.turn_ends(aborted, forced, now, mut fx)
+}
+
+/// A goal is worked toward.
+fn agent.Core.is_after_goal(c: agent.Core) -> bool { c.goal is .Some(g) && g.state is .On }
+
 /// Whether it goes on without the user, until something is done.
-pub fn agent.Core.goes_alone(c: agent.Core) -> bool needs { rt.Disk } { agent.never("not yet: goes_alone") } // TODO(port)
+pub fn agent.Core.goes_alone(c: agent.Core) -> bool { c.is_after_goal() || c.mode is .Autopilot }
+
+/// The goal is as it was, but for how it stands.
+fn agent.Core.goal_stands(mut c: agent.Core, state: protocol.GoalState, why: str, mut fx: agent.Fx) {
+    if std.mem.take(mut c.goal) is .Some(g) { c.goal = .Some(agent.Goal { state, why: why.clone(), ..g }) }
+    c.push_goal(mut fx)
+}
+
 /// `forced` is one that the user stopped only to go on with what waits.
-pub fn agent.Core.turn_ends(mut c: agent.Core, aborted: bool, forced: bool, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: turn_ends") } // TODO(port)
+pub fn agent.Core.turn_ends(mut c: agent.Core, aborted: bool, forced: bool, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.turning = false
+    c.read.clear()
+    c.forced = false
+    c.force_no_more()
+    if !aborted && !c.opts.child && c.goes_on(mut fx) { return c.tell_line(mut fx) }
+    c.held = .None
+    c.landing.asked = false
+    if aborted && !forced && c.is_after_goal() { c.goal_stands(.Paused, "You stopped it.", mut fx) }
+    c.busy = false
+    c.rests = aborted && !forced
+    c.tell_cost(mut fx)
+    fx.events.push(.Idle { aborted })
+    if c.failed && std.mem.replace(mut c.again, false) && !aborted { return c.retry(now, mut fx) }
+    if forced && std.mem.replace(mut c.unanswered, false) && !c.begins_with_message() {
+        // It had the message just before it was stopped for it.
+        c.begin(now, mut fx)
+        c.running = true
+        fx.call("session.sendMessages", c.of(serde.obj([("messages", serde.list([]))])), .SwapGo)
+    } else if (aborted && !forced) || c.failed {
+        // What waits is the next thing to do, but not after a stop: the user is there. And where
+        // the model just failed it would only fail as well.
+        c.hold()
+    }
+    c.serve(now, mut fx)
+    c.look_for_given(mut fx)
+}
+
 /// Whether the session goes on by itself.
-pub fn agent.Core.goes_on(mut c: agent.Core, mut fx: agent.Fx) -> bool needs { rt.Disk } { agent.never("not yet: goes_on") } // TODO(port)
+fn agent.Core.goes_on(mut c: agent.Core, mut fx: agent.Fx) -> bool needs { rt.Disk } {
+    // A message that came in is the user's own way on.
+    let next = c.has_line()
+    let goal = c.is_after_goal()
+    if c.failed {
+        if goal { c.goal_stands(.Paused, FAILED, mut fx) } else if c.mode is .Autopilot { landed("failed", FAILED, mut fx) }
+        return false
+    }
+    let spent = c.over_credits()
+    // The end of a background command wakes the model, while there are credits.
+    if next || c.has_tasks() && !spent { return false }
+    if goal && spent {
+        c.end_of_credits(mut fx)
+        return false
+    }
+    if goal {
+        let whole = ""
+        if std.mem.take(mut c.goal) is .Some(g) {
+            g.turns += 1
+            whole = g.text.clone()
+            c.goal = .Some(g)
+        }
+        let question = "A goal is set for this conversation: $whole\n\nIs it met now? Go by what the commands showed, not by what was claimed; what wasn't checked isn't met. Reply in one line: MET, or NOT MET: and what is missing, or IMPOSSIBLE: and why."
+        c.landing.checking = true
+        fx.call("session.ui.ephemeralQuery", c.of(serde.obj([("question", serde.string(question))])), .GoalCheck)
+        return true
+    }
+    if !(c.mode is .Autopilot) {
+        if spent && c.landing.told { c.end_of_credits(mut fx) }
+        return false
+    }
+    if c.landing.asked && word_of(c.last_answer) is .Some(w) {
+        if w is .Blocked(why) { landed("blocked", why, mut fx) } else { landed("done", "", mut fx) }
+        return false
+    }
+    if spent {
+        c.end_of_credits(mut fx)
+        return false
+    }
+    if c.opts.autopilot_turns > 0 && c.landing.turns >= c.opts.autopilot_turns {
+        landed("limit", "It went on by itself ${c.landing.turns} times. Send a message to go on.", mut fx)
+        return false
+    }
+    c.landing.turns += 1
+    c.landing.asked = true
+    c.held = .Some("")
+    c.deliver(agent.core.aside(LANDED), mut fx)
+    true
+}
+
 /// Tells the user once that it goes no further, and why.
-pub fn agent.Core.end_of_credits(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: end_of_credits") } // TODO(port)
+fn agent.Core.end_of_credits(mut c: agent.Core, mut fx: agent.Fx) {
+    if std.mem.replace(mut c.landing.ended, true) { return }
+    let used = if c.landing.over { "The AI credits that you allow in the settings are used up." } else { "It used ${c.opts.most_credits} AI credits, the most you allow in the settings." }
+    if c.is_after_goal() { c.goal_stands(.Paused, "$used /goal resume gives it as many again.", mut fx) } else { landed("credits", "$used Send a message to go on.", mut fx) }
+}
+
 /// Whether what it may use after the user's last word is used up. What came to be heard then waits
 /// for the next one.
-pub fn agent.Core.waits_for_credits(mut c: agent.Core, mut fx: agent.Fx) -> bool needs { rt.Disk } { agent.never("not yet: waits_for_credits") } // TODO(port)
-pub fn agent.Core.over_credits(c: agent.Core) -> bool needs { rt.Disk } { agent.never("not yet: over_credits") } // TODO(port)
+pub fn agent.Core.waits_for_credits(mut c: agent.Core, mut fx: agent.Fx) -> bool {
+    let waits = !c.busy && !c.opts.child && c.over_credits()
+    if waits { c.end_of_credits(mut fx) }
+    waits
+}
+
+fn agent.Core.over_credits(c: agent.Core) -> bool {
+    if c.landing.over { return true }
+    let most = c.opts.most_credits.saturating_mul(1_000_000_000)
+    most > 0 && c.ledger.total().nano.saturating_sub(c.landing.from) >= most
+}
+
 /// Whether the credits since the user's last word are used up.
-pub fn agent.Core.is_spent(c: agent.Core) -> bool needs { rt.Disk } { agent.never("not yet: is_spent") } // TODO(port)
+pub fn agent.Core.is_spent(c: agent.Core) -> bool { c.over_credits() }
+
 /// What it shares its credits with has used them.
-pub fn agent.Core.has_no_more(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: has_no_more") } // TODO(port)
+pub fn agent.Core.has_no_more(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    c.landing.over = true
+    c.wrap_up(mut fx)
+}
+
 /// Has the model wrap up once the credits are used, instead of cutting it off. One that goes on all
 /// the same is stopped, and so are its sub-agents.
-pub fn agent.Core.mind_credits(mut c: agent.Core, own: bool, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: mind_credits") } // TODO(port)
+pub fn agent.Core.mind_credits(mut c: agent.Core, own: bool, mut fx: agent.Fx) needs { rt.Disk } {
+    // The one above a sub-agent counts for it.
+    if c.opts.child || !c.over_credits() { return }
+    if c.running && !c.landing.told { return c.wrap_up(mut fx) }
+    c.landing.past += 1
+    if own { c.landing.past_own += 1 }
+    if (c.landing.past > MOST_PAST || c.landing.past_own > MOST_PAST_OWN) && !c.stopping {
+        c.landing.past = 0
+        c.landing.past_own = 0
+        c.end_of_credits(mut fx)
+        c.abort(mut fx)
+    }
+}
+
 /// Says once that there are no more credits, also to a sub-agent, whose credits are those of the
 /// one above it.
-pub fn agent.Core.wrap_up(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: wrap_up") } // TODO(port)
+pub fn agent.Core.wrap_up(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    if !c.running || c.landing.told { return }
+    c.landing.told = true
+    c.deliver(agent.core.aside(SPENT), mut fx)
+}
+
 /// What it used in earlier runs. What it may use by itself is counted from here.
-pub fn agent.Core.recall_usage(mut c: agent.Core, move l: agent.Ledger) needs { rt.Disk } { agent.never("not yet: recall_usage") } // TODO(port)
+pub fn agent.Core.recall_usage(mut c: agent.Core, move l: agent.Ledger) {
+    c.ledger = l
+    c.land_anew()
+}
+
 /// The user is there, so what goes on by itself is counted from here.
-pub fn agent.Core.land_anew(mut c: agent.Core) needs { rt.Disk } { agent.never("not yet: land_anew") } // TODO(port)
-pub fn agent.Core.landed(c: agent.Core, how: str, why: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: landed") } // TODO(port)
-pub fn agent.Core.push_goal(c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: push_goal") } // TODO(port)
-pub fn agent.Core.set_goal(mut c: agent.Core, whole: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: set_goal") } // TODO(port)
+pub fn agent.Core.land_anew(mut c: agent.Core) { c.landing = Landing { from: c.ledger.total().nano } }
+
+fn landed(how: str, why: str, mut fx: agent.Fx) { fx.events.push(.Landed { how: how.clone(), why: why.clone() }) }
+
+// ------------------------------------------------------------ goals
+
+pub fn agent.Core.push_goal(c: agent.Core, mut fx: agent.Fx) {
+    fx.events.push(if c.goal is .Some(g) { .Goal { text: g.text.clone(), state: g.state, turns: g.turns, why: g.why.clone() } }
+        else { .Goal { text: "", state: .Off, turns: 0, why: "" } })
+}
+
+pub fn agent.Core.set_goal(mut c: agent.Core, whole: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let whole = text.trim(whole).to_owned()
+    if whole == "" {
+        c.goal = .None
+        return c.push_goal(mut fx)
+    }
+    c.goal = .Some(agent.Goal { text: whole.clone(), state: .On })
+    c.push_goal(mut fx)
+    c.notices.push("This is a goal: after each turn it is checked whether it is met, and you go on until it is. Check your work as you go, since only what was shown counts.")
+    c.say(agent.line.Say.alone(agent.line.Say.new(whole)), now, mut fx)
+}
+
 /// The goal of a session that is resumed. It waits for the user's word to go on.
-pub fn agent.Core.recall_goal(mut c: agent.Core, whole: str) needs { rt.Disk } { agent.never("not yet: recall_goal") } // TODO(port)
+pub fn agent.Core.recall_goal(mut c: agent.Core, whole: str) {
+    c.goal = .Some(agent.Goal { text: whole.clone(), state: .Paused, why: "The session was closed." })
+}
+
 /// What is worked toward and not reached, or nothing.
-pub fn agent.Core.open_goal(c: agent.Core) -> str needs { rt.Disk } { agent.never("not yet: open_goal") } // TODO(port)
-pub fn agent.Core.resume_goal(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: resume_goal") } // TODO(port)
+pub fn agent.Core.open_goal(c: agent.Core) -> str { if c.goal is .Some(g) && !(g.state is .Met) { g.text.clone() } else { "" } }
+
+pub fn agent.Core.resume_goal(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.goal is .None || (c.goal is .Some(g) && g.state is .Met) { return fx.note("There is no goal to go on with. Set one with /goal.") }
+    if c.is_after_goal() && c.busy { return }
+    let whole = ""
+    if std.mem.take(mut c.goal) is .Some(g) {
+        whole = g.text.clone()
+        // The limits count from here.
+        c.goal = .Some(agent.Goal { state: .On, idle_rounds: 0, turns: 0, ..g })
+    }
+    c.land_anew()
+    c.push_goal(mut fx)
+    if !c.ready { return fx.note("The session isn't open yet. Try again in a moment.") }
+    c.begin(now, mut fx)
+    c.deliver(agent.core.aside("Go on with the goal: $whole"), mut fx)
+}
+
 /// Goes on from where the model failed.
-pub fn agent.Core.retry(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: retry") } // TODO(port)
-pub fn agent.Core.goal_checked(mut c: agent.Core, move answer: Result<str, str>, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: goal_checked") } // TODO(port)
+pub fn agent.Core.retry(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.busy && c.failed {
+        // The error is there already, and the end of the turn on its way.
+        c.again = true
+        return
+    }
+    if c.busy { return fx.note("The model is at work.") }
+    if !c.ready || !(c.stage is .None) {
+        c.again = true
+        return
+    }
+    if c.place_gone(mut fx) { return }
+    if c.unsent is .None && c.goal is .Some(g) && g.state is .Paused && g.why == FAILED { return c.resume_goal(now, mut fx) }
+    let says: Vec<str> = []
+    let prompt = ""
+    if std.mem.take(mut c.unsent) is .Some(t) { prompt = "$t\n\n" } else { says.push(AGAIN.clone()) }
+    says.append_move(std.mem.take(mut c.notices))
+    if !says.is_empty() { prompt.push(agent.core.aside(std.text.join(says, "\n\n"))) }
+    prompt = text.trim_end(prompt).to_owned()
+    c.land_anew()
+    c.go_on()
+    c.begin(now, mut fx)
+    c.deliver(prompt, mut fx)
+    c.serve(now, mut fx)
+}
+
+pub fn agent.Core.goal_checked(mut c: agent.Core, answer: Result<str, str>, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if !std.mem.replace(mut c.landing.checking, false) { return }
+    let worked = c.tools_run > 0
+    let limit = c.opts.goal_turns
+    let .Some(g) = std.mem.take(mut c.goal) else { return c.rest(now, mut fx) }
+    let said = match answer {
+        .Ok(a) => a.clone()
+        .Err(why) => {
+            c.goal = .Some(g)
+            c.goal_stands(.Paused, "It couldn't be checked: $why", mut fx)
+            return c.rest(now, mut fx)
+        }
+    }
+    g.idle_rounds = if worked { 0 } else { g.idle_rounds + 1 }
+    let (state, why): (protocol.GoalState, str) = match check_of(said) {
+        .Met(why) => (.Met, why.clone())
+        .Impossible(why) => (.Impossible, why.clone())
+        .NotMet(why) => (if (limit > 0 && g.turns >= limit) || g.idle_rounds >= MOST_IDLE_ROUNDS { .Paused } else { .On }, why.clone())
+    }
+    c.goal = .Some(g)
+    c.goal_stands(state, why, mut fx)
+    if !(state is .On) { return c.rest(now, mut fx) }
+    c.tools_run = 0
+    c.deliver(agent.core.aside("The goal isn't met yet. $why\nGo on."), mut fx)
+}
+
 /// The turn is over after all.
-pub fn agent.Core.rest(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: rest") } // TODO(port)
-pub fn agent.Core.add_timer(mut c: agent.Core, whole: str, seconds: u64, once: bool, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: add_timer") } // TODO(port)
-pub fn agent.Core.push_timers(c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: push_timers") } // TODO(port)
+fn agent.Core.rest(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.busy = false
+    fx.events.push(.Idle { aborted: false })
+    c.serve(now, mut fx)
+}
+
+// ------------------------------------------------------------ messages on a schedule
+
+pub fn agent.Core.add_timer(mut c: agent.Core, whole: str, seconds: u64, once: bool, now: u64, mut fx: agent.Fx) {
+    // Every run costs, and one that takes longer than this would never end.
+    let seconds = std.num.clamp(seconds, if once { 1 } else { 10 }, 30 * 86_400)
+    let id = c.next_id()
+    let when = text.span(seconds)
+    let short = text.first_line(whole, 60)
+    fx.note(if once { "In $when it is sent: $short" } else { "Every $when it is sent, while this session is open: $short" })
+    c.timers.push(Timer { id, text: whole.clone(), seconds, once, due: now + seconds * 1000 })
+    c.push_timers(now, mut fx)
+}
+
+pub fn agent.Core.push_timers(c: agent.Core, now: u64, mut fx: agent.Fx) {
+    fx.events.push(.Schedules { list: c.timers.map { t => agent.core.schedule_of(t, now) } })
+}
+
 /// When the next message is due.
-pub fn agent.Core.next_due(c: agent.Core) -> Option<u64> needs { rt.Disk } { agent.never("not yet: next_due") } // TODO(port)
+pub fn agent.Core.next_due(c: agent.Core) -> Option<u64> {
+    let first: Option<u64> = .None
+    for t in c.timers { if first is .None || t.due < (first ?? 0) { first = .Some(t.due) } }
+    first
+}
+
 /// Sends what is due.
-pub fn agent.Core.timer(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: timer") } // TODO(port)
+pub fn agent.Core.timer(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let due = c.timers.filter { t => t.due <= now }
+    if due.is_empty() { return }
+    c.timers.retain { t => !(t.once && t.due <= now) }
+    for t in mut c.timers { if t.due <= now { t.due = now + t.seconds * 1000 } }
+    for t in due {
+        // One that is still waiting its turn needn't wait twice.
+        if c.waits_already(t.text) { continue }
+        c.say(agent.line.Say.by_itself(agent.line.Say.later(agent.line.Say.new(t.text))), now, mut fx)
+    }
+    c.push_timers(now, mut fx)
+}

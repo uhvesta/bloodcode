@@ -33,44 +33,360 @@ pub struct Moving {
     back: bool = false
 }
 
+pub fn items_of(events: Vec<std.json.Value>) -> Vec<agent.transcript.Item> {
+    let out: Vec<agent.transcript.Item> = []
+    for e in events { agent.transcript.fold(mut out, e.text("type").to_owned(), e.under("data")) }
+    out
+}
+
+fn read_edit(file: str, was: Vec<agent.transcript.Item>) -> Vec<agent.transcript.Item> fails { agent.transcript.BadTranscript } {
+    let items = agent.transcript.decode(file)?
+    agent.transcript.with_files(mut items, was)
+    let _ = agent.transcript.mend(items, [])?
+    items
+}
+
+// ------------------------------------------------------------ when to summarize
+
 /// At how many tokens the conversation is summarized, or 0 while that isn't known.
-pub fn agent.Core.compact_at(c: agent.Core) -> u64 needs { rt.Disk } { agent.never("not yet: compact_at") } // TODO(port)
+pub fn agent.Core.compact_at(c: agent.Core) -> u64 {
+    if !c.opts.compact { return 0 }
+    c.opts.compact_rules.threshold(c.model, c.limit) ?? agent.CompactRules.runtime_threshold(c.limit)
+}
+
 /// Whether the limit is reached. The runtime only sees to it by itself when a single step runs
 /// far past it.
-pub fn agent.Core.wants_summary(c: agent.Core) -> bool needs { rt.Disk } { agent.never("not yet: wants_summary") } // TODO(port)
-pub fn agent.Core.summary_params(c: agent.Core, focus: str) -> std.json.Value needs { rt.Disk } { agent.never("not yet: summary_params") } // TODO(port)
-/// The runtime's summary is there, or `Err` says why it isn't.
-pub fn agent.Core.summarized(mut c: agent.Core, move r: Result<std.json.Value, str>, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: summarized") } // TODO(port)
+pub fn agent.Core.wants_summary(c: agent.Core) -> bool {
+    let at = c.compact_at()
+    // Right after a summary there is nothing to gain from another.
+    at > 0 && c.context >= at && c.context > c.floor && !c.items.is_empty()
+}
+
+pub fn agent.Core.summary_params(c: agent.Core, focus: str) -> std.json.Value {
+    let keep = [text.trim(c.opts.compact_keep).to_owned(), text.trim(focus).to_owned()].to_vec()
+    keep.retain { t => t != "" }
+    let p = serde.obj([("trigger", serde.string("manual"))])
+    if !keep.is_empty() { serde.put_key(mut p, "customInstructions", serde.string(std.text.join(keep, "\n"))) }
+    c.of(p)
+}
+
+/// The runtime's summary is there.
+pub fn agent.Core.summarized(mut c: agent.Core, data: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let (before, after) = (data.num("preCompactionTokens"), data.num("postCompactionTokens"))
+    let summary = data.text("summaryContent").to_owned()
+    if after > 0 { c.context = after }
+    c.floor = c.context + c.context / 10
+    if std.mem.take(mut c.put) is .Some(put) && summary != "" {
+        let put = put.clone()
+        put.before = std.num.max(put.before, before)
+        return c.put_aside(put, summary, now, mut fx)
+    }
+    c.summed_alone(data, mut fx)
+    c.items.open()
+    agent.transcript.fold(mut c.items.all, "session.compaction_complete", data)
+    c.compacted(now, mut fx)
+}
+
+/// `why` it isn't.
+pub fn agent.Core.not_summarized(mut c: agent.Core, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.compacting || c.stage is .Squeezing { c.not_compacted(why, now, mut fx) }
+}
+
 /// The conversation stays as it is.
-pub fn agent.Core.not_compacted(mut c: agent.Core, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: not_compacted") } // TODO(port)
+pub fn agent.Core.not_compacted(mut c: agent.Core, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.put = .None
+    c.wording = false
+    // Not again until there is clearly more of it.
+    c.floor = c.context + c.context / 10
+    if std.mem.replace(mut c.given_up, false) {
+        fx.note("Not summarized. The conversation is as it was.")
+    } else {
+        fx.error("The conversation couldn't be summarized${if why == "" { "" } else { ": $why" }}")
+    }
+    fx.events.push(.Uncompacted)
+    c.compacted(now, mut fx)
+}
+
 /// The user wants no summary after all. One that is there already goes in.
-pub fn agent.Core.give_up_summary(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: give_up_summary") } // TODO(port)
+pub fn agent.Core.give_up_summary(mut c: agent.Core, mut fx: agent.Fx) {
+    let writes = c.compacting && c.stage is .None
+    if !writes && !(c.stage is .Squeezing) { return }
+    c.given_up = true
+    fx.call("session.history.abortManualCompaction", c.own_id(), .GiveUp)
+}
+
 /// Whether the runtime stopped it.
-pub fn agent.Core.gave_up(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: gave_up") } // TODO(port)
+pub fn agent.Core.gave_up(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    if !c.given_up { return }
+    if std.mem.replace(mut c.wording, false) {
+        // Nothing stops a question, but its answer isn't waited for.
+        c.pill_no += 1
+        c.not_compacted("", now, mut fx)
+    } else if r.under("aborted") == std.json.Value.Bool(false) {
+        // It was asked for a moment ago and hasn't begun.
+        c.give_up_summary(mut fx)
+    }
+}
+
 /// Goes on after a summary, whatever came of it.
-pub fn agent.Core.compacted(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: compacted") } // TODO(port)
+pub fn agent.Core.compacted(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.given_up = false
+    c.in_place()
+    if c.stage is .Squeezing { return c.swapped(now, mut fx) }
+    c.mind_intent()
+    if std.mem.replace(mut c.compacting, false) {
+        c.deliver_parked(mut fx)
+        c.flush_waiting(now, mut fx)
+    } else {
+        // The runtime made room in the middle of a turn.
+        c.say_intent(mut fx)
+    }
+}
+
+/// What waited for the summary goes to the model.
+fn agent.Core.deliver_parked(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    let parked = std.mem.take(mut c.parked)
+    for p in parked { c.deliver(p, mut fx) }
+}
+
+// ------------------------------------------------------------ putting it in place
+
 /// Gives the model the result of one of cheaphand's own tools, unless its context changes first.
-pub fn agent.Core.give_result(mut c: agent.Core, call: str, whole: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: give_result") } // TODO(port)
+pub fn agent.Core.give_result(mut c: agent.Core, call: str, whole: str, mut fx: agent.Fx) needs { rt.Disk } {
+    let whole = whole[0..].clone()
+    if c.edited is .None && c.written is .Some(was) {
+        let file = agent.text_of_file(c.context_path()) ?? ""
+        if !was.is(file) {
+            c.items.open()
+            match try read_edit(file, c.items.all) {
+                .Ok(items) => {
+                    c.edited = .Some(items.clone())
+                    c.squeeze = false
+                }
+                .Err(e) => {
+                    whole.push("\n[Your edit of the context was not used: ${e.text()}. The file will be written again.]")
+                    c.written = .None
+                }
+            }
+        }
+    }
+    if c.edited is .None && c.wants_summary() {
+        c.items.open()
+        c.edited = .Some(c.items.all.clone())
+        c.squeeze = true
+    }
+    if c.edited is .None { return fx.results.push((call[0..].clone(), whole, true)) }
+    c.withheld.push(Withheld { call: call[0..].clone(), text: whole })
+    c.begin_swap(mut fx)
+}
+
 /// Begins once every tool call of the step has its result.
-pub fn agent.Core.begin_swap(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: begin_swap") } // TODO(port)
+pub fn agent.Core.begin_swap(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    if c.edited is .None || c.stopping || !c.busy || !(c.stage is .None) { return }
+    if !c.open_calls.all({ o => c.withheld.any({ w => w.call == o }) }) { return }
+    let edited = c.edited.clone() ?? return
+    c.items.open()
+    let results = c.items.all.clone()
+    for w in c.withheld { results.push(.Tool { call: w.call.clone(), text: w.text.clone() }) }
+    let next = agent.transcript.mend(edited, results) catch { _ => return }
+    let moving = Moving { all: c.with_names(next), was: c.with_names(results), context: c.context }
+    if (try c.keep(moving)) is .Err(why) {
+        fx.error(why.text)
+        c.edited = .None
+        c.squeeze = false
+        let withheld = std.mem.take(mut c.withheld)
+        for w in withheld { fx.results.push((w.call.clone(), w.text.clone(), true)) }
+        return
+    }
+    c.moving = .Some(moving)
+    if !c.squeeze {
+        let before = if c.written is .Some(w) { w.len() / 4 } else { 0 }
+        fx.events.push(.ContextEdited { before, after: agent.transcript.encode(next).len() / 4 })
+    }
+    c.items = agent.Items.of(next)
+    c.edited = .None
+    c.withheld.clear()
+    c.open_calls.clear()
+    c.stage = .Aborting
+    fx.call("session.abort", c.own_id(), .SwapAbort)
+}
+
 /// The conversation as records, with the ids that its messages have now.
-pub fn agent.Core.named(c: agent.Core, items: Vec<agent.transcript.Item>) -> Vec<std.json.Value> needs { rt.Disk } { agent.never("not yet: named") } // TODO(port)
+fn agent.Core.with_names(c: agent.Core, items: Vec<agent.transcript.Item>) -> Vec<std.json.Value> needs { rt.Disk } {
+    let all = agent.transcript.import_events(items)
+    let next: u64 = 0
+    for e in mut all {
+        if e.text("type") != "user.message" { continue }
+        let whole = agent.core.said(e.under("data").text("content").to_owned())
+        if whole == "" { continue }
+        for i in next..c.points.len() {
+            if c.points[i].text != whole { continue }
+            serde.put_key(mut e, "id", serde.string(c.points[i].id))
+            next = i + 1
+            break
+        }
+    }
+    all
+}
+
 /// Empties the history, which `has` this, so that the other one can go in.
-pub fn agent.Core.empty(mut c: agent.Core, has: Vec<std.json.Value>, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: empty") } // TODO(port)
+pub fn agent.Core.empty(mut c: agent.Core, has: Vec<std.json.Value>, mut fx: agent.Fx) needs { rt.Disk } {
+    c.first = ""
+    for e in has {
+        if e.text("type") != "user.message" { continue }
+        c.first = e.text("id").to_owned()
+        break
+    }
+    c.swap_stopped(mut fx)
+}
+
 /// The turn has stopped.
-pub fn agent.Core.swap_stopped(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swap_stopped") } // TODO(port)
-pub fn agent.Core.swap_emptied(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swap_emptied") } // TODO(port)
-pub fn agent.Core.import(c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: import") } // TODO(port)
+pub fn agent.Core.swap_stopped(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    c.stage = .Placing
+    if c.first == "" { return c.swap_emptied(mut fx) }
+    fx.call("session.history.truncate", c.of(serde.obj([("eventId", serde.string(c.first))])), .SwapEmpty)
+}
+
+pub fn agent.Core.swap_emptied(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
+    c.first = ""
+    c.old_points = c.all_points()
+    c.points.clear()
+    let events = if c.moving is .Some(m) { agent.pills.records(m.all) } else { serde.list([]) }
+    fx.call("session.history.importConversation", c.of(serde.obj([("events", events)])), .SwapImport)
+}
+
 /// The new context is in; its events say which ids the messages have now.
-pub fn agent.Core.swap_placed(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swap_placed") } // TODO(port)
+pub fn agent.Core.swap_placed(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let nothing: std.json.Value = .Null
+    for e in r.list("events") { let _ = c.known(e.text("type").to_owned(), e.text("id").to_owned(), e.get_view("data") ?? nothing) }
+    // What lies in a pill keeps its name.
+    let all = c.all_points()
+    c.old_points.retain { o => !all.any({ p => p.id == o.id }) }
+    let old = std.mem.take(mut c.old_points)
+    let from: u64 = 0
+    for n in 0..c.points.len() {
+        let id = c.points[n].id.clone()
+        for i in from..old.len() {
+            if old[i].text != c.points[n].text { continue }
+            let was = old[i].id.clone()
+            if c.known_files.remove(was) is .Some(files) { c.known_files.insert(id.clone(), files) }
+            c.ledger.rename(was, id)
+            for o in mut c.own { if o.after == was { o.after = id.clone() } }
+            fx.renamed.push((was, id))
+            from = i + 1
+            break
+        }
+    }
+    if !c.own.is_empty() { c.save_own() }
+    fx.repointed = true
+    if std.mem.replace(mut c.squeeze, false) && !c.stopping {
+        c.put = c.all_of(r)
+        c.stage = .Squeezing
+        fx.events.push(.Compacting)
+        fx.call("session.history.compact", c.summary_params(""), .SwapCompact)
+    } else {
+        c.swapped(now, mut fx)
+    }
+}
+
 /// The model goes on in its new context.
-pub fn agent.Core.swapped(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swapped") } // TODO(port)
+fn agent.Core.swapped(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.stage = .None
+    fx.events.append_move(std.mem.take(mut c.placed))
+    c.in_place()
+    c.mind_intent()
+    // These were dropped with the step that was stopped for this.
+    let steered = std.mem.take(mut c.steered)
+    c.take_all_from(mut fx)
+    if !c.stopping {
+        steered.append_move(std.mem.take(mut c.parked))
+        c.parked = steered
+    }
+    if std.mem.replace(mut c.compacting, false) {
+        if c.stopping { c.turn_over(true, now, mut fx) }
+        c.deliver_parked(mut fx)
+    } else if c.stopping {
+        c.turn_over(true, now, mut fx)
+    } else {
+        let messages: Vec<std.json.Value> = []
+        if c.intent_word() is .Some(w) { messages.push(serde.obj([("prompt", serde.string(agent.core.aside(w)))])) }
+        fx.call("session.sendMessages", c.of(serde.obj([("messages", serde.list(messages))])), .SwapGo)
+        c.deliver_parked(mut fx)
+    }
+    c.flush_waiting(now, mut fx)
+}
+
 /// A step on the way failed. The conversation that was there stays or goes back, and if not
 /// even that can be, it is in the file.
-pub fn agent.Core.swap_failed(mut c: agent.Core, ask: agent.Ask, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swap_failed") } // TODO(port)
+pub fn agent.Core.swap_failed(mut c: agent.Core, ask: agent.Ask, why: str, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.placed.clear()
+    c.put = .None
+    c.squeeze = false
+    if ask is .SwapCheck { return c.swap_lost(why, mut fx) }
+    let .Some(m) = std.mem.take(mut c.moving) else {
+        // It is in place, only the model doesn't go on.
+        c.stage = .None
+        c.compacting = false
+        fx.error("The model can't go on: $why")
+        fx.events.push(.Uncompacted)
+        c.turn_over(true, now, mut fx)
+        return c.flush_waiting(now, mut fx)
+    }
+    if m.back || m.was.is_empty() || (c.starting && !(ask is .SwapImport)) || ask is .SwapPoints {
+        if !c.starting { return c.swap_lost(why, mut fx) }
+        // Opening it again didn't help, or else this runtime ended too.
+        return fx.call("session.getMessages", c.own_id(), .SwapCheck)
+    }
+    fx.error("The changed context can't be put in place, so the conversation stays as it was: $why")
+    let m = Moving { all: m.was.clone(), was: [], context: m.context, back: true }
+    c.items = agent.Items.of(items_of(m.all))
+    c.context = m.context
+    // Not again until there is clearly more of it.
+    c.floor = c.context + c.context / 10
+    // The other one in the file does no harm if this one can't be written.
+    if !(ask is .SwapAbort) { let _ = try c.keep(m) }
+    c.moving = .Some(m)
+    if ask is .SwapAbort { return c.stayed(now, mut fx) }
+    // How far it came isn't known: a runtime that ends fails too, whatever it did before.
+    fx.call("session.getMessages", c.own_id(), .SwapCheck)
+}
+
+/// The user's messages among these.
+fn asked(all: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in all { if e.text("type") == "user.message" { out.push(e.under("data").text("content").to_owned()) } }
+    out
+}
+
 /// What the runtime has after something failed: the conversation as it was, or it goes back.
-pub fn agent.Core.swap_checked(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swap_checked") } // TODO(port)
+pub fn agent.Core.swap_checked(mut c: agent.Core, r: std.json.Value, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    let has = agent.pills.conversation(r)
+    if c.moving is .None {
+        fx.error("The conversation can't be put in place. It is kept in ${c.set_apart()}.")
+        c.items = agent.Items.of(items_of(has))
+        return c.stayed(now, mut fx)
+    }
+    if c.moving is .Some(m) && asked(has) == asked(m.all) { return c.stayed(now, mut fx) }
+    c.empty(has, mut fx)
+}
+
 /// The conversation is where it was.
-pub fn agent.Core.stayed(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: stayed") } // TODO(port)
+fn agent.Core.stayed(mut c: agent.Core, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    c.stage = .None
+    c.in_place()
+    if c.compacting && !c.stopping { return c.compacted(now, mut fx) }
+    c.compacting = false
+    fx.events.push(.Uncompacted)
+    c.turn_over(true, now, mut fx)
+    c.flush_waiting(now, mut fx)
+}
+
 /// The runtime takes neither, or is gone, so the conversation is only in the file.
-pub fn agent.Core.swap_lost(mut c: agent.Core, why: str, mut fx: agent.Fx) needs { rt.Disk } { agent.never("not yet: swap_lost") } // TODO(port)
+fn agent.Core.swap_lost(mut c: agent.Core, why: str, mut fx: agent.Fx) {
+    c.stage = .None
+    c.compacting = false
+    c.moving = .None
+    c.starting = false
+    fx.error("The conversation can't be put in place: $why. It is kept, and goes back in when the session is opened again.")
+    fx.events.push(.Stopped)
+}
