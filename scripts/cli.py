@@ -479,6 +479,13 @@ def servers():
     yield Case("a server", [], keep=True, steps=[(["intents"], ""), (["intents", "--json"], ""), (["todo"], ""), (["doctor"], ""), (["sessions"], ""), (["stop"], ""), (["stop"], "")])
 
 
+def builds():
+    """A front end of another build has the server replaced, and one of the same doesn't."""
+    pid = "/usr/bin/pgrep -f '^CH serve'"
+    for name, between in {"the same": "", "another": "/bin/cp CH CH.new; printf x >> CH.new; /bin/mv CH.new CH"}.items():
+        yield Case("the build", [name], keep=True, shell="CH intents; a=$(%s); %s\nCH intents; b=$(%s); [ -n \"$a\" ] && [ \"$a\" = \"$b\" ] && echo it stays || echo another one" % (pid, between, pid))
+
+
 def account():
     """A sign-in and what fetches the runtime, with programs that stand in for all that needs the network."""
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.py")) as f:
@@ -608,7 +615,7 @@ def main():
     # Both have the same name at the same place, since some of them say where they are.
     prog = os.path.join(base, "p", "cheaphand")
     os.makedirs(os.path.dirname(prog))
-    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), account(), bridged(), by_settings() if a.runtime else [], tasks() if a.runtime else [], at_random(a.random, a.seed))
+    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), builds(), account(), bridged(), by_settings() if a.runtime else [], tasks() if a.runtime else [], at_random(a.random, a.seed))
     count, bad, kinds = 0, 0, {}
     for case in all_cases:
         if a.k and a.k not in case.name and a.k not in " ".join(case.args):

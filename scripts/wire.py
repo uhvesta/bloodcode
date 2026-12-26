@@ -11,7 +11,9 @@ times and the folder that all is in are masked first; nothing else is.
 
 Each scene below is run on both. With names only those scenes run. `-v` shows all lines.
 """
-import base64, http.server, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import base64, http.server, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
+
+from sessions import Web
 
 VERBOSE = "-v" in sys.argv
 ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
@@ -33,7 +35,7 @@ class Model:
 
     def __init__(self):
         me = self
-        self.asked = []
+        self.asked, self.cut = [], set()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -75,7 +77,16 @@ class Model:
                           "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
 
                 piece({"role": "assistant", "content": ""})
-                for w in words(step.get("say", "")):
+                for w in words(step.get("think", "")):
+                    piece({"reasoning_content": w})
+                for i, w in enumerate(words(step.get("say", ""))):
+                    # The wire breaks in the midst of it, the first time.
+                    if i == step.get("cut") and step["say"] not in me.cut:
+                        me.cut.add(step["say"])
+                        time.sleep(0.3)
+                        self.wfile.flush()
+                        self.connection.shutdown(socket.SHUT_RDWR)
+                        return
                     piece({"content": w})
                 calls = step.get("calls", [])
                 for i, (tool, args) in enumerate(calls):
@@ -90,7 +101,11 @@ class Model:
                                 "prompt_tokens_details": {"cached_tokens": 0}}})
                 self.wfile.write(b"data: [DONE]\n\n")
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Server(http.server.ThreadingHTTPServer):
+            def handle_error(self, *_):
+                """Whoever asked is gone, as after a stop."""
+
+        self.server = Server(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
         self.url = "http://127.0.0.1:%d/v1" % self.server.server_port
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -110,6 +125,11 @@ class Model:
         s = steps[since] if since < len(steps) else "done"
         if isinstance(s, str):
             return {"say": s}
+        # After a summary there is no answer yet in what it is asked.
+        if s.get("once"):
+            if s["bash"] in self.cut:
+                return {"say": "Counted."}
+            self.cut.add(s["bash"])
         if "bash" in s:
             return {**s, "calls": [("bash", {"command": s["bash"]})]}
         if "tool" in s:
@@ -355,6 +375,9 @@ class Mask:
 
     def text(self, s):
         s = s.replace(self.side.dir, "DIR").replace(self.side.model.url, "MODEL")
+        # Where a stand-in on the web is, and what it is told that nobody can guess.
+        s = s.replace(getattr(self.side, "mask", None) or "\0", "WEB")
+        s = re.sub(r"(state=|code_challenge=|127\.0\.0\.1(?:%3A|:))[\w-]+", r"\1ANY", s)
         s = ID.sub(lambda m: self.ids.setdefault(m[0], "ID%d" % (len(self.ids) + 1)), s)
         s = re.sub(r"shell-\d+-", "shell-PID-", s)
         s = re.sub(r"\b\d+\.\ds\b", "SECONDS", s)
@@ -429,10 +452,24 @@ def raw_of(line):
     return json.dumps(json.loads(line), ensure_ascii=False, separators=(",", ":"))
 
 
+def apart(mask, lines):
+    """What `grown` leaves out: which lists were said to have changed, and the output of each command."""
+    lists, output = set(), {}
+    for l in lines:
+        p = json.loads(l).get("params", {})
+        if p.get("event") in ("sessions", "intents", "settings") and p.get("session") == "":
+            lists.add(masked(mask, l))
+        elif p.get("event") == "tool_output":
+            k = json.dumps(mask.value([p["session"], p.get("agent"), p["id"]]))
+            output[k] = output.get(k, "") + mask.text(p["text"])
+    return lists, output
+
+
 def compare(name, rust, ours):
     """How many lines there were, and what differs."""
     wrong, n = [], 0
     masks = [Mask(rust), Mask(ours)]
+    whole = []
     for a, b in zip(rust.clients, ours.clients):
         lines = []
         for c, m in ((a, masks[0]), (b, masks[1])):
@@ -442,6 +479,14 @@ def compare(name, rust, ours):
                 if raw_of(l) != l and len(wrong) < 20 and c is b:
                     wrong.append("%s: written otherwise than serde does: %s" % (c.name, l[:300]))
             lines.append([masked(m, l) for l in grown(got)])
+            whole.append(apart(m, got))
+        (p, x), (q, y) = whole[-2:]
+        if p != q:
+            wrong.append("%s: told that these changed: Rust %s, ours %s" % (a.name, sorted(p), sorted(q)))
+        # Of one that is over at once nothing may have come before its end.
+        for k in set(x) & set(y):
+            if x[k] != y[k]:
+                wrong.append("%s, the output of %s:\n      Rust %r\n      ours %r" % (a.name, k, x[k][-300:], y[k][-300:]))
         if VERBOSE:
             for who, x in zip(("Rust", "ours"), lines):
                 print("\n".join("  %s, %s | %s" % (who, a.name, l[:400]) for l in x))
@@ -1630,6 +1675,141 @@ def skills_in_a_message(s):
     c.idle(a)
     c.ask("session.context", session=a)
     c.event("context", a)
+
+
+@scene
+def thought_and_broken_off(s):
+    """What the model thinks, an answer that breaks off, and a context that the model edits."""
+    c = s.client()
+    a = c.new()
+    c.turn(a, {"think": "First this, and then that.", "say": "Thought through."})
+    c.quiet()
+    c.turn(a, {"say": "one two three four five six seven eight nine ten", "cut": 6})
+    c.quiet(1)
+    f = '"$CHEAPHAND_HOME/sessions/$CHEAPHAND_SESSION/context.jsonl"'
+    c.turn(a, {"bash": "seq 1 2000"}, {"bash": "f=%s; sed -i.old 's/1\\\\n2\\\\n3[^\"]*/counted/' $f; echo trimmed" % f}, {"bash": "echo oops > %s" % f}, "Edited.")
+    c.quiet()
+
+
+@scene
+def stopped_at_the_edge(s):
+    """What comes too late, is taken back as it goes in, or waits for a summary that is given up."""
+    c, d = s.client(), s.client()
+    a = c.new()
+    d.ask("session.open", resume=a)
+    c.say(a, steps({"say": "Said at last.", "wait": 3}))
+    c.event("busy", a)
+    c.quiet(0.7)
+    c.ask("session.take_back", session=a)
+    c.quiet(1)
+    c.turn(a, "Two birds.")
+    c.ask("session.compact", session=a, focus=json.dumps({"steps": [{"say": "The gist.", "wait": 6}]}))
+    c.event("compacting", a)
+    c.say(a, "how many?")
+    c.quiet(1)
+    c.ask("session.force", session=a)
+    c.event("uncompacted", a)
+    c.idle(a)
+    c.quiet(1)
+
+
+@scene
+def too_late(s):
+    """A message that is taken back in the moment in which it is said, and one to a session that is done."""
+    c, d = s.client(), s.client()
+    a = c.new()
+    c.turn(a, "Hello.")
+    c.quiet()
+    line = lambda n, method, **params: json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": dict(params, session=a)})
+    c.raw(line("x", "session.prompt", text=steps({"say": "Never heard.", "wait": 2}), queue=False) + "\n" + line("y", "session.take_back"))
+    c.event("taken_back", a)
+    c.quiet(1)
+    c.turn(a, "Going on.")
+    c.quiet()
+    child = steps({"bash": "sleep 1"}, "Seven.")
+    c.say(a, steps({"tool": "agent", "args": {"task": child}}, "Handed on.", "Noted."))
+    b = c.event("child", a)["child"]
+    d.ask("session.open", resume=b)
+    c.idle(a)
+    d.event("idle", b)
+    d.ask("session.prompt", session=b, text="really?", queue=False)
+    d.event("stopped", b)
+    d.quiet(1)
+    if any('"unheard"' in l for l in d.lines):
+        d.ask("session.open", resume=b)
+        d.event("ready", b)
+        d.quiet()
+        d.say(b, "really?")
+        d.idle(b)
+    d.quiet(1)
+    c.quiet(1)
+
+
+@scene(output_limit=700000)
+def far_past_the_limit(s):
+    """One step takes more than there is room for, and the runtime summarizes by itself."""
+    c = s.client()
+    a = c.new()
+    c.turn(a, {"bash": "seq 100001 170000", "once": True}, "Counted.")
+    c.quiet(2)
+    c.turn(a)
+    c.quiet(1)
+
+
+@scene
+def signing_in(s):
+    """A sign-in with a code, a page and a plain file, one that is refused, and what the account has. A
+    script stands in for the runtime, and another for GitHub."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.py")) as f:
+        s.write("runtime", "#!%s\n%s" % (sys.executable, f.read().split("\n", 1)[1]), 0o755)
+    s.write("home/config.json", json.dumps({"runtime": s.dir + "/runtime", "snapshots": False}))
+    c = s.client()
+    a = c.new()
+    c.quiet(1)
+    c.ask("session.quota", session=a)
+    c.ask("session.models", session=a)
+    c.quiet(1)
+    for how in ("no", "plain", "plain", "page", ""):
+        s.write("copilot/sign-in", how)
+        c.ask("session.login", session=a)
+        c.event("device", a)
+        c.quiet(1)
+        if how == "plain":
+            c.ask("session.answer", session=a, id="login-plaintext", decision="deny" if not os.path.exists(s.dir + "/copilot/tried") else "once")
+            s.write("copilot/tried", "")
+            c.quiet(1)
+    c.ask("session.quota", session=a)
+    c.event("quota", a)
+    c.ask("session.models", session=a)
+    c.event("models", a)
+    c.quiet()
+    b = c.new()
+    c.ask("session.login", session=b)
+    c.quiet(1)
+
+
+@scene
+def signing_in_to_a_server(s):
+    """An MCP server on the web wants a sign-in, which is done by opening the page it names."""
+    web = Web()
+    s.write("home/config.json", json.dumps({**s.config, "mcp_servers": {"web": {"type": "http", "url": web.url + "/mcp"}}}))
+    s.mask = web.url
+    c = s.client()
+    a = c.new()
+    c.quiet(1)
+    call = {"tool": "mcp", "args": {"server": "web", "tool": "add", "args": {"a": 1, "b": 2}}}
+    c.turn(a, call, "It wants a sign-in.")
+    c.quiet(1)
+    c.ask("session.mcp", session=a)
+    c.quiet()
+    c.ask("session.mcp_login", session=a, name="web")
+    url = c.event("device", a)["url"]
+    urllib.request.urlopen(url).read()
+    c.quiet(1.5)
+    c.ask("session.mcp", session=a)
+    c.quiet()
+    c.turn(a, call, "Three.")
+    c.quiet(1)
 
 
 def main():

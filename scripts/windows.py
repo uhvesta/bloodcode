@@ -12,7 +12,7 @@ windows talk to. In place of build/window it can be the whole program (`blood bu
 build/cheaphand`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
 With KEEP=1 a scene goes on after a difference, and with SHOW=1 it prints what each step shows.
 """
-import base64, glob, json, os, random, re, shutil, subprocess, sys, tempfile, time
+import base64, glob, json, os, random, re, shutil, socket, subprocess, sys, tempfile, time
 
 SOCKET = f"windows-{os.getpid()}"
 ESC = "\x1b"
@@ -197,7 +197,7 @@ def change(style, codes):
 
 
 # What is of one run alone: ids, commits, ports, the time, and how many tokens the name of its folder has.
-OWN = [re.compile(r"^  +[0-9a-f-]{8,}$"), re.compile(r"\b\d+(?= of( *$| *│))"), re.compile(r"\b[\d.]+k?(?= of 128k )"), re.compile(r"(?<=• )[0-9a-f]{7}(?= )"), re.compile(r"(?<=output-)\d+"), re.compile(r"(?<=system prompt  ) *\d+"), re.compile(r"(?<=conversation  ) *\d+(?=  )"), re.compile(r"\b[\d.k]+(?=/\d+k\b)"), re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}\b"), re.compile(r"(?<=127\.0\.0\.1:)\d+")]
+OWN = [re.compile(r"(?<=localhost:)\d+"), re.compile(r"[\d.]+k?(?=/\d+k\b)"), re.compile(r"^  +[0-9a-f-]{8,}$"), re.compile(r"\b\d+(?= of( *$| *│))"), re.compile(r"\b[\d.]+k?(?= of 128k )"), re.compile(r"(?<=• )[0-9a-f]{7}(?= )"), re.compile(r"(?<=output-)\d+"), re.compile(r"(?<=system prompt  ) *\d+"), re.compile(r"(?<=conversation  ) *\d+(?=  )"), re.compile(r"\b[\d.k]+(?=/\d+k\b)"), re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}\b"), re.compile(r"(?<=127\.0\.0\.1:)\d+")]
 SESSION = re.compile(r"(?<=cheaphand -r )[0-9a-f]{8}")
 CLOCK = re.compile(r"\b\d\d:\d\d(:\d\d)?\b")
 SECONDS = re.compile(r"\b\d+(\.\d)?(?= ?(s|ms|min)\b)")
@@ -221,6 +221,17 @@ def without_space(text, styles):
         cut = max(-more, 0)
         b, y = b[:gap] + " " * max(more, 0) + b[gap + cut :], y[:gap] + [y[gap]] * max(more, 0) + y[gap + cut :]
     return a + b, x + y
+
+
+def with_room(text, styles):
+    """The row as if the context had always as many digits: what is at its left stands further left then."""
+    m = re.search(r"([\d.]+k?)/\d+k\b", text)
+    n = 3 - len(m[1]) if m else 0
+    gap = text.rfind("  " + " " * n, 0, m.start()) if m else -1
+    if n <= 0 or gap < 0:
+        return text, styles
+    at = m.start()
+    return text[:gap] + text[gap + n : at] + "0" * n + text[at:], styles[:gap] + styles[gap + n : at] + [styles[at]] * n + styles[at:]
 
 
 class Terminal:
@@ -309,7 +320,7 @@ class Terminal:
                 text = text[:-1]
             for a, b in ((self.world_name, ".tmp......"),):
                 text = text.replace(a, b)
-            text, styles = without_space(text, styles)
+            text, styles = with_room(*without_space(text, styles))
             if m := SESSION.search(text):
                 self.last = m[0]
             for p in (*OWN, SESSION, CLOCK, SECONDS):
@@ -319,6 +330,7 @@ class Terminal:
 
     def state(self):
         at = self.tmux("display-message", "-p", "-t", self.name, "#{cursor_flag} #{cursor_x} #{cursor_y} #{cursor_shape} #{alternate_on} #{mouse_any_flag} | #{pane_title}").strip().replace(self.world_name, ".tmp......")
+        at = re.sub(r"(?<=localhost:)\d+", "0", at)
         # Nobody sees where a caret is that is hidden.
         return "hidden" + re.sub(r"^0 \d+ \d+", "", at) if at.startswith("0 ") else at, self.rows()
 
@@ -568,6 +580,71 @@ BEFORE = {
     "another machine": [script("ssh", FAR_SSH), Do("another machine", far_machine)],
 }
 
+def far_server(*more):
+    """A server in the other home, to which the window is told the way."""
+
+    def f(t):
+        far = os.path.join(t.env["HOME"], "far")
+        env = {"HOME": far, "PATH": t.all["PATH"], "SCRIPTED_KEY": t.env.get("SCRIPTED_KEY", ""), "SHELL": "/bin/sh"}
+        out = open(os.path.join(far, "served"), "w")
+        subprocess.Popen([os.path.join(far, ".local/bin/cheaphand"), "serve", *more], env=env, cwd=far, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        end = time.time() + 20
+        while time.time() < end and not (os.path.exists(os.path.join(far, ".cheaphand/server.sock")) and (not more or os.path.exists(os.path.join(far, ".cheaphand/token")))):
+            time.sleep(0.05)
+
+    return Do("a server elsewhere", f)
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def by_port(token):
+    """The port and the token that go with it, given by hand."""
+
+    def f(t):
+        port = free_port()
+        far_server("--port", str(port)).f(t)
+        with open(os.path.join(t.env["HOME"], "far/.cheaphand/token")) as was:
+            says = was.read().strip()
+        t.keys(f"clear; CHEAPHAND_TOKEN={says if token else 'wrong'} {t.all['HOME']}/bin/cheaphand --connect {port}{ENTER}")
+
+    return Do("cheaphand --connect PORT", f)
+
+
+FAR = [Do("another machine", far_machine)]
+THERE = [READY, "which database", ENTER, until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, "!pwd", ENTER, QUIET, "/status", ENTER, QUIET, "/machine", ENTER, QUIET, ESC, ESC, "/resume", ENTER, QUIET, ESC, ESC, "/new", ENTER, QUIET, ctrl("d"), QUIET]
+FIXED = [*TASK, ENTER, until("Change files"), WAIT, ENTER, until("Run this command?"), WAIT, ENTER, until("overflow"), gone("Esc stops"), QUIET]
+SEEN = [READY, *FIXED, "/side", ENTER, QUIET, "Why?", ENTER, QUIET, ctrl("x") + "o", ESC, QUIET, paste("one\ntwo\nthree\nfour"), QUIET, ESC, QUIET, ctrl("c"), "/status", ENTER, QUIET]
+SCENES |= {
+    # Each option that says where, or how it begins.
+    "by a host": THERE, "by a host's folder": THERE, "by a host that isn't there": [QUIET, WAIT, QUIET], "by a socket": THERE, "by a socket that isn't there": [QUIET, WAIT, QUIET],
+    "by a port": [by_port(True), *THERE], "by a port with a wrong token": [by_port(False), QUIET, WAIT, QUIET],
+    "with a message": [until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, ctrl("d"), QUIET, "cheaphand --resume" + ENTER, QUIET, WAIT, DOWN, ENTER, QUIET, ctrl("d"), QUIET, "cheaphand -c more of it" + ENTER, QUIET, ctrl("d"), QUIET],
+    "with options": [until("Edits run"), QUIET, "/status", ENTER, QUIET, "/permissions", ENTER, QUIET, ESC, ESC, "/profile", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "cheaphand --autopilot --yolo --goal 'the tests pass'" + ENTER, QUIET, "/goal", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET],
+    "whether to trust": [QUIET, WAIT, DOWN, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/trust", ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "cheaphand" + ENTER, QUIET, "/status", ENTER, QUIET],
+    "whether to trust, yes": [QUIET, WAIT, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/status", ENTER, QUIET],
+    # The settings of the window as it finds them in the file.
+    "set light": SEEN, "set for others": SEEN, "set to show all": SEEN, "set to pair": SEEN,
+}
+ARGS = {
+    "by a host": "--host me@box", "by a host's folder": "--host me@box:work", "by a host that isn't there": "--host me@nowhere", "by a socket": '--connect "$HOME/far/.cheaphand/server.sock"', "by a socket that isn't there": "--connect /tmp/none/server.sock",
+    "with a message": "which database", "with options": "--model other --effort high --plan --permissions edits --profile lean --allow 'bash(npm test:*)' --deny 'bash(rm:*)' --add-dir /tmp",
+}
+TYPED = {"by a port", "by a port with a wrong token"}
+BRINGS = [config(trusted=[]), file("work/AGENTS.md", "Be kind.\n"), file("work/.claude/skills/own/SKILL.md", "---\nname: own\ndescription: Of the project\n---\nDo it.\n")]
+BEFORE |= {
+    "by a host": [script("my-ssh", FAR_SSH), *FAR], "by a host's folder": [script("my-ssh", FAR_SSH), *FAR, file("far/work/a.txt", "a\n")], "by a host that isn't there": [script("my-ssh", "#!/bin/sh\necho 'ssh: Could not resolve hostname nowhere: Name or service not known' >&2\nexit 255\n")],
+    "by a socket": [*FAR, far_server()], "by a port": FAR, "by a port with a wrong token": FAR, "whether to trust": BRINGS, "whether to trust, yes": BRINGS,
+    "set light": [config(theme="light", background="terminal", show_credits=False, side_model="other high", paste_pill=2)],
+    "set for others": [config(theme="dark", colorblind=True, editor_mode="vim", details="some", paste_pill=0, status_command="echo a line of my own")],
+    "set to show all": [config(details="all", notify="always", notify_on=["question"], notify_command='echo "$CHEAPHAND_EVENT $CHEAPHAND_TITLE $CHEAPHAND_CWD $CHEAPHAND_HOST" >> ~/heard')],
+    "set to pair": [config(pair=True, paste_pill=4)],
+}
+ENV_MORE |= {n: {"CHEAPHAND_SSH": "my-ssh -o BatchMode=no"} for n in SCENES if n.startswith("by a host")}
+
 LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN, *OFF, "/model", ENTER, ESC, "/intents", ENTER, ESC, "!ls", ctrl("u"), BTAB, BTAB, drag("The coupon", "twice"), mouse("up", 30, 12), "/side", ENTER, size(140, 40), ESC]
 SCENES |= {"no colors": LOOK, "few colors": LOOK, "light": LOOK}
 # What of its environment a scene has otherwise.
@@ -646,7 +723,8 @@ def run(name, demo, rust, ours):
         for t in (a, b):
             for d in BEFORE.get(name, []):
                 d.f(t)
-            t.start()
+            if name not in TYPED:
+                t.start(ARGS.get(name, ""))
         for i, s in enumerate(steps_of):
             if isinstance(s, Do):
                 for t in (a, b):
