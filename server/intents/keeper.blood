@@ -1,0 +1,289 @@
+/// Keeps the intents in one file, with what only the server needs to know of them. The title of each,
+/// where it stands and whether it is put away are the session's, and are read from there.
+namespace server.keeper
+
+/// What there is in the file.
+@derive(serde.Json)
+struct Kept {
+    all: protocol.Intents = protocol.Intents {}
+    /// The sessions whose agents laid something out: what that was last, and what they know of it.
+    laid: std.BTreeMap<str, Layer> = std.BTreeMap.new()
+    /// The server ended as it should, though agents were at work.
+    ended: bool = false
+    /// How often in a row it was killed while each of these was at work.
+    killed: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    /// The thousandths of an AI credit that agents used since their user had them run.
+    used: u64 = 0
+}
+
+/// So many times, and one that the server was killed with is left to its user. It may be what kills
+/// it, and each time costs what the agent does until then.
+priv const MOST_KILLED: u64 = 3
+
+@derive(serde.Json)
+struct Layer {
+    lot: protocol.Lot = protocol.Lot {}
+    /// How what stands under it was when it was told, in short.
+    told: u64 = 0
+}
+
+struct server.Keeper {
+    home: str
+    at: str
+    kept: Kept
+    /// The file couldn't be read, and where it is now.
+    broken: Option<str> = .None
+    /// There is a todo tree of an earlier version that couldn't be taken over yet. Until it is,
+    /// nothing is written, or it would never be.
+    waits: bool = false
+    /// There is one that was taken over, and nothing of it is written down yet.
+    earlier: bool = false
+    /// What the agents said that they did, before their turns were over.
+    said: Map<str, str> = Map.new()
+    /// Sessions whose agents were asked already why they stopped.
+    nudged: Set<str> = Set.new()
+    /// What went wrong last in each session, and what its agent said last.
+    wrong: Map<str, (str, protocol.Way)> = Map.new()
+    last: Map<str, str> = Map.new()
+    /// The last one that failed may have met with what the next one would too.
+    failing: bool = false
+    /// Those that their user only asked something, though it isn't their turn yet.
+    only_asked: Set<str> = Set.new()
+    /// What each session had used in all when that was last looked at.
+    counted: Map<str, u64> = Map.new()
+    /// Those that stopped because the credits are used up.
+    spent: Set<str> = Set.new()
+    /// What to say to sessions that are just closing.
+    later: Vec<(str, str)> = []
+    /// The environment of whoever had the agents run.
+    env: Map<str, str>
+    /// Something is different since the clients heard of it.
+    news: bool = false
+    /// None of them may start, as long as they stay as they are.
+    at_rest: bool = false
+}
+
+/// Whether it goes on by itself once its user has answered.
+fn asks(why: Option<protocol.Why>) -> bool { why is .Some(w) && w.kind is .Question | .Permission }
+
+/// Puts a file aside, under a name that is free and says why.
+fn move_to_free(at: str, why: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let bare = if at.ends_with(".json") { at[0..at.len() - 5].clone() } else { at.clone() }
+    let to = "$bare.json.$why"
+    let n: u64 = 1
+    while rt.exists(to) {
+        n += 1
+        to = "$bare.json.$why-$n"
+    }
+    std.sys.Fs.rename(at, to)?
+    to
+}
+
+/// The session that one stands under, or empty.
+fn parent_of(home: str, id: str) -> str needs { rt.World } {
+    let p = agent.load_about(home, id).parent
+    if p == "-" { return "" }
+    if p != "" { return p }
+    if agent.load_session(home, id) is .Some(s) { s.origin.from.clone() } else { "" }
+}
+
+fn server.Keeper.load(home: str, env: Map<str, str>) -> server.Keeper needs { rt.World } {
+    let at = std.path.join(home, "intents.json")
+    let broken: Option<str> = .None
+    let waits = false
+    let old = server.old.path(home)
+    let earlier = rt.exists(old)
+    let read: Result<Kept, server.old.Wrong> = match try std.sys.Fs.read(at) {
+        .Ok(b) => match try serde.decode<Kept>(std.text.from_utf8_lossy(b)) { .Ok(k) => .Ok(k), .Err(e) => .Err(.Damaged(serde.text(e))) }
+        .Err(e) => if e.kind is .NotFound { try server.old.taken_over(home) } else { .Err(.Damaged(rt.io_text(e))) }
+    }
+    let kept = match move read {
+        .Ok(k) => k
+        .Err(.Now(why)) => {
+            waits = true
+            broken = .Some("The todo items of an earlier version can't be taken over: $why. They are all still in $old. It is tried again when the server starts.")
+            Kept {}
+        }
+        .Err(.Damaged(why)) => {
+            let was = if rt.exists(at) { at.clone() } else { old.clone() }
+            let now = move_to_free(was, "damaged") catch { _ => was.clone() }
+            broken = .Some("The intents can't be read: $why. Their file is kept as $now. The sessions are all there. The next new intent begins a new file.")
+            Kept {}
+        }
+    }
+    if earlier && broken is .None && rt.exists(at) {
+        // An earlier version was used in between. What can't be read now is tried again when the
+        // server starts, and nothing here waits for it.
+        match try server.old.taken_over(home) {
+            .Ok(more) => { for i in more.all.intents { if kept.all.get(i.id) is .None { kept.all.intents.push(i.clone()) } } }
+            .Err(_) => earlier = false
+        }
+    }
+    kept.all.at_once = std.num.max(kept.all.at_once, 1)
+    let killed = !kept.ended
+    kept.ended = false
+    for i in 0..kept.all.intents.len() {
+        if !kept.all.intents[i].at_work() { continue }
+        // Its session ended with the server. It is taken up again in its turn.
+        kept.all.intents[i].stage = .Open
+        kept.all.intents[i].why = .None
+        if !killed { continue }
+        let id = kept.all.intents[i].id.clone()
+        let times = (kept.killed.get_cloned(id) ?? 0) + 1
+        if times < MOST_KILLED { kept.killed.insert(id, times); continue }
+        let _ = kept.killed.remove(id)
+        kept.all.intents[i].stage = .NeedsYou
+        kept.all.intents[i].why = .Some(protocol.Why {
+            kind: .Failed, text: "The server was killed $MOST_KILLED times while this was at work. See what it did last before you start it again.", at: agent.now_ms(),
+        })
+    }
+    let k = server.Keeper { home: home.clone(), at, kept, broken, waits, env: env.clone() }
+    k.refresh()
+    if earlier && k.broken is .None {
+        k.earlier = true
+        let _ = try k.save()
+    }
+    k
+}
+
+fn server.Keeper.all(k: server.Keeper) -> view protocol.Intents from { k } { k.kept.all }
+
+/// Why there are none, though there were some.
+fn server.Keeper.broken(k: server.Keeper) -> Option<str> { k.broken.clone() }
+
+/// Changes them, and writes that down. It fails with why it can't be.
+fn server.Keeper.change<T>(mut k: server.Keeper, c: (mut protocol.Intents) -> Result<T, protocol.No>) -> T needs { rt.World } fails { protocol.No } {
+    if k.waits && k.broken is .Some(why) { fail protocol.No { why: why.clone() } }
+    let done = c(mut k.kept.all)?
+    k.broken = .None
+    k.save()?
+    done
+}
+
+/// A session used so much in all by now. Gives what they used since their user had them run.
+fn server.Keeper.count(mut k: server.Keeper, id: str, all: u64) -> u64 {
+    let before = k.counted.lookup(id) ?? all
+    k.counted.insert(id.clone(), all)
+    k.kept.used += all.saturating_sub(before)
+    k.kept.used
+}
+
+/// Their user has them run, with as many credits again.
+fn server.Keeper.count_anew(mut k: server.Keeper) { k.kept.used = 0 }
+
+fn server.Keeper.set(mut k: server.Keeper, id: str, stage: protocol.Stage, move why: Option<protocol.Why>) needs { rt.World } {
+    if stage != .Working && !asks(why) { let _ = k.kept.killed.remove(id) }
+    // What can't be written is in memory still, and is tried again with the next change.
+    let _ = try k.change { mut t =>
+        if t.find(id) is .Some(i) {
+            t.intents[i].stage = stage
+            t.intents[i].why = why.clone()
+        }
+        .Ok(())
+    }
+}
+
+/// The server ends as it should, so nothing that is at work can be why.
+fn server.Keeper.ends(mut k: server.Keeper) needs { rt.World } {
+    if !k.kept.all.intents.any({ i => i.at_work() }) { return }
+    k.kept.ended = true
+    k.kept.killed.clear()
+    let _ = try k.save()
+}
+
+priv fn server.Keeper.save(mut k: server.Keeper) needs { rt.World } fails { protocol.No } {
+    if k.waits { return }
+    k.news = true
+    k.at_rest = false
+    for id in k.kept.laid.keys_cloned() { if k.kept.all.get(id) is .None { let _ = k.kept.laid.remove(id) } }
+    agent.write_whole(k.at, serde.encode(k.kept)) catch { e => fail protocol.No { why: "The intents can't be saved: ${rt.io_text(e)}." } }
+    if k.earlier {
+        k.earlier = false
+        server.old.put_away(k.home)
+    }
+}
+
+/// Reads from the sessions where they stand. Some may be gone, and others may stand between.
+fn server.Keeper.refresh(mut k: server.Keeper) needs { rt.World } {
+    let all: Vec<protocol.Intent> = []
+    for i in move std.mem.replace(mut k.kept.all.intents, []) {
+        if i.plain { continue }
+        let .Some(s) = agent.load_session(k.home, i.id) else { continue }
+        i.title = s.title.clone()
+        i.archived = agent.load_about(k.home, i.id).standing == .Archived
+        i.parent = parent_of(k.home, i.id)
+        all.push(i)
+    }
+    k.kept.all.intents = all
+    k.climb()
+    k.news = true
+    k.at_rest = false
+}
+
+/// Adds the sessions without an intent that others stand under.
+priv fn server.Keeper.climb(mut k: server.Keeper) needs { rt.World } {
+    let known: Set<str> = Set.new()
+    for i in k.kept.all.intents { let _ = known.insert(i.id.clone()) }
+    let at: u64 = 0
+    while at < k.kept.all.intents.len() {
+        let parent = k.kept.all.intents[at].parent.clone()
+        at += 1
+        if parent == "" || known.contains(parent) { continue }
+        match plain(k.home, parent) {
+            .Some(p) => {
+                let _ = known.insert(parent)
+                k.kept.all.intents.push(p)
+            }
+            .None => k.kept.all.intents[at - 1].parent = ""
+        }
+    }
+}
+
+/// Has an ordinary session be there for others to stand under it.
+fn server.Keeper.hold(mut k: server.Keeper, id: str) needs { rt.World } {
+    if k.kept.all.get(id) is .Some(_) { return }
+    if plain(k.home, id) is .Some(p) {
+        k.kept.all.intents.push(p)
+        k.climb()
+    }
+}
+
+/// What the agent of a session laid out last.
+fn server.Keeper.lot(k: server.Keeper, by: str) -> Option<protocol.Lot> { if k.kept.laid.get_view(by) is .Some(l) { .Some(l.lot.clone()) } else { .None } }
+
+/// The agent of a session laid this out. It knows how all under it is now.
+fn server.Keeper.laid(mut k: server.Keeper, by: str, lot: protocol.Lot) needs { rt.World } {
+    k.kept.laid.insert(by.clone(), Layer { lot: lot.clone(), told: k.under_now(by) })
+    let _ = try k.save()
+}
+
+priv fn server.Keeper.under_now(k: server.Keeper, by: str) -> u64 { agent.stamp(k.kept.all.words_under(by)) }
+
+/// Whether what stands under a session is different from what its agent knows, if that laid
+/// something out. From now on it knows.
+fn server.Keeper.is_news_to(mut k: server.Keeper, by: str) -> bool needs { rt.World } {
+    let .Some(l) = k.kept.laid.get_cloned(by) else { return false }
+    let now = k.under_now(by)
+    if l.told == now { return false }
+    k.kept.laid.insert(by.clone(), Layer { told: now, ..l })
+    let _ = try k.save()
+    true
+}
+
+/// A session goes on as another one since a rewind.
+fn server.Keeper.goes_on_as(mut k: server.Keeper, was: str, now: str) needs { rt.World } {
+    for i in 0..k.kept.all.intents.len() { if k.kept.all.intents[i].id == was { k.kept.all.intents[i].id = now.clone() } }
+    if k.kept.laid.remove(was) is .Some(l) { k.kept.laid.insert(now.clone(), l) }
+    for id in k.kept.laid.keys_cloned() {
+        if k.kept.laid.remove(id) is .Some(l) {
+            l.lot.goes_on_as(was, now)
+            k.kept.laid.insert(id.clone(), l)
+        }
+    }
+    let _ = try k.save()
+}
+
+priv fn plain(home: str, id: str) -> Option<protocol.Intent> needs { rt.World } {
+    let s = agent.load_session(home, id)?
+    .Some(protocol.Intent { title: s.title.clone(), plain: true, archived: agent.load_about(home, id).standing == .Archived, parent: parent_of(home, id), id: id.clone() })
+}

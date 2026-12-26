@@ -1,0 +1,189 @@
+/// The todo tree of earlier versions, which had items beside the sessions. Each becomes a session
+/// with an intent, and nothing of it is lost.
+namespace server.old
+
+@derive(serde.Json)
+priv struct Old {
+    todo: Todo = Todo {}
+    folders: std.BTreeMap<str, str> = std.BTreeMap.new()
+}
+
+@derive(serde.Json)
+priv struct Todo {
+    items: Vec<Item> = []
+    run: bool = false
+    at_once: u64 = 0
+    paused: str = ""
+}
+
+@derive(serde.Json)
+priv struct Item {
+    id: u64 = 0
+    title: str = ""
+    outcome: str = ""
+    draft: bool = false
+    parent: u64 = 0
+    /// With `dropped` as well.
+    stage: str = ""
+    why: Option<protocol.Why> = .None
+    steps: Vec<protocol.Step> = []
+    links: Vec<protocol.Attachment> = []
+    from: u64 = 0
+    chat: str = ""
+    session: str = ""
+    proposal: Option<Proposal> = .None
+    made: u64 = 0
+    ended: u64 = 0
+}
+
+@derive(serde.Json)
+priv struct Proposal {
+    title: str = ""
+    outcome: str = ""
+    items: Vec<Proposed> = []
+}
+
+@derive(serde.Json)
+priv struct Proposed {
+    title: str = ""
+    outcome: str = ""
+    under: Option<u64> = .None
+}
+
+/// Why the todo tree couldn't be taken over.
+@derive(Eq, Show)
+enum Wrong {
+    /// Its file makes no sense.
+    Damaged(str)
+    /// Something can't be read or written now, which may be over the next time.
+    Now(str)
+}
+
+priv fn later(e: std.sys.IoError) -> Wrong { .Now(rt.io_text(e)) }
+
+fn path(home: str) -> str { std.path.join(home, "todo.json") }
+
+/// Puts the old file away once the new one is written. An earlier version may have been used in
+/// between, so there may be one already.
+fn put_away(home: str) needs { rt.World } { if (try server.keeper.move_to_free(path(home), "old")).is_ok() { let _ = try rt.remove_file(taken(home)) } }
+
+/// Which sessions the items get, as it is written down while they are taken over.
+@derive(serde.Json) @serde.Json(required: true)
+struct Taken {
+    /// The file they are in. In another one the same numbers are other items.
+    of: u64
+    ids: std.BTreeMap<str, str>
+}
+
+fn taken(home: str) -> str { std.path.join(home, "todo.json.taken") }
+
+/// What there was in the todo tree, as intents. It fails if its file can't be read, or a session for
+/// one can't be written. What was done until then is done again the next time.
+fn taken_over(home: str) -> server.keeper.Kept needs { rt.World } fails { Wrong } {
+    let bytes = std.sys.Fs.read(path(home)) catch { e => {
+        if e.kind is .NotFound { return server.keeper.Kept {} }
+        fail later(e)
+    } }
+    let old = serde.decode<Old>(std.text.from_utf8_lossy(bytes)) catch { e => fail Wrong.Damaged(serde.text(e)) }
+    let of = agent.stamp(bytes)
+    let t = old.todo.clone()
+    with_proposals(mut t)
+    let plans: Map<str, Vec<str>> = Map.new()
+    for s in agent.sessions_beside(home) {
+        let .Some(n) = text.strip_prefix(s.origin.from, "item-") else { continue }
+        let .Ok(n) = try rt.whole(n) else { continue }
+        let all = plans.lookup("$n") ?? []
+        all.push(s.id.clone())
+        plans.insert("$n", all)
+    }
+    let ids = sessions_of(home, of, t.items, old.folders, plans) catch { e => fail later(e) }
+    for i in t.items {
+        let key = "${i.id}"
+        take_in(home, i, old.folders.get_cloned(key), ids.get_cloned(key) ?? "", plans.remove(key) ?? []) catch { e => fail later(e) }
+    }
+    let all: Vec<protocol.Intent> = []
+    for i in t.items {
+        let id = ids.get_cloned("${i.id}") ?? ""
+        let parent = if i.parent == 0 { from_chat(home, i.chat) } else { ids.get_cloned("${i.parent}") ?? "" }
+        let about = agent.read_about(home, id) catch { e => fail later(e) }
+        about.parent = if parent == "" { "-" } else { parent }
+        // It said what it is about when it was attached.
+        for l in i.links { let _ = try about.apply(.Attach { target: l.target.clone() }, agent.now_ms(), { _ => "" }) }
+        if i.stage == "dropped" { let _ = try about.apply(.Stand { standing: .Archived }, agent.now_ms(), { _ => "" }) }
+        agent.save_about(home, id, about) catch { e => fail later(e) }
+        all.push(protocol.Intent {
+            id, text: i.outcome.clone(), draft: i.draft, stage: if i.stage == "done" { .Done } else if i.stage == "needs_you" { .NeedsYou } else { .Open },
+            why: i.why.clone(), steps: i.steps.clone(), from: ids.get_cloned("${i.from}") ?? "", made: i.made, ended: i.ended,
+        })
+    }
+    server.keeper.Kept { all: protocol.Intents { intents: all, run: t.run, at_once: t.at_once, paused: t.paused.clone() } }
+}
+
+/// What a planning chat proposed and nobody took yet becomes drafts, as anything else is.
+priv fn with_proposals(mut t: Todo) needs { std.sys.Clock } {
+    let last: u64 = 0
+    for i in t.items { last = std.num.max(last, i.id) }
+    let new: Vec<Item> = []
+    for i in mut t.items {
+        let .Some(p) = i.proposal else { continue }
+        let (title, outcome, items) = (p.title.clone(), p.outcome.clone(), p.items.clone())
+        i.proposal = .None
+        if i.title == "" { i.title = title }
+        if i.outcome == "" { i.outcome = outcome }
+        let first = last + 1
+        for n in items {
+            last += 1
+            new.push(Item { id: last, title: n.title.clone(), outcome: n.outcome.clone(), draft: true, parent: if n.under is .Some(u) { first + u } else { i.id }, made: agent.now_ms() })
+        }
+    }
+    t.items.append_move(new)
+}
+
+/// The session of each item: the one that works on it, or else its planning chat, or a new one. Which
+/// that is stands written before any is made, so that no item gets two if this is cut off.
+priv fn sessions_of(home: str, of: u64, items: Vec<Item>, folders: std.BTreeMap<str, str>, plans: Map<str, Vec<str>>) -> std.BTreeMap<str, str> needs { rt.World } fails { std.sys.IoError } {
+    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if agent.text_of_file(taken(home)) is .Some(t) { if (try serde.decode<Taken>(t)) is .Ok(t) && t.of == of { ids = t.ids.clone() } }
+    for i in items {
+        let key = "${i.id}"
+        if ids.contains(key) { continue }
+        let plan = plans.lookup(key) ?? []
+        ids.insert(key, if agent.load_session(home, i.session) is .Some(_) { i.session.clone() } else if !plan.is_empty() { plan[0].clone() } else { agent.new_id() })
+    }
+    agent.write_whole(taken(home), serde.encode(Taken { of, ids: ids.clone() }))?
+    let new: Vec<(str, u64)> = []
+    for at in 0..items.len() {
+        let id = ids.get_cloned("${items[at].id}") ?? ""
+        if agent.load_session(home, id) is .None { new.push((id, at)) }
+    }
+    for (id, at) in new {
+        agent.write_session_as(home, id, items[at].title, folders.get_cloned("${items[at].id}") ?? "", server.HEARS) catch { e => {
+            for (id, _) in new { let _ = try agent.drop_session(home, id) }
+            fail e
+        } }
+    }
+    ids
+}
+
+/// Makes `id` the session of an item. The chats that it was planned in stand beside that.
+priv fn take_in(home: str, i: Item, folder: Option<str>, id: str, plans: Vec<str>) needs { rt.World } fails { std.sys.IoError } {
+    let planned = plans.contains(id)
+    agent.edit_session(home, id, { mut s =>
+        s.origin = agent.Origin {}
+        // A planning chat was in the folder of the session that the item came from, and work is
+        // done in one of its own, which is made if there is none yet.
+        if planned { s.cwd = (folder ?? "").clone() }
+        if i.title != "" {
+            s.title = i.title.clone()
+            s.named = true
+        }
+    })?
+    for p in plans { if p != id { agent.put_beside(home, p, id)? } }
+}
+
+/// The session that an item came from, if that is still there.
+priv fn from_chat(home: str, chat: str) -> str needs { rt.World } {
+    let .Some(s) = agent.load_session(home, chat) else { return "" }
+    let main = if s.origin.is_beside() { s.origin.from.clone() } else { s.id.clone() }
+    if agent.load_session(home, main) is .Some(s) { s.id.clone() } else { "" }
+}
