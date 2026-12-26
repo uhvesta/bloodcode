@@ -904,11 +904,11 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 |---|---|---|---|
 | The tool `bash` · time limits, output that is cut and kept in a file, background, ending all that it started | x | x | ~ |
 | The tool `agent` · a sub-agent, a named one, another model, in the background; a message to another session | ~ | ~ |  |
-| The tool `ask` · one question or several, choices, words | ~ | ~ |  |
+| The tool `ask` · one question or several, choices, words | x | x |  |
 | The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
 | The tool `progress` · steps, a link, later, done: in a session with an intent | ~ | ~ |  |
-| Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | ~ | ~ |  |
-| Built-in tools of the runtime · such as `web_fetch`, `grep`; the search for tools where there are more than 20 | ~ | ~ | ~ |
+| Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ |  |
+| Built-in tools of the runtime · such as `web_fetch`, `grep`; the search for tools where there are more than 20 | x | ~ | ~ |
 | Pictures · sent with a message, named in output as `image:PATH`, made smaller | x | x | ~ |
 | The prompt · built from the profile, the folder, skills, instructions, tools | x | x | ~ |
 | Profiles · full, lean, side, intent, ask, by the model | x | x | ~ |
@@ -922,25 +922,25 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Keys and passwords · places, files, searches that would show them | x | x | x |
 | Rules · allow, ask, deny; for a session, a project, everywhere; suggested ones | x | x | ~ |
 | Dangerous commands · asked about whatever is allowed | x | x | x |
-| Auto-approve · a second model judges | ~ | ~ | ~ |
+| Auto-approve · a second model judges | x | x | ~ |
 | The sandbox · bubblewrap and `sandbox-exec` | x | x |  |
-| Chat, plan, autopilot · with `plan_model`, the plan carried out in either | ~ | ~ |  |
-| Goals · checked after each turn, paused, resumed, limits | ~ | ~ |  |
-| Credit limit · with all sub-agents, wrapping up, stopping those that go on | ~ |  |  |
-| Steering and what waits · for the next step, for the end of the turn, held, taken back, sent now | ~ | ~ |  |
-| Trying again · after a failure, with the ways that help | ~ | ~ |  |
-| Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | ~ | ~ |  |
-| Context that the model edits · the conversation as a file | ~ | ~ |  |
-| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more |  |  |  |
+| Chat, plan, autopilot · with `plan_model`, the plan carried out in either | x | x |  |
+| Goals · checked after each turn, paused, resumed, limits | x | x |  |
+| Credit limit · with all sub-agents, wrapping up, stopping those that go on | x | ~ |  |
+| Steering and what waits · for the next step, for the end of the turn, held, taken back, sent now | x | x |  |
+| Trying again · after a failure, with the ways that help | x | x |  |
+| Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | ~ |  |
+| Context that the model edits · the conversation as a file | x | x |  |
+| Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more | x | ~ |  |
 | Usage and credits · by turn, model, sub-agent, side chat; untold ones | ~ | ~ | ~ |
 | Sessions · new, resume, continue, rename, close, detach, archive, delete with what would be lost | ~ | ~ |  |
 | Sessions of Copilot CLI · listed, searched, gone on with in a copy; ours kept out of its list | x | x | x |
 | Rewind, undo, fork, diff · the conversation, the files, both; taking a rewind back; `mine` | ~ | ~ |  |
 | Copies of files · before each message, shared by sessions, limits, cleaned up | x | x | ~ |
 | Worktrees and spaces · `.worktreeinclude`, folders of their own, what is lost with them | x | x |  |
-| Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | ~ | ~ |  |
-| A runtime that dies · is replaced, and the turn goes on | ~ | ~ |  |
-| Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | ~ |  |  |
+| Many sessions on one runtime · up to 16, worn out, hurt, resting and waking | x | ~ |  |
+| A runtime that dies · is replaced, and the turn goes on | x | ~ |  |
+| Sub-agents · six at once, three levels, `agent_depth`, talk to them, stop them, go on with them as sessions | x | ~ |  |
 | Intents worked on by agents · run, at once, order, steps, later, three kills, pauses by itself | ~ | ~ |  |
 | The inbox | ~ | ~ |  |
 | Messages between sessions · asked about, never the user's word | ~ | ~ |  |
@@ -950,12 +950,12 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Names in code · definitions and uses in Rust, Go, Python, TypeScript, JavaScript; by `rb` or by name in others |  |  |  |
 | What the agent writes, as it writes it | ~ | ~ |  |
 | Shells of the user's own · on a terminal, watched, slowed down, closed |  |  |  |
-| Scheduled messages | ~ | ~ |  |
+| Scheduled messages | x | x |  |
 | Searching other sessions · words, phrases, places, folders, days | x | x | x |
 | Export to Markdown | x | x |  |
 | Moving a session · look, room, pack, send, place, leave, settle, drop, back; a cut wire; what is asked | ~ | x | x |
 | Another machine over ssh · starts its server there, puts the program and the runtime there, a cut wire loses nothing, questions of ssh | ~ | ~ |  |
-| Several machines in one window | ~ |  |  |
+| Several machines in one window | ~ | ~ |  |
 | Sign-in · what is there already, a code, another account | ~ | ~ |  |
 | Notifications · away, always, off; done, question, error; by a command | x | x |  |
 | Installing the runtime · from npm, with curl, a check of what came |  |  |  |
