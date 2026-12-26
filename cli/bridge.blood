@@ -1,0 +1,85 @@
+/// `cheaphand bridge`: the far end of `cheaphand --host`. `ssh` runs it on the other machine, and it
+/// joins its own input and output to the server there.
+namespace cli.bridge
+
+priv fn hello(params: std.json.Value) -> bool needs { std.sys.Stdio } {
+    let line = std.json.encode(serde.obj([("jsonrpc", serde.string("2.0")), ("method", serde.string(client.BRIDGE)), ("params", params.clone())]))
+    // Something in the profile may have written half a line.
+    (try std.sys.Stdio.write_out("\n$line\n")).is_ok()
+}
+
+/// A connection to the server, which is started if none runs.
+priv fn server(env: Map<str, str>) -> std.os.Fd needs { cli.Front } fails { cli.Stop } {
+    let c = agent.Config.load(env) catch { e => fail cli.fell("${e.text()}.") }
+    agent.make_home(c.home)
+    // The client that this gives is only there to have the server started, or a new one in place of
+    // another build's. It stays until there is a connection, so that the server does.
+    let kept = client.reach(c.home, cli.server.program(), agent.log_path(c.home, "server")) catch { e => fail cli.fell(e.text()) }
+    defer client.Client.end(move kept)
+    let path = protocol.socket_path(c.home)
+    rt.Sockets.connect(path) catch { e => fail cli.fell("$path can't be reached: ${rt.io_text(e)}.") }
+}
+
+/// The variables that signing in gives go with every session that is opened, as those of whoever
+/// starts cheaphand here do.
+pub fn with_env(move line: Vec<u8>, env: Map<str, str>) -> Vec<u8> {
+    if std.bytes.rfind(line, "\"session.open\"") is .None { return line }
+    let v = serde.parse_bytes(line) catch { _ => return line }
+    if !(v.get_view("method") is .Some(m) && m.as_str() is .Some(s) && s == "session.open") { return line }
+    let params = v.get("params") catch { _ => return line }
+    if !params.is_object() || params.get_view("env") is .Some(e) && !e.is_null() { return line }
+    let keys: Vec<str> = []
+    for k in env.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    let all = serde.none()
+    for k in keys { if env.get_view(k) is .Some(x) { serde.put_key(mut all, k.clone(), serde.string(x.to_owned())) } }
+    serde.put_key(mut params, "env", all)
+    serde.put_key(mut v, "params", params)
+    std.bytes.of_str("${std.json.encode(v)}\n")
+}
+
+priv struct Way { to: i32, env: Map<str, str> }
+
+/// Hands on each line that comes in.
+priv fn feed(w: Way) needs { rt.World, std.sys.Stdio } {
+    let to = std.os.from_raw(w.to)
+    let some = std.bytes.Bytes.new()
+    let line: Vec<u8> = []
+    let more = true
+    while more {
+        some.clear()
+        if (std.sys.Stdio.read_in_max(mut some, 1 << 16) catch { _ => 0 }) == 0 { break }
+        for b in some.view_of() {
+            line.push(b)
+            if b != '\n' { continue }
+            let whole = std.mem.replace(mut line, [])
+            if (try std.sys.Net.send(to, with_env(whole, w.env))).is_err() { more = false; break }
+        }
+    }
+    if more && !line.is_empty() { let _ = try std.sys.Net.send(to, with_env(line, w.env)) }
+    let _ = try std.sys.Net.shutdown_write(to)
+    let _ = std.os.into_raw(move to)
+}
+
+pub fn run(env: Map<str, str>) -> u8 needs { cli.Front } {
+    let from = server(env) catch { e => {
+        let _ = hello(serde.obj([("error", serde.string(e.why))]))
+        return 1
+    } }
+    defer std.sys.Net.close_quiet(move from)
+    if !hello(serde.none()) { return 1 }
+    let reader = match std.sys.Thread.spawn(Way { to: from.borrow().raw_fd(), env: env.clone() }, rt.named("bridge"), { move w => feed(w) }) {
+        .Ok(t) => move t
+        .Err(e) => { let _ = rt.arg_of(move e); return 1 }
+    }
+    let some = std.bytes.Bytes.new()
+    while true {
+        some.clear()
+        let n = std.sys.Net.recv_upto(from, mut some, 1 << 16) catch { _ => 0 }
+        if n == 0 || (try std.sys.Stdio.write_out(some.view_of())).is_err() { break }
+    }
+    // The other thread still waits for input.
+    std.sys.Process.exit(0)
+    std.sys.Thread.join(move reader)
+    0
+}

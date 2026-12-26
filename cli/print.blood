@@ -1,0 +1,233 @@
+/// `cheaphand -p`: one task from start to end, with the answer on standard output and everything
+/// else on standard error.
+namespace cli.print
+
+/// How long the end may take once somebody wants it.
+priv const PATIENCE: u64 = 5 * rt.SECOND
+/// How long nothing may come from standard input before its user hears that this waits for it.
+priv const SILENCE: u64 = 3 * rt.SECOND
+/// More than this can be piped in by mistake, and helps no model.
+priv const MOST: u64 = 64 << 20
+priv const NOBODY: str = "Nobody is here to approve this."
+
+/// What came of the task.
+priv struct Outcome {
+    ready: bool = false
+    answer: str = ""
+    ok: bool = false
+    why: str = ""
+    /// It worked toward a goal, and this is how that stands.
+    goal: Option<protocol.GoalState> = .None
+    usage: std.json.Value = .Null
+    spending: std.json.Value = .Null
+    turns: u64 = 0
+    refused: Vec<str> = []
+}
+
+/// What a pipe or a file gives on standard input, beside the message. What writes to a pipe may take
+/// as long as it likes to begin, and nobody can tell that from one that was only left open, as `ssh`
+/// and some programs do. So this waits for the end, and says so.
+priv fn piped() -> Option<str> needs { cli.Front } fails { cli.Stop } {
+    let kind = if std.sys.stdin_stat() is .Some(st) { st.mode.to_u32() & 0o170000 } else { fail cli.fell("Bad file descriptor (os error 9)") }
+    // A file, a pipe or a socket.
+    if kind != 0o100000 && kind != 0o010000 && kind != 0o140000 { return .None }
+    let input = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move input) }
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move slot) }
+    // A file can always be read, and nothing waits for it.
+    let src = (try slot.io(input.borrow(), std.sys.Interest.of(.Readable))).ok()
+    let all = std.bytes.Bytes.new()
+    let waits = false
+    while true {
+        if src is .Some(s) {
+            let ready = std.sync.wait_any(mut slot, [s], if waits { .None } else { .Some(std.sync.wait_clock_ns() + SILENCE) }) catch { _ => .None }
+            if ready is .None && !waits {
+                cli.say("Waiting for the end of the piped input, which goes along with the message. Add < /dev/null to skip it.")
+                waits = true
+            }
+            if ready is .None { continue }
+        }
+        let n = std.sys.Stdio.read_in_max(mut all, 1 << 16) catch { e => fail cli.fell(rt.io_text(e)) }
+        if n == 0 { break }
+        if all.len() > MOST { fail cli.misused("Standard input is larger than 64 MB. Put it in a file and name that in the message") }
+    }
+    let whole = std.text.from_utf8_lossy(all.view_of())
+    if text.is_blank(whole) { .None } else { .Some(whole) }
+}
+
+/// Waits for what the session says and for a signal that ends the program.
+priv linear struct Ear { slot: std.sync.IoSlot, says: std.sync.ChanSource<agent.Report>, ends: std.sync.WaitSource, watcher: Option<std.sys.SignalWatcher> }
+
+priv enum Came { Report(agent.Report), Signal(u8), Nothing }
+
+priv fn Ear.new(t: cli.Talk, move watcher: Option<std.sys.SignalWatcher>) -> Ear needs { cli.Front } {
+    let slot = std.sync.IoSlot.new()
+    let says = t.ch.with_receiver { rx => slot.chan(rx) }
+    let ends = std.sync.WaitSource.none()
+    if watcher is .Some(w) && std.sys.Signals.poll_fd(w) is .Some(fd) { ends = slot.io(fd, std.sys.Interest.of(.Readable)) ?? std.sync.WaitSource.none() }
+    Ear { slot: move slot, says: move says, ends, watcher: move watcher }
+}
+
+priv fn Ear.next(mut e: Ear, until: Option<u64>) -> Came needs { cli.Front } {
+    while true {
+        if e.slot.chan_recv(e.says) is .Ok(r) { return .Report(r.clone()) }
+        if e.watcher is .Some(w) && (try std.sys.Signals.try_recv(w)) is .Ok(.Some(s)) { return .Signal(s.number().to_u8()) }
+        let sources: Vec<std.sync.WaitSource> = [e.says.source()]
+        if e.ends.is_valid() { sources.push(e.ends) }
+        let ready = std.sync.wait_any(mut e.slot, sources, until) catch { _ => return .Nothing }
+        if ready is .None { return .Nothing }
+    }
+    .Nothing
+}
+
+priv fn Ear.close(move e: Ear) needs { cli.Front } {
+    let Ear { slot, says, ends, watcher } = move e
+    if ends.is_valid() { let _ = try slot.remove(ends) }
+    let _ = slot.remove_chan(move says)
+    let _ = try std.sync.IoSlot.close(move slot)
+    match move watcher { .Some(w) => { let _ = try std.sys.Signals.close(move w) }, .None => {} }
+}
+
+pub fn run(h: cli.Here, t: cli.args.Task) -> u8 needs { cli.Front } fails { cli.Stop } {
+    let prompt = t.print.clone() ?? ""
+    if prompt == "-" {
+        // What a log or a diff holds may be written in anything.
+        let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { e => fail cli.fell(rt.io_text(e)) }
+        prompt = std.text.from_utf8_lossy(all.view_of())
+    } else if !text.is_blank(prompt) && piped()? is .Some(whole) { prompt = "$prompt\n\n${text.paste_block(whole)}" }
+    if text.is_blank(prompt) { fail cli.misused("The message is empty") }
+    if t.lists() { fail cli.misused("-p has no list to pick from: name the session, as cheaphand -r ID; cheaphand sessions --all has them") }
+    let (resume, cwd) = cli.pick_session(h, t)?
+    // Before there is any thread, so that none is hit by a signal.
+    let watcher = (try std.sys.Signals.open([.Int, .Term, .Hup])).ok()
+    let talk = cli.Talk.start(agent.Start {
+        env: h.env.clone(), cwd: cwd.clone(), resume, model: t.model.clone(), effort: t.effort.clone(), mode: t.agent_mode(), permissions: t.permission_mode(),
+        allow: t.allow.clone(), ask: t.ask.clone(), deny: t.deny.clone(), dirs: t.dirs.map { d => std.path.join(cwd, d) }, agent: t.agent.clone(), profile: t.profile.clone(),
+        most_turns: t.max_turns, most_credits: t.max_credits, unattended: true,
+    }) catch { e => {
+        match move watcher { .Some(w) => { let _ = try std.sys.Signals.close(move w) }, .None => {} }
+        fail e
+    } }
+    let ear = Ear.new(talk, move watcher)
+    let format = t.format()
+    // "/goal X" works toward a goal, as it does in a session.
+    let first: Option<protocol.Command> = .Some(match text.strip_prefix(text.trim(prompt).to_owned(), "/goal ") {
+        .Some(goal) => .Goal { text: text.trim(goal.to_owned()).to_owned() }
+        .None => .Prompt { text: prompt.clone(), queue: false }
+    })
+    let o = Outcome {}
+    let cut: Option<u8> = .None
+    while !talk.over {
+        let h: protocol.Happened = match ear.next(.None) {
+            .Report(r) => talk.heard(r) ?? continue
+            .Signal(n) => { cut = .Some(n); break }
+            .Nothing => break
+        }
+        if h.agent is .Some(_) && !h.event.shows_above() { continue }
+        // Without a reader the task goes on all the same.
+        if format is .Stream { let _ = try std.sys.Stdio.write_out("${std.json.encode(h.to_params())}\n") } else { narrate(h) }
+        if h.event is .Permission { id, tool, .. } {
+            o.refused.push(tool.clone())
+            talk.command(.Answer { id: id.clone(), decision: .Deny, feedback: NOBODY.clone(), rule: "", keep: .Session })
+        }
+        let over = o.take(h.event) && h.agent is .None
+        if o.ready && std.mem.replace(mut first, .None) is .Some(c) { talk.command(c) }
+        if over && o.ready && format is .Json { talk.command(.Usage) } else if over || h.event is .Spending { .. } { break }
+    }
+    // What was said is written down before the program ends.
+    talk.leave()
+    let until: Option<u64> = if cut is .Some(_) { .Some(std.sync.wait_clock_ns() + PATIENCE) } else { .None }
+    while !talk.over {
+        match ear.next(until) {
+            .Report(r) => { let _ = talk.heard(r) }
+            // Whoever says it twice doesn't want to wait.
+            .Signal(_) => if cut is .Some(_) { break }
+            .Nothing => break
+        }
+    }
+    let ended = talk.over
+    if cut is .Some(_) {
+        o.why = "stopped"
+        o.ok = false
+    }
+    if !(cut is .Some(_) && format is .Text) { result(o, talk.id, format) }
+    let code: u8 = if cut is .Some(n) { 128 + n } else if o.ok { 0 } else { 1 }
+    // The commands run in groups of their own, and one that doesn't end would hold this up.
+    if !ended { std.sys.Process.exit(code) }
+    Ear.close(move ear)
+    cli.Talk.end(move talk)
+    code
+}
+
+priv fn result(o: Outcome, id: str, format: cli.args.Output) needs { cli.Front } {
+    // The advice is for the window.
+    if o.why.contains("/retry") { cli.say("cheaphand -r ${text.first_chars(id, 8)} opens the session for that.") }
+    match format {
+        .Text => if o.answer != "" { cli.put(cli.fit(o.answer, 1)) }
+        .Json => cli.put(std.json.encode(serde.obj([
+            ("ok", serde.flag(o.ok)), ("result", serde.string(o.answer)), ("error", serde.string(o.why)), ("session", serde.string(id)),
+            ("goal", serde.to_value(o.goal)), ("turns", serde.num(o.turns)), ("usage", o.usage.clone()), ("spending", o.spending.clone()), ("refused", serde.texts(o.refused)),
+        ])))
+        .Stream => {}
+    }
+}
+
+/// Takes in what happened, and says whether that was the end.
+priv fn Outcome.take(mut o: Outcome, e: protocol.Event) -> bool {
+    match e {
+        .Ready { .. } => { o.ready = true }
+        // What was wrong before is over.
+        .Busy => { o.why = "" }
+        .Answer { text } => if o.ready {
+            o.answer = text.clone()
+            o.turns += 1
+        }
+        .Goal { state, .. } => { o.goal = if state is .Off { .None } else { .Some(state) } }
+        .Landed { how, why } => if how != "done" { o.why = if why == "" { how.clone() } else { "$how: $why" } }
+        .Usage { context, limit, input, output, cached, millicredits, requests, untold, .. } => {
+            // Where no cost was told, there is none to give.
+            let cost = if requests > untold { serde.num(millicredits) } else { std.json.Value.Null }
+            o.usage = serde.obj([
+                ("context", serde.num(context)), ("limit", serde.num(limit)), ("input", serde.num(input)), ("output", serde.num(output)), ("cached", serde.num(cached)),
+                ("millicredits", cost), ("requests", serde.num(requests)), ("untold", serde.num(untold)),
+            ])
+        }
+        .Spending { spending } => { o.spending = serde.to_value(spending) }
+        .Error { text, .. } => {
+            o.why = text.clone()
+            return !o.ready
+        }
+        .Idle { aborted } => {
+            let met = if o.goal is .Some(g) { g is .Met } else { true }
+            o.ok = !aborted && o.answer != "" && o.why == "" && met
+            return true
+        }
+        _ => {}
+    }
+    false
+}
+
+/// What happens, for a person watching standard error.
+priv fn narrate(h: protocol.Happened) needs { std.sys.Stdio } {
+    let lead = if h.agent is .Some(_) { "  @ " } else { "" }
+    match h.event {
+        .ToolStart { tool, args, .. } => cli.say("$lead> ${match tool { "bash" => "$$", "agent" => "@", _ => tool.clone() }} ${text.first_line(args, 160)}")
+        .ToolEnd { ok, output, .. } => if !ok {
+            let all = text.trim(output).to_owned()
+            let last = if text.rsplit_once(all, "\n") is .Some((_, l)) { l.to_owned() } else { all.clone() }
+            cli.say("$lead  failed: ${text.first_line(last, 160)}")
+        }
+        .Permission { tool, .. } => cli.say("$lead  $tool was not approved: let it with --allow, --permissions auto or --yolo")
+        .Goal { state, why, .. } => if why != "" { cli.say("goal ${serde.to_value(state).as_str() ?? ""}: $why") }
+        .Landed { how, why } => if why != "" { cli.say("$how: $why") }
+        .Note { text } => cli.say("${lead}note: $text")
+        .Error { text, .. } => cli.say("${lead}error: $text")
+        .ContextEdited { before, after } => cli.say("  the model edited its context: about ${text.count(before)} to ${text.count(after)} tokens")
+        .Compacted { before, after, .. } => summarized(before, after)
+        .Pill { before, after, place, .. } => if place is .Some(_) { summarized(before, after) }
+        _ => {}
+    }
+}
+
+priv fn summarized(before: u64, after: u64) needs { std.sys.Stdio } { cli.say("  the conversation was summarized: ${text.count(before)} to ${text.count(after)} tokens") }

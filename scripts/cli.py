@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Runs two programs with the same command lines in equal fresh homes and says where they differ.
+
+    scripts/cli.py RUST OURS [--runtime copilot-runtime] [--model testkit-model] [--random N] [--seed S] [-k WORD] [-v]
+
+Each case has the same folders at the same paths, made anew for each of the two. Compared are
+standard output, standard error, the exit code and every file that is left. What can't be the same
+is evened out first: ids, times, process numbers and ports.
+
+RUST is the program `cheaphand` of the Rust app at afe19a6, OURS is `blood build cli.main`. With
+`--runtime` and `--model` (`blood build testkit.model_main`) whole tasks are run with `-p` as well,
+against the real runtime and a scripted model.
+"""
+import argparse, itertools, json, os, pty, random, re, select, shutil, signal, stat, subprocess, sys, tempfile, threading, time
+
+VERBS = ["serve", "stop", "login", "setup", "doctor", "sessions", "skills", "mcp", "plugin", "config", "intents", "models", "prompt", "profiles", "review", "completions", "bridge", "names"]
+SUBS = {
+    "sessions": ["find", "read", "remove", "archive"],
+    "skills": ["list", "add", "update", "remove", "on", "off"],
+    "plugin": ["list", "add", "update", "remove", "on", "off"],
+    "mcp": ["import", "add", "remove", "on", "off"],
+    "intents": ["lay"],
+}
+ALIASES = ["skill", "plugins", "todo", "profile"]
+OPTIONS = ["-p", "--print", "--output", "--json", "-c", "--continue", "-r", "--resume", "-m", "--model", "--effort", "--mode", "--plan", "--autopilot", "--goal", "--agent", "--profile", "-w", "--worktree", "--max-turns", "--max-credits", "--permissions", "--yolo", "--allow", "--ask", "--deny", "--add-dir", "--host", "--connect", "--trust", "-C", "--cd", "-h", "--help", "-V", "--version", "--leave", "--port", "--all", "-n", "--older", "-e", "--env", "-H", "--header", "--title", "--body", "--base"]
+WORDS = ["x", "", "-", "--", "chat", "plan", "ask", "all", "text", "json", "5", "0", "-1", "99999", "+3", "abc", "a=b", "A: b", "zsh", "bash", "é", "two words", "--=x", "-x", "-cx", "-cr", "-mfoo", "-m=foo", "--model=", "--yolo=1", "--mod", "--trus", "--prnt", "--outptu", "--helpp", "--lave", "sesions", "stp", "enable", "install", "disable", "uninstall", "help"]
+
+
+class Case:
+    def __init__(self, name, args, stdin="", files=None, env=None, tty=False, before=None, cwd="work", keep=False, steps=None, limit=60):
+        self.name, self.args, self.stdin, self.files, self.env = name, args, stdin, files or {}, env or {}
+        self.tty, self.before, self.cwd, self.keep, self.steps, self.limit = tty, before, cwd, keep, steps, limit
+
+
+def even(text, root):
+    """Takes out what differs from one run to the next."""
+    text = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>", text)
+    text = re.sub(r"\b1[6-9]\d{8}(\d{3})?(\d{6})?\b", "<time>", text)
+    text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", "<date>", text)
+    text = re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:<port>", text)
+    text = re.sub(r"\bpid[ =:]+\d+", "pid <n>", text)
+    return text
+
+
+def tree(root, home):
+    """Every file with its mode and what is in it."""
+    out = {}
+    for at, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            path = os.path.join(at, name)
+            rel = even(os.path.relpath(path, root), root)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = "link to " + os.readlink(path)
+            elif stat.S_ISDIR(st.st_mode):
+                out[rel] = "folder %o" % (st.st_mode & 0o7777)
+            elif stat.S_ISREG(st.st_mode):
+                body = open(path, "rb").read()
+                if rel.startswith("home/.cheaphand/logs/") or "/.git/" in "/" + rel:
+                    body = b"(not compared)"
+                out[rel] = "file %o\n%s" % (st.st_mode & 0o7777, even(body.decode("utf-8", "replace"), root))
+            else:
+                out[rel] = "other %o" % stat.S_IFMT(st.st_mode)
+    return out
+
+
+def prepare(root, case, runner):
+    shutil.rmtree(root, ignore_errors=True)
+    for d in ["home", "work", "bin", "tmp"]:
+        os.makedirs(os.path.join(root, d))
+    for tool in ["bash", "git", "sh", "env", "cat", "sed", "ls", "tar", "head", "sleep", "printf", "echo", "true", "false", "touch", "rm", "mkdir", "grep", "find", "wc"]:
+        real = shutil.which(tool)
+        if real:
+            os.symlink(real, os.path.join(root, "bin", tool))
+    for name, body in case.files.items():
+        path = os.path.join(root, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(body.replace("ROOT", root) if isinstance(body, str) else json.dumps(body).replace("ROOT", root))
+    env = {"HOME": root + "/home", "PATH": root + "/bin", "TMPDIR": root + "/tmp", "LANG": "C.UTF-8", "TERM": "xterm", "USER": "you"}
+    env.update({k: v.replace("ROOT", root) for k, v in case.env.items()})
+    if runner:
+        env.update(runner)
+    if case.before:
+        case.before(root, env)
+    return env
+
+
+def run_tty(argv, env, cwd, limit):
+    """With a terminal at all three ends, 80 by 24."""
+    import fcntl, struct, termios
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        os.execve(argv[0], argv, env)
+    out, end = b"", time.time() + limit
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                some = os.read(fd, 65536)
+            except OSError:
+                break
+            if not some:
+                break
+            out += some
+    else:
+        os.kill(pid, signal.SIGKILL)
+    _, how = os.waitpid(pid, 0)
+    os.close(fd)
+    return out.decode("utf-8", "replace"), "", os.waitstatus_to_exitcode(how)
+
+
+def run_one(program, args, env, cwd, stdin, limit, tty=False):
+    if tty:
+        return run_tty([program] + args, env, cwd, limit)
+    p = subprocess.Popen([program] + args, env=env, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = p.communicate(stdin.encode() if isinstance(stdin, str) else stdin, timeout=limit)
+        code = p.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, err = p.communicate()
+        code = "too long"
+    return out.decode("utf-8", "replace"), err.decode("utf-8", "replace"), code
+
+
+def run_case(program, case, root, runner):
+    env = prepare(root, case, runner)
+    parts = []
+    for args, stdin in case.steps or [(case.args, case.stdin)]:
+        args = [a.replace("ROOT", root) for a in args]
+        out, err, code = run_one(program, args, env, os.path.join(root, case.cwd), stdin, case.limit, case.tty)
+        parts.append({"args": args, "out": even(out, root), "err": even(err, root), "code": code})
+    # A server that a command started ends, so that nothing is written after this.
+    if case.keep:
+        subprocess.run([program, "stop"], env=env, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+    return parts, tree(root, root + "/home")
+
+
+def differ(a, b, name=""):
+    """What differs, line by line."""
+    import difflib
+    return "\n".join(list(difflib.unified_diff(a.split("\n"), b.split("\n"), name + " (Rust)", name + " (ours)", lineterm="", n=1))[:40])
+
+
+# -- The cases -------------------------------------------------------------------------------------
+
+def helps():
+    every = [[]] + [[v] for v in VERBS + ALIASES] + [[v, s] for v in SUBS for s in SUBS[v]]
+    for path in every:
+        for flag in ["--help", "-h"]:
+            yield Case("help", path + [flag])
+        if path:
+            yield Case("help", path[:-1] + ["help", path[-1]])
+    yield Case("help", ["help"])
+    yield Case("help", ["mcp", "help", "help"])
+    for width in [30, 60, 79, 121, 500, 0]:
+        for path in [[], ["mcp", "add"], ["sessions", "find"], ["sessions"]]:
+            for flag in ["--help", "-h"]:
+                yield Case("help of a width", path + [flag], env={"COLUMNS": str(width)})
+    for path in [[], ["mcp", "add"], ["sessions"]]:
+        for flag in ["--help", "-h"]:
+            yield Case("help in a terminal", path + [flag], tty=True)
+    for env in [{"NO_COLOR": "1"}, {"CLICOLOR_FORCE": "1"}, {"CLICOLOR": "0"}, {"TERM": "dumb"}]:
+        yield Case("help and colors", ["--help"], env=env, tty=True)
+        yield Case("help and colors", ["--foo"], env=env)
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"]:
+        yield Case("completions", ["completions", shell])
+
+
+def wrong():
+    lines = """--foo|--modle x|-z|--model|--mode foo|--mode|--permissions x|--output xml|--max-turns abc|-p|-p x y|-c -r x|--plan --autopilot|--plan --mode chat|serve --port 99999|serve --port abc|serve --port -1
+serve foo|sessions foo|sessions fnd x|mcp add|mcp add x|mcp foo|plugin ad x|plugin add|completions|completions tcsh|completions bsh|intents lay|intents lay x|sessions remove|sessions remove --older 5 x|sessions read x y --all|--yolo --permissions all
+review --title|--host a --connect b|doctor x|doctor --foo|models --m|-m x stop|--trust doctor --cd|--version|-V|serve --version|--model=x --model y|--yolo=1|--yolo --yolo|-cx|-mfoo -C|help foo|mcp help foo|--goal x y|sessions remove --older x|help mcp add extra|-w b -c|-n 3|sessions find -n x|mcp on|--ask|-r a -r b
+serve --leave --trust=1|-c --yolo=1|-c x --trust=1|mcp add -e A=b --trust=1|--leave serve|--prt serve|--port= serve|sessions -- read|mcp help --help|mcp help -x|help --help|-c=1|--jso|--ver|mcp add --zz|--max-turns 99999999999999999999999|sessions find --trust|--cd nowhere|-C nowhere doctor"""
+    for line in lines.replace("\n", "|").split("|"):
+        yield Case("wrong", line.split(" "))
+        if not line.startswith("help") and line not in ("--host a --connect b",):
+            yield Case("wrong in a terminal", line.split(" ") + ["--nope"], tty=True)
+    yield Case("wrong", ["--cd", ""])
+    yield Case("wrong", ["--output", ""])
+    yield Case("wrong", ["--max-turns", ""])
+    yield Case("wrong", ["-p", ""])
+    yield Case("wrong", ["-p", "-"])
+    yield Case("wrong", ["-p", "x", "-r"])
+    yield Case("wrong", ["-p", "x", "-r", "nobody"])
+    yield Case("wrong", ["-p", "x", "-c"])
+    yield Case("wrong", ["--host", "box", "-p", "x"])
+    yield Case("wrong", ["--host", "you@box:src", "-p", "x"])
+    yield Case("wrong", ["--host", "ssh://you@box:22", "-p", "x"])
+    yield Case("wrong", ["--host", ":x"])
+    yield Case("wrong", ["--connect", "70000"])
+    yield Case("wrong", ["--connect", "7000", "-p", "x"])
+
+
+def safe(args):
+    """Whether a line made at random can be run: nothing is installed, and nothing stays."""
+    words = [a for a in args if a]
+    return not any(w in words for w in ["setup", "login", "serve", "bridge", "names", "models", "intents", "todo", "doctor"]) or "--nope" in args
+
+
+def at_random(n, seed):
+    r = random.Random(seed)
+    for _ in range(n):
+        args = []
+        for _ in range(r.randint(1, 5)):
+            kind = r.random()
+            if kind < 0.45:
+                args.append(r.choice(OPTIONS))
+            elif kind < 0.65:
+                v = r.choice(VERBS + ALIASES)
+                args.append(v)
+                if v in SUBS and r.random() < 0.7:
+                    args.append(r.choice(SUBS[v]))
+            else:
+                args.append(r.choice(WORDS))
+        if not safe(args):
+            args.insert(r.randint(0, len(args)), "--nope")
+        # What stands behind these is taken as it is.
+        if "--nope" in args and ("--" in args or "add" in args or "-p" in args or any(a.startswith("-") and args[i + 1:i + 2] == ["--nope"] for i, a in enumerate(args))):
+            args = [a for a in args if a not in ("--", "add")]
+            args = ["--nope"] + [a for a in args if a != "--nope"]
+        yield Case("at random", args, limit=30)
+
+
+SKILL = "---\nname: %s\ndescription: %s\n---\nDo it.\n"
+
+
+def commands():
+    servers = {"files": {"command": "npx", "args": ["-y", "some-server"]}, "web": {"type": "http", "url": "https://x.example/mcp"}}
+    config = "home/.cheaphand/config.json"
+    yield Case("config", ["config"])
+    for key in ["model", "nothing", "permissions", "mcp_servers", ""]:
+        yield Case("config", ["config", key])
+    for line in ["model gpt", "model a b", "permissions edits", "permissions nope", "autopilot_turns 7", "autopilot_turns x", "sandbox true", "sandbox maybe", "compact_at 60%", "compact_at x", "machines a, b", "nope 1", "model default", "notify_on done", "notify_on x", "mcp false", "provider {\"base_url\":\"http://x\"}", "allow bash(npm test:*)", "allow (", "skills_off a, b", "theme dark", "theme pink"]:
+        yield Case("config", ["config"] + line.split(" "), steps=[(["config"] + line.split(" "), ""), (["config", line.split(" ")[0]], ""), (["config"], "")])
+        yield Case("config with some", ["config"] + line.split(" "), files={config: {"model": "old", "mcp_servers": servers, "unknown": 1}})
+    yield Case("config of an agent", ["config", "mcp", "true"], env={"CHEAPHAND_SENDS": "ROOT/tmp/sends"})
+    for body in ["{", "[]", "", "{\"model\": 5}", "{\"model\": \"x\", \"mode\": \"nope\"}", "{\"permissions\": \"yes\"}", "{\"allow\": [\"(\"]}", "{\"nope\": 1, \"autopilot_turns\": -1}"]:
+        for args in [["config"], ["sessions"], ["doctor"], ["mcp"], ["prompt"]]:
+            yield Case("settings that are wrong", args, files={config: body})
+    for args in [["sessions"], ["sessions", "--all"], ["sessions", "find"], ["sessions", "find", "x"], ["sessions", "find", "after:x"], ["sessions", "find", "after:2020-01-01", "-n", "2"], ["sessions", "read", "x"], ["sessions", "remove", "x"], ["sessions", "remove", "--older", "3"], ["sessions", "archive", "x"], ["stop"], ["skills"], ["plugin"], ["plugins", "list"], ["mcp"], ["prompt"], ["prompt", "--profile", "lean"], ["prompt", "--profile", "nope"], ["profiles"], ["profiles", "full"], ["profiles", "lean"], ["profiles", "nope"], ["profile", "side"], ["review"], ["doctor"], ["plugin", "update"], ["plugin", "update", "x"], ["plugin", "remove", "x"], ["plugin", "on", "x"], ["skills", "on", "x"], ["skills", "remove", "x"], ["skills", "update", "x"], ["mcp", "import"], ["mcp", "remove", "x"], ["mcp", "on", "all"], ["mcp", "off", "all"], ["mcp", "on", "x"], ["mcp", "off", "x"], ["intents", "lay", "-"], ["sessions", "find", "--trust"], ["--trust", "prompt"], ["mcp", "--trust"], ["config", "--trust"]]:
+        yield Case("in an empty home", args)
+        yield Case("in a terminal", args, tty=True)
+    adds = [["a", "npx", "-y", "s", "--root", "/"], ["a", "https://x.example"], ["a", "-e", "A=b", "-e", "C = d", "run"], ["a", "-e", "bad", "run"], ["a", "-H", "K: v", "http://x"], ["a", "-H", "K: v", "run"], ["a", "-e", "A=b", "http://x"], ["a", "-H", "nope", "http://x"], ["files", "run"], ["a b", "é"], ["a", "http://x", "y"]]
+    for add in adds:
+        yield Case("mcp add", ["mcp", "add"] + add, files={config: {"mcp_servers": servers}}, steps=[(["mcp", "add"] + add, ""), (["mcp"], "")])
+    yield Case("mcp add", [], steps=[(s.split(" "), "") for s in ["mcp off all", "mcp add a run", "mcp", "mcp off a", "mcp add b run", "mcp on all", "mcp", "mcp on a", "mcp off zzz", "mcp", "mcp remove a", "mcp remove b", "mcp", "config"]])
+    yield Case("mcp import", [], files={config: {"mcp_servers": servers}, "home/.claude.json": {"mcpServers": {"files": {"command": "x"}, "new": {"command": "y"}}}, "home/.copilot/mcp-config.json": {"mcpServers": {"two": {"url": "http://z"}, "new": {"command": "z"}}}}, steps=[(["mcp", "import"], ""), (["mcp"], ""), (["mcp", "import"], "")])
+    yield Case("mcp import", ["mcp", "import"], files={"home/.claude.json": "{"})
+    plug = {"tmp/shop/.claude-plugin/plugin.json": {"name": "shop", "version": "1.2", "description": "Sells"}, "tmp/shop/skills/sell/SKILL.md": SKILL % ("sell", "Sell things"), "tmp/shop/commands/buy.md": "Buy it", "tmp/shop/hooks/hooks.json": {"hooks": {}}, "tmp/one/skills/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "tmp/bare/SKILL.md": SKILL % ("bare", "One alone"), "tmp/nothing/x": "x"}
+    yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["plugin add ROOT/tmp/shop", "plugin", "skills", "plugin add ROOT/tmp/shop", "plugin off shop", "plugin", "skills", "plugin remove shop", "plugin", "plugin on shop", "config plugins_off"]])
+    yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["skills add ROOT/tmp/one", "skills", "skills off knit", "skills", "skills on knit", "skills remove knit", "skills", "skills add ROOT/tmp/shop", "skills remove sell", "skills update sell", "plugin update", "plugin update shop", "plugin add ROOT/tmp/nothing", "plugin add ROOT/tmp/nowhere", "plugin add ROOT/tmp/bare", "skills"]])
+    project = {"work/.claude/skills/own/SKILL.md": SKILL % ("own", "Of the project"), "work/AGENTS.md": "Be kind.\n", "work/.mcp.json": {"mcpServers": {"proj": {"command": "p", "args": ["q"]}}}, "home/.claude/skills/mine/SKILL.md": SKILL % ("mine", "Of the user"), "work/.cheaphand/profiles/x.md": "---\nname: x\ndescription: An X\ntools: [read]\n---\nBe X. {context}\n"}
+    for args in [["skills"], ["mcp"], ["prompt"], ["profiles"], ["profiles", "x"], ["doctor"], ["plugin"], ["skills", "off", "mine"], ["skills", "off", "own"], ["skills", "remove", "mine"], ["skills", "remove", "lay-out"], ["skills", "update", "mine"], ["prompt", "--profile", "x"]]:
+        yield Case("a project", args, files=project)
+        yield Case("a project that is trusted", args + ["--trust"], files=project)
+    def repo(root, env):
+        git = lambda *a: subprocess.run(["git", *a], cwd=root + "/work", env=dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_DATE="2020-01-01T00:00:00Z", GIT_COMMITTER_DATE="2020-01-01T00:00:00Z"), check=True, stdout=subprocess.DEVNULL)
+        git("init", "-q", "-b", "main"), git("config", "user.name", "you"), git("config", "user.email", "you@example.com")
+        open(root + "/work/a", "w").write("one\n")
+        git("add", "."), git("commit", "-qm", "One")
+        open(root + "/work/a", "w").write("two\n")
+        os.makedirs(root + "/tmp/sends")
+    agent = {"CHEAPHAND_SENDS": "ROOT/tmp/sends"}
+    yield Case("a worktree", [], before=repo, steps=[(["-w", "side", "-p", ""], ""), (["-w", "side", "x"], ""), (["-w", "bad..name", "x"], ""), (["--worktree", "main", "x"], "")])
+    yield Case("a worktree without a repository", ["-w", "side", "x"])
+    for args, text in [(["review"], ""), (["review", "--title", "T", "--body", "B"], ""), (["review", "--title", "T", "--body", "-"], "From a pipe\n"), (["review", "--base", "nope"], ""), (["review", "--base", "main", "--title", "x"], ""), (["review", "--body", "--title"], "")]:
+        yield Case("a review", args, stdin=text, before=repo, env=agent)
+        yield Case("a review without a session", args, stdin=text, before=repo)
+    lay = json.dumps({"title": "Goal", "todo": [{"title": "One"}, {"title": "Two", "todo": [{"title": "Three"}]}]})
+    for text in ["", "x", "- One\n- Two\n  - Three\n", lay, "# Goal\n\n- [ ] One\n"]:
+        yield Case("laying out", ["intents", "lay", "-"], stdin=text, before=repo, env=agent, limit=40)
+    yield Case("putting away", ["sessions", "archive", "a", "b"], before=repo, env=agent)
+    foreign = {"home/.copilot/session-state/11111111-2222-4333-8444-555555555555/workspace.yaml": "id: 11111111-2222-4333-8444-555555555555\ncwd: ROOT/work\nsummary: A talk\n", "home/.copilot/session-state/11111111-2222-4333-8444-555555555555/events.jsonl": "\n".join(json.dumps(e) for e in [{"type": "session.start", "data": {"sessionId": "11111111-2222-4333-8444-555555555555", "version": 1, "producer": "copilot-agent", "copilotVersion": "1.0", "startTime": "2025-01-01T00:00:00.000Z"}, "id": "a", "timestamp": "2025-01-01T00:00:00.000Z", "parentId": None}, {"type": "user.message", "data": {"content": "Where is the cart?"}, "id": "b", "timestamp": "2025-01-01T00:00:01.000Z", "parentId": "a"}, {"type": "assistant.message", "data": {"messageId": "m", "content": "In cart.rs."}, "id": "c", "timestamp": "2025-01-01T00:00:02.000Z", "parentId": "b"}]) + "\n"}
+    own = {}
+    for i, (title, cwd) in enumerate([("The cart", "work"), ("Cart again", "work"), ("Elsewhere", "home"), ("", "work")]):
+        id = "%08x-0000-4000-8000-00000000000%d" % (0xabc00000 + i, i)
+        own["home/.cheaphand/sessions/%s/session.json" % id] = {"cwd": "ROOT/" + cwd, "title": title, "model": "m", "used": 1600000000000 + i * 86400000, "created": 1600000000000}
+        own["home/.cheaphand/sessions/%s/transcript.jsonl" % id] = ""
+    own["home/.cheaphand/sessions/deadbeef-0000-4000-8000-000000000009/session.json"] = "{"
+    for files in [own, foreign, dict(own, **foreign)]:
+        for args in [["sessions"], ["sessions", "--all"], ["sessions", "find"], ["sessions", "find", "cart"], ["sessions", "find", "cart", "after:2021-01-01"], ["sessions", "find", "title:cart"], ["sessions", "find", "in:work", "-n", "1"], ["sessions", "find", "\"the cart\""], ["sessions", "read", "abc0"], ["sessions", "read", "abc00000"], ["sessions", "read", "The cart"], ["sessions", "read", "1111"], ["sessions", "read", "1111", "cart"], ["sessions", "read", "1111#1"], ["sessions", "read", "1111", "--all"], ["sessions", "remove", "abc"], ["sessions", "remove", "abc00000"], ["sessions", "remove", "--older", "9999999"], ["-p", "x", "-r", "abc"], ["-r", "abc00000"], ["-c"], ["doctor"]]:
+            yield Case("sessions", args, files=files)
+        yield Case("sessions for an agent", ["sessions", "find", "cart"], files=files, env={"CHEAPHAND_SESSION": "abc00000-0000-4000-8000-000000000000"})
+
+
+def pipes():
+    yield Case("the window without a terminal", [])
+    yield Case("the window without a terminal", ["fix", "it"])
+    yield Case("a setting that nobody reads", ["config"], tty=False)
+
+
+def servers():
+    """What starts a server or asks one."""
+    yield Case("a server", [], keep=True, steps=[(["intents"], ""), (["intents", "--json"], ""), (["todo"], ""), (["doctor"], ""), (["sessions"], ""), (["stop"], ""), (["stop"], "")])
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("rust"), p.add_argument("ours")
+    p.add_argument("--runtime", default=""), p.add_argument("--model", default="")
+    p.add_argument("--random", type=int, default=300), p.add_argument("--seed", type=int, default=1)
+    p.add_argument("-k", default=""), p.add_argument("-v", action="store_true"), p.add_argument("--keep-going", type=int, default=30)
+    a = p.parse_args()
+    base = tempfile.mkdtemp(prefix="cli-")
+    root = os.path.join(base, "r")
+    # Both have the same name at the same place, since some of them say where they are.
+    prog = os.path.join(base, "p", "cheaphand")
+    os.makedirs(os.path.dirname(prog))
+    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), at_random(a.random, a.seed))
+    count, bad, kinds = 0, 0, {}
+    for case in all_cases:
+        if a.k and a.k not in case.name and a.k not in " ".join(case.args):
+            continue
+        got = []
+        for which in [a.rust, a.ours]:
+            shutil.copy2(which, prog)
+            got.append(run_case(prog, case, root, None))
+        count += 1
+        (rp, rt), (op, ot) = got
+        said = []
+        for x, y in zip(rp, op):
+            for part in ["out", "err"]:
+                if x[part] != y[part]:
+                    said.append("$ cheaphand %s\n%s" % (" ".join(map(repr, x["args"])), differ(x[part], y[part], part)))
+            if x["code"] != y["code"]:
+                said.append("$ cheaphand %s\nexit code %s (Rust), %s (ours)" % (" ".join(map(repr, x["args"])), x["code"], y["code"]))
+        for name in sorted(set(rt) | set(ot)):
+            if rt.get(name) != ot.get(name):
+                said.append("%s\n%s" % (name, differ(rt.get(name, "(not there)"), ot.get(name, "(not there)"), name)))
+        k = kinds.setdefault(case.name, [0, 0])
+        k[0] += 1
+        if said:
+            bad += 1
+            k[1] += 1
+            print("--- %s: %s\n%s\n" % (case.name, " ".join(map(repr, case.args)), "\n".join(said)), flush=True)
+            if bad >= a.keep_going:
+                print("(and so on)")
+                break
+        elif a.v:
+            print("same: %s: %s" % (case.name, " ".join(map(repr, case.args))), flush=True)
+    for name, (n, b) in kinds.items():
+        print("%5d %s%s" % (n, name, ", %d of them not the same" % b if b else ""))
+    print("%d cases, %d not the same" % (count, bad))
+    shutil.rmtree(base, ignore_errors=True)
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()
