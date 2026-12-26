@@ -15,3 +15,15 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A file that is written whole goes through a name with a random number beside it, where the Rust app counts.
 - Files whose names aren't UTF-8 stay behind when a session of Copilot CLI is copied. The Rust app copies them.
 - The sandbox asks for the user that the program acts as, not for the one that started it. They are the same unless somebody makes the program setuid.
+
+## Profiles, skills, plugins and trust
+
+- Where front matter has a value of the wrong kind and further down a fault in the YAML itself, the Rust app names the first and this one the second. The commoner faults of YAML are named in the same words and places; for rare ones the words are those of Blood's own reader.
+- A file with a name that isn't UTF-8 is no skill, hook or command, and trust doesn't look at it. The Rust app counts it among what changed.
+- (From the Rust app) The keys of a profile that one takes out on the page of kinds change places in its file: the last one goes where the one that left was.
+- (From the Rust app) Of more than 5000 files with power in a project, those that only a hook, a tool or a server names aren't looked at any more.
+
+## Other sessions
+
+- A search looks with four threads. The Rust app takes one for each core, up to eight.
+- Sessions that were used in the same millisecond are listed by their ids, and not as the disk happens to list them.
