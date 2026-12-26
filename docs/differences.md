@@ -117,3 +117,12 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - `docs/parity.md` says which lines may come in another order: those of two sessions, or an answer and what other sessions do at the same moment. In one session, `title` and the first `usage` come in either order in both apps.
 - The hub and a session are threads of their own. So a `session.list` that is asked for in the very moment in which a turn ends may be answered before the session's record is written, and has the time of last use from before. In the Rust app the same can happen in principle, but wasn't seen.
 - (From the Rust app) Who stops a move while the session is being packed and begins another at once may have that one fail, since the parcel is gone: what comes of the first packing is taken for the second (`packed` in `carry.rs`). A second later it goes.
+
+## The command line
+
+- An argument that isn't UTF-8 is read with a sign in place of what is wrong in it. The Rust app ends with a panic.
+- `cheaphand --host` ends with code 130 when Ctrl-C comes before its window is there; the Rust app is ended by the signal, which a shell shows as the same.
+- `cheaphand serve` that somebody starts by hand on Linux holds more memory than one that a window started, which gets `MALLOC_ARENA_MAX=2` in both apps: each session has a thread here. The tests of many sessions set it.
+- A server that has read a very long conversation keeps more of the room for it: 44 to 60 MB after 3,000 turns, where the Rust app has 24. The test of that has a limit of 75 MB in place of 35.
+- In the test of a large checkout, the parts don't define the name that they bring in from the first one. In Rust they do, which no compiler takes, and langserve goes to the nearer of the two.
+- `stopping_is_heard_before_and_after` of the client is about two branches of one `select`. There is none here, and "stopping is heard while something is waited for" is in its place.

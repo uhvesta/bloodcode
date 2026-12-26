@@ -18,98 +18,98 @@ Each line has three marks:
 
 | Option | P | T | C |
 |---|---|---|---|
-| `MESSAGE` · the first message | x | x |  |
-| `-p`, `--print MESSAGE` · one task, the answer on standard output; what is piped in goes along, or is the message with `-` | x | x |  |
-| `--output text` · the answer alone | x | x |  |
-| `--output json` · one object at the end: the answer, whether it went well, what it used | x | x |  |
-| `--output stream` · every event as a JSON line while it happens | x | x |  |
-| `--json` · hidden: the same as `--output stream` | x | ~ |  |
-| `-c`, `--continue` · the last session here | x | x |  |
-| `-r`, `--resume ID` · a session by the start of its id, one of Copilot CLI too | x | x |  |
-| `--resume` · without an id: the list of all | x | x |  |
-| `-m`, `--model NAME` · the model | x | ~ |  |
-| `--effort LEVEL` · how hard it thinks | x | ~ |  |
-| `--mode MODE` · chat, plan or autopilot | x | ~ |  |
-| `--plan` | x | x |  |
-| `--autopilot` | x | ~ |  |
-| `--goal GOAL` · work until it is met | x | x |  |
-| `--agent NAME` · follow a named agent's instructions | x | x |  |
-| `--profile NAME` · its prompt and tools | x | x |  |
-| `-w`, `--worktree BRANCH` · a folder of its own beside the repository, with `.worktreeinclude` | x | x |  |
-| `--max-turns N` · of autopilot or a goal | x | x |  |
-| `--max-credits N` · for each message or goal | x | ~ |  |
-| `--permissions MODE` · ask, edits, auto, all, never | x | ~ |  |
-| `--yolo` · the same as `--permissions all` | x | x |  |
-| `--allow RULE` | x | x |  |
-| `--ask RULE` | x | ~ |  |
-| `--deny RULE` | x | ~ |  |
-| `--add-dir DIR` · another folder of the work | x | ~ |  |
-| `--host HOST` · `user@box` or `user@box:FOLDER`, over ssh | x | ~ |  |
-| `--connect PORT\|PATH` · through a port or socket that was forwarded by hand | x | ~ |  |
-| `--trust` · trust the folder from now on | x | x |  |
-| `-C`, `--cd DIR` · work there | x | x |  |
-| `--help`, `-h` · in the words of clap, also for each command | x | ~ |  |
-| `--version`, `-V` | x | ~ |  |
+| `MESSAGE` · the first message | x | x | ~ |
+| `-p`, `--print MESSAGE` · one task, the answer on standard output; what is piped in goes along, or is the message with `-` | x | x | x |
+| `--output text` · the answer alone | x | x | x |
+| `--output json` · one object at the end: the answer, whether it went well, what it used | x | x | x |
+| `--output stream` · every event as a JSON line while it happens | x | x | x |
+| `--json` · hidden: the same as `--output stream` | x | ~ | x |
+| `-c`, `--continue` · the last session here | x | x | x |
+| `-r`, `--resume ID` · a session by the start of its id, one of Copilot CLI too | x | x | x |
+| `--resume` · without an id: the list of all | x | x | ~ |
+| `-m`, `--model NAME` · the model | x | ~ | x |
+| `--effort LEVEL` · how hard it thinks | x | ~ | x |
+| `--mode MODE` · chat, plan or autopilot | x | ~ | x |
+| `--plan` | x | x | x |
+| `--autopilot` | x | ~ | x |
+| `--goal GOAL` · work until it is met | x | x | x |
+| `--agent NAME` · follow a named agent's instructions | x | x | x |
+| `--profile NAME` · its prompt and tools | x | x | x |
+| `-w`, `--worktree BRANCH` · a folder of its own beside the repository, with `.worktreeinclude` | x | x | x |
+| `--max-turns N` · of autopilot or a goal | x | x | x |
+| `--max-credits N` · for each message or goal | x | ~ | x |
+| `--permissions MODE` · ask, edits, auto, all, never | x | ~ | x |
+| `--yolo` · the same as `--permissions all` | x | x | x |
+| `--allow RULE` | x | x | x |
+| `--ask RULE` | x | ~ | x |
+| `--deny RULE` | x | ~ | x |
+| `--add-dir DIR` · another folder of the work | x | ~ | x |
+| `--host HOST` · `user@box` or `user@box:FOLDER`, over ssh | x | x |  |
+| `--connect PORT\|PATH` · through a port or socket that was forwarded by hand | x | x |  |
+| `--trust` · trust the folder from now on | x | x | x |
+| `-C`, `--cd DIR` · work there | x | x | x |
+| `--help`, `-h` · in the words of clap, also for each command | x | ~ | x |
+| `--version`, `-V` | x | ~ | x |
 | Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | x | ~ |  |
-| A message that begins like a command · `cheaphand stop the timer when …` is a message | x | x |  |
-| What is piped in · read to its end, with a word after 3 seconds of silence | x | x |  |
-| Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x | x |  |
-| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | ~ |  |
+| A message that begins like a command · `cheaphand stop the timer when …` is a message | x | x | x |
+| What is piped in · read to its end, with a word after 3 seconds of silence | x | x | x |
+| Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x | x | x |
+| The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x |  |
 
 ## Command line: commands
 
 | Command | P | T | C |
 |---|---|---|---|
-| `serve` · the local server alone | x | ~ |  |
-| `serve --leave` · ends once nobody needs it | x | ~ |  |
-| `serve --port N` · listens there too, with the token | x | ~ |  |
-| `bridge` · hidden: joins input and output to the server, for another machine | x | ~ |  |
-| `names` · hidden: where names in code are defined, for the server | x | ~ |  |
-| `stop` · ends the server and every session | x | x |  |
+| `serve` · the local server alone | x | x | x |
+| `serve --leave` · ends once nobody needs it | x | x | x |
+| `serve --port N` · listens there too, with the token | x | x | x |
+| `bridge` · hidden: joins input and output to the server, for another machine | x | x | ~ |
+| `names` · hidden: where names in code are defined, for the server | x | x | ~ |
+| `stop` · ends the server and every session | x | x | x |
 | `login` · signs in to Copilot by a code | x | ~ |  |
 | `setup` · installs the runtime from npm, or with curl | x | ~ |  |
-| `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x |  |
-| `sessions` · this folder's | x | x |  |
-| `sessions --all` · every folder's | x | x |  |
-| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:cheaphand`, `-n COUNT` | x | x | ~ |
-| `sessions read SESSION [WORDS]` · `ID#N`, `--all`, `-n COUNT` | x | x | ~ |
-| `sessions remove ID` · with `--older DAYS` those not used for so long | x | x |  |
-| `sessions archive SESSION` · for an agent: what it handed off and no longer needs | x | x |  |
-| `skills` · also `skill`; `list`, `on NAME`, `off NAME`, `add SOURCE`, `update [NAME]`, `remove NAME` | x | x |  |
-| `plugin` · also `plugins`; `list`, `add SOURCE` (`install`), `update [NAME]`, `remove NAME` (`uninstall`), `on NAME` (`enable`), `off NAME` (`disable`) | x | x |  |
-| `mcp` · the servers that a session here starts | x | x |  |
-| `mcp add NAME COMMAND...` · or an address; `-e`, `--env NAME=VALUE`, `-H`, `--header` | x | x |  |
-| `mcp remove NAME` | x | x |  |
-| `mcp on NAME` · also `enable`; `all` | x | x |  |
-| `mcp off NAME` · also `disable`; `all` | x | x |  |
-| `mcp import` · those of Copilot CLI and Claude Code | x | x |  |
-| `config` · all settings, `config KEY` one, `config KEY VALUE` changes it, `default` takes it back | x | x | ~ |
-| `intents` · also `todo`: the tree, with how far each is; `--json` | x | x |  |
-| `intents lay -` · for an agent: lays out a goal as drafts | x | ~ | ~ |
-| `models` · those that the account can use | x | ~ |  |
-| `prompt` · the system prompt of a session here; `--profile NAME` | x | x |  |
-| `profiles` · also `profile`; `profiles NAME` prints the whole file | x | x |  |
-| `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | ~ |  |
-| `completions SHELL` · bash, zsh, fish, elvish, powershell | x | ~ |  |
+| `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | ~ |
+| `sessions` · this folder's | x | x | x |
+| `sessions --all` · every folder's | x | x | x |
+| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:cheaphand`, `-n COUNT` | x | x | x |
+| `sessions read SESSION [WORDS]` · `ID#N`, `--all`, `-n COUNT` | x | x | x |
+| `sessions remove ID` · with `--older DAYS` those not used for so long | x | x | x |
+| `sessions archive SESSION` · for an agent: what it handed off and no longer needs | x | x | x |
+| `skills` · also `skill`; `list`, `on NAME`, `off NAME`, `add SOURCE`, `update [NAME]`, `remove NAME` | x | x | x |
+| `plugin` · also `plugins`; `list`, `add SOURCE` (`install`), `update [NAME]`, `remove NAME` (`uninstall`), `on NAME` (`enable`), `off NAME` (`disable`) | x | x | x |
+| `mcp` · the servers that a session here starts | x | x | x |
+| `mcp add NAME COMMAND...` · or an address; `-e`, `--env NAME=VALUE`, `-H`, `--header` | x | x | x |
+| `mcp remove NAME` | x | x | x |
+| `mcp on NAME` · also `enable`; `all` | x | x | x |
+| `mcp off NAME` · also `disable`; `all` | x | x | x |
+| `mcp import` · those of Copilot CLI and Claude Code | x | x | x |
+| `config` · all settings, `config KEY` one, `config KEY VALUE` changes it, `default` takes it back | x | x | x |
+| `intents` · also `todo`: the tree, with how far each is; `--json` | x | x | x |
+| `intents lay -` · for an agent: lays out a goal as drafts | x | ~ | x |
+| `models` · those that the account can use | x | ~ | ~ |
+| `prompt` · the system prompt of a session here; `--profile NAME` | x | x | x |
+| `profiles` · also `profile`; `profiles NAME` prints the whole file | x | x | x |
+| `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | ~ | x |
+| `completions SHELL` · bash, zsh, fish, elvish, powershell | x | ~ | x |
 
 ## Environment and files
 
 | What | P | T | C |
 |---|---|---|---|
 | `CHEAPHAND_HOME` · another folder than `~/.cheaphand` | x | ~ | x |
-| `CHEAPHAND_RUNTIME` · another `copilot-runtime` | x | x |  |
-| `CHEAPHAND_TOKEN` · for `--connect` to a port | x |  |  |
-| `CHEAPHAND_SSH` · another `ssh`, or options for it | x |  |  |
+| `CHEAPHAND_RUNTIME` · another `copilot-runtime` | x | x | x |
+| `CHEAPHAND_TOKEN` · for `--connect` to a port | x | x |  |
+| `CHEAPHAND_SSH` · another `ssh`, or options for it | x | x |  |
 | `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x |  |  |
 | `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | ~ |  |
 | `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | ~ |  |
-| `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | ~ |  |
-| `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x |  |  |
+| `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x |  |
+| `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x |  |
 | `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests | x |  |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | ~ |  |
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | ~ |
-| `NO_COLOR`, `COLORTERM`, `TERM` · what colors there are | x | ~ |  |
-| `VISUAL`, `EDITOR` · for Ctrl-G | x | ~ |  |
+| `NO_COLOR`, `COLORTERM`, `TERM` · what colors there are | x | x | x |
+| `VISUAL`, `EDITOR` · for Ctrl-G | x | x |  |
 | `HTTPS_PROXY`, `ALL_PROXY` · for what the runtime and curl fetch | ~ |  |  |
 | `config.json` · settings | x | x | x |
 | `cache.toml` · times for keeping the cache warm | x | ~ |  |

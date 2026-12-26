@@ -64,6 +64,43 @@ At rest, both take no time that can be measured in 30 seconds. Ours is woken two
 | five open sessions, three turns each | 22.6 MB, 3.7 MB | 16.9 MB, 4.4 MB |
 | those closed again | 22.6 MB, 3.7 MB | 15.2 MB, 2.8 MB |
 
+## The command line
+
+`scripts/cli.py RUST OURS [--runtime PATH]` runs both programs with the same arguments in equal folders at the same paths, made anew for each, and compares standard output, standard error, the exit code and every file that is left, with its mode. With the real runtime and a scripted model it compares what the model was asked as well. Ids, times, process numbers, ports and the commit of a build are evened out first.
+
+It has 737 cases: `--help` of every command, at several widths, in a terminal and with the variables that say something about colors; the completions for 5 shells; 161 wrong lines; every setting, right and wrong; `sessions`, `skills`, `plugin`, `mcp`, `profiles`, `prompt`, `intents`, `review`, worktrees and `doctor` in an empty home, in a terminal and with a project; the server started, asked and stopped; and tasks with `-p` in the three formats: with tools, refusals, failures of the model, piped input, goals, limits, sub-agents, Ctrl-C once and twice, and a reader that is gone. The rest are lines at random, put together from all commands, options, words and mistakes.
+
+At `afe19a6` all of the 737 were the same but one, and so were 4,300 lines at random (seeds 1 and 77). The one is `models` without a sign-in: both programs end as soon as the runtime refuses, and the copy of the project that is begun at the same time is there by then in one and not in the other.
+
+Not compared are `login` and `setup`, which need the network, and `bridge` and `names`, which are for programs.
+
+All 44 tests in `cli/tests` of the Rust app are in `cli`, and run the built program with the real runtime: in a pseudo-terminal, over a real `ssh` and `sshd` with a wire that is slow or cut, with 100 sessions at once, and against limits for time and memory. The tests take any program (`CHEAPHAND_TEST_PROGRAM`), and pass with the Rust one too, so both were measured by them, on the same machine with much else to do:
+
+| | Rust app | here |
+|---|---|---|
+| 100 sessions opened at once, each | 18.7 ms | 8.4 ms |
+| 100 at work at once, until the last is done | 11.8 s | 6.1 s |
+| memory at most then, with 7 runtimes | 525 MB | 540 MB |
+| the server's own memory with 100 that rest | 19.0 MB | 23.9 MB |
+| 100 opened again after the server was killed | 3.7 s | 5.9 s |
+| 20 sessions, 12 rounds of work: the server's own memory | 13.2 MB | 24.2 MB |
+| a session of 3,000 turns, until its end shows | 0.57 to 1.0 s | 0.64 to 0.96 s |
+| the server's memory after that | 24 MB | 44 to 60 MB |
+
+The last two are where ours takes more: the C library and the threads keep room that long conversations went through.
+
+## Where names lead
+
+`scripts/names.py RUST OURS FOLDER` asks both programs where every name in a folder leads. Both go by the same rules but read code with another reader, so they can't agree everywhere:
+
+| Code | Names known to both | Of those that lead somewhere in both, to at least one same place | The same list of places |
+|---|---|---|---|
+| the Rust app itself | 378,218 | 99.96% | 96.2% |
+| `net` of Go 1.27 | 269,174 | 99.8% | 92.8% |
+| `asyncio` of Python 3.12 | 20,841 | 97.8% | 89.5% |
+
+Reading them took 1.8, 1.9 and 0.8 s there, and 2.2, 1.2 and 0.2 s here.
+
 ## The window in the terminal
 
 `scripts/windows.py` runs both windows in terminals of the same size (tmux 3.4), each with a project and a scripted model of its own (`demo` of the Rust app's testkit). It gives both the same keys, pasted texts, clicks, drags, turns of the wheel and sizes, and after each step compares every cell with its colors and attributes, the caret, the title, and whether the terminal still tells of the mouse. This was done twice: with our window alone (`term/alone.blood`) and the Rust app's server behind both, and with the two whole programs, each with a server of its own. What is of one run alone is left out: ids, ports, commits, times, how long something took, and how many tokens the name of a temporary folder has.
