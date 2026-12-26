@@ -1,0 +1,1198 @@
+/// Reads a TypeScript or JavaScript file's names.
+namespace names.code
+
+struct Web {
+    r: Reader
+    /// What each class around this gives itself: `this.x = …`.
+    own: Vec<Vec<Member>> = []
+    /// What each function around this says its `this` is, or [[NONE]].
+    this: Vec<u32> = []
+    /// Whether this is in a function.
+    inside: bool = false
+    /// Whether an object here is a function's own business, as in `el("a", { onclick: () => go() })`:
+    /// what's in it isn't listed. One that the function gives back is.
+    passed: bool = false
+}
+
+fn read_web(path: str, src: str, move kit: Kit) -> Reader {
+    // `<T>x` is a cast in TypeScript, and markup everywhere else.
+    let w = Web { r: Reader.new(kit, if path.ends_with("ts") { .TypeScript } else { .Tsx }, src) }
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    let testing = name.contains(".test.") || name.contains(".spec.")
+    for i in 0..parts.len() - 1 { if parts[i] == "__tests__" || parts[i] == "test" || parts[i] == "tests" { testing = true } }
+    w.r.testing = testing
+    w.children(0, 0)
+    let Web { r, .. } = move w
+    r
+}
+
+/// Whether a function gives back an object written there, `({ add, close })`.
+priv fn gives_object(r: Reader, n: u32) -> bool {
+    let n = n
+    while n != NONE {
+        match r.kind(n) {
+            trees.k.OBJECT => return true
+            trees.k.PARENTHESIZED_EXPRESSION | trees.k.AS_EXPRESSION | trees.k.SATISFIES_EXPRESSION => n = r.first(n)
+            _ => return false
+        }
+    }
+    false
+}
+
+@inline
+priv fn is_function(k: u16) -> bool { k == trees.k.ARROW_FUNCTION || k == trees.k.FUNCTION_EXPRESSION || k == trees.k.GENERATOR_FUNCTION }
+
+fn Web.children(mut w: Web, n: u32, scope: u32) {
+    let c = w.r.first(n)
+    while c != NONE { w.statement(c, scope); c = w.r.after(c) }
+}
+
+/// The text of a string without its quotes.
+priv fn Web.quoted(w: Web, n: u32) -> str { without(w.r.str(n).to_owned(), "\"'`") }
+
+/// The file a string names, from `import`, `require` or `export … from`.
+fn Web.module(mut w: Web, n: u32) -> u32 {
+    let sym = w.r.facts.sym(w.quoted(n))
+    let module = w.r.at(.File(sym), 0, n)
+    let inner = w.r.first(n)
+    w.r.write(if inner == NONE { n } else { inner }, .Either(module))
+    module
+}
+
+fn Web.of_module(mut w: Web, module: u32, name: u32, n: u32) -> u32 { w.r.at(.Member { of: module, name, path: true, called: false }, 0, n) }
+
+/// Adds a name for something that's elsewhere.
+fn Web.import(mut w: Web, path: u32, name: u32, n: u32, scope: u32) {
+    let at = w.r.facts.imports.len().to_u32()
+    w.r.facts.imports.push(Import { path, glob: false })
+    let d = w.r.def_as(n, name, .Import, scope, 0, .Import(at))
+    let _ = w.r.facts.define(d)
+}
+
+fn Web.statement(mut w: Web, n: u32, scope: u32) {
+    if !w.r.enter() { return }
+    w.statement_in(n, scope)
+    w.r.leave()
+}
+
+fn Web.statement_in(mut w: Web, n: u32, scope: u32) {
+    match w.r.kind(n) {
+        trees.k.IMPORT_STATEMENT => w.imports(n, scope)
+        trees.k.EXPORT_STATEMENT => w.export(n, scope)
+        trees.k.FUNCTION_DECLARATION | trees.k.GENERATOR_FUNCTION_DECLARATION | trees.k.FUNCTION_SIGNATURE => {
+            let name = w.r.field(n, trees.f.NAME)
+            if name == NONE { return }
+            w.r.own(name)
+            let bind = w.function(n, scope, NONE, NONE)
+            w.r.disown()
+            let def = w.r.define(name, .Function, scope, 0, bind)
+            let said = w.r.field(n, trees.f.BODY) == NONE
+            w.r.list_as(def, n, if said { "overload" } else { "" })
+        }
+        trees.k.CLASS_DECLARATION | trees.k.ABSTRACT_CLASS_DECLARATION => { let _ = w.class(n, scope) }
+        trees.k.INTERFACE_DECLARATION => w.interface(n, scope)
+        trees.k.TYPE_ALIAS_DECLARATION => w.alias(n, scope)
+        trees.k.ENUM_DECLARATION => w.enumeration(n, scope)
+        trees.k.INTERNAL_MODULE | trees.k.MODULE => {
+            let inner = w.r.block(scope)
+            let name = w.r.field(n, trees.f.NAME)
+            if w.r.kind(name) == trees.k.IDENTIFIER { let _ = w.r.define(name, .Module, scope, 0, .Scope(inner)) }
+            let body = w.r.field(n, trees.f.BODY)
+            if body != NONE { w.children(body, inner) }
+        }
+        trees.k.LEXICAL_DECLARATION | trees.k.VARIABLE_DECLARATION => {
+            let constant = w.r.kind(w.r.field(n, trees.f.KIND)) == trees.k.KW_CONST
+            for part in w.r.named(n) { if w.r.kind(part) == trees.k.VARIABLE_DECLARATOR { w.declared(part, constant, scope) } }
+        }
+        trees.k.STATEMENT_BLOCK | trees.k.SWITCH_BODY | trees.k.CLASS_STATIC_BLOCK | trees.k.FOR_STATEMENT => {
+            let inner = w.r.block(scope)
+            w.children(n, inner)
+        }
+        trees.k.FOR_IN_STATEMENT => {
+            let inner = w.r.block(scope)
+            let of = w.expr_at(n, trees.f.RIGHT, scope)
+            let values = w.r.kind(w.r.field(n, trees.f.OPERATOR)) == trees.k.KW_OF
+            let left = w.r.field(n, trees.f.LEFT)
+            if left != NONE {
+                if w.r.field(n, trees.f.KIND) != NONE {
+                    let each = w.r.at(if values { .Each(of) } else { .Lit(.Str) }, scope, left)
+                    w.pattern(left, inner, each, .Variable)
+                } else { let _ = w.expr(left, inner) }
+            }
+            let body = w.r.field(n, trees.f.BODY)
+            if body != NONE { w.statement(body, inner) }
+        }
+        trees.k.CATCH_CLAUSE => {
+            let inner = w.r.block(scope)
+            let param = w.r.field(n, trees.f.PARAMETER)
+            if param != NONE {
+                let value = w.r.unknown(inner, param)
+                w.pattern(param, inner, value, .Variable)
+            }
+            let body = w.r.field(n, trees.f.BODY)
+            if body != NONE { w.children(body, inner) }
+        }
+        trees.k.RETURN_STATEMENT => {
+            let value = w.r.first(n)
+            if value != NONE {
+                let last = w.r.returns.len()
+                let want = if last > 0 { w.r.returns[last - 1].want } else { NONE }
+                let was = w.passed
+                w.passed = w.inside && !gives_object(w.r, value)
+                let given = w.value(value, scope, want)
+                w.passed = was
+                if last > 0 { w.r.returns[last - 1].all.push(given) }
+            }
+        }
+        trees.k.LABELED_STATEMENT => { let body = w.r.field(n, trees.f.BODY); if body != NONE { w.statement(body, scope) } }
+        trees.k.BREAK_STATEMENT | trees.k.CONTINUE_STATEMENT => {}
+        trees.k.EXPRESSION_STATEMENT | trees.k.IF_STATEMENT | trees.k.ELSE_CLAUSE | trees.k.WHILE_STATEMENT | trees.k.DO_STATEMENT | trees.k.TRY_STATEMENT | trees.k.FINALLY_CLAUSE | trees.k.SWITCH_STATEMENT | trees.k.SWITCH_CASE | trees.k.SWITCH_DEFAULT | trees.k.THROW_STATEMENT | trees.k.AMBIENT_DECLARATION | trees.k.ERROR => w.children(n, scope)
+        _ => { let _ = w.expr(n, scope) }
+    }
+}
+
+/// `name = value` of a `const`, `let` or `var`.
+fn Web.declared(mut w: Web, n: u32, constant: bool, scope: u32) {
+    let name = w.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let value = w.r.field(n, trees.f.VALUE)
+    if value != NONE && w.required(name, value, scope) { return }
+    let ty = w.r.field(n, trees.f.TYPE)
+    let want = if ty == NONE { NONE } else { let ty = w.annotation(ty, scope); w.r.at(.Typed(ty), scope, name) }
+    let runs = is_function(w.r.kind(value))
+    let plain = w.r.kind(name) == trees.k.IDENTIFIER
+    let owns = plain && (runs || scope == 0 && w.r.kind(value) == trees.k.OBJECT)
+    if owns { w.r.own(name) }
+    let given = if value == NONE { NONE } else { w.value(value, scope, want) }
+    if owns { w.r.disown() }
+    let kind: Kind = if runs { .Function } else if constant && scope == 0 { .Const } else { .Variable }
+    let of = if want != NONE { want } else if value != NONE { given } else { w.r.unknown(scope, name) }
+    w.pattern(name, scope, of, kind)
+    if plain && kind is .Function | .Const {
+        let sym = w.r.sym(name)
+        if w.r.facts.had(scope, sym) is .Some(had) { w.r.list(had.b, n) }
+    }
+}
+
+/// `const sync = require("./sync")`, and `const { run } = …`: imports, as they'd be written now.
+fn Web.required(mut w: Web, name: u32, value: u32, scope: u32) -> bool {
+    let function = w.r.field(value, trees.f.FUNCTION)
+    let list = w.r.field(value, trees.f.ARGUMENTS)
+    if function == NONE || list == NONE { return false }
+    let list = w.r.named(list)
+    if list.len() != 1 || w.r.str(function) != "require" || w.r.kind(list[0]) != trees.k.STRING { return false }
+    let whole = w.r.kind(name) == trees.k.IDENTIFIER
+    if !whole && w.r.kind(name) != trees.k.OBJECT_PATTERN { return false }
+    let parts: Vec<u32> = if whole { [] } else { w.r.named(name) }
+    for part in parts {
+        let k = w.r.kind(part)
+        let plain = k == trees.k.SHORTHAND_PROPERTY_IDENTIFIER_PATTERN || k == trees.k.PAIR_PATTERN && w.r.kind(w.r.field(part, trees.f.KEY)) == trees.k.PROPERTY_IDENTIFIER && w.r.kind(w.r.field(part, trees.f.VALUE)) == trees.k.IDENTIFIER
+        if !plain { return false }
+    }
+    let module = w.module(list[0])
+    if whole {
+        let sym = w.r.sym(name)
+        w.import(module, sym, name, scope)
+        w.r.write(name, .Either(module))
+    }
+    for part in parts {
+        let (key, called) = (w.r.field(part, trees.f.KEY), w.r.field(part, trees.f.VALUE))
+        if key == NONE || called == NONE { key = part; called = part }
+        let sym = w.r.sym(key)
+        let path = w.of_module(module, sym, key)
+        w.r.write(key, .Either(path))
+        if called != key { w.r.write(called, .Either(path)) }
+        let sym = w.r.sym(called)
+        w.import(path, sym, called, scope)
+    }
+    true
+}
+
+fn Web.imports(mut w: Web, n: u32, scope: u32) {
+    let source = w.r.field(n, trees.f.SOURCE)
+    if source == NONE {
+        let c = w.r.first(n)
+        while c != NONE { if w.r.kind(c) == trees.k.IMPORT_REQUIRE_CLAUSE { source = w.r.field(c, trees.f.SOURCE); break }; c = w.r.after(c) }
+    }
+    if source == NONE { return }
+    let module = w.module(source)
+    for clause in w.r.named(n) {
+        if w.r.kind(clause) != trees.k.IMPORT_CLAUSE && w.r.kind(clause) != trees.k.IMPORT_REQUIRE_CLAUSE { continue }
+        for part in w.r.named(clause) {
+            match w.r.kind(part) {
+                trees.k.IDENTIFIER => {
+                    let default = w.r.facts.sym("default")
+                    let path = w.of_module(module, default, part)
+                    let name = w.r.sym(part)
+                    w.import(path, name, part, scope)
+                    w.r.write(part, .Either(path))
+                }
+                trees.k.NAMESPACE_IMPORT => {
+                    let name = w.r.first(part)
+                    if name != NONE {
+                        let sym = w.r.sym(name)
+                        w.import(module, sym, name, scope)
+                        w.r.write(name, .Either(module))
+                    }
+                }
+                trees.k.NAMED_IMPORTS => {
+                    for one in w.r.named(part) {
+                        let name = w.r.field(one, trees.f.NAME)
+                        if name == NONE { continue }
+                        let sym = w.r.sym(name)
+                        let path = w.of_module(module, sym, name)
+                        w.r.write(name, .Either(path))
+                        let called = w.r.field(one, trees.f.ALIAS)
+                        if called == NONE { called = name } else { w.r.write(called, .Either(path)) }
+                        let sym = w.r.sym(called)
+                        w.import(path, sym, called, scope)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn Web.export(mut w: Web, n: u32, scope: u32) {
+    let source = w.r.field(n, trees.f.SOURCE)
+    let module = if source == NONE { NONE } else { w.module(source) }
+    let default = w.r.facts.sym("default")
+    let whole = w.r.has(n, trees.k.KW_DEFAULT) || w.r.has(n, trees.k.S_ASSIGN)
+    for part in w.r.named(n) {
+        match w.r.kind(part) {
+            trees.k.EXPORT_CLAUSE => {
+                for one in w.r.named(part) {
+                    let name = w.r.field(one, trees.f.NAME)
+                    if name == NONE { continue }
+                    let sym = w.r.sym(name)
+                    let path = NONE
+                    if module != NONE {
+                        path = w.of_module(module, sym, name)
+                        w.r.write(name, .Either(path))
+                    } else { path = w.expr(name, scope) }
+                    let called = w.r.field(one, trees.f.ALIAS)
+                    if called != NONE { w.r.write(called, .Either(path)) }
+                    if module != NONE || called != NONE {
+                        if called == NONE { called = name }
+                        let sym = w.r.sym(called)
+                        w.import(path, sym, called, scope)
+                    }
+                }
+            }
+            trees.k.NAMESPACE_EXPORT => {
+                let name = w.r.first(part)
+                if module != NONE && name != NONE {
+                    let sym = w.r.sym(name)
+                    w.import(module, sym, name, scope)
+                    w.r.write(name, .Either(module))
+                }
+            }
+            trees.k.DECORATOR => w.children(part, scope)
+            trees.k.STRING => {}
+            _ => {
+                w.statement(part, scope)
+                if !whole { continue }
+                // `export default function name() {}`, or of a value.
+                let name = w.r.field(part, trees.f.NAME)
+                if name == NONE && w.r.kind(part) == trees.k.IDENTIFIER { name = part }
+                if name == NONE {
+                    let d = w.r.def_as(part, default, .Const, scope, 0, .None)
+                    let _ = w.r.facts.define(d)
+                    continue
+                }
+                let sym = w.r.sym(name)
+                let path = w.r.at(.Name(sym), scope, name)
+                w.import(path, default, part, scope)
+            }
+        }
+    }
+    if module != NONE && w.r.has(n, trees.k.S_STAR) {
+        let at = w.r.facts.imports.len().to_u32()
+        w.r.facts.imports.push(Import { path: module, glob: true })
+        w.r.facts.globs.push(Pair { a: scope, b: at })
+    }
+}
+
+// Functions.
+
+fn Web.generics(mut w: Web, n: u32, scope: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let part = w.r.first(w.r.field(n, trees.f.TYPE_PARAMETERS))
+    while part != NONE {
+        let name = w.r.field(part, trees.f.NAME)
+        if name != NONE {
+            let of = w.r.first(w.r.field(part, trees.f.CONSTRAINT))
+            let bounds = if of == NONE { w.r.untyped() } else { w.ty(of, scope) }
+            let value = w.r.first(w.r.field(part, trees.f.VALUE))
+            if value != NONE { let _ = w.ty(value, scope) }
+            let _ = w.r.define(name, .TypeParam, scope, 0, .Bounds(bounds))
+            all.push(w.r.sym(name))
+        }
+        part = w.r.after(part)
+    }
+    all
+}
+
+/// A function's parameters, into `scope`. `closure` is the function as a value, and `want` what's
+/// wanted of it, for those whose types aren't written.
+fn Web.params(mut w: Web, n: u32, scope: u32, closure: u32, want: u32) -> Vec<u32> {
+    let one = w.r.field(n, trees.f.PARAMETER)
+    let list = w.r.field(n, trees.f.PARAMETERS)
+    let parts: Vec<u32> = if one != NONE { [one] } else if list != NONE { w.r.named(list) } else { [] }
+    let all: Vec<u32> = []
+    for part in parts {
+        if w.r.kind(part) == trees.k.DECORATOR { w.children(part, scope); continue }
+        let pattern = w.r.field(part, trees.f.PATTERN)
+        if pattern == NONE { pattern = part }
+        let at = all.len().to_u32()
+        let said = w.r.field(part, trees.f.TYPE)
+        let ty = if said == NONE { w.r.untyped() } else { w.annotation(said, scope) }
+        let given = w.r.field(part, trees.f.VALUE)
+        let value = if given == NONE { NONE } else { w.expr(given, scope) }
+        if w.r.kind(pattern) == trees.k.THIS {
+            let last = w.this.len()
+            if last > 0 { w.this[last - 1] = ty }
+            continue
+        }
+        let of = if said != NONE { w.r.at(.Typed(ty), scope, pattern) }
+        else if closure != NONE && want == NONE { w.r.at(.Given { closure, at }, scope, pattern) }
+        else if closure != NONE { w.r.at(.Taken { of: want, at }, scope, pattern) }
+        else if given != NONE { value } else { w.r.unknown(scope, pattern) }
+        if said == NONE { ty = w.r.facts.ty(.Of(of)) }
+        all.push(ty)
+        w.pattern(pattern, scope, of, .Param)
+    }
+    all
+}
+
+/// Reads a function: what it is, and what each `return` in it gives.
+fn Web.function(mut w: Web, n: u32, scope: u32, closure: u32, wants: u32) -> Bind {
+    let scope = w.r.block(scope)
+    let generics = w.generics(n, scope)
+    // An arrow function's `this` is that of what's around it.
+    let own = w.r.kind(n) != trees.k.ARROW_FUNCTION
+    if own { w.this.push(NONE) }
+    let params = w.params(n, scope, closure, wants)
+    let said = w.r.field(n, trees.f.RETURN_TYPE)
+    let ret = if said == NONE { NONE } else { w.annotation(said, scope) }
+    let returns: Vec<u32> = []
+    let (inside, passed) = (w.inside, w.passed)
+    w.inside = true
+    w.passed = true
+    let body = w.r.field(n, trees.f.BODY)
+    if body != NONE {
+        let want = if said != NONE { w.r.at(.Typed(ret), scope, body) } else if closure != NONE && wants != NONE { w.r.at(.Call { of: wants, args: Run {} }, scope, body) } else { NONE }
+        if want != NONE && w.r.has(n, trees.k.KW_ASYNC) { want = w.r.at(.Await(want), scope, body) }
+        if w.r.kind(body) == trees.k.STATEMENT_BLOCK {
+            w.r.returns.push(Returned { want })
+            w.children(body, scope)
+            if (try w.r.returns.pop()) is .Ok(all) { returns = all.all.clone() }
+        } else {
+            w.passed = !gives_object(w.r, body)
+            returns.push(w.value(body, scope, want))
+        }
+    }
+    w.inside = inside
+    w.passed = passed
+    if own { let _ = try w.this.pop() }
+    if said == NONE { ret = w.r.untyped() }
+    let params = w.r.facts.list(params)
+    let generics = w.r.facts.list(generics)
+    let returns = w.r.facts.list(returns)
+    w.r.func(Func { params, ret, generics, returns, getter: w.r.has(n, trees.k.KW_GET) })
+}
+
+/// Names what a pattern takes out of `value`.
+fn Web.pattern(mut w: Web, n: u32, scope: u32, value: u32, kind: Kind) {
+    if !w.r.enter() { return }
+    match w.r.kind(n) {
+        trees.k.IDENTIFIER => { let _ = w.r.define(n, kind, scope, 0, .Init(value)) }
+        trees.k.OBJECT_PATTERN => for part in w.r.named(n) { w.taken_out(part, scope, value, kind) }
+        trees.k.ARRAY_PATTERN => {
+            for slot in w.r.slots(n) {
+                let of = if w.r.kind(slot.b) == trees.k.REST_PATTERN { value } else { w.r.at(.Part { of: value, at: slot.a }, scope, slot.b) }
+                w.pattern(slot.b, scope, of, kind)
+            }
+        }
+        trees.k.ASSIGNMENT_PATTERN => {
+            let _ = w.expr_at(n, trees.f.RIGHT, scope)
+            let left = w.r.field(n, trees.f.LEFT)
+            if left != NONE { w.pattern(left, scope, value, kind) }
+        }
+        trees.k.REST_PATTERN => { let inner = w.r.first(n); if inner != NONE { w.pattern(inner, scope, value, kind) } }
+        _ => { let _ = w.expr(n, scope) }
+    }
+    w.r.leave()
+}
+
+/// One part of `{ a, b: c, d = 1 }`.
+priv fn Web.taken_out(mut w: Web, part: u32, scope: u32, value: u32, kind: Kind) {
+    let name = part
+    if w.r.kind(part) == trees.k.OBJECT_ASSIGNMENT_PATTERN {
+        let left = w.r.field(part, trees.f.LEFT)
+        if left != NONE { name = left }
+        let _ = w.expr_at(part, trees.f.RIGHT, scope)
+    }
+    match w.r.kind(name) {
+        trees.k.SHORTHAND_PROPERTY_IDENTIFIER_PATTERN => {
+            let member = w.member_of(value, name, scope)
+            let d = w.r.def(name, kind, scope, 0, .Init(member))
+            let own = w.r.facts.define(d)
+            w.r.write(name, .Key { path: value, name: d.name, own })
+        }
+        trees.k.PAIR_PATTERN => {
+            let key = w.r.field(name, trees.f.KEY)
+            let to = w.r.field(name, trees.f.VALUE)
+            if key == NONE || to == NONE { return }
+            let member = w.member_of(value, key, scope)
+            if w.r.kind(key) == trees.k.PROPERTY_IDENTIFIER { w.r.write(key, .Value(member)) } else { w.children(key, scope) }
+            w.pattern(to, scope, member, kind)
+        }
+        _ => w.pattern(name, scope, value, kind)
+    }
+}
+
+fn Web.member_of(mut w: Web, of: u32, n: u32, scope: u32) -> u32 { let name = w.r.sym(n); w.r.at(.Member { of, name, path: false, called: false }, scope, n) }
+
+// Types with names.
+
+/// Reads a class. Its definition, if it has a name.
+fn Web.class(mut w: Web, n: u32, scope: u32) -> u32 {
+    let name = w.r.field(n, trees.f.NAME)
+    let id = w.r.facts.types.len().to_u32()
+    if name != NONE { let _ = w.r.start(name, .Class, scope, 0) } else { let _ = w.r.own_type(n, scope, [], []) }
+    let was = w.passed
+    w.passed = false
+    let def = w.r.facts.types[id.to_u64()].def
+    if name != NONE { w.r.list(def, n); w.r.own(name) }
+    let inner = w.r.facts.scope(scope, .Class(id))
+    let generics = w.generics(n, inner)
+    let bases: Vec<u32> = []
+    for part in w.r.named(n) {
+        if w.r.kind(part) == trees.k.DECORATOR { w.children(part, scope); continue }
+        if w.r.kind(part) != trees.k.CLASS_HERITAGE { continue }
+        for clause in w.r.named(part) {
+            if w.r.kind(clause) != trees.k.EXTENDS_CLAUSE { let _ = w.tys(clause, inner); continue }
+            let args = w.tys(w.r.field(clause, trees.f.TYPE_ARGUMENTS), inner)
+            let of = w.r.field(clause, trees.f.VALUE)
+            if of == NONE { continue }
+            let of = w.expr(of, scope)
+            if !args.is_empty() { let args = w.r.facts.list(args); of = w.r.at(.With { of, args }, scope, clause) }
+            bases.push(w.r.facts.ty(.Of(of)))
+        }
+    }
+    let members: Vec<Member> = []
+    w.own.push([])
+    for part in w.r.named_of(w.r.field(n, trees.f.BODY)) { w.class_part(part, inner, mut members) }
+    let given = if (try w.own.pop()) is .Ok(own) { w.r.facts.keep(own.clone()) } else { Run {} }
+    w.r.finish(id, generics, members, bases, NONE)
+    w.r.facts.types[id.to_u64()].given = given
+    if name != NONE { w.r.disown() }
+    w.passed = was
+    w.r.facts.ty(.Own(def))
+}
+
+fn Web.class_part(mut w: Web, n: u32, scope: u32, mut members: Vec<Member>) {
+    let name = w.r.field(n, trees.f.NAME)
+    if w.r.kind(name) == trees.k.COMPUTED_PROPERTY_NAME { name = NONE }
+    for part in w.r.named(n) { if w.r.kind(part) == trees.k.DECORATOR || w.r.kind(part) == trees.k.COMPUTED_PROPERTY_NAME { w.children(part, scope) } }
+    match w.r.kind(n) {
+        trees.k.METHOD_DEFINITION | trees.k.METHOD_SIGNATURE | trees.k.ABSTRACT_METHOD_SIGNATURE => {
+            let listed = !w.passed && !w.r.owners.is_empty()
+            if listed && name != NONE { w.r.own(name) }
+            let bind = w.function(n, scope, NONE, NONE)
+            if listed && name != NONE { w.r.disown() }
+            if name == NONE { return }
+            let def = w.r.member(name, .Function, scope, bind, mut members)
+            if listed { w.r.list(def, n) }
+            if w.r.str(name) == "constructor" { w.fields_too(n, mut members) }
+        }
+        trees.k.PUBLIC_FIELD_DEFINITION | trees.k.PROPERTY_SIGNATURE => {
+            let said = w.r.field(n, trees.f.TYPE)
+            let ty = if said == NONE { NONE } else { w.annotation(said, scope) }
+            let want = if said == NONE { NONE } else { w.r.at(.Typed(ty), scope, n) }
+            let value = w.r.field(n, trees.f.VALUE)
+            let given = if value == NONE { NONE } else { w.value(value, scope, want) }
+            let bind: Bind = if said != NONE { .Ann(ty) } else if value != NONE { .Init(given) } else { .None }
+            let runs = is_function(w.r.kind(value))
+            if name != NONE {
+                let def = w.r.member(name, if runs { .Function } else { .Field }, scope, bind, mut members)
+                if runs { w.r.list(def, n) }
+            }
+        }
+        trees.k.CLASS_STATIC_BLOCK => { let body = w.r.field(n, trees.f.BODY); if body != NONE { w.statement(body, scope) } }
+        trees.k.DECORATOR => {}
+        trees.k.CALL_SIGNATURE => {
+            // What it is to call something of this type.
+            let bind = w.function(n, scope, NONE, NONE)
+            let name = w.r.facts.sym("()")
+            let d = w.r.def_as(n, name, .Function, scope, 0, bind)
+            let id = w.r.facts.hold(d)
+            members.push(Member { name, def: id })
+        }
+        trees.k.INDEX_SIGNATURE | trees.k.CONSTRUCT_SIGNATURE => {
+            let inner = w.r.block(scope)
+            let _ = w.generics(n, inner)
+            let name = w.r.field(n, trees.f.NAME)
+            if name != NONE { let bounds = w.r.untyped(); let _ = w.r.define(name, .Param, inner, 0, .Ann(bounds)) }
+            for part in w.r.named(n) {
+                match w.r.kind(part) {
+                    trees.k.FORMAL_PARAMETERS => { let _ = w.params(n, inner, NONE, NONE) }
+                    trees.k.TYPE_PARAMETERS | trees.k.IDENTIFIER => {}
+                    trees.k.MAPPED_TYPE_CLAUSE => w.mapped(part, inner)
+                    _ => { let _ = w.annotation(part, inner) }
+                }
+            }
+        }
+        _ => w.children(n, scope)
+    }
+}
+
+/// `constructor(private db: Db)` is a field too.
+priv fn Web.fields_too(mut w: Web, n: u32, mut members: Vec<Member>) {
+    for param in w.r.named_of(w.r.field(n, trees.f.PARAMETERS)) {
+        if !w.r.has(param, trees.k.ACCESSIBILITY_MODIFIER) && !w.r.has(param, trees.k.KW_READONLY) { continue }
+        let name = w.r.field(param, trees.f.PATTERN)
+        if name == NONE { continue }
+        let (line, col) = w.r.facts.place(w.r.from(name))
+        let sym = w.r.sym(name)
+        let i = w.r.facts.defs.len()
+        while i > 0 {
+            i -= 1
+            let d = w.r.facts.defs[i]
+            if d.line == line && d.col == col && d.name == sym { members.push(Member { name: sym, def: i.to_u32() }); break }
+        }
+    }
+}
+
+/// `[K in keyof T as …]`.
+fn Web.mapped(mut w: Web, n: u32, scope: u32) {
+    let ty = w.r.field(n, trees.f.TYPE)
+    let of = if ty == NONE { w.r.untyped() } else { w.ty(ty, scope) }
+    let name = w.r.field(n, trees.f.NAME)
+    if name != NONE { let _ = w.r.define(name, .TypeParam, scope, 0, .Bounds(of)) }
+    let alias = w.r.field(n, trees.f.ALIAS)
+    if alias != NONE { let _ = w.ty(alias, scope) }
+}
+
+fn Web.members(mut w: Web, body: u32, scope: u32) -> Vec<Member> {
+    let members: Vec<Member> = []
+    for part in w.r.named_of(body) { w.class_part(part, scope, mut members) }
+    members
+}
+
+fn Web.interface(mut w: Web, n: u32, scope: u32) {
+    let name = w.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let id = w.r.start(name, .Interface, scope, 0)
+    w.r.list(w.r.facts.types[id.to_u64()].def, n)
+    w.r.own(name)
+    let inner = w.r.facts.scope(scope, .Class(id))
+    let generics = w.generics(n, inner)
+    let bases: Vec<u32> = []
+    for part in w.r.named(n) { if w.r.kind(part) == trees.k.EXTENDS_TYPE_CLAUSE { for ty in w.tys(part, inner) { bases.push(ty) } } }
+    let members = w.members(w.r.field(n, trees.f.BODY), inner)
+    w.r.disown()
+    w.r.finish(id, generics, members, bases, NONE)
+}
+
+fn Web.alias(mut w: Web, n: u32, scope: u32) {
+    let name = w.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let id = w.r.start(name, .Alias, scope, 0)
+    w.r.list(w.r.facts.types[id.to_u64()].def, n)
+    let inner = w.r.block(scope)
+    let generics = w.generics(n, inner)
+    let ty = w.r.field(n, trees.f.VALUE)
+    let of = if ty == NONE { w.r.untyped() } else { w.ty(ty, inner) }
+    w.r.finish(id, generics, [], [], of)
+}
+
+fn Web.enumeration(mut w: Web, n: u32, scope: u32) {
+    let name = w.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let id = w.r.start(name, .Enum, scope, 0)
+    let def = w.r.facts.types[id.to_u64()].def
+    w.r.list(def, n)
+    let own = w.r.facts.ty(.Own(def))
+    let inner = w.r.block(scope)
+    let members: Vec<Member> = []
+    for part in w.r.named_of(w.r.field(n, trees.f.BODY)) {
+        let name = w.r.field(part, trees.f.NAME)
+        if name == NONE { name = part }
+        let _ = w.expr_at(part, trees.f.VALUE, inner)
+        if w.r.kind(name) == trees.k.PROPERTY_IDENTIFIER || w.r.kind(name) == trees.k.STRING { let _ = w.r.member(name, .Variant, inner, .Ann(own), mut members) }
+    }
+    w.r.finish(id, [], members, [], NONE)
+}
+
+// Types where they're used.
+
+/// The type in `: T`.
+fn Web.annotation(mut w: Web, n: u32, scope: u32) -> u32 {
+    match w.r.kind(n) {
+        trees.k.TYPE_ANNOTATION | trees.k.ASSERTS_ANNOTATION | trees.k.TYPE_PREDICATE_ANNOTATION | trees.k.CONSTRAINT | trees.k.DEFAULT_TYPE | trees.k.OMITTING_TYPE_ANNOTATION | trees.k.ADDING_TYPE_ANNOTATION | trees.k.OPTING_TYPE_ANNOTATION => w.inner_ty(n, scope)
+        _ => w.ty(n, scope)
+    }
+}
+
+priv fn Web.inner_ty(mut w: Web, n: u32, scope: u32) -> u32 { let c = w.r.first(n); if c == NONE { w.r.untyped() } else { w.ty(c, scope) } }
+
+fn Web.ty(mut w: Web, n: u32, scope: u32) -> u32 {
+    if !w.r.enter() { return w.r.untyped() }
+    let ty = w.ty_in(n, scope)
+    w.r.leave()
+    ty
+}
+
+fn Web.tys(mut w: Web, n: u32, scope: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let c = w.r.first(n)
+    while c != NONE { all.push(w.ty(c, scope)); c = w.r.after(c) }
+    all
+}
+
+fn Web.ty_in(mut w: Web, n: u32, scope: u32) -> u32 {
+    let what: TyExpr = match w.r.kind(n) {
+        trees.k.TYPE_IDENTIFIER | trees.k.IDENTIFIER => {
+            let name = w.r.sym(n)
+            let path = w.r.at(.Name(name), scope, n)
+            w.r.write(n, .Type(path))
+            .Path { path, args: Run {} }
+        }
+        trees.k.NESTED_TYPE_IDENTIFIER => {
+            let of = w.r.field(n, trees.f.MODULE)
+            let name = w.r.field(n, trees.f.NAME)
+            if of == NONE || name == NONE { return w.r.untyped() }
+            let of = w.expr(of, scope)
+            let sym = w.r.sym(name)
+            let path = w.r.at(.Member { of, name: sym, path: true, called: false }, scope, name)
+            w.r.write(name, .Type(path))
+            .Path { path, args: Run {} }
+        }
+        trees.k.GENERIC_TYPE => {
+            let args = w.tys(w.r.field(n, trees.f.TYPE_ARGUMENTS), scope)
+            let name = w.r.field(n, trees.f.NAME)
+            if name == NONE { return w.r.untyped() }
+            let base = w.ty(name, scope)
+            let count = args.len()
+            let known: Option<TyExpr> = match w.r.str(name).to_owned() {
+                "Array" | "ReadonlyArray" | "Set" | "ReadonlySet" | "Iterable" | "Iterator" | "Generator" | "IterableIterator" | "WeakSet" | "ArrayLike" => if count > 0 { .Some(.List(args[0])) } else { .None }
+                "Map" | "ReadonlyMap" | "WeakMap" => if count == 2 { .Some(w.r.named_ty("Map", args)) } else { .None }
+                "Record" => if count == 2 { .Some(w.r.named_ty("Record", args)) } else { .None }
+                "Promise" | "PromiseLike" => if count == 1 { .Some(w.r.named_ty("Promise", args)) } else { .None }
+                "Partial" | "Required" | "Readonly" | "NonNullable" | "Pick" | "Omit" | "Extract" | "Exclude" => { if count > 0 { return args[0] }; .None }
+                "ReturnType" => if count == 1 {
+                    let of = w.r.at(.Typed(args[0]), scope, n)
+                    .Some(.Of(w.r.at(.Call { of, args: Run {} }, scope, n)))
+                } else { .None }
+                "InstanceType" => { if count == 1 { return args[0] }; .None }
+                _ => .None
+            }
+            if known is .Some(k) { k } else if w.r.facts.tys[base.to_u64()] is .Path { path, .. } { .Path { path, args: w.r.facts.list(args) } } else { .Unknown }
+        }
+        trees.k.PREDEFINED_TYPE => match w.r.str(n).to_owned() {
+            "string" => w.r.named_ty("str", [])
+            "number" | "boolean" | "bigint" => w.r.named_ty("number", [])
+            _ => .Unknown
+        }
+        trees.k.UNION_TYPE | trees.k.INTERSECTION_TYPE => {
+            let all: Vec<u32> = []
+            for part in w.r.named(n) {
+                let nothing = w.r.kind(part) == trees.k.LITERAL_TYPE || w.r.str(part) == "undefined" || w.r.str(part) == "null"
+                let ty = w.ty(part, scope)
+                if !nothing { all.push(ty) }
+            }
+            if all.len() == 1 { return all[0] }
+            .Bounds(w.r.facts.list(all))
+        }
+        trees.k.ARRAY_TYPE => { let of = w.r.first(n); if of == NONE { .Unknown } else { .List(w.ty(of, scope)) } }
+        trees.k.TUPLE_TYPE => { let all = w.tys(n, scope); .Tuple(w.r.facts.list(all)) }
+        trees.k.REQUIRED_PARAMETER | trees.k.OPTIONAL_PARAMETER => {
+            // `[start: number, end: number]`.
+            let ty = w.r.field(n, trees.f.TYPE)
+            return if ty == NONE { w.r.untyped() } else { w.annotation(ty, scope) }
+        }
+        trees.k.READONLY_TYPE | trees.k.PARENTHESIZED_TYPE | trees.k.OPTIONAL_TYPE => return w.inner_ty(n, scope)
+        trees.k.FUNCTION_TYPE | trees.k.CONSTRUCTOR_TYPE => {
+            let inner = w.r.block(scope)
+            let _ = w.generics(n, inner)
+            let params = w.params(n, inner, NONE, NONE)
+            let said = w.r.field(n, trees.f.RETURN_TYPE)
+            if said == NONE { said = w.r.field(n, trees.f.TYPE) }
+            let ret = if said == NONE { w.r.untyped() } else { w.annotation(said, inner) }
+            .Fn { params: w.r.facts.list(params), ret }
+        }
+        trees.k.OBJECT_TYPE => {
+            // Its type before what's in it, for `this`.
+            let id = w.r.facts.types.len()
+            let ty = w.r.own_type(n, scope, [], [])
+            let inner = w.r.block(scope)
+            let was = w.passed
+            w.passed = true
+            let members = w.members(n, inner)
+            w.passed = was
+            let members = w.r.facts.keep(members)
+            w.r.facts.types[id].members = members
+            return ty
+        }
+        trees.k.TYPE_QUERY => { let of = w.r.first(n); if of == NONE { .Unknown } else { .Of(w.expr(of, scope)) } }
+        trees.k.LOOKUP_TYPE => {
+            let first = w.r.first(n)
+            if first == NONE { return w.r.untyped() }
+            let of = w.ty(first, scope)
+            let at = w.r.after(first)
+            if at == NONE { return w.r.untyped() }
+            let of = w.r.at(.Typed(of), scope, n)
+            let key = if w.r.kind(at) == trees.k.LITERAL_TYPE { w.r.first(at) } else { NONE }
+            if w.r.kind(key) == trees.k.STRING {
+                let name = w.r.facts.sym(w.quoted(key))
+                .Of(w.r.at(.Member { of, name, path: false, called: false }, scope, key))
+            } else {
+                let _ = w.ty(at, scope)
+                .Of(w.r.at(.Index(of), scope, n))
+            }
+        }
+        trees.k.CONDITIONAL_TYPE => {
+            let inner = w.r.block(scope)
+            for f in [trees.f.LEFT, trees.f.RIGHT] { let part = w.r.field(n, f); if part != NONE { let _ = w.ty(part, inner) } }
+            let all: Vec<u32> = []
+            for f in [trees.f.CONSEQUENCE, trees.f.ALTERNATIVE] { let part = w.r.field(n, f); if part != NONE { all.push(w.ty(part, inner)) } }
+            .Any(w.r.facts.list(all))
+        }
+        trees.k.INFER_TYPE => {
+            let name = w.r.first(n)
+            if name != NONE {
+                let ty = w.r.child(n, 1, true)
+                let bounds = if ty == NONE { w.r.untyped() } else { w.ty(ty, scope) }
+                let _ = w.r.define(name, .TypeParam, scope, 0, .Bounds(bounds))
+            }
+            .Unknown
+        }
+        trees.k.THIS_TYPE => .Of(w.r.at(.SelfValue, scope, n))
+        trees.k.TYPE_PREDICATE => {
+            let name = w.r.field(n, trees.f.NAME)
+            if w.r.kind(name) == trees.k.IDENTIFIER { let _ = w.expr(name, scope) }
+            let ty = w.r.field(n, trees.f.TYPE)
+            if ty != NONE { let _ = w.ty(ty, scope) }
+            w.r.named_ty("number", [])
+        }
+        trees.k.LITERAL_TYPE => if w.r.kind(w.r.first(n)) == trees.k.STRING { w.r.named_ty("str", []) } else { .Unknown }
+        _ => { for part in w.r.named(n) { let _ = w.annotation(part, scope) }; .Unknown }
+    }
+    w.r.facts.ty(what)
+}
+
+// Expressions.
+
+fn Web.expr(mut w: Web, n: u32, scope: u32) -> u32 { w.value(n, scope, NONE) }
+fn Web.expr_at(mut w: Web, n: u32, f: u8, scope: u32) -> u32 { let c = w.r.field(n, f); if c == NONE { NONE } else { w.expr(c, scope) } }
+fn Web.expr_of(mut w: Web, n: u32, scope: u32) -> u32 { let c = w.r.first(n); if c == NONE { NONE } else { w.expr(c, scope) } }
+
+/// Reads an expression where a `want` is known: a value that's of the type that is wanted there.
+fn Web.value(mut w: Web, n: u32, scope: u32, want: u32) -> u32 {
+    if !w.r.enter() { return NONE }
+    let e = w.value_in(n, scope, want)
+    w.r.leave()
+    e
+}
+
+fn Web.value_in(mut w: Web, n: u32, scope: u32, want: u32) -> u32 {
+    let what: Expr = match w.r.kind(n) {
+        trees.k.IDENTIFIER | trees.k.SHORTHAND_PROPERTY_IDENTIFIER | trees.k.TYPE_IDENTIFIER => {
+            let name = w.r.sym(n)
+            let e = w.r.at(.Name(name), scope, n)
+            if w.r.str(n) != "undefined" { w.r.write(n, .Value(e)) }
+            return e
+        }
+        trees.k.THIS => { let last = w.this.len(); if last > 0 && w.this[last - 1] != NONE { .Typed(w.this[last - 1]) } else { .SelfValue } }
+        trees.k.SUPER => .Super
+        trees.k.MEMBER_EXPRESSION | trees.k.NESTED_IDENTIFIER => {
+            let of = w.r.field(n, trees.f.OBJECT)
+            let name = w.r.field(n, trees.f.PROPERTY)
+            if of == NONE || name == NONE || w.r.str(n) == "module.exports" { return w.r.unknown(scope, n) }
+            let of = w.expr(of, scope)
+            let called = w.r.is_called(n)
+            let sym = w.r.sym(name)
+            let e = w.r.at(.Member { of, name: sym, path: false, called }, scope, name)
+            w.r.write(name, .Value(e))
+            return e
+        }
+        trees.k.SUBSCRIPT_EXPRESSION => {
+            let of = w.expr_at(n, trees.f.OBJECT, scope)
+            let _ = w.expr_at(n, trees.f.INDEX, scope)
+            .Index(of)
+        }
+        trees.k.CALL_EXPRESSION => {
+            let was = w.passed
+            w.passed = w.inside
+            let call = w.call(n, scope)
+            w.passed = was
+            return call
+        }
+        trees.k.NEW_EXPRESSION => {
+            let constructor = w.r.field(n, trees.f.CONSTRUCTOR)
+            if constructor == NONE { return w.r.unknown(scope, n) }
+            let of = w.expr(constructor, scope)
+            let types = w.tys(w.r.field(n, trees.f.TYPE_ARGUMENTS), scope)
+            let args = w.args(n, scope, of)
+            let name = w.r.str(constructor).to_owned()
+            let ty: Option<TyExpr> = if name == "Map" || name == "WeakMap" { .Some(w.r.named_ty("Map", types)) }
+            else if (name == "Set" || name == "Array") && types.len() == 1 { .Some(.List(types[0])) }
+            else if name == "Set" && !args.is_empty() {
+                let each = w.r.at(.Each(args[0]), scope, n)
+                .Some(.List(w.r.facts.ty(.Of(each))))
+            }
+            else if name == "Promise" { .Some(w.r.named_ty("Promise", types)) }
+            else { .None }
+            if ty is .Some(ty) { .Typed(w.r.facts.ty(ty)) } else {
+                if !types.is_empty() { let args = w.r.facts.list(types); of = w.r.at(.With { of, args }, scope, n) }
+                .Make(of)
+            }
+        }
+        trees.k.OBJECT => return w.object(n, scope, want)
+        trees.k.ARRAY => {
+            let each = if want == NONE { NONE } else { w.r.at(.Index(want), scope, n) }
+            let all: Vec<u32> = []
+            for part in w.r.named(n) { all.push(w.value(part, scope, each)) }
+            .Array(w.r.facts.list(all))
+        }
+        trees.k.SPREAD_ELEMENT => .Each(w.expr_of(n, scope))
+        trees.k.ARROW_FUNCTION | trees.k.FUNCTION_EXPRESSION | trees.k.GENERATOR_FUNCTION => {
+            // Held first, for its parameters to ask what it's given.
+            let closure = w.r.unknown(scope, n)
+            let inner = scope
+            let name = w.r.field(n, trees.f.NAME)
+            if name != NONE {
+                // Only the function itself can see its name.
+                inner = w.r.block(scope)
+                let _ = w.r.define(name, .Function, inner, 0, .Init(closure))
+            }
+            let bind = w.function(n, inner, closure, want)
+            let Bind.Func(at) = bind else { return closure }
+            let f = w.r.facts.fns[at.to_u64()]
+            let ret = if w.r.field(n, trees.f.RETURN_TYPE) != NONE { f.ret } else { NONE }
+            let body = w.r.at(.Any(f.returns), scope, n)
+            w.r.facts.closures.push(Closure { params: f.params, ret, body })
+            w.r.facts.exprs[closure.to_u64()] = .Closure(w.r.facts.closures.len().to_u32() - 1)
+            return closure
+        }
+        trees.k.CLASS => { let inner = w.r.block(scope); .Typed(w.class(n, inner)) }
+        trees.k.AWAIT_EXPRESSION => .Await(w.expr_of(n, scope))
+        trees.k.AS_EXPRESSION | trees.k.SATISFIES_EXPRESSION | trees.k.TYPE_ASSERTION => {
+            let typed: u64 = if w.r.kind(n) == trees.k.TYPE_ASSERTION { 0 } else { 1 }
+            let value = NONE
+            let ty = NONE
+            let parts = w.r.named(n)
+            for i in 0..parts.len() {
+                let part = parts[i]
+                if i != typed { value = w.expr(part, scope); continue }
+                if w.r.kind(part) == trees.k.TYPE_ARGUMENTS { let inner = w.r.first(part); if inner != NONE { part = inner } }
+                ty = w.ty(part, scope)
+            }
+            if ty == NONE || w.r.kind(n) == trees.k.SATISFIES_EXPRESSION { return value }
+            .Typed(ty)
+        }
+        trees.k.PARENTHESIZED_EXPRESSION | trees.k.NON_NULL_EXPRESSION => { let inner = w.r.first(n); return if inner == NONE { NONE } else { w.value(inner, scope, want) } }
+        trees.k.TERNARY_EXPRESSION => {
+            let _ = w.expr_at(n, trees.f.CONDITION, scope)
+            let all: Vec<u32> = []
+            for f in [trees.f.CONSEQUENCE, trees.f.ALTERNATIVE] { let part = w.r.field(n, f); if part != NONE { all.push(w.value(part, scope, want)) } }
+            .Any(w.r.facts.list(all))
+        }
+        trees.k.BINARY_EXPRESSION => {
+            let left = w.expr_at(n, trees.f.LEFT, scope)
+            let part = w.r.field(n, trees.f.RIGHT)
+            let right = if part == NONE { NONE } else { w.value(part, scope, want) }
+            let sign = w.r.field(n, trees.f.OPERATOR)
+            match if sign == NONE { "" } else { w.r.str(sign).to_owned() } {
+                "||" | "??" | "+" | "-" | "*" | "/" | "%" => .Any(w.r.facts.list([left, right]))
+                "&&" => .Any(w.r.facts.list([right]))
+                _ => .Lit(.Bool)
+            }
+        }
+        trees.k.ASSIGNMENT_EXPRESSION => return w.assignment(n, scope)
+        trees.k.SEQUENCE_EXPRESSION => {
+            let last = NONE
+            for part in w.r.named(n) { last = w.expr(part, scope) }
+            return last
+        }
+        trees.k.STRING | trees.k.TEMPLATE_STRING => { w.children(n, scope); .Lit(.Str) }
+        trees.k.NUMBER => .Lit(.Number)
+        trees.k.TRUE | trees.k.FALSE => .Lit(.Bool)
+        trees.k.STRING_FRAGMENT | trees.k.ESCAPE_SEQUENCE | trees.k.REGEX | trees.k.PROPERTY_IDENTIFIER | trees.k.STATEMENT_IDENTIFIER => .Unknown
+        trees.k.JSX_OPENING_ELEMENT | trees.k.JSX_SELF_CLOSING_ELEMENT | trees.k.JSX_CLOSING_ELEMENT => { w.markup(n, scope); .Unknown }
+        trees.k.JSX_ELEMENT | trees.k.JSX_EXPRESSION | trees.k.TEMPLATE_SUBSTITUTION | trees.k.ARGUMENTS | trees.k.DECORATOR | trees.k.UNARY_EXPRESSION | trees.k.UPDATE_EXPRESSION | trees.k.AUGMENTED_ASSIGNMENT_EXPRESSION | trees.k.YIELD_EXPRESSION => {
+            for part in w.r.named(n) { let _ = w.expr(part, scope) }
+            .Unknown
+        }
+        // `[a, b] = [b, a]`: names there are already names.
+        trees.k.OBJECT_PATTERN | trees.k.ARRAY_PATTERN => { w.taken(n, scope); .Unknown }
+        _ => { w.children(n, scope); .Unknown }
+    }
+    w.r.at(what, scope, n)
+}
+
+fn Web.assignment(mut w: Web, n: u32, scope: u32) -> u32 {
+    let left = w.r.field(n, trees.f.LEFT)
+    let right = w.r.field(n, trees.f.RIGHT)
+    if left == NONE || right == NONE { return w.r.unknown(scope, n) }
+    let to = w.expr(left, scope)
+    let depth = w.r.owners.len()
+    let name = w.r.field(left, trees.f.PROPERTY)
+    let object = w.r.field(left, trees.f.OBJECT)
+    let k = w.r.kind(right)
+    if object != NONE && w.r.kind(name) == trees.k.PROPERTY_IDENTIFIER && !w.inside && (k == trees.k.OBJECT || k == trees.k.ARROW_FUNCTION || k == trees.k.FUNCTION_EXPRESSION) {
+        // `Row.prototype.draw = function () {}`, `window.app = {}`.
+        let of = w.r.str(object).to_owned()
+        if text.strip_suffix(of, ".prototype") is .Some(before) { of = before.to_owned() }
+        let plain = true
+        for c in of.chars() { if !text.is_word(c) && c != '_' && c != '$' && c != '.' { plain = false; break } }
+        match of { "this" | "exports" | "module.exports" | "window" | "self" | "globalThis" => plain = false, _ => {} }
+        if plain { let sym = w.r.facts.sym(of); w.r.owners.push(sym) }
+        if k != trees.k.OBJECT {
+            let d = w.r.def(name, .Function, scope, 0, .None)
+            let def = w.r.facts.hold(d)
+            w.r.list(def, n)
+        }
+        w.r.own(name)
+    }
+    let value = w.value(right, scope, to)
+    w.r.owners.truncate(depth)
+    w.assigned(left, right, value, scope)
+    value
+}
+
+fn Web.taken(mut w: Web, n: u32, scope: u32) {
+    for part in w.r.named(n) {
+        match w.r.kind(part) {
+            trees.k.SHORTHAND_PROPERTY_IDENTIFIER_PATTERN => {
+                let name = w.r.sym(part)
+                let e = w.r.at(.Name(name), scope, part)
+                w.r.write(part, .Value(e))
+            }
+            trees.k.OBJECT_PATTERN | trees.k.ARRAY_PATTERN | trees.k.OBJECT_ASSIGNMENT_PATTERN | trees.k.ASSIGNMENT_PATTERN | trees.k.REST_PATTERN => w.taken_deeper(part, scope)
+            trees.k.PAIR_PATTERN => {
+                let value = w.r.field(part, trees.f.VALUE)
+                if value == NONE { continue }
+                match w.r.kind(value) {
+                    trees.k.OBJECT_PATTERN | trees.k.ARRAY_PATTERN | trees.k.ASSIGNMENT_PATTERN => w.taken_deeper(value, scope)
+                    _ => { let _ = w.expr(value, scope) }
+                }
+            }
+            _ => { let _ = w.expr(part, scope) }
+        }
+    }
+}
+
+priv fn Web.taken_deeper(mut w: Web, n: u32, scope: u32) { if w.r.enter() { w.taken(n, scope); w.r.leave() } }
+
+/// `this.x = …` in a class gives it an `x`, and `exports.x = …` the file.
+fn Web.assigned(mut w: Web, left: u32, right: u32, value: u32, scope: u32) {
+    if w.r.str(left) == "module.exports" { w.r.facts.exports = value; return }
+    let of = w.r.field(left, trees.f.OBJECT)
+    let name = w.r.field(left, trees.f.PROPERTY)
+    if of == NONE || name == NONE { return }
+    if w.r.kind(name) != trees.k.PROPERTY_IDENTIFIER && w.r.kind(name) != trees.k.PRIVATE_PROPERTY_IDENTIFIER { return }
+    let sym = w.r.sym(name)
+    match w.r.str(of).to_owned() {
+        "this" => {
+            if w.own.is_empty() { return }
+            let last = w.own.len() - 1
+            if w.own[last].find_index({ m => m.name == sym }) is .Some { return }
+            let d = w.r.def(name, .Field, scope, 0, .Init(value))
+            let id = w.r.facts.hold(d)
+            w.own[last].push(Member { name: sym, def: id })
+        }
+        "exports" | "module.exports" => {
+            if w.r.facts.had(0, sym) is .None {
+                let d = w.r.def(name, if is_function(w.r.kind(right)) { .Function } else { .Const }, 0, 0, .Init(value))
+                let _ = w.r.facts.define(d)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Web.args(mut w: Web, n: u32, scope: u32, of: u32) -> Vec<u32> {
+    let list = w.r.field(n, trees.f.ARGUMENTS)
+    let all: Vec<u32> = []
+    if list == NONE { return all }
+    // A tagged template.
+    if w.r.kind(list) != trees.k.ARGUMENTS { let _ = w.expr(list, scope); return all }
+    let c = w.r.first(list)
+    while c != NONE {
+        let k = w.r.kind(c)
+        // A function's parameters ask the call itself.
+        let want = if k == trees.k.OBJECT || k == trees.k.ARRAY { w.r.at(.Taken { of, at: all.len().to_u32() }, scope, c) } else { NONE }
+        all.push(w.value(c, scope, want))
+        c = w.r.after(c)
+    }
+    all
+}
+
+fn Web.call(mut w: Web, n: u32, scope: u32) -> u32 {
+    let function = w.r.field(n, trees.f.FUNCTION)
+    if function == NONE { return w.r.unknown(scope, n) }
+    let list = w.r.named_of(w.r.field(n, trees.f.ARGUMENTS))
+    let said = w.r.str(function)
+    if (said == "require" || said == "import") && list.len() == 1 && w.r.kind(list[0]) == trees.k.STRING { return w.module(list[0]) }
+    let of = w.expr(function, scope)
+    if w.r.kind(function) == trees.k.SUPER { w.r.write(function, .Value(of)) }
+    if w.r.testing {
+        let call = w.test_call(n, function, list, scope)
+        if call != NONE { return call }
+    }
+    let types = w.r.field(n, trees.f.TYPE_ARGUMENTS)
+    if types != NONE {
+        let args = w.tys(types, scope)
+        // `useState<Row[]>([])`, `useRef<Row>(null)`.
+        let hook: u32 = match w.r.str(function).to_owned() { "useState" | "React.useState" => 1, "useRef" | "React.useRef" => 2, _ => 0 }
+        if hook != 0 && args.len() == 1 {
+            let _ = w.args(n, scope, of)
+            let ty = if hook == 1 {
+                let other = w.r.untyped()
+                let run = w.r.facts.list([args[0], other])
+                w.r.facts.ty(.Tuple(run))
+            } else {
+                let name = w.r.facts.sym("current")
+                let d = w.r.def_as(function, name, .Field, scope, 0, .Ann(args[0]))
+                let id = w.r.facts.hold(d)
+                w.r.own_type(function, scope, [Member { name, def: id }], [])
+            }
+            return w.r.at(.Typed(ty), scope, n)
+        }
+        let args = w.r.facts.list(args)
+        of = w.r.at(.With { of, args }, scope, n)
+    }
+    let args = w.args(n, scope, of)
+    let run = w.r.facts.list(args)
+    let call = w.r.at(.Call { of, args: run }, scope, n)
+    w.r.tie(args, call)
+    call
+}
+
+/// `test("adds", () => {})` and `describe("sums", () => {})`: a function by that name, and what others
+/// are in.
+fn Web.test_call(mut w: Web, n: u32, function: u32, args: Vec<u32>, scope: u32) -> u32 {
+    // `it.each(rows)("adds %i", …)`, `test.skip(…)`.
+    let root = function
+    while true {
+        let inner = w.r.field(root, trees.f.FUNCTION)
+        if inner == NONE { inner = w.r.field(root, trees.f.OBJECT) }
+        if inner == NONE { break }
+        root = inner
+    }
+    let (group, one, around) = match w.r.str(root).to_owned() {
+        "describe" | "suite" | "context" => (true, false, false)
+        "test" | "it" | "bench" | "specify" => (false, true, false)
+        "beforeEach" | "afterEach" | "beforeAll" | "afterAll" | "before" | "after" => (false, false, true)
+        _ => (false, false, false)
+    }
+    let runs = false
+    for arg in args { if is_function(w.r.kind(arg)) { runs = true; break } }
+    if !runs { return NONE }
+    let titled = w.r.kind(args[0]) == trees.k.STRING || w.r.kind(args[0]) == trees.k.TEMPLATE_STRING
+    let place = if titled && (group || one) { args[0] } else if !titled && around { root } else { return NONE }
+    let title = w.quoted(place)
+    let was = w.r.owners.clone()
+    if !group {
+        let name = w.r.facts.sym(title)
+        let d = w.r.def_as(place, name, .Function, scope, 0, .None)
+        let def = w.r.facts.hold(d)
+        w.r.list(def, n)
+        w.r.owners.push(name)
+    } else {
+        // A group is one owner with those it's in, `parser › numbers`.
+        let whole = if was.len() == 1 { "${w.r.facts.texts.get(was[0])} › $title" } else { title }
+        let name = w.r.facts.sym(whole)
+        w.r.owners = [name]
+    }
+    for arg in args { let _ = w.expr(arg, scope) }
+    w.r.owners = was
+    w.r.unknown(scope, n)
+}
+
+/// `{ id: 1, name }`, a type of its own.
+fn Web.object(mut w: Web, n: u32, scope: u32, want: u32) -> u32 {
+    let id = w.r.facts.types.len().to_u32()
+    let ty = w.r.own_type(n, scope, [], [])
+    let inner = w.r.facts.scope(scope, .Class(id))
+    let members: Vec<Member> = []
+    let bases: Vec<u32> = []
+    w.own.push([])
+    for part in w.r.named(n) {
+        match w.r.kind(part) {
+            trees.k.PAIR => {
+                let key = w.r.field(part, trees.f.KEY)
+                let value = w.r.field(part, trees.f.VALUE)
+                if key == NONE || value == NONE { continue }
+                let plain = w.r.kind(key) == trees.k.PROPERTY_IDENTIFIER
+                let wanted = if plain && want != NONE { w.member_of(want, key, scope) } else { NONE }
+                let is_fn = is_function(w.r.kind(value))
+                let runs = plain && is_fn && !w.passed
+                if runs { w.r.own(key) }
+                let given = w.value(value, inner, wanted)
+                if runs { w.r.disown() }
+                if !plain {
+                    if w.r.kind(key) == trees.k.COMPUTED_PROPERTY_NAME { w.children(key, scope) }
+                    continue
+                }
+                let d = w.r.def(key, if is_fn { .Function } else { .Field }, inner, 0, .Init(given))
+                let own = w.r.facts.hold(d)
+                if runs { w.r.list(own, part) }
+                members.push(Member { name: d.name, def: own })
+                w.r.write(key, if want != NONE { .Key { path: want, name: d.name, own } } else { .Def(own) })
+            }
+            trees.k.SHORTHAND_PROPERTY_IDENTIFIER => {
+                let value = w.expr(part, scope)
+                let d = w.r.def(part, .Field, inner, 0, .Init(value))
+                let own = w.r.facts.hold(d)
+                members.push(Member { name: d.name, def: own })
+            }
+            trees.k.METHOD_DEFINITION => w.class_part(part, inner, mut members)
+            trees.k.SPREAD_ELEMENT => {
+                let of = w.r.first(part)
+                if of != NONE { let of = w.expr(of, scope); bases.push(w.r.facts.ty(.Of(of))) }
+            }
+            _ => { let _ = w.expr(part, scope) }
+        }
+    }
+    let _ = try w.own.pop()
+    w.r.finish(id, [], members, bases, NONE)
+    let own = w.r.at(.Typed(ty), scope, n)
+    if want == NONE { own } else { w.r.any([want, own], scope, n) }
+}
+
+/// `<Row id={1}>`: the component, and what it takes.
+fn Web.markup(mut w: Web, n: u32, scope: u32) {
+    let takes = NONE
+    let name = w.r.field(n, trees.f.NAME)
+    let shown = name != NONE && !(w.r.kind(name) == trees.k.IDENTIFIER && is_small(std.text.scalar_at(w.r.str(name), 0)))
+    let of = if shown { w.expr(name, scope) } else { NONE }
+    let types = w.r.field(n, trees.f.TYPE_ARGUMENTS)
+    if types != NONE { let _ = w.tys(types, scope) }
+    if shown { takes = w.r.at(.Taken { of, at: 0 }, scope, n) }
+    for part in w.r.fields(n, trees.f.ATTRIBUTE) {
+        if w.r.kind(part) != trees.k.JSX_ATTRIBUTE { let _ = w.expr(part, scope); continue }
+        let name = w.r.first(part)
+        if name == NONE { continue }
+        let want = NONE
+        if takes != NONE && w.r.kind(name) == trees.k.PROPERTY_IDENTIFIER {
+            want = w.member_of(takes, name, scope)
+            let sym = w.r.sym(name)
+            w.r.write(name, .Key { path: takes, name: sym, own: NONE })
+        }
+        let was = w.passed
+        w.passed = w.inside
+        let value = w.r.after(name)
+        while value != NONE {
+            let inner = if w.r.kind(value) == trees.k.JSX_EXPRESSION { w.r.first(value) } else { NONE }
+            let _ = if inner != NONE { w.value(inner, scope, want) } else { w.expr(value, scope) }
+            value = w.r.after(value)
+        }
+        w.passed = was
+    }
+}

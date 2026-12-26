@@ -13,6 +13,8 @@ The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `95
 | (copilot-sdk) | `copilot` | what of the SDK is used |
 | `core` | `agent` | Blood has a package `core` |
 | `names` | `names` | |
+| (rb-names) | `names.code` | what a name in Go, Python, Rust, TypeScript and JavaScript is |
+| (tree-sitter) | `trees` | the same grammars, whose tables `scripts/grammars.py` packs |
 | `server` | `server` | |
 | `client` | `client` | |
 | `view` | `view` | |

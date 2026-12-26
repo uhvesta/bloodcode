@@ -99,8 +99,9 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## Where names are defined
 
-- Where `uh` is installed it is asked, as in the Rust app. Otherwise [langserve](https://github.com/uhvesta/langserve) reads the code, and not the crate `rb-names`, which has readers of its own over tree-sitter. Both go by the same rules (a name leads to its definition, or to all of that name where nobody knows whose member it is), but not by the same code, so in odd places one finds what the other doesn't.
-- Go, Python and Rust are read by both. Java and Starlark are read name by name here; there they are only searched for what looks like a definition. TypeScript and JavaScript are searched like that here, and read name by name there.
+- Java and Starlark are read name by name here, by [langserve](https://github.com/uhvesta/langserve) where `uh` isn't installed. There they are only searched for what looks like a definition.
+- (From the Rust app) In a checkout with some hundred `impl`s of Rust and more, the Rust app gives up on what later ones are of, and names of their methods lead nowhere or to a guess. Here every `impl` is looked at.
+- (From the Rust app) In `typeof a.b.c` of TypeScript, `c` isn't a name there, and the type is that of `a.b`: its library has the wrong part of the tree. Here it is a name like any other.
 - langserve makes the program about 1.7 MB larger.
 
 ## A chat

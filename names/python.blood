@@ -1,0 +1,745 @@
+/// Reads a Python file's names.
+namespace names.code
+
+/// The names a class has so far, straight in its body, and those it gives itself: `self.x = …`.
+struct Open { id: u32, members: Vec<Member> = [], given: Vec<Member> = [] }
+
+struct Python {
+    r: Reader
+    /// `global count`, by the function that says it.
+    shared: Set<u64> = Set.new()
+    /// The classes around this.
+    open: Vec<Open> = []
+}
+
+/// What's said of a function above it.
+@derive(Copy)
+struct Marks {
+    getter: bool = false
+    /// It takes the class, or nothing, before its own parameters.
+    of_class: bool = false
+    of_none: bool = false
+    /// It only says another way to call it.
+    overload: bool = false
+}
+
+fn read_python(path: str, src: str, move kit: Kit) -> Reader {
+    let p = Python { r: Reader.new(kit, .Python, src) }
+    let name = if text.rsplit_once(path, "/") is .Some((_, n)) { n.to_owned() } else { path.clone() }
+    p.r.testing = path.starts_with("tests/") || path.contains("/tests/") || name.starts_with("test_") || name.ends_with("_test.py")
+    p.children(0, 0)
+    let Python { r, .. } = move p
+    r
+}
+
+fn Python.children(mut p: Python, n: u32, scope: u32) {
+    let c = p.r.first(n)
+    while c != NONE { p.statement(c, scope); c = p.r.after(c) }
+}
+
+fn Python.statement(mut p: Python, n: u32, scope: u32) {
+    if !p.r.enter() { return }
+    p.statement_in(n, scope)
+    p.r.leave()
+}
+
+priv fn mark_of(said: str, mut marks: Marks) {
+    let s = text.trim(without_start(said, '@')).to_owned()
+    let head = if text.split_once(s, "(") is .Some((h, _)) { h.to_owned() } else { s }
+    let last = if text.rsplit_once(head, ".") is .Some((_, l)) { l.to_owned() } else { head }
+    match last {
+        "property" | "cached_property" | "hybrid_property" | "setter" => marks.getter = true
+        "classmethod" => marks.of_class = true
+        "staticmethod" => marks.of_none = true
+        "overload" => marks.overload = true
+        _ => {}
+    }
+}
+
+priv fn without_start(s: str, b: u8) -> view str {
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) == b { at += 1 }
+    s[at..s.len()]
+}
+
+fn Python.statement_in(mut p: Python, n: u32, scope: u32) {
+    match p.r.kind(n) {
+        trees.k.IMPORT_STATEMENT => p.imports(n, scope)
+        trees.k.IMPORT_FROM_STATEMENT => p.imports_from(n, scope)
+        trees.k.FUTURE_IMPORT_STATEMENT | trees.k.PASS_STATEMENT | trees.k.BREAK_STATEMENT | trees.k.CONTINUE_STATEMENT => {}
+        trees.k.FUNCTION_DEFINITION => p.function(n, scope, Marks {})
+        trees.k.CLASS_DEFINITION => p.class(n, scope)
+        trees.k.DECORATED_DEFINITION => {
+            let marks = Marks {}
+            for part in p.r.named(n) {
+                if p.r.kind(part) != trees.k.DECORATOR { continue }
+                p.children(part, scope)
+                mark_of(p.r.str(part), mut marks)
+            }
+            let of = p.r.field(n, trees.f.DEFINITION)
+            if p.r.kind(of) == trees.k.FUNCTION_DEFINITION { p.function(of, scope, marks) } else if of != NONE { p.statement(of, scope) }
+        }
+        trees.k.GLOBAL_STATEMENT | trees.k.NONLOCAL_STATEMENT => {
+            for name in p.r.named(n) {
+                let sym = p.r.sym(name)
+                let _ = p.shared.insert(scope.to_u64() << 32 | sym.to_u64())
+                let _ = p.expr(name, scope)
+            }
+        }
+        trees.k.FOR_STATEMENT => {
+            let of = p.expr_at(n, trees.f.RIGHT, scope)
+            let left = p.r.field(n, trees.f.LEFT)
+            if left != NONE {
+                let each = p.r.at(.Each(of), scope, left)
+                p.bind(left, scope, .Init(each), p.r.to(left))
+            }
+            let body = p.r.field(n, trees.f.BODY)
+            if body != NONE { p.statement(body, scope) }
+            let other = p.r.field(n, trees.f.ALTERNATIVE)
+            if other != NONE { p.statement(other, scope) }
+        }
+        trees.k.RETURN_STATEMENT => {
+            let value = p.r.first(n)
+            if value != NONE { let given = p.expr(value, scope); p.gives(given) }
+        }
+        trees.k.EXCEPT_CLAUSE => {
+            let value = p.r.field(n, trees.f.VALUE)
+            let alias = p.r.field(n, trees.f.ALIAS)
+            if value != NONE {
+                let of = p.expr(value, scope)
+                if alias != NONE {
+                    let made = p.r.at(.Make(of), scope, alias)
+                    p.bind(alias, scope, .Init(made), p.r.from(alias))
+                }
+            }
+            for part in p.r.named(n) { if part != value && part != alias { p.statement(part, scope) } }
+        }
+        trees.k.CASE_CLAUSE => {
+            for part in p.r.named(n) { if p.r.kind(part) == trees.k.CASE_PATTERN { p.case(part, scope) } else { p.statement(part, scope) } }
+        }
+        trees.k.TYPE_ALIAS_STATEMENT => {
+            let name = p.r.field(n, trees.f.LEFT)
+            let of = p.r.field(n, trees.f.RIGHT)
+            if name == NONE || of == NONE { return }
+            let inner = p.r.first(name)
+            let id = p.r.start(if inner == NONE { name } else { inner }, .Alias, scope, 0)
+            let of = p.ty(of, scope)
+            p.r.facts.types[id.to_u64()].alias = of
+        }
+        trees.k.BLOCK | trees.k.EXPRESSION_STATEMENT | trees.k.IF_STATEMENT | trees.k.ELIF_CLAUSE | trees.k.ELSE_CLAUSE | trees.k.WHILE_STATEMENT | trees.k.TRY_STATEMENT | trees.k.FINALLY_CLAUSE | trees.k.WITH_STATEMENT | trees.k.WITH_CLAUSE | trees.k.WITH_ITEM | trees.k.MATCH_STATEMENT | trees.k.ASSERT_STATEMENT | trees.k.RAISE_STATEMENT | trees.k.DELETE_STATEMENT | trees.k.PRINT_STATEMENT | trees.k.EXEC_STATEMENT | trees.k.ERROR => p.children(n, scope)
+        _ => { let _ = p.expr(n, scope) }
+    }
+}
+
+/// Says that the function that's being read gives this.
+priv fn Python.gives(mut p: Python, given: u32) { let i = p.r.returns.len(); if i > 0 { p.r.returns[i - 1].all.push(given) } }
+
+// Imports.
+
+fn Python.import(mut p: Python, path: u32, name: u32, n: u32, scope: u32) {
+    let at = p.r.facts.imports.len().to_u32()
+    p.r.facts.imports.push(Import { path, glob: false })
+    let d = p.r.def_as(n, name, .Import, scope, p.r.from(n), .Import(at))
+    let _ = p.r.facts.define(d)
+    p.member_too(scope, name)
+}
+
+/// `a.b.c`, each part leading to its own module.
+fn Python.dotted(mut p: Python, n: u32, before: str) -> u32 {
+    let spec = before.clone()
+    let last = NONE
+    let part = p.r.first(n)
+    while part != NONE {
+        if spec != "" && !spec.ends_with(".") { spec.push(".") }
+        spec.push(p.r.str(part))
+        let sym = p.r.facts.sym(spec)
+        last = p.r.at(.File(sym), 0, part)
+        p.r.write(part, .Either(last))
+        part = p.r.after(part)
+    }
+    last
+}
+
+fn Python.imports(mut p: Python, n: u32, scope: u32) {
+    for part in p.r.fields(n, trees.f.NAME) {
+        if p.r.kind(part) == trees.k.ALIASED_IMPORT {
+            let name = p.r.field(part, trees.f.NAME)
+            let called = p.r.field(part, trees.f.ALIAS)
+            if name == NONE || called == NONE { continue }
+            let module = p.dotted(name, "")
+            let sym = p.r.sym(called)
+            p.import(module, sym, called, scope)
+            p.r.write(called, .Either(module))
+            continue
+        }
+        let _ = p.dotted(part, "")
+        // `import a.b` names `a`.
+        let first = p.r.first(part)
+        if first == NONE { continue }
+        let sym = p.r.sym(first)
+        let module = p.r.at(.File(sym), 0, first)
+        p.import(module, sym, first, scope)
+    }
+}
+
+fn Python.imports_from(mut p: Python, n: u32, scope: u32) {
+    let of = p.r.field(n, trees.f.MODULE_NAME)
+    if of == NONE { return }
+    let module = if p.r.kind(of) == trees.k.RELATIVE_IMPORT {
+        let s = p.r.str(of).to_owned()
+        let count: u64 = 0
+        while count < s.len() && s.byte(count) == '.' { count += 1 }
+        let dots: str = s[0..count]
+        let name = p.r.first(of)
+        while name != NONE && p.r.kind(name) != trees.k.DOTTED_NAME { name = p.r.after(name) }
+        if name != NONE { p.dotted(name, dots) } else { let sym = p.r.facts.sym(dots); p.r.at(.File(sym), 0, of) }
+    } else { p.dotted(of, "") }
+    if p.r.has(n, trees.k.WILDCARD_IMPORT) {
+        let at = p.r.facts.imports.len().to_u32()
+        p.r.facts.imports.push(Import { path: module, glob: true })
+        p.r.facts.globs.push(Pair { a: scope, b: at })
+    }
+    for part in p.r.fields(n, trees.f.NAME) {
+        let name = part
+        let called = NONE
+        if p.r.kind(part) == trees.k.ALIASED_IMPORT {
+            let inner = p.r.field(part, trees.f.NAME)
+            if inner != NONE { name = inner }
+            called = p.r.field(part, trees.f.ALIAS)
+        }
+        let sym = p.r.sym(name)
+        let path = p.r.at(.Member { of: module, name: sym, path: true, called: false }, 0, name)
+        p.r.write(name, .Either(path))
+        if called != NONE { p.r.write(called, .Either(path)) } else { called = name }
+        let sym = p.r.sym(called)
+        p.import(path, sym, called, scope)
+    }
+}
+
+// Functions and classes.
+
+priv fn Python.class_at(p: Python, scope: u32) -> Option<u32> { if p.r.facts.scopes[scope.to_u64()].kind is .Class(id) { .Some(id) } else { .None } }
+
+/// A name bound straight in a class's body is a member of it.
+fn Python.member_too(mut p: Python, scope: u32, name: u32) {
+    let .Some(id) = p.class_at(scope) else { return }
+    let .Some(had) = p.r.facts.had(scope, name) else { return }
+    for c in mut p.open { if c.id == id { c.members.push(Member { name, def: had.b }) } }
+}
+
+fn Python.function(mut p: Python, n: u32, scope: u32, marks: Marks) {
+    let name = p.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let in_class = p.class_at(scope) is .Some
+    let inner = p.r.block(scope)
+    // Named before it's read, as what's in it may use it.
+    let at = p.r.facts.fns.len()
+    let ret = p.r.untyped()
+    let bind = p.r.func(Func { ret, getter: marks.getter && in_class })
+    let def = p.r.define(name, .Function, scope, p.r.from(name), bind)
+    p.r.list_as(def, n, if marks.overload { "overload" } else { "" })
+    p.r.own(name)
+    let sym = p.r.sym(name)
+    p.member_too(scope, sym)
+    let params: Vec<u32> = []
+    let names: Vec<u32> = []
+    let list = p.r.field(n, trees.f.PARAMETERS)
+    if list != NONE { p.params(list, inner, in_class && !marks.of_none, marks.of_class, mut params, mut names) }
+    let of = p.r.field(n, trees.f.RETURN_TYPE)
+    if of != NONE { ret = p.ty(of, scope) }
+    p.r.returns.push(Returned {})
+    let body = p.r.field(n, trees.f.BODY)
+    if body != NONE { p.statement(body, inner) }
+    p.r.disown()
+    let returns = if (try p.r.returns.pop()) is .Ok(all) { p.r.facts.list(all.all) } else { Run {} }
+    let params = p.r.facts.list(params)
+    let names = p.r.facts.list(names)
+    p.r.facts.fns[at].params = params
+    p.r.facts.fns[at].names = names
+    p.r.facts.fns[at].returns = returns
+    p.r.facts.fns[at].ret = ret
+}
+
+/// Reads parameters into `scope`: their types without the one for `self`, and what each is defined as.
+/// `own` is whether there's one for `self`, and `class` whether that is the class.
+fn Python.params(mut p: Python, n: u32, scope: u32, own: bool, class: bool, mut types: Vec<u32>, mut names: Vec<u32>) {
+    let own = own
+    for part in p.r.named(n) {
+        let name = match p.r.kind(part) {
+            trees.k.IDENTIFIER | trees.k.LIST_SPLAT_PATTERN | trees.k.DICTIONARY_SPLAT_PATTERN | trees.k.TUPLE_PATTERN => part
+            trees.k.TYPED_PARAMETER => p.r.first(part)
+            trees.k.DEFAULT_PARAMETER | trees.k.TYPED_DEFAULT_PARAMETER => p.r.field(part, trees.f.NAME)
+            _ => NONE
+        }
+        if name == NONE { continue }
+        let splat = p.r.kind(name)
+        if splat == trees.k.LIST_SPLAT_PATTERN || splat == trees.k.DICTIONARY_SPLAT_PATTERN { let inner = p.r.first(name); if inner != NONE { name = inner } }
+        let of = p.r.field(part, trees.f.TYPE)
+        let ty = if of == NONE { NONE } else { p.ty(of, scope) }
+        let given = p.r.field(part, trees.f.VALUE)
+        let value = if given == NONE { NONE } else { p.expr(given, scope) }
+        if splat == trees.k.LIST_SPLAT_PATTERN {
+            if ty == NONE { ty = p.r.untyped() }
+            ty = p.r.facts.ty(.List(ty))
+        } else if splat == trees.k.DICTIONARY_SPLAT_PATTERN {
+            if ty == NONE { ty = p.r.untyped() }
+            let key = p.r.named_ty("str", [])
+            let key = p.r.facts.ty(key)
+            let of = p.r.named_ty("Map", [key, ty])
+            ty = p.r.facts.ty(of)
+        }
+        if p.r.kind(name) == trees.k.TUPLE_PATTERN { p.bind(name, scope, .None, 0); continue }
+        let is_own = own
+        own = false
+        if ty == NONE && is_own {
+            let this = p.r.at(if class { .SelfType } else { .SelfValue }, scope, name)
+            let _ = p.r.define(name, .Param, scope, 0, .Init(this))
+            continue
+        }
+        let bind: Bind = if ty != NONE { .Ann(ty) } else if given != NONE { .Init(value) } else { .None }
+        names.push(p.r.define(name, .Param, scope, 0, bind))
+        types.push(if ty != NONE { ty } else if given != NONE { p.r.facts.ty(.Of(value)) } else { p.r.untyped() })
+    }
+}
+
+fn Python.class(mut p: Python, n: u32, scope: u32) {
+    let name = p.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let id = p.r.start(name, .Class, scope, p.r.from(name))
+    let sym = p.r.sym(name)
+    p.member_too(scope, sym)
+    let bases: Vec<u32> = []
+    let part = p.r.first(p.r.field(n, trees.f.SUPERCLASSES))
+    while part != NONE {
+        if p.r.kind(part) == trees.k.KEYWORD_ARGUMENT { let _ = p.expr_at(part, trees.f.VALUE, scope) }
+        else { bases.push(p.ty(part, scope)) }
+        part = p.r.after(part)
+    }
+    let bases = p.r.facts.list(bases)
+    p.r.facts.types[id.to_u64()].bases = bases
+    p.r.list(p.r.facts.types[id.to_u64()].def, n)
+    p.r.own(name)
+    let inner = p.r.facts.scope(scope, .Class(id))
+    p.open.push(Open { id })
+    let body = p.r.field(n, trees.f.BODY)
+    if body != NONE { p.statement(body, inner) }
+    p.r.disown()
+    let .Ok(open) = try p.open.pop() else { return }
+    let Open { members, given, .. } = move open
+    let members = p.r.facts.keep(members)
+    let given = p.r.facts.keep(given)
+    p.r.facts.types[id.to_u64()].members = members
+    p.r.facts.types[id.to_u64()].given = given
+}
+
+// Names given a value.
+
+/// Binds what's on the left of an assignment, or a loop.
+fn Python.bind(mut p: Python, n: u32, scope: u32, bind: Bind, from: u32) {
+    if !p.r.enter() { return }
+    p.bind_in(n, scope, bind, from)
+    p.r.leave()
+}
+
+fn Python.bind_in(mut p: Python, n: u32, scope: u32, bind: Bind, from: u32) {
+    match p.r.kind(n) {
+        trees.k.IDENTIFIER => {
+            let sym = p.r.sym(n)
+            if p.shared.contains(scope.to_u64() << 32 | sym.to_u64()) { let _ = p.expr(n, scope); return }
+            let said = p.r.str(n).to_owned()
+            let constant = scope == 0
+            if constant { for c in said.chars() { if is_small(c) { constant = false; break } } }
+            let kind: Kind = if p.class_at(scope) is .Some { .Field } else if constant { .Const } else { .Variable }
+            let new = p.r.facts.had(scope, sym) is .None
+            let def = p.r.define(n, kind, scope, from, bind)
+            if scope == 0 && new {
+                let up = p.r.up(n)
+                let whole = if up != NONE && p.r.kind(up) == trees.k.ASSIGNMENT { up } else { n }
+                if constant && said != "_" { p.r.list(def, whole) }
+                else {
+                    // `Handler = Callable[[str], None]`: a type, by its name.
+                    let bare = without_start(said, '_')
+                    if bare != "" && is_capital(std.text.scalar_at(bare, 0)) { p.r.list_as(def, whole, "alias") }
+                }
+            }
+            p.member_too(scope, sym)
+        }
+        trees.k.PATTERN_LIST | trees.k.TUPLE_PATTERN | trees.k.LIST_PATTERN | trees.k.TUPLE | trees.k.LIST => {
+            let at: u32 = 0
+            for part in p.r.named(n) {
+                let own: Bind = if bind is .Init(of) { .Init(p.r.at(.Part { of, at }, scope, part)) } else { .None }
+                p.bind(part, scope, own, from)
+                at += 1
+            }
+        }
+        trees.k.LIST_SPLAT_PATTERN | trees.k.AS_PATTERN_TARGET | trees.k.PARENTHESIZED_EXPRESSION => {
+            let inner = p.r.first(n)
+            if inner != NONE { p.bind(inner, scope, bind, from) }
+        }
+        trees.k.ATTRIBUTE => {
+            let _ = p.expr(n, scope)
+            let of = p.r.field(n, trees.f.OBJECT)
+            let name = p.r.field(n, trees.f.ATTRIBUTE)
+            if of == NONE || name == NONE || p.open.is_empty() { return }
+            let sym = p.r.sym(name)
+            let last = p.open.len() - 1
+            let new = p.open[last].given.find_index({ m => m.name == sym }) is .None
+            if new && (p.r.str(of) == "self" || p.r.str(of) == "cls") {
+                let d = p.r.def(name, .Field, scope, 0, bind)
+                let id = p.r.facts.hold(d)
+                p.open[last].given.push(Member { name: sym, def: id })
+            }
+        }
+        _ => { let _ = p.expr(n, scope) }
+    }
+}
+
+/// The names a `case` takes out of what's matched.
+fn Python.case(mut p: Python, n: u32, scope: u32) {
+    if !p.r.enter() { return }
+    match p.r.kind(n) {
+        trees.k.DOTTED_NAME | trees.k.IDENTIFIER => {
+            let parts: Vec<u32> = if p.r.kind(n) == trees.k.IDENTIFIER { [n] } else { p.r.named(n) }
+            if parts.len() == 1 { p.bind(parts[0], scope, .None, p.r.from(parts[0])) } else { let _ = p.path(parts, scope) }
+        }
+        trees.k.CLASS_PATTERN => {
+            let first = true
+            for part in p.r.named(n) {
+                if first && p.r.kind(part) == trees.k.DOTTED_NAME { let _ = p.path(p.r.named(part), scope) } else { p.case(part, scope) }
+                first = false
+            }
+        }
+        trees.k.KEYWORD_PATTERN => {
+            let first = true
+            for part in p.r.named(n) { if !first { p.case(part, scope) }; first = false }
+        }
+        trees.k.STRING | trees.k.INTEGER | trees.k.FLOAT | trees.k.TRUE | trees.k.FALSE | trees.k.NONE => {}
+        _ => for part in p.r.named(n) { p.case(part, scope) }
+    }
+    p.r.leave()
+}
+
+/// `a.b.C` written as one.
+fn Python.path(mut p: Python, parts: Vec<u32>, scope: u32) -> u32 {
+    let last = NONE
+    for part in parts {
+        let name = p.r.sym(part)
+        last = p.r.at(if last == NONE { .Name(name) } else { .Member { of: last, name, path: false, called: false } }, scope, part)
+        p.r.write(part, .Value(last))
+    }
+    last
+}
+
+// Types.
+
+fn Python.ty(mut p: Python, n: u32, scope: u32) -> u32 {
+    if !p.r.enter() { return p.r.untyped() }
+    let ty = p.ty_in(n, scope)
+    p.r.leave()
+    ty
+}
+
+fn Python.ty_in(mut p: Python, n: u32, scope: u32) -> u32 {
+    let what: TyExpr = match p.r.kind(n) {
+        trees.k.TYPE | trees.k.PARENTHESIZED_EXPRESSION | trees.k.TYPE_PARAMETER => {
+            let inner = p.r.first(n)
+            return if inner == NONE { p.r.untyped() } else { p.ty(inner, scope) }
+        }
+        trees.k.IDENTIFIER => {
+            let name = p.r.sym(n)
+            let path = p.r.at(.Name(name), scope, n)
+            p.r.write(n, .Type(path))
+            match p.r.str(n).to_owned() {
+                "str" => p.r.named_ty("str", [])
+                "int" | "float" | "bool" => p.r.named_ty("number", [])
+                "list" | "set" | "List" | "Set" => .List(p.r.untyped())
+                "dict" | "Dict" => p.r.named_ty("Map", [])
+                _ => .Path { path, args: Run {} }
+            }
+        }
+        trees.k.ATTRIBUTE | trees.k.MEMBER_TYPE => { let path = p.expr(n, scope); .Path { path, args: Run {} } }
+        trees.k.SUBSCRIPT | trees.k.GENERIC_TYPE => {
+            let of = NONE
+            let args: Vec<u32> = []
+            if p.r.kind(n) == trees.k.SUBSCRIPT { of = p.r.field(n, trees.f.VALUE); args = p.r.fields(n, trees.f.SUBSCRIPT) }
+            else {
+                of = p.r.first(n)
+                let second = if of == NONE { NONE } else { p.r.after(of) }
+                if second != NONE { args = p.r.named(second) }
+            }
+            if of == NONE { return p.r.untyped() }
+            if args.len() == 1 && p.r.kind(args[0]) == trees.k.TUPLE { args = p.r.named(args[0]) }
+            return p.generic(of, args, scope)
+        }
+        trees.k.BINARY_OPERATOR | trees.k.UNION_TYPE => {
+            let all: Vec<u32> = []
+            for part in p.r.named(n) {
+                let ty = p.ty(part, scope)
+                if p.r.str(part) != "None" { all.push(ty) }
+            }
+            if all.len() == 1 { return all[0] }
+            .Bounds(p.r.facts.list(all))
+        }
+        trees.k.STRING => {
+            // `"Shop"`, written before there is a `Shop`.
+            let inner = p.r.first(n)
+            while inner != NONE && p.r.kind(inner) != trees.k.STRING_CONTENT { inner = p.r.after(inner) }
+            if inner == NONE { return p.r.untyped() }
+            let said = p.r.str(inner).to_owned()
+            if said == "" { return p.r.untyped() }
+            for c in said.chars() { if !text.is_word(c) && c != '_' { return p.r.untyped() } }
+            let name = p.r.sym(inner)
+            // It's read once the whole file is there.
+            let path = p.r.facts.expr(.Name(name), scope, 0xffffffff)
+            p.r.write(inner, .Type(path))
+            .Path { path, args: Run {} }
+        }
+        trees.k.NONE | trees.k.ELLIPSIS | trees.k.INTEGER => .Unknown
+        trees.k.LIST => {
+            let all: Vec<u32> = []
+            for part in p.r.named(n) { all.push(p.ty(part, scope)) }
+            .Tuple(p.r.facts.list(all))
+        }
+        _ => .Of(p.expr(n, scope))
+    }
+    p.r.facts.ty(what)
+}
+
+fn Python.generic(mut p: Python, of: u32, args: Vec<u32>, scope: u32) -> u32 {
+    let base = p.ty(of, scope)
+    let name = p.r.str(of).to_owned()
+    if text.rsplit_once(name, ".") is .Some((_, last)) { name = last.to_owned() }
+    if name == "Literal" {
+        for arg in args { let _ = p.expr(arg, scope) }
+        return p.r.untyped()
+    }
+    let all: Vec<u32> = []
+    for arg in args { all.push(p.ty(arg, scope)) }
+    let count = all.len()
+    let what: Option<TyExpr> = match name {
+        "list" | "List" | "Sequence" | "MutableSequence" | "Iterable" | "Iterator" | "set" | "Set" | "frozenset" | "FrozenSet" | "AbstractSet" | "deque" | "Deque" | "Collection" | "Generator" | "AsyncIterator" | "AsyncIterable" | "AsyncGenerator" => if count > 0 { .Some(.List(all[0])) } else { .None }
+        "dict" | "Dict" | "Mapping" | "MutableMapping" | "defaultdict" | "DefaultDict" | "OrderedDict" => if count == 2 { .Some(p.r.named_ty("Map", all)) } else { .None }
+        "tuple" | "Tuple" => if count == 2 && p.r.str(args[1]) == "..." { .Some(.List(all[0])) } else { .Some(.Tuple(p.r.facts.list(all))) }
+        "Optional" | "Annotated" | "ClassVar" | "Final" | "Type" | "type" | "Required" | "NotRequired" => { if count > 0 { return all[0] }; .None }
+        "Awaitable" | "Coroutine" | "Task" | "Future" => .Some(p.r.named_ty("Awaitable", if count > 0 { [all[count - 1]] } else { [] }))
+        "Union" => {
+            let kept: Vec<u32> = []
+            for t in all { if !(p.r.facts.tys[t.to_u64()] is .Unknown) { kept.push(t) } }
+            if kept.len() == 1 { return kept[0] }
+            .Some(.Bounds(p.r.facts.list(kept)))
+        }
+        "Callable" => if count == 2 { let params = if p.r.facts.tys[all[0].to_u64()] is .Tuple(takes) { takes } else { Run {} }; .Some(.Fn { params, ret: all[1] }) } else { .None }
+        _ => .None
+    }
+    let what: TyExpr = if what is .Some(w) { w }
+    else if p.r.facts.tys[base.to_u64()] is .Path { path, .. } { .Path { path, args: p.r.facts.list(all) } }
+    else { return base }
+    p.r.facts.ty(what)
+}
+
+// Expressions.
+
+fn Python.expr(mut p: Python, n: u32, scope: u32) -> u32 {
+    if !p.r.enter() { return NONE }
+    let e = p.expr_in(n, scope)
+    p.r.leave()
+    e
+}
+
+fn Python.expr_at(mut p: Python, n: u32, f: u8, scope: u32) -> u32 { let c = p.r.field(n, f); if c == NONE { NONE } else { p.expr(c, scope) } }
+fn Python.expr_of(mut p: Python, n: u32, scope: u32) -> u32 { let c = p.r.first(n); if c == NONE { NONE } else { p.expr(c, scope) } }
+
+fn Python.all(mut p: Python, n: u32, scope: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let c = p.r.first(n)
+    while c != NONE { all.push(p.expr(c, scope)); c = p.r.after(c) }
+    all
+}
+
+fn Python.expr_in(mut p: Python, n: u32, scope: u32) -> u32 {
+    let what: Expr = match p.r.kind(n) {
+        trees.k.IDENTIFIER => {
+            let name = p.r.sym(n)
+            let e = p.r.at(.Name(name), scope, n)
+            p.r.write(n, .Value(e))
+            return e
+        }
+        trees.k.ATTRIBUTE | trees.k.MEMBER_TYPE => {
+            let of = p.r.field(n, trees.f.OBJECT)
+            if of == NONE { of = p.r.first(n) }
+            let name = p.r.field(n, trees.f.ATTRIBUTE)
+            if name == NONE { let first = p.r.first(n); if first != NONE { name = p.r.after(first) } }
+            if of == NONE || name == NONE { return p.r.unknown(scope, n) }
+            let of = p.expr(of, scope)
+            let up = p.r.up(n)
+            let called = up != NONE && p.r.kind(up) == trees.k.CALL && p.r.field(up, trees.f.FUNCTION) == n
+            let sym = p.r.sym(name)
+            let e = p.r.at(.Member { of, name: sym, path: false, called }, scope, name)
+            p.r.write(name, .Value(e))
+            return e
+        }
+        trees.k.ASSIGNMENT => {
+            let value = p.r.field(n, trees.f.RIGHT)
+            let given = if value == NONE { NONE } else { p.expr(value, scope) }
+            let of = p.r.field(n, trees.f.TYPE)
+            let bind: Bind = if of != NONE { .Ann(p.ty(of, scope)) } else if value != NONE { .Init(given) } else { .None }
+            // `yaml = None`, for when it isn't there: whatever else it is says more.
+            let nothing = value != NONE && p.r.kind(value) == trees.k.NONE
+            let left = p.r.field(n, trees.f.LEFT)
+            if left != NONE { p.bind(left, scope, bind, if nothing { 0 } else { p.r.to(n) }) }
+            return given
+        }
+        trees.k.NAMED_EXPRESSION => {
+            let given = p.expr_at(n, trees.f.VALUE, scope)
+            let name = p.r.field(n, trees.f.NAME)
+            if name != NONE { p.bind(name, scope, .Init(given), p.r.to(n)) }
+            return given
+        }
+        trees.k.AS_PATTERN => {
+            let of = p.expr_of(n, scope)
+            let name = p.r.field(n, trees.f.ALIAS)
+            if name != NONE {
+                let up = p.r.up(n)
+                let made = if up != NONE && p.r.kind(up) == trees.k.EXCEPT_CLAUSE { p.r.at(.Make(of), scope, name) } else {
+                    // `with open_shop() as shop`: what its `__enter__` gives, mostly itself.
+                    let sym = p.r.facts.sym("__enter__")
+                    let enter = p.r.at(.Member { of, name: sym, path: false, called: true }, scope, name)
+                    let call = p.r.at(.Call { of: enter, args: Run {} }, scope, name)
+                    p.r.any([call, of], scope, name)
+                }
+                p.bind(name, scope, .Init(made), p.r.to(n))
+            }
+            return of
+        }
+        trees.k.CALL => return p.call(n, scope)
+        trees.k.SUBSCRIPT => {
+            let of = p.expr_at(n, trees.f.VALUE, scope)
+            let slice = false
+            for part in p.r.fields(n, trees.f.SUBSCRIPT) {
+                if p.r.kind(part) == trees.k.SLICE { slice = true }
+                let _ = p.expr(part, scope)
+            }
+            if slice { return of }
+            .Index(of)
+        }
+        trees.k.LAMBDA => {
+            let inner = p.r.block(scope)
+            let closure = p.r.unknown(scope, n)
+            let params: Vec<u32> = []
+            let at: u32 = 0
+            let part = p.r.first(p.r.field(n, trees.f.PARAMETERS))
+            while part != NONE {
+                if p.r.kind(part) == trees.k.IDENTIFIER {
+                    let given = p.r.at(.Given { closure, at }, inner, part)
+                    let _ = p.r.define(part, .Param, inner, 0, .Init(given))
+                    params.push(p.r.facts.ty(.Of(given)))
+                } else {
+                    let name = p.r.field(part, trees.f.NAME)
+                    if name != NONE {
+                        let value = p.expr_at(part, trees.f.VALUE, scope)
+                        let _ = p.r.define(name, .Param, inner, 0, .Init(value))
+                    }
+                }
+                at += 1
+                part = p.r.after(part)
+            }
+            let body = p.expr_at(n, trees.f.BODY, inner)
+            let params = p.r.facts.list(params)
+            p.r.facts.closures.push(Closure { params, ret: NONE, body })
+            p.r.facts.exprs[closure.to_u64()] = .Closure(p.r.facts.closures.len().to_u32() - 1)
+            return closure
+        }
+        trees.k.LIST_COMPREHENSION | trees.k.SET_COMPREHENSION | trees.k.GENERATOR_EXPRESSION | trees.k.DICTIONARY_COMPREHENSION => {
+            let inner = p.r.block(scope)
+            let body = p.r.field(n, trees.f.BODY)
+            for part in p.r.named(n) {
+                if part == body { continue }
+                if p.r.kind(part) != trees.k.FOR_IN_CLAUSE { let _ = p.expr(part, inner); continue }
+                let of = p.expr_at(part, trees.f.RIGHT, inner)
+                let left = p.r.field(part, trees.f.LEFT)
+                if left != NONE {
+                    let each = p.r.at(.Each(of), inner, left)
+                    p.bind(left, inner, .Init(each), 0)
+                }
+            }
+            if body == NONE { return p.r.unknown(scope, n) }
+            if p.r.kind(body) == trees.k.PAIR { return p.dictionary([body], inner, n) }
+            let of = p.expr(body, inner)
+            .Array(p.r.facts.list([of]))
+        }
+        trees.k.DICTIONARY => return p.dictionary(p.r.named(n), scope, n)
+        trees.k.LIST | trees.k.SET => { let all = p.all(n, scope); .Array(p.r.facts.list(all)) }
+        trees.k.TUPLE | trees.k.EXPRESSION_LIST => { let all = p.all(n, scope); .Tuple(p.r.facts.list(all)) }
+        trees.k.LIST_SPLAT => .Each(p.expr_of(n, scope))
+        trees.k.AWAIT => .Await(p.expr_of(n, scope))
+        trees.k.YIELD => {
+            let of = p.expr_of(n, scope)
+            let run = p.r.facts.list([of])
+            let each = p.r.at(.Array(run), scope, n)
+            p.gives(each)
+            .Unknown
+        }
+        trees.k.PARENTHESIZED_EXPRESSION => return p.expr_of(n, scope)
+        trees.k.CONDITIONAL_EXPRESSION => {
+            let all = p.all(n, scope)
+            if all.len() == 3 { .Any(p.r.facts.list([all[0], all[2]])) } else { .Unknown }
+        }
+        trees.k.BOOLEAN_OPERATOR | trees.k.BINARY_OPERATOR => { let all = p.all(n, scope); .Any(p.r.facts.list(all)) }
+        trees.k.STRING | trees.k.CONCATENATED_STRING => { p.children(n, scope); .Lit(.Str) }
+        trees.k.STRING_START | trees.k.STRING_CONTENT | trees.k.STRING_END | trees.k.TYPE_CONVERSION | trees.k.ESCAPE_SEQUENCE => .Unknown
+        trees.k.INTEGER | trees.k.FLOAT => .Lit(.Number)
+        trees.k.TRUE | trees.k.FALSE => .Lit(.Bool)
+        trees.k.NONE | trees.k.ELLIPSIS => .Unknown
+        trees.k.COMPARISON_OPERATOR | trees.k.NOT_OPERATOR => { let _ = p.all(n, scope); .Lit(.Bool) }
+        trees.k.TYPE => .Typed(p.ty(n, scope))
+        _ => { p.children(n, scope); .Unknown }
+    }
+    p.r.at(what, scope, n)
+}
+
+fn Python.dictionary(mut p: Python, parts: Vec<u32>, scope: u32, n: u32) -> u32 {
+    let keys: Vec<u32> = []
+    let values: Vec<u32> = []
+    for part in parts {
+        if p.r.kind(part) != trees.k.PAIR { let _ = p.expr(part, scope); continue }
+        let key = p.r.field(part, trees.f.KEY)
+        if key != NONE { keys.push(p.expr(key, scope)) }
+        let value = p.r.field(part, trees.f.VALUE)
+        if value != NONE { values.push(p.expr(value, scope)) }
+    }
+    // The first few say as much as a table's thousands.
+    keys.truncate(4)
+    values.truncate(4)
+    let key = p.r.any(keys, scope, n)
+    let key = p.r.facts.ty(.Of(key))
+    let value = p.r.any(values, scope, n)
+    let value = p.r.facts.ty(.Of(value))
+    let ty = p.r.named_ty("Map", [key, value])
+    let ty = p.r.facts.ty(ty)
+    p.r.at(.Typed(ty), scope, n)
+}
+
+fn Python.call(mut p: Python, n: u32, scope: u32) -> u32 {
+    let function = p.r.field(n, trees.f.FUNCTION)
+    if function == NONE { return p.r.unknown(scope, n) }
+    if p.r.str(function) == "super" {
+        p.children(n, scope)
+        return p.r.at(.Super, scope, n)
+    }
+    let of = p.expr(function, scope)
+    let args: Vec<u32> = []
+    let list = p.r.field(n, trees.f.ARGUMENTS)
+    let parts: Vec<u32> = if list == NONE { [] } else if p.r.kind(list) == trees.k.ARGUMENT_LIST { p.r.named(list) } else { [list] }
+    for part in parts {
+        if p.r.kind(part) != trees.k.KEYWORD_ARGUMENT { args.push(p.expr(part, scope)); continue }
+        let name = p.r.field(part, trees.f.NAME)
+        if name != NONE { let sym = p.r.sym(name); p.r.write(name, .Argument { of, name: sym }) }
+        let _ = p.expr_at(part, trees.f.VALUE, scope)
+    }
+    // `cast(Shop, x)`.
+    if args.len() == 2 && (p.r.str(function) == "cast" || p.r.str(function) == "typing.cast") { return p.r.at(.Make(args[0]), scope, n) }
+    let run = p.r.facts.list(args)
+    let call = p.r.at(.Call { of, args: run }, scope, n)
+    p.r.tie(args, call)
+    call
+}

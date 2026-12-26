@@ -1,0 +1,462 @@
+/// Where each name in a file is defined: the variables, parameters, fields, variants, constants and
+/// modules as well as the functions and types.
+///
+/// [[Index.new]] reads the files, each by itself, and [[Index.names]] says what the names in one are.
+/// It's a small part of what a language's own server knows, worked out in the time a page takes to
+/// load, from nothing but the files. Where it can't tell, it says so rather than pick something with
+/// the same name.
+namespace names.code
+
+/// The stack each reading thread may use: nested code takes a call a level.
+priv const STACK: u64 = 64 << 20
+/// A bigger file is generated or minified, and nobody goes to names in it.
+priv const LARGEST: u64 = 2 << 20
+
+/// Whether files of this name are read.
+pub fn reads(path: str) -> bool { Lang.of(path) is .Some }
+
+/// Whether a file is worth giving to [[Index.new]]: one that's read, or one that says where the files
+/// of a language are, as `Cargo.toml` does.
+pub fn wants(path: str) -> bool { reads(path) || is_manifest(path) }
+
+struct File {
+    path: str
+    lang: Lang
+    facts: Facts
+    /// The crate's first file.
+    root: u32
+    /// The `mod x;` it's declared by; a file of [[NONE]] if none.
+    declared: Gd = Gd { file: 0xffffffff, def: 0 }
+    /// The files of the modules it declares, by definition.
+    modules: Vec<Pair> = []
+    /// The files that share names with it, as a Go package's do: a place in [[Index.together]].
+    group: u32 = 0xffffffff
+}
+
+/// A definition by its name.
+@derive(Copy)
+struct Called { name: u32, d: Gd }
+
+/// The names that are looked for by what they say.
+@derive(Copy)
+struct Words {
+    nothing: u32, list: u32, text: u32, number: u32, bool: u32, char: u32, usize: u32, option: u32, result: u32, iter: u32, entry: u32
+    some: u32, ok: u32, err: u32, none: u32, record: u32, promise: u32, collected: u32, entity: u32, weak_entity: u32, context: u32
+    target: u32, item: u32, output: u32, call: u32, init: u32, constructor: u32, default: u32, above: u32, what: u32
+}
+
+priv fn Words.of(mut t: Texts) -> Words {
+    Words {
+        nothing: t.add(""), list: t.add("Vec"), text: t.add("str"), number: t.add("number"), bool: t.add("bool"), char: t.add("char"), usize: t.add("usize"),
+        option: t.add("Option"), result: t.add("Result"), iter: t.add("Iter"), entry: t.add("Entry"), some: t.add("Some"), ok: t.add("Ok"), err: t.add("Err"), none: t.add("None"),
+        record: t.add("Record"), promise: t.add("Promise"), collected: t.add("Collected"), entity: t.add("Entity"), weak_entity: t.add("WeakEntity"), context: t.add("Context"),
+        target: t.add("Target"), item: t.add("Item"), output: t.add("Output"), call: t.add("()"), init: t.add("__init__"), constructor: t.add("constructor"),
+        default: t.add("default"), above: t.add("super"), what: t.add("?"),
+    }
+}
+
+pub struct Index {
+    files: Vec<File>
+    /// The texts of all files.
+    texts: Texts
+    w: Words
+    by_path: Map<str, u32>
+    /// Each library of the checkout's own, by the name code calls it.
+    crates: Map<u32, u32> = Map.new()
+    macros: Vec<Called> = []
+    /// Fields and methods by name.
+    members: Vec<Called> = []
+    /// Each type's `impl`s: their files, and their places there.
+    impls: Map<u64, Vec<Pair>> = Map.new()
+    /// Those of types from outside, by their name.
+    outside: Map<u32, Vec<Pair>> = Map.new()
+    /// Those of every type.
+    blanket: Vec<Pair> = []
+    together: Vec<Vec<u32>> = []
+    places: Places
+    none: Vec<Pair> = []
+    alone: Vec<u32> = []
+}
+
+/// A definition, as a page shows it.
+@derive(Eq, Show)
+pub struct Place {
+    pub name: str
+    pub kind: str
+    pub path: str
+    /// 1-based line, and the 0-based byte column of the name in it.
+    pub line: u32
+    pub col: u32
+}
+
+/// A name in a file.
+@derive(Eq, Show)
+pub struct Name {
+    /// 1-based line, 0-based byte column.
+    pub line: u32
+    pub col: u32
+    pub len: u32
+    pub answer: Answer
+}
+
+/// A function, type or constant of a file.
+@derive(Eq, Show)
+pub struct Listed {
+    pub place: Place
+    /// Its last line, 1-based.
+    pub end: u32
+    /// What it's in, from the outside in: `["Query"]`. A group of tests in others is one,
+    /// `parser › numbers`.
+    pub owners: Vec<str>
+    /// In Rust, the trait it's part of an `impl` of.
+    pub of: str
+    pub for_tests: bool
+    /// "function", "declaration" for one with nothing in it, as a trait's or an interface's, or what a
+    /// type or constant is declared as.
+    pub word: str
+}
+
+/// Some files, for one thread to read.
+priv struct Load { files: Vec<(u32, str, str)> = [], size: u64 = 0 }
+
+priv fn Load.read(move l: Load) -> Vec<(u32, Facts)> {
+    let Load { files, .. } = move l
+    let kit = Kit {}
+    let out: Vec<(u32, Facts)> = []
+    for (i, path, src) in files {
+        let r = match Lang.of(path) {
+            .Some(.Web) => read_web(path, src, kit)
+            .Some(.Python) => read_python(path, src, kit)
+            .Some(.Go) => read_go(path, src, kit)
+            _ => read_rust(path, src, kit)
+        }
+        let Reader { facts, kit: back, .. } = move r
+        kit = back
+        facts.settle()
+        out.push((i, facts))
+    }
+    out
+}
+
+/// Reads every file, several at a time.
+priv fn read_all(move sources: Vec<(str, str)>) -> Vec<File> needs { rt.World } {
+    let count = sources.len()
+    let size: u64 = 0
+    for (_, src) in sources { size += src.len() }
+    // A thread and its grammars are worth it for some hundred kilobytes.
+    let threads = std.num.max(std.num.min(std.num.min(rt.Machine.cores(), 8), size / (256 << 10)), 1)
+    let loads: Vec<Load> = []
+    for _ in 0..threads { loads.push(Load {}) }
+    let order: Vec<(u64, u32)> = []
+    for i in 0..count { order.push((sources[i].1.len(), i.to_u32())) }
+    // The longest first, each to who has least to do.
+    order.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let paths: Vec<str> = []
+    for (path, _) in sources { paths.push(path.clone()) }
+    for (len, i) in order {
+        let least: u64 = 0
+        for k in 1..loads.len() { if loads[k].size < loads[least].size { least = k } }
+        let src = std.mem.take(mut sources[i.to_u64()].1)
+        // What takes time in a short file is the file.
+        loads[least].size += len + 512
+        loads[least].files.push((i, paths[i.to_u64()].clone(), src))
+    }
+    let done: Vec<Option<Facts>> = []
+    for _ in 0..count { done.push(.None) }
+    let started: Vec<std.sys.Thread<Vec<(u32, Facts)>>> = []
+    let here: Vec<Load> = []
+    for l in move loads {
+        match std.sys.Thread.spawn(move l, std.sys.Thread.Options { name: .Some("reads"), stack_bytes: .Some(STACK) }, { move l => Load.read(move l) }) {
+            .Ok(t) => started.push(move t)
+            .Err(e) => here.push(rt.arg_of(move e))
+        }
+    }
+    for l in move here { for (i, f) in move Load.read(move l) { done[i.to_u64()] = .Some(f) } }
+    for t in move started { for (i, f) in move std.sys.Thread.join(move t) { done[i.to_u64()] = .Some(f) } }
+    let out: Vec<File> = []
+    let i: u64 = 0
+    for f in move done {
+        let path = paths[i].clone()
+        let lang = Lang.of(path) ?? .Rust
+        out.push(File { path, lang, facts: f ?? Facts.new(""), root: i.to_u32() })
+        i += 1
+    }
+    out
+}
+
+/// Reads `files`, each a path and its text. A `Cargo.toml` says what a crate is called.
+pub fn Index.new(move files: Vec<(str, str)>) -> Index needs { rt.World } {
+    let manifests: Vec<(str, str)> = []
+    let sources: Vec<(str, str)> = []
+    for f in move files {
+        if is_manifest(f.0) { manifests.push(f) } else if reads(f.0) && f.1.len() <= LARGEST { sources.push(f) }
+    }
+    sources.sort_by { a, b => a.0.cmp(b.0) }
+    let files = read_all(sources)
+    let texts = Texts {}
+    let w = Words.of(mut texts)
+    for f in mut files {
+        let n = f.facts.texts.len()
+        let global: Vec<u32> = Vec.with_capacity(n)
+        let known: Vec<Pair> = Vec.with_capacity(n)
+        for i in 0..n {
+            let g = texts.add(f.facts.texts.get(i.to_u32()))
+            global.push(g)
+            known.push(Pair { a: g, b: i.to_u32() })
+        }
+        known.sort_by { a, b => a.a.cmp(b.a) }
+        f.facts.global = global
+        f.facts.known = known
+        // From here on a text is known by its number in all files.
+        f.facts.texts = Texts {}
+    }
+    let by_path: Map<str, u32> = Map.new()
+    for i in 0..files.len() { by_path.insert(files[i].path.clone(), i.to_u32()) }
+    let places = Places.new(manifests, files)
+    let x = Index { files, texts, w, by_path, places }
+    x.group()
+    x.modules()
+    x.packages(manifests)
+    x.gather()
+    x
+}
+
+/// Go's files of a folder with the same package share names.
+priv fn Index.group(mut x: Index) {
+    let known: Map<u64, u32> = Map.new()
+    let folders: Map<str, u32> = Map.new()
+    for i in 0..x.files.len() {
+        if !(x.files[i].lang is .Go) { continue }
+        let dir = folder(x.files[i].path)
+        let at = folders.lookup(dir) ?? folders.len().to_u32()
+        folders.insert(dir, at)
+        let package = x.files[i].facts.package
+        let name = if package == NONE { NONE } else { x.global(i.to_u32(), package) }
+        let key = at.to_u64() << 32 | name.to_u64()
+        let group = known.lookup(key) ?? x.together.len().to_u32()
+        if group.to_u64() == x.together.len() { x.together.push([]); known.insert(key, group) }
+        x.together[group.to_u64()].push(i.to_u32())
+        x.files[i].group = group
+    }
+}
+
+/// The files that share this one's names, itself among them.
+@inline
+fn Index.beside(x: Index, file: u32) -> [u32] {
+    let g = x.files[file.to_u64()].group
+    if g == NONE { x.alone.view_of() } else { x.together[g.to_u64()].view_of() }
+}
+
+@inline fn Index.impls_of(x: Index, d: Gd) -> [Pair] { if x.impls.get_view(d.file.to_u64() << 32 | d.def.to_u64()) is .Some(all) { all.view_of() } else { x.none.view_of() } }
+@inline fn Index.impls_outside(x: Index, name: u32) -> [Pair] { if x.outside.get_view(name) is .Some(all) { all.view_of() } else { x.none.view_of() } }
+
+/// Those of a list sorted by name that have one.
+fn Index.called_so(x: Index, all: Vec<Called>, name: u32) -> [Called] from { all } {
+    let (lo, hi) = (0u64, all.len())
+    while lo < hi { let m = (lo + hi) / 2; if all[m].name < name { lo = m + 1 } else { hi = m } }
+    let end = lo
+    while end < all.len() && all[end].name == name { end += 1 }
+    all.view_of()[lo..end]
+}
+
+/// The file that a `mod x;` is, or [[NONE]].
+fn Index.module_file(x: Index, d: Gd) -> u32 {
+    let all = those(x.files[d.file.to_u64()].modules, d.def)
+    if all.len() == 0 { NONE } else { all[0].b }
+}
+
+pub fn Index.has(x: Index, path: str) -> bool { x.by_path.contains(path) }
+
+pub fn Index.paths(x: Index) -> Vec<str> { x.files.map { f => f.path.clone() } }
+
+/// What each name written in a file is, in order.
+pub fn Index.names(x: Index, path: str) -> Vec<Name> {
+    let .Some(file) = x.by_path.lookup(path) else { return [] }
+    let s = State {}
+    let all: Vec<Name> = []
+    for w in x.facts(file).written { all.push(Name { line: w.line + 1, col: w.col, len: w.len, answer: s.answer(x, file, w) }) }
+    // A name read twice, as a format string in a macro in a macro is, counts once: the time more was
+    // known of it.
+    all.sort_by { a, b =>
+        if a.line != b.line { a.line.cmp(b.line) } else if a.col != b.col { a.col.cmp(b.col) }
+        else if a.answer.guess != b.answer.guess { a.answer.guess.cmp(b.answer.guess) }
+        else { a.answer.to.is_empty().cmp(b.answer.to.is_empty()) }
+    }
+    let out: Vec<Name> = Vec.with_capacity(all.len())
+    for n in move all { if !out.is_empty() && out[out.len() - 1].line == n.line && out[out.len() - 1].col == n.col { continue }; out.push(n) }
+    out
+}
+
+/// What a file defines, for an outline of it.
+pub fn Index.listed(x: Index, path: str) -> Vec<Listed> {
+    let .Some(file) = x.by_path.lookup(path) else { return [] }
+    let tests = x.is_for_tests(file)
+    let f = x.facts(file)
+    let all: Vec<Listed> = []
+    for item in f.items {
+        let place = x.place_in(Gd { file, def: item.def })
+        let owners: Vec<str> = []
+        for o in f.items_of(item.owners) { owners.push(x.word(file, o).to_owned()) }
+        all.push(Listed {
+            end: std.num.max(item.end + 1, place.line), owners, of: x.word(file, item.of).to_owned(), for_tests: item.for_tests || tests,
+            word: if item.word == "" { place.kind.clone() } else { item.word.clone() }, place,
+        })
+    }
+    all.sort_by { a, b => if a.place.line != b.place.line { a.place.line.cmp(b.place.line) } else { a.place.col.cmp(b.place.col) } }
+    let out: Vec<Listed> = Vec.with_capacity(all.len())
+    for l in move all { if !out.is_empty() && out[out.len() - 1].place.line == l.place.line && out[out.len() - 1].place.col == l.place.col { continue }; out.push(l) }
+    out
+}
+
+/// Whether a Rust file is a module only tests have.
+priv fn Index.is_for_tests(x: Index, file: u32) -> bool {
+    let at = file
+    for _ in 0..64 {
+        let up = x.files[at.to_u64()].declared
+        if up.file == NONE { return false }
+        if x.facts(up.file).tests.contains(up.def) { return true }
+        at = up.file
+    }
+    false
+}
+
+pub fn Index.place(x: Index, d: Gd) -> Place {
+    if d.def == NONE { let path = x.files[d.file.to_u64()].path.clone(); return Place { name: path.clone(), kind: "module", path, line: 1, col: 0 } }
+    let own = x.module_file(d)
+    if own == NONE { return x.place_in(d) }
+    // A module in a file of its own is that file, not its `mod x;`.
+    let def = x.def(d)
+    Place { name: x.word(d.file, def.name).to_owned(), kind: def.kind.name(), path: x.files[own.to_u64()].path.clone(), line: 1, col: 0 }
+}
+
+/// The same, for a module where it says `mod x;`.
+priv fn Index.place_in(x: Index, d: Gd) -> Place {
+    let def = x.def(d)
+    Place { name: x.word(d.file, def.name).to_owned(), kind: def.kind.name(), path: x.files[d.file.to_u64()].path.clone(), line: def.line + 1, col: def.col }
+}
+
+/// Finds the file of each `mod x;`, and with that each file's crate.
+priv fn Index.modules(mut x: Index) {
+    let found: Vec<(u32, u32, u32)> = []
+    for i in 0..x.files.len() {
+        let f = x.files[i]
+        if f.facts.files.is_empty() { continue }
+        let dir = folder(f.path)
+        let stem = base_of(f.path)
+        while stem.ends_with(".rs") { stem = stem[0..stem.len() - 3].clone() }
+        // `src/ui.rs` has its modules in `src/ui/`, while a crate's first file and a `mod.rs` have them
+        // beside them.
+        let under = join(dir, stem)
+        let first = stem == "lib" || stem == "main" || stem == "mod" || stem == "build"
+        for m in f.facts.files {
+            let name = x.word(i.to_u32(), f.facts.defs[m.def.to_u64()].name).to_owned()
+            let tries: Vec<str> = []
+            if m.given is .Some(given) {
+                let from = if !m.inside.is_empty() && !first { under.clone() } else { dir.clone() }
+                for part in m.inside { from = join(from, part) }
+                tries.push(clean(join(from, given)))
+            }
+            for k in [0u32, 1] {
+                let base = if (k == 0) == first { dir.clone() } else { under.clone() }
+                for part in m.inside { base = join(base, part) }
+                tries.push(join(base, "$name.rs"))
+                tries.push(join(base, "$name/mod.rs"))
+            }
+            for t in tries {
+                if x.by_path.lookup(t) is .Some(to) { if to != i.to_u32() { found.push((i.to_u32(), m.def, to)) }; break }
+            }
+        }
+    }
+    for (file, def, to) in found {
+        x.files[file.to_u64()].modules.push(Pair { a: def, b: to })
+        if x.files[to.to_u64()].declared.file == NONE { x.files[to.to_u64()].declared = Gd { file, def } }
+    }
+    for i in 0..x.files.len() {
+        x.files[i].modules.sort_by { a, b => a.a.cmp(b.a) }
+        let at = i.to_u32()
+        // Two files that declare each other have no first one.
+        for _ in 0..64 { let up = x.files[at.to_u64()].declared; if up.file == NONE { break }; at = up.file }
+        x.files[i].root = at
+    }
+}
+
+priv fn text_in(doc: toml.Value, table: str, key: str) -> Option<str> { plain(doc.get(table)?.get(key)?) }
+
+priv fn plain(v: toml.Value) -> Option<str> { if v is .Str { v: s } { .Some(s.clone()) } else { .None } }
+
+/// Finds each package's library.
+priv fn Index.packages(mut x: Index, manifests: Vec<(str, str)>) {
+    let libraries: Map<str, u32> = Map.new()
+    let renames: Vec<(str, str)> = []
+    for (path, whole) in manifests {
+        if !path.ends_with("Cargo.toml") { continue }
+        let .Ok(doc) = try toml.parse(whole) else { continue }
+        let dir = folder(path)
+        if text_in(doc, "package", "name") is .Some(name) {
+            let file = text_in(doc, "lib", "path") ?? "src/lib.rs"
+            if x.by_path.lookup(clean(join(dir, file))) is .Some(root) {
+                let called = text_in(doc, "lib", "name") ?? name.replace("-", "_")
+                x.crates.insert(x.texts.add(called), root)
+                libraries.insert(name, root)
+            }
+        }
+        for t in ["dependencies", "dev-dependencies", "build-dependencies"] { if doc.get(t) is .Some(v) { renamed(v, mut renames) } }
+        if doc.get("workspace") is .Some(w) && w.get("dependencies") is .Some(v) { renamed(v, mut renames) }
+    }
+    for (called, package) in renames {
+        let .Some(root) = libraries.lookup(package) else { continue }
+        let name = x.texts.add(called)
+        if !x.crates.contains(name) { x.crates.insert(name, root) }
+    }
+}
+
+priv fn renamed(v: toml.Value, mut out: Vec<(str, str)>) {
+    let .Table { entries } = v else { return }
+    for e in entries { if e.value.get("package") is .Some(p) && plain(p) is .Some(package) { out.push((e.key.replace("-", "_"), package)) } }
+}
+
+/// Collects macros, members and `impl`s from every file.
+priv fn Index.gather(mut x: Index) {
+    let macros: Vec<Called> = []
+    let members: Vec<Called> = []
+    for i in 0..x.files.len() {
+        let file = i.to_u32()
+        let f = x.files[i].facts
+        for k in 0..f.defs.len() { if f.defs[k].kind is .Macro { macros.push(Called { name: f.global[f.defs[k].name.to_u64()], d: Gd { file, def: k.to_u32() } }) } }
+        for t in f.types { if t.of == NONE { x.put(file, t.members, mut members); x.put(file, t.given, mut members) } }
+        for this in f.impls { if this.of_trait == NONE { x.put(file, this.members, mut members) } }
+    }
+    macros.sort_by { a, b => a.name.cmp(b.name) }
+    members.sort_by { a, b => if a.name != b.name { a.name.cmp(b.name) } else if a.d.file != b.d.file { a.d.file.cmp(b.d.file) } else { a.d.def.cmp(b.d.def) } }
+    x.macros = macros
+    x.members = members
+    let impls: Map<u64, Vec<Pair>> = Map.new()
+    let outside: Map<u32, Vec<Pair>> = Map.new()
+    let blanket: Vec<Pair> = []
+    let s = State {}
+    for i in 0..x.files.len() {
+        for k in 0..x.files[i].facts.impls.len() {
+            // The Rust app has these steps for all `impl`s together, and then misses the methods of what
+            // comes late in a big checkout.
+            s.steps = STEPS
+            let ty = s.impl_target(x, i.to_u32(), x.files[i].facts.impls[k])
+            let at = Pair { a: i.to_u32(), b: k.to_u32() }
+            match s.k.ty(ty) {
+                .Def { d, .. } => { let key = d.file.to_u64() << 32 | d.def.to_u64(); let had = impls.remove(key) ?? []; had.push(at); impls.insert(key, had) }
+                .Out { name, .. } => { let had = outside.remove(name) ?? []; had.push(at); outside.insert(name, had) }
+                .Param(_) => blanket.push(at)
+                _ => {}
+            }
+        }
+    }
+    x.impls = impls
+    x.outside = outside
+    x.blanket = blanket
+}
+
+priv fn Index.put(x: Index, file: u32, r: Run, mut out: Vec<Called>) {
+    let f = x.files[file.to_u64()].facts
+    for m in f.members.view_of()[r.from.to_u64()..(r.from + r.n).to_u64()] {
+        if f.defs[m.def.to_u64()].kind is .Field | .Function { out.push(Called { name: f.global[m.name.to_u64()], d: Gd { file, def: m.def } }) }
+    }
+}

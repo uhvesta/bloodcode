@@ -1,0 +1,271 @@
+/// Which file an import means: `./sync` in TypeScript, `app.sync` in Python, `example.com/shop/sync`
+/// in Go.
+namespace names.code
+
+/// The endings TypeScript and JavaScript leave out, the likeliest first.
+priv const ENDINGS: [str; 10] = ["ts", "tsx", "d.ts", "js", "jsx", "mts", "cts", "mjs", "cjs", "d.mts"]
+
+/// The file's own name.
+pub fn base_of(path: str) -> str { if text.rsplit_once(path, "/") is .Some((_, n)) { n.to_owned() } else { path.clone() } }
+
+/// What says how to find files besides the files themselves.
+pub fn is_manifest(path: str) -> bool {
+    let name = base_of(path)
+    match name {
+        "Cargo.toml" | "package.json" | "go.mod" | "jsconfig.json" => true
+        _ => name.starts_with("tsconfig") && name.ends_with(".json")
+    }
+}
+
+/// tsconfig's `paths`: where it is, what an import starts with, what it ends with, and what those
+/// become.
+struct Alias { dir: str, start: str, end: str, to: Vec<str> }
+
+/// One of the checkout's own packages: the name, the folder, the first files.
+struct Package { name: str, dir: str, first: Vec<str> }
+
+struct Places {
+    aliases: Vec<Alias> = []
+    /// tsconfig's `baseUrl`.
+    bases: Vec<str> = []
+    packages: Vec<Package> = []
+    /// go.mod's module, and its folder.
+    modules: Vec<(str, str)> = []
+    /// Go's packages: the files of each folder.
+    folders: Map<str, Vec<u32>> = Map.new()
+    /// Python's modules by their last name.
+    python: Map<str, Vec<str>> = Map.new()
+}
+
+fn folder(path: str) -> str { if text.rsplit_once(path, "/") is .Some((dir, _)) { dir.to_owned() } else { "" } }
+
+fn join(dir: str, name: str) -> str { if dir == "" { name.clone() } else if name == "" { dir.clone() } else { "$dir/$name" } }
+
+/// `a/../b/./c` as `b/c`.
+fn clean(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { let _ = try parts.pop() } else { parts.push(part.clone()) }
+    }
+    std.text.join(parts, "/")
+}
+
+/// JSON with comments and trailing commas, as a tsconfig has them.
+priv fn json(whole: str) -> Option<std.json.Value> {
+    if (try std.json.Value.parse(whole)) is .Ok(v) { return .Some(v) }
+    let out = ""
+    let quoted = false
+    let i: u64 = 0
+    let end = whole.len()
+    while i < end {
+        let b = whole.byte(i)
+        let next = i + std.text.scalar_len(b)
+        if b == '\\' && quoted {
+            let to = if next < end { next + std.text.scalar_len(whole.byte(next)) } else { next }
+            out.push(whole[i..to])
+            i = to
+            continue
+        }
+        if b == '"' { quoted = !quoted }
+        else if b == '/' && !quoted && next < end && whole.byte(next) == '/' {
+            while i < end && whole.byte(i) != '\n' { i += 1 }
+            continue
+        } else if b == '/' && !quoted && next < end && whole.byte(next) == '*' {
+            i += 2
+            while i < end && !(whole.byte(i) == '/' && whole.byte(i - 1) == '*' && i > next + 1) { i += 1 }
+            i += 1
+            continue
+        } else if (b == '}' || b == ']') && !quoted {
+            let kept = text.trim_end(out).to_owned()
+            if kept.ends_with(",") { out = kept[0..kept.len() - 1].clone() }
+        }
+        out.push(whole[i..next])
+        i = next
+    }
+    (try std.json.Value.parse(out)).ok()
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> Option<str> {
+    let of = (try v.get(key)).ok()?
+    of.as_str()
+}
+
+/// What `exports` says in all: one file, or one for each way it's brought in.
+priv fn all_files(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Str { value } => out.push(value.clone())
+        .Object { keys, values } => for i in 0..keys.len() { all_files(values[i], mut out) }
+        _ => {}
+    }
+}
+
+fn Places.new(manifests: Vec<(str, str)>, files: Vec<File>) -> Places {
+    let p = Places {}
+    for (path, whole) in manifests {
+        let dir = folder(path)
+        match base_of(path) {
+            "go.mod" => {
+                for l in text.lines(whole) {
+                    if text.strip_prefix(text.trim(l).to_owned(), "module") is .Some(rest) { p.modules.push((without(text.trim(rest.to_owned()).to_owned(), "\""), dir)); break }
+                }
+            }
+            "Cargo.toml" => {}
+            "package.json" => p.package(dir, whole)
+            _ => p.config(dir, whole)
+        }
+    }
+    // The nearest config to a file comes first when there are several.
+    p.aliases.sort_by { a, b => if a.dir.len() != b.dir.len() { b.dir.len().cmp(a.dir.len()) } else { b.start.len().cmp(a.start.len()) } }
+    p.modules.sort_by { a, b => b.0.len().cmp(a.0.len()) }
+    for i in 0..files.len() {
+        let path = files[i].path.clone()
+        match files[i].lang {
+            .Go => { let dir = folder(path); let had = p.folders.remove(dir) ?? []; had.push(i.to_u32()); p.folders.insert(dir, had) }
+            .Python => {
+                let module = path
+                while module.ends_with("i") { module = module[0..module.len() - 1].clone() }
+                while module.ends_with(".py") { module = module[0..module.len() - 3].clone() }
+                if text.strip_suffix(module, "/__init__") is .Some(m) { module = m.to_owned() }
+                let last = base_of(module)
+                let had = p.python.remove(last) ?? []
+                had.push(module)
+                p.python.insert(last, had)
+            }
+            _ => {}
+        }
+    }
+    p
+}
+
+priv fn Places.package(mut p: Places, dir: str, whole: str) {
+    let .Some(doc) = json(whole) else { return }
+    let .Some(name) = text_at(doc, "name") else { return }
+    let first: Vec<str> = []
+    for key in ["source", "types", "typings", "module", "main"] { if text_at(doc, key) is .Some(f) { first.push(clean(join(dir, f))) } }
+    let exports: Vec<str> = []
+    if (try doc.get("exports")) is .Ok(e) {
+        if (try e.get(".")) is .Ok(one) { all_files(one, mut exports) } else { all_files(e, mut exports) }
+    }
+    exports.truncate(8)
+    for f in exports { first.push(clean(join(dir, f))) }
+    p.packages.push(Package { name, dir: dir.clone(), first })
+}
+
+priv fn Places.config(mut p: Places, dir: str, whole: str) {
+    let .Some(doc) = json(whole) else { return }
+    let .Ok(options) = try doc.get("compilerOptions") else { return }
+    let base = text_at(options, "baseUrl")
+    let from = if base is .Some(b) { clean(join(dir, b)) } else { dir.clone() }
+    if (try options.get("paths")) is .Ok(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let to: Vec<str> = []
+            if values[i] is .List { items } { for k in 0..items.len() { if items[k].as_str() is .Some(t) { to.push(clean(join(from, t))) } } }
+            let (start, end) = if text.split_once(keys[i], "*") is .Some((a, b)) { (a.to_owned(), b.to_owned()) } else { (keys[i].clone(), "") }
+            p.aliases.push(Alias { dir: dir.clone(), start, end, to })
+        }
+    }
+    if base is .Some { p.bases.push(from) }
+}
+
+/// The file `spec` means in a file, or [[NONE]].
+fn Index.locate(x: Index, file: u32, spec: str) -> u32 {
+    let from = x.files[file.to_u64()].path.clone()
+    match x.lang(file) { .Web => x.locate_web(from, spec), .Python => x.locate_python(from, spec), .Go => x.locate_go(spec), .Rust => NONE }
+}
+
+@inline
+priv fn Index.file_at(x: Index, path: str) -> u32 { x.by_path.lookup(path) ?? NONE }
+
+/// The file that a path without its ending means.
+priv fn Index.web_file(x: Index, path: str) -> u32 {
+    // `./sync.js` is written for `sync.ts`.
+    if text.rsplit_once(path, ".") is .Some((stem, ext)) {
+        let source: Vec<str> = match ext.to_owned() { "js" | "jsx" => ["ts", "tsx"], "mjs" => ["mts"], "cjs" => ["cts"], _ => [] }
+        for e in source { let f = x.file_at("$stem.$e"); if f != NONE { return f } }
+    }
+    let f = x.file_at(path)
+    if f != NONE { return f }
+    for e in ENDINGS { let f = x.file_at("$path.$e"); if f != NONE { return f } }
+    for e in ENDINGS { let f = x.file_at(join(path, "index.$e")); if f != NONE { return f } }
+    NONE
+}
+
+priv fn is_near(dir: str, from: str) -> bool { dir == "" || from.starts_with(dir) && from.len() > dir.len() && from.byte(dir.len()) == '/' }
+
+priv fn Index.locate_web(x: Index, from: str, spec: str) -> u32 {
+    if spec.starts_with(".") { return x.web_file(clean(join(folder(from), spec))) }
+    for a in x.places.aliases {
+        if spec.len() < a.start.len() + a.end.len() || !spec.starts_with(a.start) || !spec.ends_with(a.end) || !is_near(a.dir, from) { continue }
+        let middle = spec[a.start.len()..spec.len() - a.end.len()].clone()
+        for t in a.to {
+            let path = if text.split_once(t, "*") is .Some((before, after)) { "$before$middle$after" } else { t.clone() }
+            let f = x.web_file(path)
+            if f != NONE { return f }
+        }
+    }
+    for p in x.places.packages {
+        if !spec.starts_with(p.name) { continue }
+        let rest = spec[p.name.len()..spec.len()].clone()
+        let found = NONE
+        if rest.starts_with("/") {
+            let rest = rest[1..].clone()
+            found = x.web_file(join(p.dir, rest))
+            if found == NONE { found = x.web_file(join(p.dir, "src/$rest")) }
+        } else if rest == "" {
+            for f in p.first { found = x.web_file(f); if found != NONE { break } }
+            if found == NONE { found = x.web_file(join(p.dir, "src/index")) }
+            if found == NONE { found = x.web_file(join(p.dir, "index")) }
+        }
+        if found != NONE { return found }
+    }
+    for b in x.places.bases { if is_near(b, from) { let f = x.web_file(join(b, spec)); if f != NONE { return f } } }
+    NONE
+}
+
+priv fn Index.python_file(x: Index, path: str) -> u32 {
+    for end in [".py", "/__init__.py", ".pyi", "/__init__.pyi"] { let f = x.file_at("$path$end"); if f != NONE { return f } }
+    NONE
+}
+
+priv fn Index.locate_python(x: Index, from: str, spec: str) -> u32 {
+    let dots: u64 = 0
+    while dots < spec.len() && spec.byte(dots) == '.' { dots += 1 }
+    let path = spec[dots..spec.len()].clone().replace(".", "/")
+    if dots > 0 {
+        let dir = folder(from)
+        for _ in 1..dots { dir = folder(dir) }
+        let path = join(dir, path)
+        return if path == "" { x.file_at("__init__.py") } else { x.python_file(path) }
+    }
+    // Whatever folder it's run from, the nearest is likeliest.
+    let .Some(all) = x.places.python.get_view(base_of(path)) else { return NONE }
+    let best: Option<u64> = .None
+    let best_shared: u64 = 0
+    for i in 0..all.len() {
+        let m = all[i]
+        // `import logging` isn't the `logging` in a package: that's `app.logging`.
+        let .Some(dir) = text.strip_suffix(m, path) else { continue }
+        let dir = dir.to_owned()
+        if dir != "" && !(dir.ends_with("/") && x.file_at("${dir}__init__.py") == NONE) { continue }
+        let shared: u64 = 0
+        while shared < m.len() && shared < from.len() && m.byte(shared) == from.byte(shared) { shared += 1 }
+        let better = if best is .Some(b) { shared > best_shared || shared == best_shared && m.len() <= all[b].len() } else { true }
+        if better { best = .Some(i); best_shared = shared }
+    }
+    if best is .Some(b) { x.python_file(all[b]) } else { NONE }
+}
+
+priv fn Index.locate_go(x: Index, spec: str) -> u32 {
+    for (module, dir) in x.places.modules {
+        // Go's own library is written without its module's name.
+        let rest = spec.clone()
+        if module != "std" {
+            if !spec.starts_with(module) { continue }
+            rest = spec[module.len()..spec.len()].clone()
+            if rest.starts_with("/") { rest = rest[1..].clone() } else if rest != "" { continue }
+        }
+        if x.places.folders.get_view(clean(join(dir, rest))) is .Some(files) { return files[0] }
+    }
+    NONE
+}

@@ -38,7 +38,29 @@ The window holds the fonts [Inter](https://github.com/rsms/inter) and [JetBrains
 
 ## review-base and knowledge-base
 
-The page with a review (`review`) is that of [review-base](https://github.com/uhvesta/knowledge-base), by the authors of knowledge-base, under the Apache License 2.0 (see [LICENSE-APACHE](review/LICENSE-APACHE)). Its crates `review-base-app`, `review-query` and `knowledge-base-app` (`rb-app`, `rb-names` and `kb-app`) are written again here in Blood, and changed: the parts that CheapHand doesn't show are left out.
+The page with a review (`review`) is that of [review-base](https://github.com/uhvesta/knowledge-base), by the authors of knowledge-base, under the Apache License 2.0 (see [LICENSE-APACHE](review/LICENSE-APACHE)). Its crates `review-base-app`, `review-query` and `knowledge-base-app` (`rb-app`, `rb-names` and `kb-app`) are written again here in Blood, and changed: the parts that CheapHand doesn't show are left out. The readers of `rb-names` are the namespace `names.code` in `names`.
+
+## tree-sitter
+
+`trees` is written after the C library [tree-sitter](https://github.com/tree-sitter/tree-sitter) 0.27.3, Copyright (c) 2018 Max Brunsfeld. Its tables (`trees/tables`) are those of the grammars [tree-sitter-go](https://github.com/tree-sitter/tree-sitter-go) 0.25.0, Copyright (c) 2014 Max Brunsfeld, [tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust) 0.24.2, Copyright (c) 2017 Maxim Sokolov, [tree-sitter-python](https://github.com/tree-sitter/tree-sitter-python) 0.25.0, Copyright (c) 2016 Max Brunsfeld, and [tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript) 0.23.2, Copyright (c) 2017 Max Brunsfeld, and `trees/scan.blood` is written after their scanners. All are under the MIT License:
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
 
 ## Icons
 

@@ -1,0 +1,598 @@
+/// Reads a Go file's names.
+namespace names.code
+
+struct Go { r: Reader }
+
+fn read_go(path: str, src: str, move kit: Kit) -> Reader {
+    let g = Go { r: Reader.new(kit, .Go, src) }
+    g.r.testing = path.ends_with("_test.go")
+    g.file(0)
+    let Go { r } = move g
+    r
+}
+
+fn Go.file(mut g: Go, root: u32) {
+    let c = g.r.first(root)
+    while c != NONE {
+        match g.r.kind(c) {
+            trees.k.PACKAGE_CLAUSE => { let name = g.r.first(c); if name != NONE { g.r.facts.package = g.r.sym(name) } }
+            trees.k.IMPORT_DECLARATION => g.imports(c)
+            trees.k.FUNCTION_DECLARATION => g.function(c)
+            trees.k.METHOD_DECLARATION => g.method(c)
+            _ => g.statement(c, 0)
+        }
+        c = g.r.after(c)
+    }
+}
+
+/// `yaml` of `example.com/yaml/v3`.
+priv fn last_of(spec: str) -> str {
+    let parts = spec.split("/")
+    let last = parts[parts.len() - 1].clone()
+    let number: Option<u64> = if last.starts_with("v") { try std.num.parse_u64(last[1..].clone()) } else { .None }
+    let is_version = number is .Some(n) && n <= 0xffffffff
+    if is_version && parts.len() > 1 { parts[parts.len() - 2].clone() } else { last }
+}
+
+fn Go.imports(mut g: Go, n: u32) {
+    let part = g.r.first(n)
+    while part != NONE {
+        let this = part
+        part = g.r.after(part)
+        if g.r.kind(this) != trees.k.IMPORT_SPEC { g.imports(this); continue }
+        let path = g.r.field(this, trees.f.PATH)
+        if path == NONE { continue }
+        let spec = without(g.r.str(path).to_owned(), "\"`")
+        let sym = g.r.facts.sym(spec)
+        let module = g.r.at(.File(sym), 0, path)
+        g.r.write(path, .Either(module))
+        let at = g.r.facts.imports.len().to_u32()
+        let alias = g.r.field(this, trees.f.NAME)
+        let glob = g.r.kind(alias) == trees.k.DOT
+        g.r.facts.imports.push(Import { path: module, glob })
+        if glob { g.r.facts.globs.push(Pair { a: 0, b: at }) }
+        else if g.r.kind(alias) == trees.k.PACKAGE_IDENTIFIER {
+            let d = g.r.def(alias, .Import, 0, 0, .Import(at))
+            let _ = g.r.facts.define(d)
+            g.r.write(alias, .Either(module))
+        } else if alias == NONE {
+            let name = g.r.facts.sym(last_of(spec))
+            let d = g.r.def_as(path, name, .Import, 0, 0, .Import(at))
+            let _ = g.r.facts.define(d)
+        }
+    }
+}
+
+fn Go.generics(mut g: Go, n: u32, scope: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let part = g.r.first(g.r.field(n, trees.f.TYPE_PARAMETERS))
+    while part != NONE {
+        let ty = g.r.field(part, trees.f.TYPE)
+        let bounds = if ty == NONE { NONE } else { g.ty(ty, scope) }
+        for name in g.r.fields(part, trees.f.NAME) {
+            let bounds = if bounds == NONE { g.r.untyped() } else { bounds }
+            let _ = g.r.define(name, .TypeParam, scope, 0, .Bounds(bounds))
+            all.push(g.r.sym(name))
+        }
+        part = g.r.after(part)
+    }
+    all
+}
+
+fn Go.function(mut g: Go, n: u32) {
+    let name = g.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let scope = g.r.block(0)
+    let generics = g.generics(n, scope)
+    let bind = g.signature(n, scope, generics)
+    let def = g.r.define(name, .Function, 0, 0, bind)
+    g.r.list(def, n)
+    let body = g.r.field(n, trees.f.BODY)
+    if body != NONE { g.children(body, scope) }
+}
+
+fn Go.method(mut g: Go, n: u32) {
+    let name = g.r.field(n, trees.f.NAME)
+    if name == NONE { return }
+    let scope = g.r.block(0)
+    let target = NONE
+    let owner = NONE
+    let generics: Vec<u32> = []
+    let part = g.r.first(g.r.field(n, trees.f.RECEIVER))
+    while part != NONE {
+        let this = part
+        part = g.r.after(part)
+        let ty = g.r.field(this, trees.f.TYPE)
+        if ty == NONE { continue }
+        // `(s *Stack[T])` names T.
+        let inner = if g.r.kind(ty) == trees.k.POINTER_TYPE { g.inside(ty) } else { ty }
+        for arg in g.r.named(g.r.field(inner, trees.f.TYPE_ARGUMENTS)) {
+            let arg = if g.r.kind(arg) == trees.k.TYPE_ELEM { g.inside(arg) } else { arg }
+            let bounds = g.r.untyped()
+            let d = g.r.def(arg, .TypeParam, scope, 0, .Bounds(bounds))
+            generics.push(d.name)
+            let _ = g.r.facts.define(d)
+        }
+        target = g.ty(ty, scope)
+        let named = g.r.field(inner, trees.f.TYPE)
+        owner = g.r.sym(if named == NONE { inner } else { named })
+        for name in g.r.fields(this, trees.f.NAME) { let _ = g.r.define(name, .Param, scope, 0, .Ann(target)) }
+    }
+    let bind = g.signature(n, scope, [])
+    let members: Vec<Member> = []
+    let def = g.r.member(name, .Function, 0, bind, mut members)
+    if owner != NONE { g.r.owners.push(owner) }
+    g.r.list(def, n)
+    g.r.owners.clear()
+    if target != NONE {
+        let generics = g.r.facts.list(generics)
+        let members = g.r.facts.keep(members)
+        g.r.facts.impls.push(Impl { target, generics, members })
+    }
+    let body = g.r.field(n, trees.f.BODY)
+    if body != NONE { g.children(body, scope) }
+}
+
+priv fn Go.inside(g: Go, n: u32) -> u32 { let c = g.r.first(n); if c == NONE { n } else { c } }
+
+/// Reads what a function takes and gives, its parameters into `scope`.
+fn Go.signature(mut g: Go, n: u32, scope: u32, generics: Vec<u32>) -> Bind {
+    let (params, ret) = g.takes(n, scope, true)
+    let generics = g.r.facts.list(generics)
+    g.r.func(Func { params, ret, generics })
+}
+
+fn Go.takes(mut g: Go, n: u32, scope: u32, define: bool) -> (Run, u32) {
+    let list = g.r.field(n, trees.f.PARAMETERS)
+    let params = if list == NONE { [] } else { g.params(list, scope, define) }
+    let result = g.r.field(n, trees.f.RESULT)
+    let ret = if result == NONE { g.r.untyped() }
+    else if g.r.kind(result) == trees.k.PARAMETER_LIST {
+        let all = g.params(result, scope, define)
+        if all.len() == 1 { all[0] } else { let run = g.r.facts.list(all); g.r.facts.ty(.Tuple(run)) }
+    } else { g.ty(result, scope) }
+    (g.r.facts.list(params), ret)
+}
+
+fn Go.params(mut g: Go, list: u32, scope: u32, define: bool) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let part = g.r.first(list)
+    while part != NONE {
+        let this = part
+        part = g.r.after(part)
+        let of = g.r.field(this, trees.f.TYPE)
+        if of == NONE { continue }
+        let ty = g.ty(of, scope)
+        if g.r.kind(this) == trees.k.VARIADIC_PARAMETER_DECLARATION { ty = g.r.facts.ty(.List(ty)) }
+        let names = g.r.fields(this, trees.f.NAME)
+        for _ in 0..std.num.max(names.len(), 1) { all.push(ty) }
+        for name in names {
+            if define { let _ = g.r.define(name, .Param, scope, 0, .Ann(ty)) } else {
+                // `func(name string)` as a type: nothing can use it.
+                let d = g.r.def(name, .Param, scope, 0, .Ann(ty))
+                let id = g.r.facts.hold(d)
+                g.r.write(name, .Def(id))
+            }
+        }
+    }
+    all
+}
+
+// Types.
+
+fn Go.ty(mut g: Go, n: u32, scope: u32) -> u32 {
+    if !g.r.enter() { return g.r.untyped() }
+    let ty = g.ty_in(n, scope)
+    g.r.leave()
+    ty
+}
+
+fn Go.ty_of(mut g: Go, n: u32, f: u8, scope: u32) -> u32 { let c = g.r.field(n, f); if c == NONE { g.r.untyped() } else { g.ty(c, scope) } }
+
+fn Go.tys(mut g: Go, n: u32, scope: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let c = g.r.first(n)
+    while c != NONE { all.push(g.ty(c, scope)); c = g.r.after(c) }
+    all
+}
+
+fn Go.ty_in(mut g: Go, n: u32, scope: u32) -> u32 {
+    let what: TyExpr = match g.r.kind(n) {
+        trees.k.TYPE_IDENTIFIER | trees.k.IDENTIFIER => {
+            let name = g.r.sym(n)
+            let path = g.r.at(.Name(name), scope, n)
+            g.r.write(n, .Type(path))
+            .Path { path, args: Run {} }
+        }
+        trees.k.QUALIFIED_TYPE => {
+            let package = g.r.field(n, trees.f.PACKAGE)
+            let name = g.r.field(n, trees.f.NAME)
+            if package == NONE || name == NONE { return g.r.untyped() }
+            let sym = g.r.sym(package)
+            let of = g.r.at(.Name(sym), scope, package)
+            g.r.write(package, .Value(of))
+            let sym = g.r.sym(name)
+            let path = g.r.at(.Member { of, name: sym, path: true, called: false }, scope, name)
+            g.r.write(name, .Type(path))
+            .Path { path, args: Run {} }
+        }
+        trees.k.GENERIC_TYPE => {
+            let base = g.ty_of(n, trees.f.TYPE, scope)
+            let args = g.tys(g.r.field(n, trees.f.TYPE_ARGUMENTS), scope)
+            if g.r.facts.tys[base.to_u64()] is .Path { path, .. } { .Path { path, args: g.r.facts.list(args) } } else { .Unknown }
+        }
+        trees.k.POINTER_TYPE | trees.k.PARENTHESIZED_TYPE | trees.k.NEGATED_TYPE => {
+            let inner = g.r.first(n)
+            return if inner == NONE { g.r.untyped() } else { g.ty(inner, scope) }
+        }
+        trees.k.SLICE_TYPE | trees.k.ARRAY_TYPE | trees.k.IMPLICIT_LENGTH_ARRAY_TYPE => {
+            let length = g.r.field(n, trees.f.LENGTH)
+            if length != NONE { let _ = g.expr(length, scope) }
+            .List(g.ty_of(n, trees.f.ELEMENT, scope))
+        }
+        trees.k.CHANNEL_TYPE => .List(g.ty_of(n, trees.f.VALUE, scope))
+        trees.k.MAP_TYPE => {
+            let key = g.ty_of(n, trees.f.KEY, scope)
+            let value = g.ty_of(n, trees.f.VALUE, scope)
+            g.r.named_ty("Map", [key, value])
+        }
+        trees.k.FUNCTION_TYPE => {
+            let inner = g.r.block(scope)
+            let (params, ret) = g.takes(n, inner, false)
+            .Fn { params, ret }
+        }
+        trees.k.STRUCT_TYPE => {
+            let (members, bases) = g.structure(n, scope)
+            return g.r.own_type(n, scope, members, bases)
+        }
+        trees.k.INTERFACE_TYPE => {
+            let (members, bases) = g.interface(n, scope)
+            return g.r.own_type(n, scope, members, bases)
+        }
+        trees.k.TYPE_ELEM => {
+            let all = g.tys(n, scope)
+            if all.len() == 1 { return all[0] }
+            .Bounds(g.r.facts.list(all))
+        }
+        _ => { g.children(n, scope); .Unknown }
+    }
+    g.r.facts.ty(what)
+}
+
+fn Go.structure(mut g: Go, n: u32, scope: u32) -> (Vec<Member>, Vec<u32>) {
+    let members: Vec<Member> = []
+    let bases: Vec<u32> = []
+    for list in g.r.named(n) {
+        for part in g.r.named(list) {
+            let of = g.r.field(part, trees.f.TYPE)
+            if of == NONE { continue }
+            let ty = g.ty(of, scope)
+            let names = g.r.fields(part, trees.f.NAME)
+            for name in names { let _ = g.r.member(name, .Field, scope, .Ann(ty), mut members) }
+            if names.is_empty() {
+                // An embedded type is a field by its own name, and its members are this one's.
+                let name = of
+                while true {
+                    let inner = g.r.field(name, trees.f.NAME)
+                    if inner == NONE { inner = g.r.field(name, trees.f.TYPE) }
+                    if inner == NONE { break }
+                    name = inner
+                }
+                let d = g.r.def(name, .Field, scope, 0, .Ann(ty))
+                let id = g.r.facts.hold(d)
+                members.push(Member { name: d.name, def: id })
+                bases.push(ty)
+            }
+        }
+    }
+    (members, bases)
+}
+
+fn Go.interface(mut g: Go, n: u32, scope: u32) -> (Vec<Member>, Vec<u32>) {
+    let members: Vec<Member> = []
+    let bases: Vec<u32> = []
+    for part in g.r.named(n) {
+        if g.r.kind(part) == trees.k.METHOD_ELEM {
+            let name = g.r.field(part, trees.f.NAME)
+            if name == NONE { continue }
+            let inner = g.r.block(scope)
+            let (params, ret) = g.takes(part, inner, false)
+            let bind = g.r.func(Func { params, ret })
+            let def = g.r.member(name, .Function, scope, bind, mut members)
+            if !g.r.owners.is_empty() { g.r.list(def, part) }
+        } else { bases.push(g.ty(part, scope)) }
+    }
+    (members, bases)
+}
+
+fn Go.type_spec(mut g: Go, n: u32, scope: u32) {
+    let name = g.r.field(n, trees.f.NAME)
+    let of = g.r.field(n, trees.f.TYPE)
+    if name == NONE || of == NONE { return }
+    let inner = g.r.block(scope)
+    // Named before what's in it, so a type can have itself in it.
+    let id = g.r.facts.types.len().to_u32()
+    let kind: Kind = match g.r.kind(of) { trees.k.STRUCT_TYPE => .Struct, trees.k.INTERFACE_TYPE => .Interface, _ => .Alias }
+    let def = g.r.define(name, kind, scope, if scope == 0 { 0 } else { g.r.from(n) }, .Type(id))
+    g.r.facts.types.push(TypeDecl { def })
+    if scope == 0 { g.r.list(def, n); g.r.own(name) }
+    let generics = g.generics(n, inner)
+    let members: Vec<Member> = []
+    let bases: Vec<u32> = []
+    let alias = NONE
+    match g.r.kind(of) {
+        trees.k.STRUCT_TYPE => { let (m, b) = g.structure(of, inner); members = m; bases = b }
+        trees.k.INTERFACE_TYPE => { let (m, b) = g.interface(of, inner); members = m; bases = b }
+        _ => alias = g.ty(of, inner)
+    }
+    g.r.finish(id, generics, members, bases, alias)
+    g.r.owners.clear()
+}
+
+// Statements.
+
+fn Go.children(mut g: Go, n: u32, scope: u32) {
+    let c = g.r.first(n)
+    while c != NONE { g.statement(c, scope); c = g.r.after(c) }
+}
+
+fn Go.statement(mut g: Go, n: u32, scope: u32) {
+    if !g.r.enter() { return }
+    g.statement_in(n, scope)
+    g.r.leave()
+}
+
+/// The names and values of `a, b := c, d`, [[NONE]] for none.
+fn Go.values(mut g: Go, n: u32, scope: u32) -> Vec<u32> { if n == NONE { [] } else { g.list(n, scope) } }
+
+fn Go.statement_in(mut g: Go, n: u32, scope: u32) {
+    match g.r.kind(n) {
+        trees.k.TYPE_SPEC | trees.k.TYPE_ALIAS => g.type_spec(n, scope)
+        trees.k.CONST_SPEC | trees.k.VAR_SPEC => {
+            let constant = g.r.kind(n) == trees.k.CONST_SPEC
+            let of = g.r.field(n, trees.f.TYPE)
+            let ty = if of == NONE { NONE } else { g.ty(of, scope) }
+            let values = g.values(g.r.field(n, trees.f.VALUE), scope)
+            let from = if scope == 0 { 0 } else { g.r.to(n) }
+            let names = g.r.fields(n, trees.f.NAME)
+            for i in 0..names.len() {
+                let bind: Bind = if ty != NONE { .Ann(ty) } else { g.nth(values, i, names.len(), scope, names[i]) }
+                let def = g.r.define(names[i], if constant { .Const } else { .Variable }, scope, from, bind)
+                if scope == 0 && constant && g.r.str(names[i]) != "_" { g.r.list(def, n) }
+            }
+        }
+        trees.k.SHORT_VAR_DECLARATION => {
+            let values = g.values(g.r.field(n, trees.f.RIGHT), scope)
+            let names = g.r.named(g.r.field(n, trees.f.LEFT))
+            g.declared(names, values, g.r.to(n), scope)
+        }
+        trees.k.BLOCK | trees.k.COMMUNICATION_CASE | trees.k.EXPRESSION_CASE | trees.k.DEFAULT_CASE | trees.k.IF_STATEMENT | trees.k.FOR_STATEMENT | trees.k.EXPRESSION_SWITCH_STATEMENT | trees.k.SELECT_STATEMENT => {
+            let inner = g.r.block(scope)
+            g.children(n, inner)
+        }
+        trees.k.RECEIVE_STATEMENT => {
+            let right = g.r.field(n, trees.f.RIGHT)
+            let values: Vec<u32> = []
+            if right != NONE { values.push(g.expr(right, scope)) }
+            let names = g.r.named(g.r.field(n, trees.f.LEFT))
+            if g.r.kind(g.r.child(n, 1, false)) == trees.k.S_DECLARE { g.declared(names, values, g.r.to(n), scope) }
+            else { for name in names { let _ = g.expr(name, scope) } }
+        }
+        trees.k.RANGE_CLAUSE => {
+            let right = g.r.field(n, trees.f.RIGHT)
+            let of = if right == NONE { NONE } else { g.expr(right, scope) }
+            let names = g.r.named(g.r.field(n, trees.f.LEFT))
+            let new = g.r.has(n, trees.k.S_DECLARE)
+            for i in 0..names.len() {
+                let name = names[i]
+                if !new || g.r.kind(name) != trees.k.IDENTIFIER { let _ = g.expr(name, scope); continue }
+                let bind: Bind = if right == NONE { .None } else if i == 0 {
+                    // A map's key; a list's place in it is a number.
+                    let each = g.r.at(.Each(of), scope, name)
+                    .Init(g.r.at(.Part { of: each, at: 0 }, scope, name))
+                } else { .Init(g.r.at(.Index(of), scope, name)) }
+                let _ = g.r.define(name, .Variable, scope, g.r.to(n), bind)
+            }
+        }
+        trees.k.TYPE_SWITCH_STATEMENT => g.type_switch(n, scope)
+        trees.k.LABELED_STATEMENT => for part in g.r.named(n) { if g.r.kind(part) != trees.k.LABEL_NAME { g.statement(part, scope) } }
+        trees.k.BREAK_STATEMENT | trees.k.CONTINUE_STATEMENT | trees.k.GOTO_STATEMENT => {}
+        trees.k.EXPRESSION_STATEMENT | trees.k.STATEMENT_LIST | trees.k.EXPRESSION_LIST | trees.k.GO_STATEMENT | trees.k.DEFER_STATEMENT | trees.k.RETURN_STATEMENT | trees.k.SEND_STATEMENT | trees.k.INC_STATEMENT | trees.k.DEC_STATEMENT | trees.k.ASSIGNMENT_STATEMENT | trees.k.FOR_CLAUSE | trees.k.CONST_DECLARATION | trees.k.VAR_DECLARATION | trees.k.VAR_SPEC_LIST | trees.k.TYPE_DECLARATION | trees.k.ERROR => g.children(n, scope)
+        _ => { let _ = g.expr(n, scope) }
+    }
+}
+
+fn Go.type_switch(mut g: Go, n: u32, scope: u32) {
+    let inner = g.r.block(scope)
+    let first = g.r.field(n, trees.f.INITIALIZER)
+    if first != NONE { g.statement(first, inner) }
+    let of = g.r.field(n, trees.f.VALUE)
+    let value = if of == NONE { NONE } else { g.expr(of, inner) }
+    let alias = g.r.field(n, trees.f.ALIAS)
+    if g.r.kind(alias) == trees.k.EXPRESSION_LIST { alias = g.r.first(alias) }
+    let written = false
+    for case in g.r.named(n) {
+        if g.r.kind(case) != trees.k.TYPE_CASE && g.r.kind(case) != trees.k.DEFAULT_CASE { continue }
+        let inner = g.r.block(inner)
+        let types = g.r.fields(case, trees.f.TYPE)
+        let tys: Vec<u32> = []
+        for t in types { tys.push(g.ty(t, inner)) }
+        if alias != NONE {
+            let bind: Bind = if tys.len() == 1 { .Ann(tys[0]) } else if of != NONE { .Init(value) } else { .None }
+            let d = g.r.def(alias, .Variable, inner, 0, bind)
+            let id = g.r.facts.define(d)
+            if !written { g.r.write(alias, .Def(id)); written = true }
+        }
+        for part in g.r.named(case) { if !types.contains(part) { g.statement(part, inner) } }
+    }
+}
+
+/// `a, b := …`: a name already in this very block is only given a value.
+fn Go.declared(mut g: Go, names: Vec<u32>, values: Vec<u32>, from: u32, scope: u32) {
+    for i in 0..names.len() {
+        let name = names[i]
+        let sym = g.r.sym(name)
+        if g.r.kind(name) != trees.k.IDENTIFIER || g.r.facts.had(scope, sym) is .Some { let _ = g.expr(name, scope); continue }
+        let bind = g.nth(values, i, names.len(), scope, name)
+        let _ = g.r.define(name, .Variable, scope, from, bind)
+    }
+}
+
+/// The value the name `i` of `count` is given.
+fn Go.nth(mut g: Go, values: Vec<u32>, i: u64, count: u64, scope: u32, n: u32) -> Bind {
+    if values.len() == count { return .Init(values[i]) }
+    if values.len() != 1 { return .None }
+    // `v, ok := m[k]`, `x.(T)` and `<-c` give a value and whether there was one; a call gives each of
+    // its results.
+    let one = values[0]
+    if g.r.expr_of(one) is .Call { .. } { .Init(g.r.at(.Part { of: one, at: i.to_u32() }, scope, n)) }
+    else if i == 0 { .Init(one) } else { .None }
+}
+
+// Expressions.
+
+fn Go.all(mut g: Go, n: u32, scope: u32) -> Vec<u32> {
+    let all: Vec<u32> = []
+    let c = g.r.first(n)
+    while c != NONE { all.push(g.expr(c, scope)); c = g.r.after(c) }
+    all
+}
+
+fn Go.list(mut g: Go, n: u32, scope: u32) -> Vec<u32> { if g.r.kind(n) == trees.k.EXPRESSION_LIST { g.all(n, scope) } else { [g.expr(n, scope)] } }
+
+fn Go.expr(mut g: Go, n: u32, scope: u32) -> u32 {
+    if !g.r.enter() { return NONE }
+    let e = g.expr_in(n, scope)
+    g.r.leave()
+    e
+}
+
+fn Go.expr_of(mut g: Go, n: u32, f: u8, scope: u32) -> u32 { let c = g.r.field(n, f); if c == NONE { NONE } else { g.expr(c, scope) } }
+
+fn Go.expr_in(mut g: Go, n: u32, scope: u32) -> u32 {
+    let what: Expr = match g.r.kind(n) {
+        trees.k.IDENTIFIER => {
+            if g.r.str(n) == "_" { return g.r.unknown(scope, n) }
+            let name = g.r.sym(n)
+            let e = g.r.at(.Name(name), scope, n)
+            g.r.write(n, .Value(e))
+            return e
+        }
+        trees.k.SELECTOR_EXPRESSION => {
+            let of = g.r.field(n, trees.f.OPERAND)
+            let name = g.r.field(n, trees.f.FIELD)
+            if of == NONE || name == NONE { return g.r.unknown(scope, n) }
+            let of = g.expr(of, scope)
+            let called = g.r.is_called(n)
+            let sym = g.r.sym(name)
+            let e = g.r.at(.Member { of, name: sym, path: false, called }, scope, name)
+            g.r.write(name, .Value(e))
+            return e
+        }
+        trees.k.CALL_EXPRESSION => {
+            let function = g.r.field(n, trees.f.FUNCTION)
+            if function == NONE { return g.r.unknown(scope, n) }
+            let of = g.expr(function, scope)
+            let types = g.r.field(n, trees.f.TYPE_ARGUMENTS)
+            if types != NONE {
+                let args = g.tys(types, scope)
+                let args = g.r.facts.list(args)
+                of = g.r.at(.With { of, args }, scope, n)
+            }
+            let args = g.all(g.r.field(n, trees.f.ARGUMENTS), scope)
+            // The built-in ones that give what they're given.
+            let given = match g.r.str(function).to_owned() { "append" | "new" | "make" | "min" | "max" => !args.is_empty(), _ => false }
+            if given { .Any(g.r.facts.list([args[0]])) } else { .Call { of, args: g.r.facts.list(args) } }
+        }
+        trees.k.COMPOSITE_LITERAL => {
+            let ty = g.ty_of(n, trees.f.TYPE, scope)
+            let body = g.r.field(n, trees.f.BODY)
+            if body != NONE { g.literal(body, ty, scope) }
+            .Typed(ty)
+        }
+        trees.k.LITERAL_VALUE => {
+            let ty = g.r.untyped()
+            g.literal(n, ty, scope)
+            .Unknown
+        }
+        trees.k.FUNC_LITERAL => {
+            let inner = g.r.block(scope)
+            let (params, ret) = g.takes(n, inner, true)
+            let body = g.r.field(n, trees.f.BODY)
+            if body != NONE { g.children(body, inner) }
+            g.r.facts.closures.push(Closure { params, ret, body: NONE })
+            .Closure(g.r.facts.closures.len().to_u32() - 1)
+        }
+        trees.k.INDEX_EXPRESSION => {
+            let of = g.expr_of(n, trees.f.OPERAND, scope)
+            let _ = g.expr_of(n, trees.f.INDEX, scope)
+            // `Map[int]` of a generic function is itself.
+            let one = g.r.at(.Index(of), scope, n)
+            .Any(g.r.facts.list([one, of]))
+        }
+        trees.k.SLICE_EXPRESSION | trees.k.UNARY_EXPRESSION | trees.k.PARENTHESIZED_EXPRESSION => {
+            let all = g.all(n, scope)
+            let first = if all.is_empty() { NONE } else { all[0] }
+            if g.r.kind(g.r.child(n, 0, false)) != trees.k.S_TAKE { return first }
+            .Index(first)
+        }
+        trees.k.TYPE_ASSERTION_EXPRESSION => {
+            let _ = g.expr_of(n, trees.f.OPERAND, scope)
+            let ty = g.r.field(n, trees.f.TYPE)
+            if ty == NONE { .Unknown } else { .Typed(g.ty(ty, scope)) }
+        }
+        trees.k.TYPE_CONVERSION_EXPRESSION => {
+            let of = g.r.field(n, trees.f.TYPE)
+            let ty = if of == NONE { NONE } else { g.ty(of, scope) }
+            let _ = g.expr_of(n, trees.f.OPERAND, scope)
+            if of == NONE { .Unknown } else { .Typed(ty) }
+        }
+        trees.k.TYPE_IDENTIFIER | trees.k.QUALIFIED_TYPE | trees.k.GENERIC_TYPE | trees.k.POINTER_TYPE | trees.k.SLICE_TYPE | trees.k.ARRAY_TYPE | trees.k.MAP_TYPE | trees.k.CHANNEL_TYPE | trees.k.FUNCTION_TYPE | trees.k.STRUCT_TYPE | trees.k.INTERFACE_TYPE | trees.k.IMPLICIT_LENGTH_ARRAY_TYPE => .Typed(g.ty(n, scope))
+        trees.k.BINARY_EXPRESSION => { let all = g.all(n, scope); .Any(g.r.facts.list(all)) }
+        trees.k.INTERPRETED_STRING_LITERAL | trees.k.RAW_STRING_LITERAL => .Lit(.Str)
+        trees.k.INT_LITERAL | trees.k.FLOAT_LITERAL | trees.k.RUNE_LITERAL | trees.k.IMAGINARY_LITERAL | trees.k.IOTA => .Lit(.Number)
+        trees.k.TRUE | trees.k.FALSE => .Lit(.Bool)
+        _ => { g.children(n, scope); .Unknown }
+    }
+    g.r.at(what, scope, n)
+}
+
+/// `{Name: x}` of a `ty`: its fields, or a list's or a map's own parts, whose type can be left out.
+fn Go.literal(mut g: Go, n: u32, ty: u32, scope: u32) {
+    if !g.r.enter() { return }
+    let key = NONE
+    let value = NONE
+    let whole = false
+    match g.r.facts.tys[ty.to_u64()] {
+        .List(of) => { value = of; whole = true }
+        .Named { args, .. } => {
+            whole = true
+            let all = g.r.facts.items_of(args)
+            if all.len() > 0 { key = all[0] }
+            if all.len() > 1 { value = all[1] }
+        }
+        _ => {}
+    }
+    let path = g.r.at(.Typed(ty), scope, n)
+    for part in g.r.named(n) {
+        let keyed = g.r.kind(part) == trees.k.KEYED_ELEMENT
+        let name = if keyed { g.r.field(part, trees.f.KEY) } else { NONE }
+        let of = if keyed { g.r.field(part, trees.f.VALUE) } else { part }
+        if name != NONE {
+            let own = g.bare(name)
+            if g.r.kind(own) == trees.k.IDENTIFIER && !whole {
+                let sym = g.r.sym(own)
+                g.r.write(own, .Field { path, name: sym })
+            } else { g.element(own, key, scope) }
+        }
+        if of != NONE { g.element(g.bare(of), value, scope) }
+    }
+    g.r.leave()
+}
+
+/// What's in a `literal_element`.
+priv fn Go.bare(g: Go, n: u32) -> u32 { if g.r.kind(n) == trees.k.LITERAL_ELEMENT { g.inside(n) } else { n } }
+
+fn Go.element(mut g: Go, n: u32, ty: u32, scope: u32) {
+    if ty != NONE && g.r.kind(n) == trees.k.LITERAL_VALUE { g.literal(n, ty, scope) } else { let _ = g.expr(n, scope) }
+}

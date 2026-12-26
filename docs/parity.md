@@ -120,15 +120,21 @@ The last two are where ours takes more: the C library and the threads keep room 
 
 ## Where names lead
 
-`scripts/names.py RUST OURS FOLDER` asks both programs where every name in a folder leads. Both go by the same rules but read code with another reader, so they can't agree everywhere:
+`scripts/names.py RUST OURS FOLDER` asks both programs what every name in a folder is, where it leads and how surely, and what every file defines. At `95e387d`:
 
-| Code | Names known to both | Of those that lead somewhere in both, to at least one same place | The same list of places |
-|---|---|---|---|
-| the Rust app itself | 378,218 | 99.96% | 96.2% |
-| `net` of Go 1.27 | 269,174 | 99.8% | 92.8% |
-| `asyncio` of Python 3.12 | 20,841 | 97.8% | 89.5% |
+| Code | Names | The same | The first names, Rust | here | Memory then, Rust | here |
+|---|---|---|---|---|---|---|
+| the Rust app itself | 398,182 | all | 2.22 s | 0.57 s | 114 MB | 74 MB |
+| `net` of Go 1.27 | 271,568 | all | 0.76 s | 0.34 s | 76 MB | 60 MB |
+| `cmd/compile` of Go 1.27 | 1,010,278 | all | 3.40 s | 1.23 s | 226 MB | 186 MB |
+| `asyncio` of Python 3.12 | 20,842 | all | 0.11 s | 0.05 s | 19 MB | 12 MB |
+| `zod`, in TypeScript | 327,592 | all, and 17 more are read here | 1.61 s | 0.41 s | 108 MB | 76 MB |
+| `eslint`, in JavaScript | 87,873 | all | 0.25 s | 0.10 s | | |
+| `syn` 2.0.119, in Rust | 101,856 | 97.0% | 0.23 s | 0.10 s | | |
 
-Reading them took 1.8, 1.9 and 0.8 s there, and 2.2, 1.2 and 0.2 s here.
+differences.md says what is other in the last but one and in `syn`. More of Go's library, of Python's and of crates and packages were compared, with some 4 million names, and there were no other differences. Files in Java and Starlark, which are only searched there, aren't asked about.
+
+The code is read by the grammars of tree-sitter for Go, Python, Rust, TypeScript and JavaScript, and by a parser of our own (`trees`). `scripts/trees.py CRATES OURS LANGUAGE PATH...` holds its trees against those of the C library, node by node: of 1,841 files of these with 5.5 million nodes all are the same, also of the 76 in which something is wrong. In 27,500 other files it was the same.
 
 ## The pages of the desktop app
 
