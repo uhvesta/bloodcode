@@ -1,0 +1,124 @@
+/// What requests cost, as the real Copilot runtime passes it on from a scripted model.
+namespace testkit
+
+/// Thousandths of a credit.
+priv fn milli(t: protocol.Tally) -> Option<u64> { if t.credits() is .Some(n) { .Some(n / 1_000_000) } else { .None } }
+
+/// What each turn was told to have taken, the last word on it.
+priv fn turns(s: Session) -> Vec<Option<u64>> {
+    let all: Vec<(str, Option<u64>)> = []
+    for h in s.seen {
+        if h.event is .Spent { turn, used } {
+            all.retain { t => t.0 != turn }
+            all.push((turn.clone(), milli(used)))
+        }
+    }
+    all.map { t => t.1 }
+}
+
+@timeout(ms: 180000)
+test "credits are counted once wherever the session goes" {
+    provide { rt.Real } {
+        let script = Script.new([hand_on("look around").costs(1000), says("Done.").costs(200), says("Second.").costs(30), says("Third.").costs(4), says("Forked.").costs(7)])
+            .when(CHILD, [bash("echo hi").costs(100), says("a report").costs(50)]).when("KEEP-THIS", [says("<summary>KEPT</summary>").costs(5000)])
+        let .Some(w) = world(script) else { return }
+        let s = w.open()
+        s.turn("first")
+        let u = s.used()
+        assert milli(u.session.talk) == .Some(1200)
+        assert milli(u.session.agents) == .Some(150)
+        assert u.agents.len() == 1 && u.agents[0].task == "look around"
+        assert u.turn == u.session
+        assert u.total().untold == 0
+        assert u.models.len() == 1 && u.models[0].model == "scripted"
+        s.turn("second")
+        assert turns(s) == [.Some(1350), .Some(30)]
+        // A summary costs as well.
+        s.tell(.Compact { focus: "KEEP-THIS", with: "", label: "", from: "", to: "", show: false })
+        let _ = s.until { e => e is .Pill { place, .. } && place is .Some(_) }
+        let u = s.used()
+        assert milli(u.session.compacting) == .Some(5000)
+        assert milli(u.total()) == .Some(6380)
+        // It is all there after a restart, and nothing is counted again.
+        let id = Session.close(move s)
+        let s = w.open_with(resume(w, id))
+        assert s.used().session == u.session
+        s.turn("third")
+        let list = s.points()
+        // What a turn took that is taken back was used all the same.
+        s.tell(.Rewind { at: list[list.len() - 1].id.clone(), talk: true, files: false, mine: false })
+        let to = s.moved().to
+        let _ = Session.close(move s)
+        let s = w.open_with(resume(w, to))
+        assert milli(s.used().total()) == .Some(6384)
+        // A copy begins at nothing.
+        s.tell(.Fork { at: "" })
+        let to = s.moved().to
+        let _ = Session.close(move s)
+        let s = w.open_with(resume(w, to))
+        let u = s.used()
+        assert u.total().requests == 0 && !u.partly
+        s.turn("fourth")
+        assert milli(s.used().total()) == .Some(7)
+        finish(move w, move s)
+    }
+}
+
+@timeout(ms: 180000)
+test "what copilot is silent on is untold" {
+    provide { rt.Real } {
+        let .Some(w) = world(Script.new([bash("make deploy"), says("ok").costs(10)]).when(JUDGE, [says("ALLOW").costs(3)]).when("Is it met now?", [says("MET: it is")])) else { return }
+        w.write("work/Makefile", "deploy:\n\t@echo deployed\n")
+        let s = w.open()
+        s.tell(.Permissions { mode: .Auto })
+        s.tell(.Goal { text: "deploy it" })
+        s.idle()
+        let u = s.used()
+        // The first had no cost told, and of the check whether the goal is met nothing is told.
+        let talk = u.session.talk
+        assert talk.requests == 2 && talk.untold == 1 && milli(talk) == .Some(10)
+        let checks = u.session.checks
+        assert checks.requests == 2 && checks.untold == 1 && milli(checks) == .Some(3)
+        assert u.own_provider
+        finish(move w, move s)
+    }
+}
+
+@timeout(ms: 180000)
+test "the runtime leaves nothing in the temporary folder" {
+    provide { rt.Real } {
+        let .Some(w) = world(Script.new([bash("echo \"for a command: $$TMPDIR\""), says("ok")])) else { return }
+        w.write("tmp/mine", "")
+        let at = w.path("tmp")
+        // An MCP server gets the folder that it would get without cheaphand.
+        w.set("mcp_servers", serde.obj([("tells", serde.obj([("command", serde.string("sh")), ("args", serde.texts(["-c", "echo \"$$TMPDIR\" > '${w.path("seen")}'; exit 1"]))]))]))
+        let s = w.open_with(more_env(w.begin(), "TMPDIR", at))
+        s.turn("where?")
+        check(s.told().contains("for a command: $at"), s.told())
+        let _ = Session.close(move s)
+        same(text.trim(w.read("seen")).to_owned(), at)
+        let left = (std.sys.Fs.list(at) ?? []).map { e => e.name.clone() }
+        same(std.text.join(left, " "), "mine")
+        World.end(move w)
+    }
+}
+
+@timeout(ms: 180000)
+test "sub agents wrap up too once the credits are used" {
+    provide { rt.Real } {
+        let step = bash("echo hi").costs(1000)
+        let .Some(w) = world(Script.new([hand_on("look around").costs(1000), says("That is where it stands.")]).when(CHILD, [step.clone(), step.clone(), step.clone(), step, says("a report")])) else { return }
+        w.set("most_credits", serde.num(2))
+        let s = w.open_with(agent.Start { mode: .Some(.Autopilot), ..w.begin() })
+        s.turn("go")
+        let told: Vec<str> = []
+        for r in w.model.asked() {
+            let all = serde.encode(r.get("messages") ?? .Null)
+            if all.contains(CHILD) && all.contains("credits for this are used up") { told.push(all) }
+        }
+        // From the step after the one that used the last.
+        check(told.len() == 4, s.told())
+        assert count_in(told[3], "credits for this are used up") == 1
+        finish(move w, move s)
+    }
+}

@@ -1,0 +1,184 @@
+/// What keeps the conversation in the provider's cache while tools work, with the real Copilot
+/// runtime and a scripted model.
+namespace testkit
+
+priv const ASKS: str = "Reply with OK and nothing else."
+/// It lasts for two seconds here, and a request goes out after one.
+priv const TIMES: str = "[models.\"script*\"]\nlasts = \"2s\"\nbefore = \"1s\"\n"
+
+/// What a model says that has read most of the conversation in its cache.
+priv fn known(s: Say) -> Say { s.tokens(9_000).cached(8_900).costs(20) }
+
+priv fn warm_world(times: str, asked: Say, all: Vec<Say>) -> Option<World> needs { rt.World, std.sys.Env } {
+    let .Some(w) = world(Script.new(all.map { s => known(s) }).when(ASKS, [asked.clone()])) else { return .None }
+    w.write("home/cache.toml", times)
+    .Some(move w)
+}
+
+priv fn is_ping(r: std.json.Value) -> bool {
+    let list = r.get("messages") ?? .Null
+    if list.len() == 0 { return false }
+    let last = list.at(list.len() - 1) ?? .Null
+    str_at(last, "role") == "user" && serde.encode(last.get("content") ?? .Null).contains(ASKS)
+}
+
+/// The requests of the conversation, and those that only read the cache.
+priv fn asked_warm(w: World) -> (Vec<std.json.Value>, Vec<std.json.Value>) {
+    let (talk, pings): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+    for r in w.model.asked() { if is_ping(r) { pings.push(r.clone()) } else { talk.push(r.clone()) } }
+    (talk, pings)
+}
+
+priv fn pings(w: World) -> u64 { asked_warm(w).1.len() }
+
+/// So many go out by the end of a turn with this command.
+priv fn go_out(what: str, times: str, asked: Say, command: str, want: u64) needs { rt.World, std.sys.Env } {
+    let .Some(w) = warm_world(times, asked, [bash(command), says("Done.")]) else { return }
+    let s = w.open()
+    s.turn("go")
+    let (talk, all) = asked_warm(w)
+    assert talk.len() == 2
+    let counted = s.used().session.warming.requests
+    // Of one that failed nothing is told.
+    let of = if what == "failed" { 0 } else { want }
+    check(all.len() == want && counted == of, "$what: ${all.len()} requests, $counted counted, and not $want")
+    finish(move w, move s)
+}
+
+@timeout(ms: 180000)
+test "a long command keeps the cache and changes nothing" {
+    provide { rt.Real } {
+        let .Some(w) = warm_world(TIMES, known(says("OK")), [bash("echo one"), bash("sleep 3.5; echo two"), says("Done."), says("Again.")]) else { return }
+        let s = w.open()
+        s.turn("go")
+        let (talk, all) = asked_warm(w)
+        assert talk.len() == 3
+        check(all.len() == 2 || all.len() == 3, "${all.len()} requests")
+        // It is the last request to the letter, and one short message.
+        let before = talk[1].get("messages") ?? .Null
+        for p in all {
+            let now = p.get("messages") ?? .Null
+            assert now.len() == before.len() + 1
+            for i in 0..before.len() { alike(now.at(i) ?? .Null, before.at(i) ?? .Null) }
+            for key in ["model", "tools", "tool_choice", "reasoning_effort"] { alike(p.get(key) ?? .Null, talk[1].get(key) ?? .Null) }
+        }
+        let u = s.used()
+        assert u.session.warming.requests == all.len()
+        assert u.session.warming.credits() == .Some(all.len() * 20_000_000)
+        assert u.session.talk.requests == 3
+        // Nobody saw it, and the model never hears of it.
+        check(!s.told().contains("OK"), s.told())
+        s.turn("and now?")
+        let (talk, _) = asked_warm(w)
+        assert !serde.encode(talk[3]).contains(ASKS)
+        for i in 0..5 { alike(at_path(talk[3], "messages.$i"), at_path(talk[2], "messages.$i")) }
+        // The copies are gone.
+        let kept: Vec<str> = []
+        for e in std.sys.Fs.list(w.path("copilot/session-state")) ?? [] { if !e.name.starts_with(".") { kept.push(e.name.clone()) } }
+        assert kept == [s.id.clone()]
+        finish(move w, move s)
+    }
+}
+
+@timeout(ms: 180000)
+test "none goes out where it would save nothing" {
+    provide { rt.Real } {
+        let ok = known(says("OK"))
+        go_out("off", "${TIMES}on = false\n", ok, "sleep 2.6", 0)
+        go_out("few", "${TIMES}min_tokens = 10000\n", ok, "sleep 2.6", 0)
+        go_out("most", "${TIMES}most = 1\n", ok, "sleep 2.6", 1)
+        go_out("unknown", "", ok, "sleep 2.6", 0)
+        go_out("quick", TIMES, ok, "sleep 0.2", 0)
+    }
+}
+
+@timeout(ms: 180000)
+test "one that finds no cache is the last" {
+    provide { rt.Real } {
+        go_out("missed", TIMES, says("OK").tokens(9_000).costs(500), "sleep 3.4", 1)
+        go_out("failed", TIMES, Say.fails_with(400, "no"), "sleep 3.4", 1)
+    }
+}
+
+@timeout(ms: 180000)
+test "the switch holds at once" {
+    provide { rt.Real } {
+        let .Some(w) = warm_world(TIMES, known(says("OK")), [bash("sleep 3.4"), says("Done."), says("Again.")]) else { return }
+        w.set("keep_warm", serde.flag(false))
+        let s = w.open()
+        s.say("go")
+        let _ = s.until { e => e is .ToolStart { .. } }
+        wait(500)
+        assert pings(w) == 0
+        w.set("keep_warm", serde.flag(true))
+        // As the server does once the settings changed.
+        s.tell(.Mcp)
+        wait(1200)
+        assert pings(w) == 1
+        w.set("keep_warm", serde.flag(false))
+        s.idle()
+        assert pings(w) == 1
+        finish(move w, move s)
+    }
+}
+
+@timeout(ms: 180000)
+test "a question keeps nothing warm" {
+    provide { rt.Real } {
+        let ask = call("ask", json(r#"{"questions": [{"question": "Red or blue?", "choices": ["Red", "Blue"]}]}"#))
+        let .Some(w) = warm_world(TIMES, known(says("OK")), [ask, says("Red it is.")]) else { return }
+        let s = w.open()
+        s.say("go")
+        let e = s.until { e => e is .Question { .. } }
+        wait(2500)
+        if e is .Question { id, .. } { s.tell(protocol.Command.reply(id, "Red")) }
+        s.idle()
+        // The cache was gone by the time of the answer, so nothing was sent then either.
+        assert pings(w) == 0
+        finish(move w, move s)
+    }
+}
+
+@timeout(ms: 180000)
+test "sub agents and background commands count as work" {
+    provide { rt.Real } {
+        let script = Script.new([
+            known(hand_on("look around")), known(bash("sleep 0.1")), known(says("Done.")),
+            known(call("bash", json(r#"{"command": "sleep 2.8", "background": true}"#))), known(says("It runs.")), known(says("It ended.")),
+        ]).when(ASKS, [known(says("OK"))]).when(CHILD, [known(bash("sleep 1.6")), known(says("a report"))])
+        let .Some(w) = world(script) else { return }
+        w.write("home/cache.toml", TIMES)
+        // It leaves its runtime while the command goes on.
+        let common = agent.Common.staying(100 * rt.MILLI)
+        let s = w.open_in(agent.Start { rests: .Some(300 * rt.MILLI), ..w.begin() }, common)
+        s.turn("first")
+        assert pings(w) == 1
+        s.turn("second")
+        s.idle()
+        let n = pings(w)
+        check(n >= 2 && n <= 4, "$n requests")
+        // Nothing works any more.
+        wait(1500)
+        assert pings(w) == n
+        let _ = Session.close(move s)
+        agent.Common.end(move common)
+        World.end(move w)
+    }
+}
+
+@timeout(ms: 180000)
+test "the tools of servers are named and not started again" {
+    provide { rt.Real } {
+        let .Some(w) = warm_world(TIMES, known(says("OK")), [bash("sleep 1.6"), says("Done.")]) else { return }
+        w.set("mcp_servers", serde.obj([("sums", noting(w, "starts", ""))]))
+        let s = w.open()
+        s.turn("go")
+        let (talk, all) = asked_warm(w)
+        assert all.len() == 1
+        let tools = serde.encode(at_path(talk[0], "tools"))
+        assert tools.contains("sums")
+        same(serde.encode(at_path(all[0], "tools")), tools)
+        assert count_in(w.read("starts"), "\n") == 1
+        finish(move w, move s)
+    }
+}
