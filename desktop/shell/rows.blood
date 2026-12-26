@@ -1,0 +1,400 @@
+/// The rows of a conversation: which there are, how high each is, and which of them show. Only
+/// those are laid out, and the end stays in view while the conversation is there.
+namespace desktop
+
+/// How far above and below what shows rows are measured, as gpui's list does it: the bar at the
+/// side knows of no others.
+const AROUND_VIEW: f32 = 400.0
+/// How long the answer to a command is waited for, in milliseconds.
+priv const PATIENCE: u64 = 10_000
+
+/// One row of a conversation: an entry, or a part of one with a long answer, so that only the parts
+/// in view are laid out and only the last one grows.
+@derive(Copy, Eq, Show)
+struct Line {
+    key: u64
+    part: u64 = 0
+    /// Changes whenever what it shows does.
+    rev: u64
+    shown: view.Shown
+    /// How many entries share its line, with 0 for one that is on another's.
+    n: u64
+    at: u64
+    /// It is a block that opens, or leads somewhere.
+    folds: bool
+    /// How high it was when it was last laid out, or below 0.
+    high: f32 = -1.0
+}
+
+priv fn Line.same(a: Line, b: Line) -> bool { a.key == b.key && a.part == b.part && a.rev == b.rev && a.shown == b.shown && a.n == b.n && a.at == b.at && a.folds == b.folds }
+
+/// Where a conversation is scrolled to: a row, and how far into that.
+@derive(Copy, Eq, Show, Default)
+struct Top { row: u64 = 0, into: f32 = 0.0 }
+
+/// The parts of a long answer, and the revision that they are of.
+priv struct Cut { key: u64, rev: u64, parts: Vec<Part> }
+
+/// Formatted text, kept until its entry changes.
+struct Formatted { of: (u64, u64), rev: u64, all: Vec<Prose>, used: u64 }
+
+/// How many entries keep their formatted text when they are out of view.
+priv const KEPT: u64 = 160
+
+/// What the window keeps for one conversation.
+pub struct Pane {
+    id: u64
+    lines: Vec<Line> = []
+    top: Top = Top {}
+    /// The end is kept in view.
+    follows: bool = true
+    /// How wide the rows were that were measured.
+    wide: f32 = 0.0
+    /// Where it stood when it was drawn last, and the rows of it that showed, from one to another.
+    area: boxes.Area = boxes.Area {}
+    seen: (u64, u64)
+    cuts: Vec<Cut> = []
+    texts: Vec<Formatted> = []
+    drawn: u64 = 0
+    /// The entry that was looked for last, and the part of it.
+    sought: Option<(u64, u64)> = .None
+    /// The one with the line over it that says what is new.
+    news: Option<u64> = .None
+    /// Something was opened or folded at the end, where it was until then.
+    held: bool = false
+    /// A command was given: the last entry there was then, and when.
+    given: Option<(u64, u64)> = .None
+    /// Where what is open within an entry went from and to when it was drawn last.
+    spans: Vec<(u64, f32, f32)> = []
+}
+
+fn Pane.new(id: u64) -> Pane { Pane { id, seen: (0, 0) } }
+
+/// Where the pane of a conversation is, which is made if there is none.
+fn Sight.pane(mut v: Sight, id: u64) -> u64 {
+    if v.panes.find_index({ p => p.id == id }) is .Some(i) { return i }
+    v.panes.push(Pane.new(id))
+    v.panes.len() - 1
+}
+
+/// The parts of the entry's answer, if it is a long one.
+priv fn Pane.split(mut p: Pane, e: view.Entry) -> Vec<Part> {
+    let .Answer(t) = e.body else { return [] }
+    if t.len() < LONG_ANSWER { return [] }
+    if p.cuts.find_index({ c => c.key == e.key }) is .Some(i) {
+        if p.cuts[i].rev == e.rev { return p.cuts[i].parts.clone() }
+        let _ = p.cuts.try_remove(i)
+    }
+    let parts = parts_of(t)
+    p.cuts.push(Cut { key: e.key, rev: e.rev, parts: parts.clone() })
+    parts
+}
+
+/// Takes over what is new, gone or changed in a conversation.
+fn Pane.keep_step(mut p: Pane, c: view.Chat) {
+    let now: Vec<Line> = []
+    for (at, shown, n) in c.lines(false) {
+        let e = c.entries[at]
+        let one = Line { key: e.key, rev: e.rev, shown, n, at, folds: e.folds() }
+        let parts = p.split(e)
+        if parts.len() < 2 { now.push(one) } else {
+            for i in 0..parts.len() {
+                let own = one
+                own.part = i
+                // The last has a button under it once the answer is whole.
+                own.rev = parts[i].is.wrapping_add(if e.live { 1 } else { 0 })
+                now.push(own)
+            }
+        }
+        for i in at + 1..at + n {
+            let other = c.entries[i]
+            now.push(Line { key: other.key, rev: other.rev, shown: .Line, n: 0, at: i, folds: one.folds })
+        }
+    }
+    let same: u64 = 0
+    while same < p.lines.len() && same < now.len() && p.lines[same].key == now[same].key && p.lines[same].part == now[same].part { same += 1 }
+    if same < p.lines.len() || same < now.len() {
+        if same == 0 {
+            p.texts.clear()
+            p.cuts.clear()
+            p.follows = true
+            p.top = Top {}
+        }
+        // What was scrolled to is gone.
+        if p.top.row > same && same < p.lines.len() { p.top = Top { row: same } }
+    }
+    for i in 0..same { if p.lines[i].same(now[i]) { now[i].high = p.lines[i].high } }
+    p.lines = now
+}
+
+/// Which row an entry begins at.
+fn Pane.row_of(p: Pane, key: u64) -> Option<u64> { p.lines.find_index({ l => l.key == key }) }
+
+/// A part of an entry, and how many it has, if that is more than one.
+fn Pane.part(p: Pane, key: u64, part: u64) -> Option<(Part, u64)> {
+    let i = p.cuts.find_index({ c => c.key == key })?
+    let n = p.cuts[i].parts.len()
+    if n < 2 || part >= n { return .None }
+    .Some((p.cuts[i].parts[part].clone(), n))
+}
+
+/// The block before or after that of the entry `key`.
+fn Pane.block_after(p: Pane, key: u64, back: bool) -> Option<u64> {
+    let at = p.row_of(key)?
+    let i = at
+    while true {
+        if back { if i == 0 { return .None }; i -= 1 } else { i += 1; if i >= p.lines.len() { return .None } }
+        if p.lines[i].folds && p.lines[i].n > 0 && p.lines[i].part == 0 { return .Some(p.lines[i].key) }
+    }
+    .None
+}
+
+/// How far down in the window a row begins, if it is laid out.
+fn Pane.top_of_row(p: Pane, row: u64) -> Option<f32> {
+    if row < p.top.row { return if row + 1 == p.top.row && p.lines[row].high >= 0.0 { .Some(p.area.y - p.top.into - p.lines[row].high) } else { .None } }
+    let y = p.area.y - p.top.into
+    for i in p.top.row..row {
+        if i >= p.lines.len() || p.lines[i].high < 0.0 { return .None }
+        y += p.lines[i].high
+    }
+    if row < p.lines.len() && p.lines[row].high >= 0.0 { .Some(y) } else { .None }
+}
+
+fn Pane.top_of(p: Pane, key: u64) -> Option<f32> { p.top_of_row(p.row_of(key)?) }
+
+/// Scrolls to a place, and stays there.
+fn Pane.scroll_to(mut p: Pane, to: Top) {
+    p.top = to
+    p.follows = false
+}
+
+/// Scrolls by so much, down where it is above 0.
+fn Pane.scroll(mut p: Pane, by: f32) {
+    if by < 0.0 || !p.follows { p.follows = false; p.top.into += by }
+}
+
+/// Scrolls to a block, if it is out of view.
+fn Pane.reveal(mut p: Pane, key: u64) {
+    let .Some(row) = p.row_of(key) else { return }
+    if p.top_of_row(row) is .Some(y) && y >= p.area.y && y + 44.0 <= p.area.y + p.area.h { return }
+    p.scroll_to(Top { row, into: 0.0 - p.area.h / 3.0 })
+}
+
+/// Something is about to open or fold: what was pressed stays where it is, also at the end.
+fn Pane.hold(mut p: Pane) {
+    if p.follows {
+        p.follows = false
+        p.held = true
+    }
+}
+
+/// Follows the end again once that shows after all.
+fn Pane.let_go(mut p: Pane, shows: bool) { if shows && std.mem.replace(mut p.held, false) { p.follows = true } }
+
+/// The line over what is new came, or went, which changes how high its entry is.
+fn Pane.mind_news(mut p: Pane, c: view.Chat) { p.news = c.news() }
+
+/// A command was given in `c`. Whoever gave it wants to see what it says, wherever they were
+/// reading.
+fn Pane.listen(mut p: Pane, c: view.Chat) {
+    let last: u64 = 0
+    for e in c.entries { last = std.num.max(last, e.key) }
+    p.given = .Some((last, c.now))
+}
+
+/// Brings the answer to a command into view once it is there: its end, or where it begins if
+/// it is longer than what shows.
+fn Pane.mind_answer(mut p: Pane, c: view.Chat) {
+    let .Some((was, since)) = p.given else { return }
+    let found = c.entries.find_index({ e => e.key > was && !(e.body is .Hello | .User(_) | .Answer(_) | .Thinking(_) | .Call(_)) })
+    let .Some(at) = found else {
+        if c.now > since + PATIENCE && !c.compacting { p.given = .None }
+        return
+    }
+    p.given = .None
+    let lines: u64 = 0
+    for l in c.entries[at].source().0.split("\n") { lines += 1 + l.len() / 110 }
+    let .Some(row) = p.lines.find_index({ l => l.at == at }) else { return }
+    if at + 1 == c.entries.len() && 22.0 * lines.to_f32() < p.area.h * 0.8 { p.follows = true } else { p.scroll_to(Top { row, into: -12.0 }) }
+}
+
+/// Which part of an entry has the words for the `nth` time, counted from 0.
+priv fn Pane.part_with(p: Pane, e: view.Entry, words: str, nth: u64) -> u64 {
+    let .Answer(t) = e.body else { return 0 }
+    let .Some(i) = p.cuts.find_index({ c => c.key == e.key }) else { return 0 }
+    let before: u64 = 0
+    for k in 0..p.cuts[i].parts.len() {
+        let own = text.lower(t[p.cuts[i].parts[k].from..p.cuts[i].parts[k].to].clone())
+        let from: u64 = 0
+        while (try std.text.find_from(own, words, from)).ok() is .Some(to) { before += 1; from = to + std.num.max(words.len(), 1); if from > own.len() { break } }
+        if before > nth { return k }
+    }
+    0
+}
+
+/// Brings what was found, or is to be shown, into view.
+fn Pane.show_place(mut p: Pane, c: view.Chat) {
+    let at = if c.found is .Some(f) { f.entry } else if c.reveal is .Some(r) { r } else { return }
+    if at >= c.entries.len() { return }
+    let part: u64 = 0
+    if c.found is .Some(f) {
+        part = p.part_with(c.entries[at], c.words_sought().to_owned(), f.nth)
+        p.sought = .Some((c.entries[at].key, part))
+    } else { p.sought = .None }
+    let news = c.news() == .Some(c.entries[at].key)
+    if p.lines.find_index({ l => l.at == at && l.part == part }) is .Some(row) { p.scroll_to(Top { row, into: if news { -8.0 } else { -40.0 } }) }
+}
+
+/// The formatted text of an entry, or of a part of one, made if it has to be. Whoever takes it
+/// puts it back with [[Pane.keep]].
+fn Pane.take_text(mut p: Pane, of: (u64, u64), rev: u64, words: str) -> Vec<Prose> {
+    if p.texts.find_index({ k => k.of.0 == of.0 && k.of.1 == of.1 && k.rev == rev }) is .Some(i) { return std.mem.take(mut p.texts[i].all) }
+    prose_of(words)
+}
+
+fn Pane.keep(mut p: Pane, of: (u64, u64), rev: u64, move all: Vec<Prose>) {
+    p.drawn += 1
+    if p.texts.find_index({ k => k.of.0 == of.0 && k.of.1 == of.1 }) is .Some(i) {
+        p.texts[i].all = all
+        p.texts[i].rev = rev
+        p.texts[i].used = p.drawn
+        return
+    }
+    if p.texts.len() >= KEPT {
+        // Half of them go at once, so that this is seldom.
+        p.texts.sort_by { (a: Formatted, b: Formatted) -> std.Ordering => a.used.cmp(b.used) }
+        p.texts.drop_front(KEPT / 2)
+    }
+    p.texts.push(Formatted { of, rev, all, used: p.drawn })
+}
+
+/// Finds out what shows of a pane that is so high: measures rows by `high` until it is full, and
+/// gives the first of them with where that begins, and the one behind the last.
+fn Sight.lay_rows(mut v: Sight, at: u64, mut p: boxes.Page<Act>, area: boxes.Area, high: (mut Sight, mut boxes.Page<Act>, u64) -> f32) -> (u64, f32, u64) {
+    if v.panes[at].wide != area.w {
+        v.panes[at].wide = area.w
+        for l in mut v.panes[at].lines { l.high = -1.0 }
+    }
+    v.panes[at].area = area
+    let n = v.panes[at].lines.len()
+    if n == 0 { v.panes[at].top = Top {}; v.panes[at].seen = (0, 0); return (0, 0.0, 0) }
+    let top = v.panes[at].top
+    let follows = v.panes[at].follows
+    if top.row >= n { follows = true }
+    if follows {
+        // From the end upwards, until it is full.
+        let sum: f32 = 0.0
+        let row = n
+        while row > 0 && sum < area.h {
+            row -= 1
+            let h = high(mut v, mut p, row)
+            v.panes[at].lines[row].high = h
+            sum += h
+        }
+        top = Top { row, into: std.f32.max(sum - area.h, 0.0) }
+    } else {
+        // Above a row there is the one before it.
+        while top.into < 0.0 && top.row > 0 {
+            top.row -= 1
+            let h = high(mut v, mut p, top.row)
+            v.panes[at].lines[top.row].high = h
+            top.into += h
+        }
+        if top.into < 0.0 { top.into = 0.0 }
+    }
+    // Down from there, past the rows that were scrolled out.
+    let sum = 0.0 - top.into
+    let row = top.row
+    while row < n && sum < area.h {
+        let h = high(mut v, mut p, row)
+        v.panes[at].lines[row].high = h
+        if sum + h <= 0.0 && row == top.row && row + 1 < n { top = Top { row: row + 1, into: 0.0 - (sum + h) } }
+        sum += h
+        row += 1
+    }
+    // The end is never higher up than the lower edge, unless all of it shows.
+    if row == n && sum < area.h {
+        let gap = area.h - sum
+        while gap > 0.0 {
+            if top.into >= gap { top.into -= gap; gap = 0.0 } else {
+                gap -= top.into
+                top.into = 0.0
+                if top.row == 0 { break }
+                top.row -= 1
+                let h = high(mut v, mut p, top.row)
+                v.panes[at].lines[top.row].high = h
+                top.into = h
+            }
+        }
+        // As gpui's list: whoever scrolls to the end stays there.
+        if !v.panes[at].held { follows = true }
+    }
+    v.panes[at].top = top
+    v.panes[at].follows = follows
+    v.panes[at].seen = (top.row, row)
+    // Some more, for the bar.
+    let up = AROUND_VIEW + top.into
+    let k = top.row
+    while k > 0 && up > 0.0 {
+        k -= 1
+        if v.panes[at].lines[k].high < 0.0 { let h = high(mut v, mut p, k); v.panes[at].lines[k].high = h }
+        up -= v.panes[at].lines[k].high
+    }
+    let down = AROUND_VIEW
+    k = row
+    while k < n && down > 0.0 {
+        if v.panes[at].lines[k].high < 0.0 { let h = high(mut v, mut p, k); v.panes[at].lines[k].high = h }
+        down -= v.panes[at].lines[k].high
+        k += 1
+    }
+    (top.row, 0.0 - top.into, row)
+}
+
+/// How high all rows are that are known, and how much of that is above what shows.
+fn Pane.extent(p: Pane) -> (f32, f32) {
+    let all: f32 = 0.0
+    let above: f32 = 0.0
+    for i in 0..p.lines.len() {
+        let h = std.f32.max(p.lines[i].high, 0.0)
+        if i < p.top.row { above += h }
+        all += h
+    }
+    (all, above + p.top.into)
+}
+
+/// The bar at the right of something `tall` that shows `high` of it, `off` below its beginning.
+fn scroll_bar(mut p: boxes.Page<Act>, l: Look, high: f32, tall: f32, off: f32) {
+    if tall <= high + 0.5 || high <= 0.0 { return }
+    let long = std.f32.min(std.f32.max(high / tall * high, 48.0), high)
+    let inset = std.f32.min(4.0, long / 2.0)
+    let part = std.f32.min(std.f32.max(off / (tall - high), 0.0), 1.0)
+    p.bar(.{ abs: true, right: 4.0, top: inset + part * (high - long), w: .Pt(6.0), h: .Pt(long - inset * 2.0), round: 3.0, bg: .Some(l.thumb()) })
+}
+
+/// Rows that are all as high, of which only those in view are laid out, in room `high`. The part
+/// is scrolled by its name.
+fn Sight.each_row(mut v: Sight, mut p: boxes.Page<Act>, name: str, n: u64, tall: f32, high: f32, draw: (mut Sight, mut boxes.Page<Act>, u64) -> ()) {
+    let all = tall * n.to_f32()
+    let off = (p.offsets.get(name) ?? (0.0, 0.0)).1
+    off = std.f32.max(std.f32.min(off, all - high), 0.0)
+    let first = (off / tall).to_u64()
+    let end = std.num.min(((off + high) / tall).to_u64() + 1, n)
+    p.start(.Col, .{ h: .Pt(high), none: true, clip: true })
+    p.scroll(name, .Col, .{ h: .Pt(high) }) { mut p =>
+        p.start(.Col, .{ h: .Pt(all), none: true })
+        p.start(.Col, .{ abs: true, left: 0.0, right: 0.0, top: tall * first.to_f32() })
+        for i in first..end { draw(mut v, mut p, i) }
+        p.stop()
+        p.stop()
+    }
+    scroll_bar(mut p, v.look, high, all, off)
+    p.stop()
+}
+
+/// Scrolls such a list so that the row `at` shows.
+fn show_row(mut p: boxes.Page<Act>, name: str, at: u64, tall: f32, high: f32) {
+    let off = (p.offsets.get(name) ?? (0.0, 0.0)).1
+    let y = tall * at.to_f32()
+    if y < off { off = y } else if y + tall > off + high { off = y + tall - high }
+    p.offsets.insert(name.clone(), (0.0, off))
+}
