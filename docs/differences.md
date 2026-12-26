@@ -107,8 +107,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - (From the Rust app) A message can be taken back while the runtime says that it can't have it. Where the model reads another one right after that, the message behind it is taken for read. If there is none behind it, the Rust app falls over (`reads` in `core/line.rs`); here the right one is taken.
 - What was said is kept open or pressed as in the Rust app, but whoever looks at it has to open it first.
 - (From the Rust app) A copy of a session, by `/rewind` or `/fork`, is told of before its record is written, and a window that opens it at once may hear that there is no such session. Here it is written first.
-
-- A copy of a session, as a fork or a rewind makes it, is written down before anybody hears of it. The Rust app says it first, so whoever opens it at that very moment can be told that there is none.
 - (From the Rust app) A command that `Command.Force` stops may end without a word (`tool_end`) where the turn goes on at the same moment, about one time in three.
 - (From the Rust app) Work on a file that is stopped or put into the background before its turn came is left out and never answered (`work_on_files` in `engine/jobs.rs`).
 - (From the Rust app) If the runtime is killed right after it told of a message, a moment before it writes that down, twice in a row, the message is gone, though it is said that what was said is kept.
