@@ -373,12 +373,65 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
     }
 }
 
+/// All that the model is told before a conversation in the folder `HOME/w`, for each kind of chat:
+/// the prompt, how large its parts are, and the tools. `scripts/prompts.py` asks for it.
+fn prompts(s: &Value) -> Value {
+    let env: Env = s.members("env").map(|(k, x)| (k.clone(), x.as_str().unwrap().to_owned())).collect();
+    let c = match crate::Config::load(&env) {
+        Ok(c) => c,
+        Err(e) => return json!({"bad": e.to_string()}),
+    };
+    let k = crate::Kit::gather(&c, &env, Path::new(s.text("cwd")));
+    let c = if k.place.trusted { c.in_project(k.place.root()) } else { c };
+    let all = Prompts::gather(&c, &k, &crate::prompt::Facts::now());
+    let own = OwnPrompt { text: s.text("own").into(), alone: s.flag("alone"), theirs: s.flag("theirs") };
+    let mut kinds = Vec::new();
+    for p in &k.profiles.list {
+        let mut tools = Toolset::of(p, &k.profiles.tools, c.agents, c.questions, &c.tools);
+        (tools.sessions, tools.agents) = (s.flag("sessions"), all.has_agents());
+        if s.flag("intent") {
+            tools.serve();
+        }
+        let (mcp, why) = match tools.servers(&k.mcp, &k.servers_off) {
+            Ok(m) => (m, String::new()),
+            Err(e) => (serde_json::Map::new(), e),
+        };
+        let list: Vec<_> = served(&c.home, mcp, &env)
+            .iter()
+            .map(|x| match s.at("known").get(&x.name) {
+                Some(t) => Arc::new(x.with(&Arc::new(t.as_array().unwrap().clone()))),
+                None => x.clone(),
+            })
+            .collect();
+        let on = list.iter().filter(|x| !k.servers_off.has(&x.name)).cloned().collect();
+        tools.offer(on, p.mcp_listed.unwrap_or(c.mcp_listed));
+        let told = tools.declared(c.bash_timeout);
+        kinds.push(json!({
+            "name": p.name, "why": why, "text": all.text(p, &tools, &own, s.text("role")),
+            "sizes": all.sizes(p, &tools, &own, s.text("role"), c.bash_timeout),
+            "tools": told.iter().map(|t| json!([t.name, t.description, serde_json::to_string(&t.parameters).unwrap()])).collect::<Vec<_>>(),
+            "more": [json!(tools.builtins().collect::<Vec<_>>()), json!(tools.named()), json!(tools.named_servers()), json!(tools.lines())],
+            "told": list.iter().map(|x| x.told()).collect::<Vec<_>>(),
+        }));
+    }
+    let one = crate::prompt::system_prompt(&c, &k, s.text("profile")).unwrap_or_else(|e| format!("no: {e}"));
+    json!({
+        "kinds": kinds, "one": one, "view": crate::kinds::describe_kinds(&c, &k), "notes": k.notes, "mcp": k.mcp,
+        "agents": k.agents.iter().map(|a| json!([a.name, a.servers])).collect::<Vec<_>>(),
+    })
+}
+
 pub(crate) fn main() {
     let mut core: Option<Core> = None;
     let mut asks = Vec::new();
     let mut out = std::io::stdout().lock();
     for l in std::io::stdin().lock().lines() {
         let s: Value = serde_json::from_str(&l.unwrap()).unwrap();
+        if s.text("op") == "prompts" {
+            writeln!(out, "{}", prompts(&s)).unwrap();
+            out.flush().unwrap();
+            continue;
+        }
         let mut fx = Fx::default();
         if s.text("op") == "new" {
             let owed = core.take().map(|c| c.owed());
