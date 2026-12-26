@@ -105,7 +105,7 @@ At `95e387d` all of the 795 but two were the same, and so were 4,300 lines at ra
 
 Not compared are `login` and `setup`, which need the network, and `bridge` and `names`, which are for programs.
 
-All 44 tests in `cli/tests` of the Rust app are in `cli`, and run the built program with the real runtime: in a pseudo-terminal, over a real `ssh` and `sshd` with a wire that is slow or cut, with 100 sessions at once, and against limits for time and memory. The tests take any program (`CHEAPHAND_TEST_PROGRAM`), and pass with the Rust one too, so both were measured by them, on the same machine with much else to do:
+All 45 tests in `cli/tests` of the Rust app are in `cli`, and run the built program with the real runtime: in a pseudo-terminal, over a real `ssh` and `sshd` with a wire that is slow or cut, with 100 sessions at once, and against limits for time and memory. The tests take any program (`CHEAPHAND_TEST_PROGRAM`), and pass with the Rust one too, so both were measured by them, on the same machine with much else to do:
 
 | | Rust app | here |
 |---|---|---|

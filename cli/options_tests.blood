@@ -1,0 +1,283 @@
+/// Each option and each setting that a task goes by, with the real Copilot runtime and a scripted
+/// model: what the model is asked shows whether it does what it is for.
+namespace cli.options.tests
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+priv fn says(s: str) -> testkit.Say { testkit.says(s) }
+
+/// What came of one task, and what the model was asked.
+priv struct Tried { did: cli.kit.Did, asked: Vec<std.json.Value>, made: bool, config: str }
+
+priv fn Tried.first(t: Tried) -> std.json.Value { if t.asked.is_empty() { .Null } else { t.asked[0].clone() } }
+priv fn Tried.whole(t: Tried) -> str {
+    let all = ""
+    for a in t.asked { all.push("${serde.encode(a)}\n") }
+    all
+}
+/// What was said, without what every request has.
+priv fn Tried.talk(t: Tried) -> str {
+    let all = t.did.err.clone()
+    for a in t.asked {
+        let m = cli.kit.at(a, "messages")
+        for i in 1..m.len() { all.push("${serde.encode(m.at(i) ?? .Null)}\n") }
+        all.push("\n")
+    }
+    all
+}
+priv fn Tried.model(t: Tried) -> str { cli.kit.text_at(t.first(), "model") }
+priv fn Tried.tools(t: Tried) -> Vec<str> {
+    let all = cli.kit.at(t.first(), "tools")
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(cli.kit.text_at(all.at(i) ?? .Null, "function.name")) }
+    out
+}
+
+/// One task with these options and settings, in a world of its own.
+priv fn tried(args: Vec<str>, settings: str, script: Vec<testkit.Say>, files: Vec<(str, str)> = []) -> Option<Tried> needs { rt.World, std.sys.Env } {
+    let made = testkit.World.new(testkit.Script.new(script)) catch { e => testkit.stop(rt.io_text(e)) }
+    let .Some(w) = move made else { return .None }
+    for (name, body) in files { w.write(name, body.replace("ROOT", w.path("."))) }
+    let v = cli.kit.json(settings.replace("ROOT", w.path(".")))
+    if v is .Object { keys, .. } { for i in 0..keys.len() { w.set(keys.get(i).clone(), cli.kit.at(v, keys.get(i))) } }
+    let all: Vec<str> = []
+    for a in args { all.push(a.replace("ROOT", w.path("."))) }
+    let did = cli.kit.cheaphand(w, all)
+    let t = Tried { did, asked: w.model.asked(), made: rt.exists(w.path("work/made")), config: w.read("home/config.json") }
+    testkit.World.end(move w)
+    .Some(t)
+}
+
+priv fn task(more: str) -> Vec<str> {
+    let all: Vec<str> = ["-p", "do it"]
+    if more != "" { all.append_cloned(more.split(" ")) }
+    all
+}
+
+/// The name of each event, one on a line.
+priv fn of(lines: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines(lines) { out.push(cli.kit.text_at(cli.kit.json(l.to_owned()), "event")) }
+    out
+}
+
+priv const ASKS: str = "{\"permissions\": \"ask\"}"
+
+@timeout(ms: 900000)
+test "every option of a task does what it says" {
+    provide { rt.Real } {
+        let touch: Vec<testkit.Say> = [testkit.bash("touch made"), says("Done.")]
+        let one: Vec<testkit.Say> = [says("Done.")]
+        let .Some(t) = tried(task("-m other"), "{}", one) else { return }
+        testkit.same(t.model(), "other")
+        let .Some(t) = tried(task("--effort high"), "{}", one) else { return }
+        testkit.same(cli.kit.text_at(t.first(), "reasoning_effort"), "high")
+        let .Some(t) = tried(task(""), "{}", one) else { return }
+        assert cli.kit.at(t.first(), "reasoning_effort").is_null() && t.model() == "scripted"
+
+        // In plan mode nothing is changed, however much is allowed.
+        for args in ["--mode plan", "--mode=plan --yolo", "--plan"] {
+            let .Some(t) = tried(task(args), "{}", touch) else { return }
+            check(!t.made && t.whole().contains("plan"), "$args: ${t.talk()}")
+        }
+        // Autopilot asks the model whether it is done, and goes on until it is.
+        for args in ["--autopilot", "--mode autopilot"] {
+            let .Some(t) = tried(task(args), "{}", [says("Half."), says("More."), says("DONE")]) else { return }
+            check(t.asked.len() == 3 && t.did.code == 0 && t.whole().contains("Is the task done and checked?"), "$args: ${t.talk()}")
+        }
+        let .Some(t) = tried(task("--mode chat"), "{\"mode\": \"autopilot\"}", [says("Half."), says("More.")]) else { return }
+        assert t.asked.len() == 1
+
+        // Each of these goes before the setting.
+        for (args, settings, made) in [
+            ("--permissions all", ASKS, true), ("--permissions never", "{}", false), ("--permissions ask", "{}", false), ("--yolo", ASKS, true)
+            ("--allow bash(touch:*)", ASKS, true), ("--deny bash(touch:*)", "{}", false), ("--ask bash(touch:*)", "{}", false), ("--allow bash(ls:*)", ASKS, false)
+        ] {
+            let .Some(t) = tried(task(args), settings, touch) else { return }
+            check(t.made == made, "$args: ${t.talk()}")
+        }
+        // With `edits` files change unasked, and commands don't.
+        let write = testkit.call("write", cli.kit.json("{\"path\": \"made\", \"content\": \"x\"}"))
+        let .Some(t) = tried(task("--profile lean --permissions edits"), ASKS, [write, says("Done.")]) else { return }
+        assert t.made
+        // `auto` has a second look at it.
+        let .Some(t) = tried(task("--permissions auto"), ASKS, [testkit.bash("sh -c 'touch made'"), says("ALLOW"), says("Done.")]) else { return }
+        check(t.made && t.asked.len() == 3, t.talk())
+
+        // It stops once more is used than it may, and a folder besides the project's is the project's too.
+        let .Some(t) = tried(task("--autopilot --max-credits 2"), "{}", [says("a").costs(1500), says("b").costs(1500), says("c").costs(1500), says("d").costs(1500)]) else { return }
+        check(t.asked.len() < 4 && t.did.err.contains("AI credits"), t.did.err)
+        let more = testkit.call("write", cli.kit.json("{\"path\": \"../more/x\", \"content\": \"x\"}"))
+        for (args, went) in [("--profile lean --permissions edits", false), ("--profile lean --permissions edits --add-dir ../more", true)] {
+            let .Some(t) = tried(task(args), "{}", [more.clone(), says("Done.")], [("more/y", "")]) else { return }
+            check(t.whole().contains("Nobody is here") != went, "$args: ${t.talk()}")
+        }
+        // Every event on a line of its own.
+        let .Some(t) = tried(task("--json"), "{}", one) else { return }
+        let .Some(u) = tried(task("--output stream"), "{}", one) else { return }
+        check(of(t.did.out).contains("answer") && !of(t.did.out).contains(""), t.did.out)
+        check(of(u.did.out).contains("answer"), u.did.out)
+    }
+}
+
+/// The end of a sub-agent isn't the end of the task, and what it said is not the answer.
+@timeout(ms: 900000)
+test "a sub-agent's answers aren't those of the task" {
+    provide { rt.Real } {
+        let script = testkit.Script.new([testkit.call("agent", cli.kit.json(r#"{"task": "look"}"#)), says("")]).when("You are a sub-agent", [says("I looked.")])
+        let .Some(w) = testkit.World.new(script)? else { return }
+        defer testkit.World.end(move w)
+        let o = cli.kit.cheaphand(w, ["-p", "x", "--output", "json"])
+        let v = cli.kit.json(o.out)
+        check(cli.kit.num_at(v, "turns") <= 1 && cli.kit.text_at(v, "result") != "I looked.", o.out)
+    }
+}
+
+@timeout(ms: 900000)
+test "help, the version and what doesn't go together" {
+    provide { rt.Real } {
+        let w = testkit.World.with_runtime(testkit.Script.new([]), "")?
+        defer testkit.World.end(move w)
+        for args in ["--version", "-V"] { testkit.same(cli.kit.cheaphand(w, args.split(" ")).out, "cheaphand ${protocol.VERSION}\n") }
+        for (args, part) in [
+            ("--help", "Usage: "), ("-h", "--max-credits"), ("sessions --help", "find"), ("mcp help add", "--header"), ("review -h", "--base")
+        ] {
+            let o = cli.kit.cheaphand(w, args.split(" "))
+            check(o.code == 0 && o.err == "" && o.out.contains(part), "$args: ${o.out}${o.err}")
+        }
+        for (args, one, other) in [
+            ("--plan --autopilot", "--plan", "--autopilot"), ("--plan --mode chat", "--plan", "--mode"), ("-c -r x", "--continue", "--resume")
+            ("--yolo --permissions ask", "--yolo", "--permissions"), ("--goal x y", "--goal", "MESSAGE"), ("--host a --connect 1", "--host", "--connect")
+        ] {
+            let o = cli.kit.cheaphand(w, args.split(" "))
+            check(o.code == 2 && o.out == "" && o.err.contains("cannot be used with") && o.err.contains(one) && o.err.contains(other), "$args: ${o.err}")
+        }
+        for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+            let o = cli.kit.cheaphand(w, ["completions", shell.clone()])
+            check(o.code == 0 && o.out.contains("max-credits") && o.out.contains("completions"), "$shell: ${o.out}${o.err}")
+        }
+        // The shell itself reads it, and completes with it.
+        let o = cli.kit.shell(w, "bash -c 'source <(CH completions bash); COMP_WORDS=(cheaphand sess); COMP_CWORD=1; _cheaphand cheaphand sess cheaphand; echo $${COMPREPLY[@]}'")
+        testkit.same(o.out, "sessions\n")
+    }
+}
+
+/// The setting's value, what else the file has, and what has to be so then.
+@timeout(ms: 1800000)
+test "a task goes by its settings" {
+    provide { rt.Real } {
+        let one: Vec<testkit.Say> = [says("Done.")]
+        let touch: Vec<testkit.Say> = [testkit.bash("touch made"), says("Done."), says("Done.")]
+        let skill = "---\nname: knit\ndescription: Knit a hat\n---\nKnit.\n"
+
+        for (settings, model) in [("{\"model\": \"big\"}", "big"), ("{\"mode\": \"plan\", \"plan_model\": \"planner\"}", "planner"), ("{\"plan_model\": \"planner\"}", "scripted")] {
+            let .Some(t) = tried(task(""), settings, one) else { return }
+            check(t.model() == model, "$settings: ${t.model()}")
+        }
+        let .Some(t) = tried(task(""), "{\"effort\": \"low\"}", one) else { return }
+        testkit.same(cli.kit.text_at(t.first(), "reasoning_effort"), "low")
+
+        // The lean profile has other tools than the full one.
+        let .Some(full) = tried(task(""), "{\"profile\": \"full\"}", one) else { return }
+        for settings in ["{\"profile\": \"lean\"}", "{\"profile_rules\": [\"other: full\", \"scr*: lean\"]}"] {
+            let .Some(t) = tried(task(""), settings, one) else { return }
+            check(t.tools().contains("edit") && !full.tools().contains("edit"), "$settings: ${t.tools()}")
+        }
+
+        for (settings, made) in [
+            ("{\"permissions\": \"all\"}", true), ("{\"permissions\": \"ask\"}", false), ("{\"permissions\": \"never\"}", false), ("{\"mode\": \"plan\"}", false)
+            ("{\"permissions\": \"ask\", \"allow\": [\"bash(touch:*)\"]}", true), ("{\"ask\": [\"bash(touch:*)\"]}", false), ("{\"deny\": [\"bash(touch:*)\"]}", false)
+        ] {
+            let .Some(t) = tried(task(""), settings, touch) else { return }
+            check(t.made == made, "$settings: ${t.talk()}")
+        }
+        let .Some(t) = tried(task(""), "{\"permissions\": \"auto\", \"judge_model\": \"judge\"}", [testkit.bash("sh -c 'touch made'"), says("ALLOW"), says("Done.")]) else { return }
+        check(t.made && cli.kit.text_at(t.asked[1], "model") == "judge", t.talk())
+
+        // How often it goes on by itself, and what for.
+        let many: Vec<testkit.Say> = [says("1"), says("2"), says("3"), says("4"), says("5"), says("6"), says("7"), says("8"), says("9"), says("DONE")]
+        let turns: Vec<(str, u64)> = [("{\"mode\": \"autopilot\", \"autopilot_turns\": 2}", 3), ("{\"mode\": \"autopilot\", \"autopilot_turns\": 0}", 10), ("{\"mode\": \"autopilot\"}", 6)]
+        for (settings, n) in turns {
+            let .Some(t) = tried(task(""), settings, many) else { return }
+            check(t.asked.len() == n, "$settings: ${t.asked.len()}")
+        }
+        let .Some(t) = tried(["-p", "/goal all of it"], "{\"goal_turns\": 1}", many) else { return }
+        check(t.did.code == 1 && t.did.err.contains("goal paused"), t.did.err)
+        let .Some(t) = tried(task(""), "{\"mode\": \"autopilot\", \"most_credits\": 1}", [says("a").costs(1500), says("b"), says("c"), says("d")]) else { return }
+        check(t.asked.len() < 4 && t.did.err.contains("AI credits"), t.did.err)
+
+        // Tools that are there or aren't.
+        for (settings, tool, there) in [
+            ("{}", "agent", true), ("{\"agents\": false}", "agent", false), ("{}", "web_fetch", false), ("{\"tools\": [\"web_fetch\"]}", "web_fetch", true)
+        ] {
+            let .Some(t) = tried(task(""), settings, one) else { return }
+            check(t.tools().contains(tool) == there, "$settings: ${t.tools()}")
+        }
+        for (settings, more) in [("{\"agent_depth\": 1}", false), ("{}", true)] {
+            let agent = testkit.call("agent", cli.kit.json("{\"task\": \"look\"}"))
+            let .Some(t) = tried(task(""), settings, [agent, says("Seen."), says("Done.")]) else { return }
+            let theirs = Tried { asked: [t.asked[1].clone()], ..t.clone() }
+            check(theirs.whole().contains("You are a sub-agent") && theirs.tools().contains("agent") == more, "$settings: ${theirs.tools()}")
+        }
+
+        let .Some(t) = tried(task(""), "{\"bash_timeout\": 1}", [testkit.bash("echo begun; sleep 20"), says("Done.")]) else { return }
+        check(t.whole().contains("begun") && t.whole().contains("killed after 1s"), t.talk())
+        for (settings, whole) in [("{\"output_limit\": 1000}", false), ("{}", true)] {
+            let .Some(t) = tried(task(""), settings, [testkit.bash("i=0; while [ $$i -lt 2000 ]; do i=$$((i+1)); echo n$${i}n; done"), says("Done.")]) else { return }
+            check(t.whole().contains("n1000n") == whole && t.whole().contains("n2000n"), settings)
+        }
+
+        // What it reads besides, and what not.
+        let files: Vec<(str, str)> = [("more/knit/SKILL.md", skill.clone()), ("shop/.claude-plugin/plugin.json", "{\"name\": \"shop\"}"), ("shop/skills/sell/SKILL.md", skill.replace("knit", "sell")), ("work/AGENTS.md", "Be kind."), ("prompt", "Be brief.")]
+        for (settings, words, there) in [
+            ("{\"skill_dirs\": [\"ROOT/more\"]}", "Knit a hat", true), ("{\"skill_dirs\": [\"ROOT/more\"], \"skills_off\": [\"knit\"]}", "Knit a hat", false), ("{}", "Knit a hat", false)
+            ("{\"plugins\": [\"ROOT/shop\"]}", "- sell: ", true), ("{\"plugins\": [\"ROOT/shop\"], \"plugins_off\": [\"shop\"]}", "- sell: ", false)
+            ("{\"trusted\": [\"ROOT/work\"]}", "Be kind.", true), ("{}", "Be kind.", false), ("{\"prompt_file\": \"ROOT/prompt\"}", "Be brief.", true)
+        ] {
+            let .Some(t) = tried(task(""), settings, one, files) else { return }
+            check(t.whole().contains(words) == there, "$settings: ${t.talk()}")
+        }
+
+        // One that isn't there is said, and nothing begins.
+        let .Some(t) = tried(task(""), "{\"runtime\": \"ROOT/none\"}", one) else { return }
+        check(t.did.code == 1 && t.asked.is_empty() && t.did.err.contains("/none"), t.did.err)
+        let .Some(t) = tried(task(""), "{\"provider\": {\"type\": \"openai\", \"base_url\": \"http://127.0.0.1:9/v1\", \"wire_api\": \"completions\"}}", one) else { return }
+        check(t.did.code == 1 && t.asked.is_empty(), t.did.err)
+    }
+}
+
+/// A conversation that gets long is summarized where the settings say, and not otherwise.
+@timeout(ms: 900000)
+test "the settings say when a conversation is summarized" {
+    provide { rt.Real } {
+        for (settings, sums) in [
+            ("{\"compact_at\": \"10k\", \"compact_keep\": \"Every walrus.\"}", true), ("{\"compact_rules\": [\"scr*: 10k\"], \"compact_at\": \"90%\"}", true)
+            ("{\"compact_at\": \"10k\", \"compact\": false}", false), ("{\"compact_rules\": [\"x*: 10k\"], \"compact_at\": \"90%\"}", false)
+        ] {
+            let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("seq 1 6000"), says("One."), says("Two."), says("Three."), says("Four."), says("Five.")]))? else { return }
+            let v = cli.kit.json(settings)
+            if v is .Object { keys, .. } { for i in 0..keys.len() { w.set(keys.get(i).clone(), cli.kit.at(v, keys.get(i))) } }
+            for args in ["-p first", "-c -p second"] { let _ = cli.kit.cheaphand(w, args.split(" ")) }
+            let all = ""
+            for a in w.model.asked() { all.push("${serde.encode(cli.kit.at(a, "messages"))}\n") }
+            testkit.World.end(move w)
+            check(all.contains("{{compacted:") == sums, "$settings: $all")
+            if settings.contains("walrus") { check(all.contains("Every walrus."), all) }
+        }
+    }
+}
+
+/// What is the user's own comes with each session, and its commands know where they run.
+@timeout(ms: 900000)
+test "commands know their session, and tools their folder" {
+    provide { rt.Real } {
+        let tool = "{\"description\": \"Its variables\", \"command\": \"echo $$CHEAPHAND_TOOLS-$$arg_to\", \"parameters\": {\"properties\": {\"to\": {\"type\": \"string\"}}}}"
+        let .Some(w) = testkit.World.new(testkit.Script.new([testkit.bash("echo $$CHEAPHAND_SESSION; echo $$CHEAPHAND_SENDS; command -v cheaphand"), testkit.call("env", cli.kit.json("{\"to\": \"x\"}")), says("Done.")]))? else { return }
+        defer testkit.World.end(move w)
+        w.write("home/tools/env.json", tool)
+        let o = cli.kit.cheaphand(w, ["-p", "x", "--output", "json"])
+        let id = cli.kit.text_at(cli.kit.json(o.out), "session")
+        let all = serde.encode(w.model.asked()[2])
+        check(id != "" && all.contains("$id\\n${agent.sends_of(w.path("home"), id)}\\n${w.path("home")}/"), all)
+        check(all.contains("${w.path("home/tools")}-x"), all)
+    }
+}

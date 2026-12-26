@@ -93,7 +93,8 @@ class Model:
 
 
 class Case:
-    def __init__(self, name, args, stdin="", files=None, env=None, tty=False, before=None, cwd="work", keep=False, steps=None, limit=60, script=None, signals=None, reads=None):
+    def __init__(self, name, args, stdin="", files=None, env=None, tty=False, before=None, cwd="work", keep=False, steps=None, limit=60, script=None, signals=None, reads=None, shell=None):
+        self.shell = shell
         self.script, self.signals, self.reads = script, signals, reads
         limit = 15 if tty else limit
         self.name, self.args, self.stdin, self.files, self.env = name, args, stdin, files or {}, env or {}
@@ -110,6 +111,8 @@ def even(text, root):
     # The runtime counts tokens, and an id has now more of them and now fewer.
     text = re.sub(r"context \d+ of", "context <n> of", text)
     text = re.sub(r"\"context\":\d+", "\"context\":<n>", text)
+    text = re.sub(r"summarized: ([\d.]+k?) to \d+ tokens", r"summarized: \1 to <n> tokens", text)
+    text = re.sub(r"\"(before|after|context_current_tokens)\":\d+", r'"\1":<n>', text)
     # It says the title and the size of the context at the same time.
     text = re.sub(r"((?:\{\"event\":\"usage\"[^\n]*\n)+)(\{\"event\":\"title\"[^\n]*\n)", r"\2\1", text)
     # How long something took.
@@ -117,12 +120,14 @@ def even(text, root):
     text = re.sub(r"(\"(?:ms|took|duration|millis|elapsed)\\?\": ?)\d+", r"\1<n>", text)
     text = re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:<port>", text)
     text = re.sub(r"\bpid[ =:]+\d+", "pid <n>", text)
+    text = re.sub(r"(compacted:|/pills/)[0-9a-f]{6}\b", r"\1<id>", text)
+    text = re.sub(r"/\.part-\d+", "/.part-<n>", text)
     return text
 
 
 def tree(root, home):
     """Every file with its mode and what is in it."""
-    out = {}
+    out, several = {}, {}
     for at, dirs, files in os.walk(root):
         dirs.sort()
         for name in sorted(dirs + files):
@@ -138,10 +143,18 @@ def tree(root, home):
                 # A turn without changes is written down only if it was still on when the first copy was made.
                 if rel.endswith("/turns.json") and all(not t["files"] for t in json.loads(body or b"{}").get("turns", [])):
                     continue
+                # What the stand-in for the runtime was asked, not how often: a command that has its answer
+                # ends, whatever else is on its way.
+                if rel == "home/.copilot/asked":
+                    lines = {even(l, root) for l in body.decode().splitlines(True)}
+                    body = "".join(sorted(l for l in lines if not re.search(r"session\.(detach|account|model|options)", l))).encode()
                 # What the runtime keeps is its own.
                 if rel.startswith(("home/.cheaphand/logs/", "home/.copilot/session-state/<uuid>/")) or "/.git/" in "/" + rel or "/snapshots/" in rel and rel.endswith("/index"):
                     body = b"(not compared)"
-                out[rel] = "file %o\n%s" % (st.st_mode & 0o7777, even(body.decode("utf-8", "replace"), root))
+                # Of two sessions either can come first, by their ids.
+                same = "file %o\n%s" % (st.st_mode & 0o7777, even(body.decode("utf-8", "replace"), root))
+                several.setdefault(rel, []).append(same)
+                out[rel] = "\n".join(sorted(several[rel]))
             else:
                 out[rel] = "other %o" % stat.S_IFMT(st.st_mode)
     return out
@@ -151,7 +164,7 @@ def prepare(root, case, runner):
     shutil.rmtree(root, ignore_errors=True)
     for d in ["home", "work", "bin", "tmp"]:
         os.makedirs(os.path.join(root, d))
-    for tool in ["bash", "git", "sh", "env", "cat", "sed", "ls", "tar", "head", "sleep", "printf", "echo", "true", "false", "touch", "rm", "mkdir", "grep", "find", "wc"]:
+    for tool in ["bash", "git", "sh", "env", "cat", "sed", "ls", "tar", "head", "sleep", "printf", "echo", "true", "false", "touch", "rm", "mkdir", "grep", "find", "wc", "seq", "sort"]:
         real = shutil.which(tool)
         if real:
             os.symlink(real, os.path.join(root, "bin", tool))
@@ -168,7 +181,7 @@ def prepare(root, case, runner):
     env.update({k: v.replace("ROOT", root) for k, v in case.env.items()})
     if runner:
         with open(root + "/home/.cheaphand/config.json" if os.path.isdir(root + "/home/.cheaphand") else os.makedirs(root + "/home/.cheaphand", 0o700) or root + "/home/.cheaphand/config.json", "w") as f:
-            json.dump(runner, f)
+            f.write(json.dumps(runner).replace("ROOT", root))
         env["SCRIPTED_KEY"] = "key"
     if case.before:
         case.before(root, env)
@@ -235,13 +248,15 @@ def run_case(program, case, root, runtime):
     runner = None
     if model:
         provider = {"type": "openai", "base_url": model.url, "wire_api": "completions", "api_key_env": "SCRIPTED_KEY"}
-        runner = dict({"model": "scripted", "runtime": runtime, "provider": provider}, **case.files.pop("settings", {}))
-        case.files["settings"] = {k: v for k, v in runner.items() if k not in ("model", "runtime", "provider")}
+        runner = dict({"model": "scripted", "runtime": runtime, "provider": provider}, **case.files.get("settings", {}))
     env = prepare(root, case, runner)
     parts = []
     for args, stdin in case.steps or [(case.args, case.stdin)]:
         args = [a.replace("ROOT", root) for a in args]
-        out, err, code = run_one(program, args, env, os.path.join(root, case.cwd), stdin, case.limit, case.tty, case.signals, case.reads)
+        if case.shell:
+            out, err, code = run_one("/bin/sh", ["-c", case.shell.replace("ROOT", root).replace("CH", program)], env, os.path.join(root, case.cwd), stdin, case.limit)
+        else:
+            out, err, code = run_one(program, args, env, os.path.join(root, case.cwd), stdin, case.limit, case.tty, case.signals, case.reads)
         parts.append({"args": args, "out": even(out, root), "err": even(err, root), "code": code})
     # A server that a command started ends, so that nothing is written after this.
     if case.keep:
@@ -255,8 +270,17 @@ def run_case(program, case, root, runtime):
 
 
 def differ(a, b, name=""):
-    """What differs, line by line."""
+    """What differs, line by line. Of long ones only what is around it."""
     import difflib
+    x, y = a.split("\n"), b.split("\n")
+    if len(x) == len(y):
+        out = []
+        for p, q in zip(x, y):
+            if p != q and max(len(p), len(q)) > 200:
+                at = max(len(os.path.commonprefix([p, q])) - 60, 0)
+                out += ["- .." + p[at:at + 180], "+ .." + q[at:at + 180]]
+        if out:
+            return "\n".join(["%s from %s on" % (name, "Rust to ours")] + out[:20])
     return "\n".join(list(difflib.unified_diff(a.split("\n"), b.split("\n"), name + " (Rust)", name + " (ours)", lineterm="", n=1))[:40])
 
 
@@ -286,7 +310,7 @@ def helps():
 
 
 def wrong():
-    lines = """--foo|--modle x|-z|--model|--mode foo|--mode|--permissions x|--output xml|--max-turns abc|-p|-p x y|-c -r x|--plan --autopilot|--plan --mode chat|serve --port 99999|serve --port abc|serve --port -1
+    lines = """--foo|--modle x|-z|--model|--mode foo|--mode|--permissions x|--output xml|--max-turns abc|-p|-p x y|-c -r x|--plan --autopilot|--goal x y|--goal x -p y|--yolo --permissions ask|--plan --mode plan|--autopilot --mode plan|--host a -p x|--connect 1 -p x|--output json|--plan --mode chat|serve --port 99999|serve --port abc|serve --port -1
 serve foo|sessions foo|sessions fnd x|mcp add|mcp add x|mcp foo|plugin ad x|plugin add|completions|completions tcsh|completions bsh|intents lay|intents lay x|sessions remove|sessions remove --older 5 x|sessions read x y --all|--yolo --permissions all
 review --title|--host a --connect b|doctor x|doctor --foo|models --m|-m x stop|--trust doctor --cd|--version|-V|serve --version|--model=x --model y|--yolo=1|--yolo --yolo|-cx|-mfoo -C|help foo|mcp help foo|--goal x y|sessions remove --older x|help mcp add extra|-w b -c|-n 3|sessions find -n x|mcp on|--ask|-r a -r b
 serve --leave --trust=1|-c --yolo=1|-c x --trust=1|mcp add -e A=b --trust=1|--leave serve|--prt serve|--port= serve|sessions -- read|mcp help --help|mcp help -x|help --help|-c=1|--jso|--ver|mcp add --zz|--max-turns 99999999999999999999999|sessions find --trust|--cd nowhere|-C nowhere doctor"""
@@ -356,6 +380,19 @@ while read -r l; do
     echo "{\"jsonrpc\":\"2.0\",\"id\":${id%%[,\}]*},\"result\":$r}"
 done"""
 
+# Every setting, with values that it takes and others that it may not.
+SETTINGS = [(k, [v.split() for v in good.split("|")], [v.split() for v in bad.split("|") if v]) for k, good, bad in [
+    ("model", "gpt|a b", ""), ("effort", "low|high|xhigh", ""), ("profile", "lean|full|mine", ""), ("profile_rules", "a*: lean|a*: lean, b: full", "x|: lean"),
+    ("permissions", "ask|edits|auto|all|never", "yolo|x"), ("mode", "chat|plan|autopilot", "x"), ("allow", "bash(npm test:*)|own/add, bash", "(|bash("), ("ask", "bash(rm:*)", "bash("), ("deny", "bash(rm:*), edit(/etc)", "x y("),
+    ("compact", "false|on|no", "maybe|2"), ("compact_at", "60%|400k|5m", "x|0%|101%|60"), ("compact_rules", ">800k: 500k|a*: 60%, b: 5k", "x|a:"), ("compact_keep", "the names of files", ""),
+    ("autopilot_turns", "0|7|+3", "x|-1|1.5"), ("goal_turns", "9", "x"), ("most_credits", "50", "a lot"), ("keep_warm", "off", "x"), ("plan_model", "big", ""), ("side_model", "small high", ""), ("judge_model", "small", ""),
+    ("notify", "always|off|away", "x"), ("notify_on", "done|question, error", "x|done, x"), ("notify_command", "say done", ""), ("theme", "dark|light|auto", "pink"), ("background", "terminal", "x"), ("colorblind", "true", "x"),
+    ("text_size", "110|80", "111|x"), ("details", "some|all", "x"), ("editor_mode", "vim", "emacs"), ("paste_pill", "0|3", "x"), ("show_credits", "false", "x"), ("pair", "yes", "x"), ("status_command", "date +%H", ""),
+    ("sandbox", "true", "x"), ("sandbox_network", "false", "x"), ("questions", "false", "x"), ("snapshots", "false", "x"), ("agents", "false", "x"), ("agent_depth", "1|5", "0|6|x"), ("bash_timeout", "5", "x"), ("output_limit", "100", "x"),
+    ("tools", "web_fetch|a, b", ""), ("skill_dirs", "~/a, /b", ""), ("plugins", "/a", ""), ("plugins_off", "a", ""), ("skills_off", "a, b", ""), ("machines", "box, me@box", "-x|a b"), ("move_sessions", "true", "x"), ("trusted", "/x", ""),
+    ("prompt_file", "ROOT/tmp/prompt", "/none|x"), ("runtime", "ROOT/tmp/run", "/none"), ("provider", "x", "{}"), ("mcp", "false", "x"), ("mcp_off", "a", ""), ("mcp_runs", "shared|session", "often"), ("mcp_listed", "true", "x"), ("mcp_servers", "x", "{}"),
+]]
+
 SKILL = "---\nname: %s\ndescription: %s\n---\nDo it.\n"
 
 
@@ -368,6 +405,12 @@ def commands():
     for line in ["model gpt", "model a b", "permissions edits", "permissions nope", "autopilot_turns 7", "autopilot_turns x", "sandbox true", "sandbox maybe", "compact_at 60%", "compact_at x", "machines a, b", "nope 1", "model default", "notify_on done", "notify_on x", "mcp false", "provider {\"base_url\":\"http://x\"}", "allow bash(npm test:*)", "allow (", "skills_off a, b", "theme dark", "theme pink", "mcp_runs shared", "mcp_runs often", "mcp_listed true", "mcp_listed x", "text_size 120%", "text_size 7", "text_size x"]:
         yield Case("config", ["config"] + line.split(" "), steps=[(["config"] + line.split(" "), ""), (["config", line.split(" ")[0]], ""), (["config"], "")])
         yield Case("config with some", ["config"] + line.split(" "), files={config: {"model": "old", "mcp_servers": servers, "unknown": 1}})
+    for key, good, bad in SETTINGS:
+        tries = [(["config", key] + v, "") for v in good + bad + [["default"]]]
+        steps = [s for t in tries for s in (t, (["config", key], ""))]
+        yield Case("every setting", [key], files={"tmp/prompt": "Be brief.", "tmp/run": ""}, steps=steps + [(["config"], "")])
+        for body in [5, "x", True, ["x"], {"x": 1}, None, -1, 1.5, "", [], [5]]:
+            yield Case("every setting in the file", [key], files={config: {key: body}}, steps=[(["config", key], ""), (["sessions"], "")])
     yield Case("config of an agent", ["config", "mcp", "true"], env={"CHEAPHAND_SENDS": "ROOT/tmp/sends"})
     for body in ["{", "[]", "", "{\"model\": 5}", "{\"model\": \"x\", \"mode\": \"nope\"}", "{\"permissions\": \"yes\"}", "{\"allow\": [\"(\"]}", "{\"nope\": 1, \"autopilot_turns\": -1}"]:
         for args in [["config"], ["sessions"], ["doctor"], ["mcp"], ["prompt"]]:
@@ -436,6 +479,82 @@ def servers():
     yield Case("a server", [], keep=True, steps=[(["intents"], ""), (["intents", "--json"], ""), (["todo"], ""), (["doctor"], ""), (["sessions"], ""), (["stop"], ""), (["stop"], "")])
 
 
+def account():
+    """A sign-in and what fetches the runtime, with programs that stand in for all that needs the network."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.py")) as f:
+        runtime = "#!%s\n%s" % (sys.executable, f.read().split("\n", 1)[1])
+    files = {"home/.cheaphand/config.json": {"runtime": "ROOT/tmp/copilot-runtime", "snapshots": False}, "tmp/copilot-runtime": runtime}
+
+    def runs(root, env):
+        for at in ["tmp/copilot-runtime", "bin/npm", "bin/curl"]:
+            if os.path.exists(os.path.join(root, at)):
+                os.chmod(os.path.join(root, at), 0o755)
+
+    each = [(["doctor"], ""), (["models"], ""), (["login"], "n\n"), (["login"], "y\n"), (["models"], ""), (["login"], "n\n"), (["login"], ""), (["login"], "yes\ny\n"), (["doctor"], "")]
+    for how in ["", "page", "plain", "no"]:
+        for env in [{}, {"GH_TOKEN": "ghp_yes"}, {"GITHUB_TOKEN": "ghp_no"}, {"COPILOT_GITHUB_TOKEN": "ghp_yes", "GH_TOKEN": "ghp_no"}, {"GH_TOKEN": "ghp_no", "GITHUB_TOKEN": "ghp_yes"}, {"COPILOT_GITHUB_TOKEN": "ghp_no"}]:
+            if how == "" or not env:
+                yield Case("a sign-in", [how, *env], files=dict(files, **{"home/.copilot/sign-in": how}), env=env, before=runs, steps=each)
+    for why in ["(401) Unauthorized", "error sending request for url (https://api.github.com/user)"]:
+        yield Case("a sign-in", [why], files=dict(files, **{"home/.copilot/why": why}), before=runs, steps=[(["doctor"], ""), (["models"], "")])
+    places = {"npm": "ROOT/home/.cheaphand/runtime/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64"}
+    puts = '#!/bin/sh\necho "npm $*"\nmkdir -p %(npm)s && cat ROOT/tmp/copilot-runtime > %(npm)s/copilot-runtime && chmod +x %(npm)s/copilot-runtime\n' % places
+    fetches = '#!/bin/sh\necho "curl $*" >&2\nfor a; do [ "$last" = --output ] && echo x > "$a"; last=$a; done\n'
+    provider = {"home/.cheaphand/config.json": {"provider": {"base_url": "http://x"}}}
+    for name, made in {"npm": {"bin/npm": puts}, "npm that fails": {"bin/npm": "#!/bin/sh\necho no >&2; exit 1\n", "bin/curl": fetches}, "npm that does nothing": {"bin/npm": "#!/bin/sh\n"}, "nothing": {}, "curl": {"bin/curl": fetches}, "no network": {"bin/curl": "#!/bin/sh\nexit 6\n"}, "a refusal": {"bin/curl": "#!/bin/sh\nexit 22\n"}}.items():
+        for more in [{"home/.copilot/x": ""}, {"home/.copilot/signed-in": ""}, provider]:
+            yield Case("setup", ["setup", name], files=dict({"tmp/copilot-runtime": runtime}, **made, **more), before=runs, steps=[(["setup"], ""), (["doctor"], "")])
+    yield Case("setup for a proxy", ["setup"], files={"bin/curl": '#!/bin/sh\nenv | grep -i proxy >&2; exit 6\n'}, before=runs, env={"HTTPS_PROXY": "http://p:1", "ALL_PROXY": "http://q:2"})
+
+
+def bridged():
+    """What stands at the far end of `--host`: it joins its input and output to the server."""
+    call = lambda n, method, **params: json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n"
+    lines = call(1, "settings.get") + call(2, "nothing.there") + call(3, "sessions.list") + "no json\n"
+    yield Case("bridge", ["bridge"], keep=True, shell="{ cat ROOT/tmp/in; sleep 3; } | CH bridge", files={"tmp/in": lines})
+    yield Case("bridge", ["bridge"], shell="CH bridge < /dev/null", files={"home/.cheaphand/config.json": "{"})
+
+
+def by_settings():
+    """A task for each setting that a task goes by, with the real runtime."""
+    touch, long = bash("touch made; echo x"), bash("seq 1 3000")
+    done = say("Done.")
+    agent = say("", ("agent", {"task": "Look around"}))
+    skill = {"tmp/more/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "home/.cheaphand/skills/own/SKILL.md": SKILL % ("own", "Mine")}
+    plug = {"tmp/shop/.claude-plugin/plugin.json": {"name": "shop"}, "tmp/shop/skills/sell/SKILL.md": SKILL % ("sell", "Sell things")}
+    serves = {"own": {"command": "sh", "args": ["ROOT/tmp/server", "ROOT/tmp/own"]}}
+    asks = lambda **args: say("", ("mcp", args), after=1)
+    looks = [asks(), asks(server="own", tool="add", args={"a": 1}), done]
+    a_lot = [bash("seq 1 6000"), say("One."), say("Two."), say("It was about a walrus."), say("Three."), say("Four.")]
+    again = [(["-p", "first"], ""), (["-c", "-p", "second"], ""), (["-c", "-p", "third"], "")]
+    tool = {"home/.cheaphand/tools/env.json": {"description": "Its variables", "command": "env | grep '^CHEAPHAND_\\|^arg_' | sort", "parameters": {"properties": {"to": {"type": "string"}}}}}
+    for settings, files, script, *how in [
+        ({"model": "other"}, {}, [done]), ({"model": "other:long"}, {}, [done]), ({"effort": "high"}, {}, [done]), ({"profile": "lean"}, {}, [done]), ({"profile": "none"}, {}, [done]),
+        ({"profile_rules": ["scr*: lean"]}, {}, [done]), ({"profile_rules": ["x*: lean", "*: full"]}, {}, [done]),
+        ({"permissions": "auto", "judge_model": "judge"}, {}, [bash("sh -c 'touch made'"), say("ALLOW"), done]), ({"permissions": "auto"}, {}, [bash("sh -c 'touch made'"), say("ASK: why"), done]),
+        *[({"permissions": m, "profile": "lean"}, {}, [touch, say("", ("write", {"path": "b", "content": "b"})), done, done, done]) for m in ["ask", "edits", "auto", "all", "never"]],
+        ({"mode": "plan"}, {}, [touch, say("The plan."), done]), ({"mode": "autopilot", "permissions": "all"}, {}, [touch, say("Half."), say("More."), done, done, done, done, done]),
+        ({"mode": "plan", "plan_model": "planner"}, {}, [say("The plan."), done]), ({"mode": "autopilot", "autopilot_turns": 2}, {}, [say("%d." % n) for n in range(9)]), ({"mode": "autopilot", "autopilot_turns": 0}, {}, [say("%d." % n) for n in range(7)] + [say("DONE")]), ({"mode": "autopilot"}, {}, [say("One."), say("BLOCKED: a key")]),
+        ({"goal_turns": 2}, {}, [say("%d." % n) for n in range(9)], [(["-p", "/goal ship it"], "")]), ({"most_credits": 1, "permissions": "all"}, {}, [say("", ("bash", {"command": "sleep 1"}), cost=1500), bash("ls"), done, done]),
+        ({"allow": ["bash(touch:*)", "bash(echo:*)"]}, {}, [touch, done]), ({"permissions": "all", "ask": ["bash(touch:*)"]}, {}, [touch, done]), ({"permissions": "all", "deny": ["bash(touch:*)"]}, {}, [touch, done]), ({"permissions": "all", "deny": ["bash"]}, {}, [done]),
+        ({"compact": False, "compact_at": "10k", "permissions": "all"}, {}, a_lot, again), ({"compact_at": "10k", "permissions": "all"}, {}, a_lot, again), ({"compact_rules": ["scr*: 10k"], "compact_at": "90%", "permissions": "all"}, {}, a_lot, again), ({"compact_at": "10k", "compact_keep": "Every walrus.", "permissions": "all"}, {}, a_lot, again),
+        ({"sandbox": True, "permissions": "all"}, {}, [touch, done]), ({"questions": False}, {}, [done]), ({"questions": True}, {}, [say("", ("ask", {"questions": [{"question": "Which?", "options": ["a", "b"]}]})), done]),
+        *[({"snapshots": on, "profile": "lean", "permissions": "all"}, {}, [say("", ("write", {"path": "b", "content": "b"})), done]) for on in [True, False]],
+        ({"agents": False}, {}, [agent, done]), *[({"agent_depth": n, "permissions": "all"}, {}, [agent, agent, done, done, done]) for n in [1, 2]],
+        ({"bash_timeout": 1, "permissions": "all"}, {}, [bash("echo begun; sleep 20"), done]), ({"output_limit": 1000, "permissions": "all"}, {}, [long, done]), ({"permissions": "all"}, {}, [long, done]),
+        ({"tools": ["web_fetch"]}, {}, [done]), ({"tools": ["nothing_such"]}, {}, [done]), ({"skill_dirs": ["ROOT/tmp/more"]}, skill, [done]), ({"skills_off": ["own", "lay-out"]}, skill, [done]),
+        ({"plugins": ["ROOT/tmp/shop"]}, plug, [done]), ({"plugins": ["ROOT/tmp/shop"], "plugins_off": ["shop"]}, plug, [done]), ({"plugins": ["ROOT/tmp/none"]}, plug, [done]),
+        *[({"trusted": t}, {"work/AGENTS.md": "Be kind.\n", "work/.cheaphand/config.json": {"deny": ["bash"], "permissions": "all", "model": "of-the-project"}}, [done]) for t in [[], ["ROOT/work"], ["ROOT"]]],
+        ({"prompt_file": "ROOT/tmp/prompt"}, {"tmp/prompt": "Be brief."}, [done]), ({"prompt_file": "ROOT/tmp/none"}, {}, [done]), ({"runtime": "ROOT/tmp/none"}, {}, []),
+        *[(dict(more, mcp_servers=serves, permissions="all"), {"tmp/server": SERVER}, looks) for more in [{}, {"mcp": False}, {"mcp_off": ["own"]}, {"mcp_runs": "shared"}, {"mcp_runs": "session"}, {"mcp_listed": True}]],
+        ({"permissions": "all"}, tool, [say("", ("env", {"to": "x"})), done]), ({"permissions": "all"}, {}, [bash("env | grep '^CHEAPHAND_' | sort; command -v cheaphand; cheaphand --version"), done]),
+        ({"keep_warm": True, "permissions": "all"}, {"home/.cheaphand/cache.toml": '[models."scr*"]\nlasts = "4s"\nbefore = "2s"\n'}, [say("", ("bash", {"command": "sleep 5"}), tokens=9000), done, done, done]),
+        ({"keep_warm": False, "permissions": "all"}, {"home/.cheaphand/cache.toml": '[models."scr*"]\nlasts = "4s"\nbefore = "2s"\n'}, [say("", ("bash", {"command": "sleep 5"}), tokens=9000), done]),
+        *[({}, {"home/.cheaphand/cache.toml": t}, [done]) for t in ["on = [", "on", "on = tru", "lasts = 5", "lasts = '5m", 'lasts = "soon"', "[models.x\n", "[models.x]\nnope = 1", "most = -1", "most = 01"]],
+    ]:
+        yield Case("a task by its settings", [json.dumps(settings)], files=dict(files, settings=settings), script=script, steps=how[0] if how else [(["-p", "do it", "--output", "json"], "")])
+
+
 def tasks():
     """Whole tasks with the real runtime."""
     shape = [bash("echo one; echo two >&2"), say("It is done.", tokens=2000, cost=340)]
@@ -489,7 +608,7 @@ def main():
     # Both have the same name at the same place, since some of them say where they are.
     prog = os.path.join(base, "p", "cheaphand")
     os.makedirs(os.path.dirname(prog))
-    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), tasks() if a.runtime else [], at_random(a.random, a.seed))
+    all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), account(), bridged(), by_settings() if a.runtime else [], tasks() if a.runtime else [], at_random(a.random, a.seed))
     count, bad, kinds = 0, 0, {}
     for case in all_cases:
         if a.k and a.k not in case.name and a.k not in " ".join(case.args):
