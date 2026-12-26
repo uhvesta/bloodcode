@@ -84,6 +84,12 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
 - The time beside a message goes by how far the time here is ahead of UTC (`view.Wall`), and not by the rules of a time zone.
+- The window has its size again the next time, but not its place, which `ui` neither tells nor takes.
+- There is no menu bar of its own on a Mac, and files can't be let go of over the window: `ui` has neither. Every item of the menus has its key, and files can be pasted.
+- HTML in an answer shows as the text in it, without its tags, and a picture in one by its words.
+- Text that is fainter because something lies over it is drawn in the mixed colour, and not seen through a layer. What shows is the same but for pictures, which stay as bright.
+- Which colours the system has is asked for when the window comes to the front, since `ui` doesn't tell of a change.
+- A key, a click or a drag means the same, but nothing has a name for a screen reader yet.
 
 ## The connection to the server
 

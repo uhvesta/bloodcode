@@ -124,6 +124,12 @@ The last two are where ours takes more: the C library and the threads keep room 
 
 Reading them took 1.8, 1.9 and 0.8 s there, and 2.2, 1.2 and 0.2 s here.
 
+## The pages of the desktop app
+
+The Rust app's tests take 227 pictures of its window, from what a scripted server tells and from keys and clicks. The scenes in `desktop/scene` go through the same days with the same events, keys and clicks, hold the same values against what they find, and take the same pictures by `scenes`. `scripts/shots.py` lays each over that of the Rust app and says how many points differ. 215 were held against each other: 0.6 to 3 % of the points differ in nearly all, and at most 4.4 %, all at the edges of letters, by all that was found by looking at them side by side.
+
+The window itself, its notices, its clipboard and its dialogs were only tried by hand.
+
 ## The window in the terminal
 
 `scripts/windows.py` runs both windows in terminals of the same size (tmux 3.4), each with a project and a scripted model of its own (`demo` of the Rust app's testkit). It gives both the same keys, pasted texts, clicks, drags, turns of the wheel and sizes, and after each step compares every cell with its colors and attributes, the caret, the title, and whether the terminal still tells of the mouse. This was done twice: with our window alone (`term/alone.blood`) and the Rust app's server behind both, and with the two whole programs, each with a server of its own. What is of one run alone is left out: ids, ports, commits, times, how long something took, and how many tokens the name of a temporary folder has.

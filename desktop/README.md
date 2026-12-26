@@ -38,10 +38,18 @@ gpui has a focus handle for each thing. Here `v.at` is a `Seat`: one of the fiel
 
 What a key does stands in one table, `bindings` in `shell/binds.blood`, with the words that gpui's have: the key, the `Command`, and where it holds, such as `Composer > Input`. `v.contexts(d)` says where the keys are in the same words. The innermost place wins, then the later line. A command that says `false` leaves the key to the field.
 
+### What keeps it quick
+
+- What the servers told is taken in as it comes, but the rows follow once for each picture (`Shell.catch_up`).
+- `Shell.scrolls()` says whether something moves by itself, such as a mark that is drawn past the edge. Only then does the window come back every 16 ms.
+- `chat_in(d, beside)` gives a look at a conversation. `d.in_view().chat` in a `let` copies all of it.
+
 ### Text
 
 - A field is a `boxes.Field`, kept in `Sight`. When the state wants another text in it, a number changes (`refill`, `puts`), and `Shell.keep_step` puts it there.
-- Whatever can be marked is a text with `p.reads()`, in the order in which it is written down. Marking and copying in `marks.blood` go by that.
+- Whatever can be marked is a text with `p.reads()`, in the order in which it is written down. Marking and copying in `shell/copying.blood` go by that: `Sight.texts_at` says which text is whose, `Page.before` what goes before a line when it is copied.
+- A long text or a file that was pasted is a `boxes.Token` of the field, a pill of one piece.
+- What lies under a box with `blocks` and a colour that is seen through is drawn anew in the mixed colours: `ui` can't lay a colour over text.
 - Markdown is laid out by `prose.blood`, as gpui-base's `TextView` does it with our style.
 - A conversation is a `Scroller` of rows in `shell/rows.blood`: it measures only those that show, keeps their heights until they change, and stays at the end while it is there.
 
@@ -61,12 +69,13 @@ What a key does stands in one table, `bindings` in `shell/binds.blood`, with the
 | The menu bar | Blood's `ui` can't set one yet: it has menus only for the tray. Every item of the Rust app's bar has its key here already. |
 | Notifications, and a press on one | `ui.desktop`: `notify`, `poll_notification_click`. The identifier is the number of the conversation. |
 | The folder panel | `ui.desktop.open_files` with `directories` |
-| A picture on the clipboard, and copied files | `ui.desktop.clipboard_read_png`, `clipboard_read_files`. Text goes by `ui.engine.host_clipboard_read` and `_write`. |
+| A picture on the clipboard, and copied files | `ui.desktop.clipboard_read_png`, `clipboard_read_files`. Text goes by `ui.engine.host_clipboard_read` and `_write`. On Linux `term.clipboard` asks `wl-paste` or `xclip`. |
+| A picture in the page | `boxes.Page.picture` names its file, a `Wish.Picture` has the window read it by Blood's `image`, `Easel.keep_picture` gives it to `ui`, and `Shell.pictured` says how large it is |
 | Pages in the browser, a file in its folder | `ui.desktop.open_url`, which takes nothing but pages, and `reveal_file` |
 | Files let go of over the window | The capability `file_drop` of `ui` is there by name only: nothing comes of it yet |
 | The badge | `ui.desktop.set_dock_badge`. The Rust app has none, and so nor does this one. |
 
-On Linux `ui.desktop` can do none of it, and `window` says so once, where somebody asks for it.
+On Linux `ui.desktop` can do none of it.
 
 ## Which file is which
 
@@ -79,21 +88,25 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 | `start.rs` | `start/start.blood` | in `desktop`, so that its tests need no C compiler |
 | `look.rs` | `look.blood`, and `boxes/fonts` | |
 | `parts.rs`, `shell/parts.rs` | `parts.blood`, `shell/parts.blood` | |
-| `marks.rs`, `shell/copying.rs` | `marks.blood` | `boxes` has most of it |
+| `marks.rs`, `shell/copying.rs` | `shell/copying.blood` | `boxes` has most of it |
+| `desk.rs` | `desk.blood`, `act.blood`, `doing.blood`, `link.blood`, `json.blood` | the state; what changes it; what is done to a conversation; what comes from the servers; reading answers |
+| `shell.rs` | `shell.blood`, `sight.blood`, `shell/hands.blood`, `shell/bits.blood` | the window; what only the drawing knows; what the keys do; small things that stand in several places |
 | (gpui-base's text views) | `prose.blood` | |
 | (gpui's list) | `shell/rows.blood` | |
 | (gpui's key bindings) | `shell/binds.blood` | |
 | `tests/scene/mod.rs` | `scene/scene.blood` | |
-| `tests/speed.rs` | `desktop/speed_bench.blood` | |
+| `tests/speed.rs` | `scene/speed.blood` | run by `scenes --speed`; the one that needs no clock is a test |
+| | `scene/rest.blood` | keys and boxes that the Rust app has no tests for |
 
-## In four parts
+## What is left
 
-Whoever does a part has these files to themselves; what stands in `shell.blood`, `sight.blood` and `desk.blood` is shared, and a line there is pushed at once. Each part draws into a place that `shell.blood` has for it already.
+All files of `crates/desktop` are here, and all of its tests. What isn't:
 
-1. **The window and the chat**: `shell/{side,sessions,bars,room,palette,talk,entries,heads,pasting,reach,line,cut,rows}`, `prose`, `marks`, `finds`. Scenes: `flow`, `keys`, `heads`, `long`, `marks`, `pasted`, `waiting`, `tree`, `snap`, `everyday`, `narrow`, `picker`, `pills`, `boxes`.
-2. **Under and around it**: `shell/{below,terminal,machines,editor,pair}`, `shells`, `machines`, `carry`, `window/`. Scenes: `machines`, `carry`, `review`, and those of `pictures` with a list, a question or a terminal.
-3. **The pages of their own**: `shell/{settings,kinds,intents,inbox,archive,aim}`, `intents`. Scenes: `intents`, and those of `pictures` with settings and kinds.
-4. **Beside the chat**: `shell/{beside,panel,review,parts}`, `parts`, `aside`, `beside`, `subs`. Scenes: `beside`, `pieces`, `sent`, `pulls`, `definitions`.
+- **Files let go of over the window.** `Shell.dropped_files` does what follows for the message box; `shell/panel.blood` and `shell/aim.blood` say with `TODO(port)` where they are attached. `ui` tells of none.
+- **The menu bar of a Mac.** `ui` puts up its own and takes no items.
+- **Where the window stood.** Its size is kept; `ui` neither says nor takes its place.
+- **Names for a screen reader.** `boxes` knows the names of all that can be pressed, but `easel` hands `ui` one picture.
+- `window` has been tried on Linux by hand, and not yet on a Mac.
 
 ## Pictures
 
@@ -103,7 +116,16 @@ BLOOD_CC=$PWD/scripts/cc blood build scenes -o /tmp/scenes
 scripts/shots.py /tmp/shots PATH/TO/CheapHand/crates/desktop/tests/pictures
 ```
 
-`shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise.
+`shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise. Of the 215 pictures nearly all differ in 0.6 to 3 % of their points, small windows with much text in up to 4.4 %.
+
+## How quick it is
+
+```
+BLOOD_CC=$PWD/scripts/cc blood build scenes --release -o /tmp/scenes
+/tmp/scenes --speed [session] [answer] [sessions] [diff] [paste] [page] [tree]
+```
+
+It has the numbers of `tests/speed.rs` with its limits, and ends with 1 where one is over.
 
 
 ## In the desktop app

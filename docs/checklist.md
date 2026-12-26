@@ -457,47 +457,47 @@ Each does what the one behind it does, and is offered once it is typed.
 
 | Key | P | T | C |
 |---|---|---|---|
-| `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over | ~ |  |  |
-| `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message | ~ |  |  |
-| `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them | ~ |  |  |
-| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn | ~ |  |  |
-| `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking | ~ |  |  |
-| `Ctrl-Shift-M` · the model | ~ |  |  |
-| `Ctrl-F` · finds words in the conversation | ~ |  |  |
-| `Ctrl-Shift-B` · puts the command that runs into the background | ~ |  |  |
-| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long | ~ |  |  |
-| `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels | ~ |  |  |
-| `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets | ~ |  |  |
-| `Ctrl-K` · goes to a session, a review, a command or a setting | ~ |  |  |
-| `Ctrl-N`, `Ctrl-O` · a new session, or one in another folder | ~ |  |  |
-| `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next session and the one before | ~ |  |  |
-| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them | ~ |  |  |
-| `Ctrl-Alt-Left` · back to where you were, and there again | ~ |  |  |
-| `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | ~ |  |  |
-| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | ~ |  |  |
-| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | ~ |  |  |
-| `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | ~ |  |  |
-| `Ctrl-W`, `Ctrl-Q` · close the window, and leave | ~ |  |  |
-| `Ctrl-Shift-R` · all changes of the checkout | ~ |  |  |
-| `Ctrl-Shift-Enter` · sends your comments on the changes | ~ |  |  |
-| `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | ~ |  |  |
-| `Ctrl-Shift-E` · what the agent writes, as it writes it | ~ |  |  |
-| `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | ~ |  |  |
-| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | ~ |  |  |
-| `Ctrl-Shift-U` · marks the session as unread | ~ |  |  |
-| `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | ~ |  |  |
-| `Alt-Enter` · a new line | ~ |  |  |
-| `Alt-P` · the model | ~ |  |  |
-| `Ctrl--` · back from a definition | ~ |  |  |
-| `X` · stops one in the list of what is at work | ~ |  |  |
-| `Shift-F10` and the right button · the menu of a session | ~ |  |  |
-| Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | ~ |  |  |
-| Arrows and `Enter` in the box over the window | ~ |  |  |
-| `Enter`, `Shift-Enter` in an answer in the inbox | ~ |  |  |
-| Ctrl-click · a name in code: where it is defined | ~ |  |  |
-| `Ctrl-Shift-C`, `Ctrl-Shift-V` in the terminal below · with all other keys for what runs in it | ~ |  |  |
-| Cmd in place of Ctrl on a Mac · but for `Ctrl-Tab` and `` Ctrl-` `` | ~ |  |  |
-| The menu of the app on a Mac | ~ |  |  |
+| `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over | x | x |  |
+| `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message | x | x |  |
+| `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them | x | x |  |
+| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn | x | x |  |
+| `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking | x | x |  |
+| `Ctrl-Shift-M` · the model | x | x |  |
+| `Ctrl-F` · finds words in the conversation | x | x |  |
+| `Ctrl-Shift-B` · puts the command that runs into the background | x | x |  |
+| `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long | x | x |  |
+| `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels | x | x |  |
+| `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets | x | x |  |
+| `Ctrl-K` · goes to a session, a review, a command or a setting | x | x |  |
+| `Ctrl-N`, `Ctrl-O` · a new session, or one in another folder | x | x |  |
+| `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next session and the one before | x | x |  |
+| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them | x | x |  |
+| `Ctrl-Alt-Left` · back to where you were, and there again | x | x |  |
+| `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x |  |
+| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x |  |
+| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | x | x |  |
+| `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | x | x |  |
+| `Ctrl-W`, `Ctrl-Q` · close the window, and leave | x | x |  |
+| `Ctrl-Shift-R` · all changes of the checkout | x | x |  |
+| `Ctrl-Shift-Enter` · sends your comments on the changes | x | x |  |
+| `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | x | x |  |
+| `Ctrl-Shift-E` · what the agent writes, as it writes it | x | x |  |
+| `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | x | x |  |
+| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | x | x |  |
+| `Ctrl-Shift-U` · marks the session as unread | x | x |  |
+| `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | x | x |  |
+| `Alt-Enter` · a new line | x | x |  |
+| `Alt-P` · the model | x | x |  |
+| `Ctrl--` · back from a definition | x | x |  |
+| `X` · stops one in the list of what is at work | x | x |  |
+| `Shift-F10` and the right button · the menu of a session | x | x |  |
+| Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | x | x |  |
+| Arrows and `Enter` in the box over the window | x | x |  |
+| `Enter`, `Shift-Enter` in an answer in the inbox | x | x |  |
+| Ctrl-click · a name in code: where it is defined | x | x |  |
+| `Ctrl-Shift-C`, `Ctrl-Shift-V` in the terminal below · with all other keys for what runs in it | x | x |  |
+| Cmd in place of Ctrl on a Mac · but for `Ctrl-Tab` and `` Ctrl-` `` | x | x |  |
+| The menu of the app on a Mac | x | x |  |
 
 ## The server: methods
 
@@ -841,62 +841,62 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 
 | Part | P | T | C |
 |---|---|---|---|
-| The window · its size and place kept, the title, close and leave, one window for a second start |  |  |  |
-| Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | ~ |  |  |
-| A machine in the tree · its sessions, away, waiting, a question of ssh | ~ |  |  |
-| Dragging a session · under another, onto a machine, an intent before another |  |  |  |
-| The menu of a session · open, rename, under it, move, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app |  |  |  |
-| The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | ~ |  |  |
-| The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took | ~ |  |  |
-| Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | ~ |  |  |
-| The first line of what is open stays at the top | ~ |  |  |
-| The message box · grows, pills, pictures, files dropped on it, the list of commands and files, the mode, the permissions, the model, send and stop | ~ |  |  |
-| What waits · over the box: take back, take away, send now, held | ~ |  |  |
-| A question about a command · the whole command, answers, for how long, words | ~ |  |  |
-| A question of the agent, a form of a server · tabs, choices, words, decline, cancel | ~ |  |  |
-| A new session · the folder, the machine, the kind, `/` and what it can do | ~ |  |  |
-| No runtime, no sign-in, a server that is away · what to do about it |  |  |  |
-| The box over the window (Ctrl-K) · go to a session, a review, a pull request, a command, a setting; what was said |  |  |  |
-| The box for `Go` · Go to a session, or paste the link of a pull request |  |  |  |
-| The box for `Stand` · Status: Where this session stands |  |  |  |
-| The box for `Move` · Move under: Pick the session to put this one under |  |  |  |
-| The box for `Link` · Link to: Pick the session to link to |  |  |  |
-| The box for `Tag` · Tag: Pick a tag, or write a new one |  |  |  |
-| The box for `Row` · Session: Do something with this session |  |  |  |
-| The box for `Checkout` · All changes of: Pick the checkout whose changes to see |  |  |  |
-| The box for `Rename` · Rename: Write the name it should have |  |  |  |
-| The box for `Agents` · Sub-agents: Open one, to see what it does and talk to it |  |  |  |
-| The box for `Add` · Add: Kept for you: the agent doesn't see it |  |  |  |
-| The box for `Machines` · Machines: Their sessions show in the tree, beside yours here |  |  |  |
-| The box for `Machine` · Add a machine: It is reached with your own ssh |  |  |  |
-| The box for `OfMachine` · Machine: Do something with this machine |  |  |  |
-| The box for `Folder` · Work in: Pick the folder that this session works in |  |  |  |
-| The box for `Place` · Folder: Where this session works |  |  |  |
-| The box for `New` · New session on: Pick where the session runs |  |  |  |
-| The box for `Attach` · Attach: Paste a link, like a pull request |  |  |  |
-| The panel at the right · title, status, tags, links, attachments, pull requests, reviews, sub-agents, chats, files, usage; Add, folding its parts |  |  |  |
-| The archive · search, only one group, bring back, delete |  |  |  |
-| The settings · see above; Left, Right and Enter on a line, a list of models |  |  |  |
-| A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over | ~ |  |  |
-| An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history |  |  |  |
-| An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear |  |  |  |
-| The tree of intents and Run · how many at once, paused and why |  |  |  |
-| The inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one |  |  |  |
-| What a turn changed · one or two columns, files, folding | ~ | ~ |  |
-| All that a session changed |  |  |  |
-| All changes of a checkout · with the choice of one where there are several |  |  |  |
-| A review · title, description, commits, files changed, comments in threads, `@ask`, Done with it, the editor of the whole file with its tree | ~ | ~ | ~ |
-| A pull request · the same, with what is new, update, posting comments | ~ | ~ | ~ |
-| Comments · write, answer, resolve, take away, unsent, send all, kept as drafts | ~ | ~ | ~ |
-| Definitions · where a name is defined, its uses, the peek, back | ~ | ~ |  |
-| What the agent writes · a file at a time, follow, code in colors |  |  |  |
-| The terminal below · several, in tabs, their titles, colors, scrolling, copying, the size | ~ | ~ |  |
-| The list of commands and keys (`/help`) |  |  |  |
-| Narrow and low windows · one thing at a time from 360 points on | ~ |  |  |
-| Light and dark, with the system | ~ |  |  |
-| Notices of the system |  |  |  |
-| Drafts · of messages, comments and intents are there the next time | ~ |  |  |
-| Speed · a long session, a long answer, many sessions, a large diff, a huge paste, nothing drawn while nothing moves |  |  |  |
+| The window · its size and place kept, the title, close and leave, one window for a second start | ~ | ~ |  |
+| Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
+| A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
+| Dragging a session · under another, onto a machine, an intent before another | x | x | ~ |
+| The menu of a session · open, rename, under it, move, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
+| The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | x | x | ~ |
+| The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took | x | x | ~ |
+| Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | x | x |  |
+| The first line of what is open stays at the top | x | x | ~ |
+| The message box · grows, pills, pictures, files dropped on it, the list of commands and files, the mode, the permissions, the model, send and stop | ~ | x | ~ |
+| What waits · over the box: take back, take away, send now, held | x | x | ~ |
+| A question about a command · the whole command, answers, for how long, words | x | x | ~ |
+| A question of the agent, a form of a server · tabs, choices, words, decline, cancel | x | x | ~ |
+| A new session · the folder, the machine, the kind, `/` and what it can do | x | x | ~ |
+| No runtime, no sign-in, a server that is away · what to do about it | x | x | ~ |
+| The box over the window (Ctrl-K) · go to a session, a review, a pull request, a command, a setting; what was said | x | x | ~ |
+| The box for `Go` · Go to a session, or paste the link of a pull request | x | x | ~ |
+| The box for `Stand` · Status: Where this session stands | x | x | ~ |
+| The box for `Move` · Move under: Pick the session to put this one under | x | x | ~ |
+| The box for `Link` · Link to: Pick the session to link to | x | x | ~ |
+| The box for `Tag` · Tag: Pick a tag, or write a new one | x | x | ~ |
+| The box for `Row` · Session: Do something with this session | x | x | ~ |
+| The box for `Checkout` · All changes of: Pick the checkout whose changes to see | x | x | ~ |
+| The box for `Rename` · Rename: Write the name it should have | x | x | ~ |
+| The box for `Agents` · Sub-agents: Open one, to see what it does and talk to it | x | x | ~ |
+| The box for `Add` · Add: Kept for you: the agent doesn't see it | x | x | ~ |
+| The box for `Machines` · Machines: Their sessions show in the tree, beside yours here | x | x | ~ |
+| The box for `Machine` · Add a machine: It is reached with your own ssh | x | x | ~ |
+| The box for `OfMachine` · Machine: Do something with this machine | x | x | ~ |
+| The box for `Folder` · Work in: Pick the folder that this session works in | x | x | ~ |
+| The box for `Place` · Folder: Where this session works | x | x | ~ |
+| The box for `New` · New session on: Pick where the session runs | x | x | ~ |
+| The box for `Attach` · Attach: Paste a link, like a pull request | x | x | ~ |
+| The panel at the right · title, status, tags, links, attachments, pull requests, reviews, sub-agents, chats, files, usage; Add, folding its parts | ~ | x | ~ |
+| The archive · search, only one group, bring back, delete | x | x | ~ |
+| The settings · see above; Left, Right and Enter on a line, a list of models | x | x | ~ |
+| A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over | x | x | ~ |
+| An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history | ~ | x | ~ |
+| An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear | x | x | ~ |
+| The tree of intents and Run · how many at once, paused and why | x | x | ~ |
+| The inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one | x | x | ~ |
+| What a turn changed · one or two columns, files, folding | x | x | ~ |
+| All that a session changed | x | x | ~ |
+| All changes of a checkout · with the choice of one where there are several | x | x | ~ |
+| A review · title, description, commits, files changed, comments in threads, `@ask`, Done with it, the editor of the whole file with its tree | x | x | ~ |
+| A pull request · the same, with what is new, update, posting comments | x | x | ~ |
+| Comments · write, answer, resolve, take away, unsent, send all, kept as drafts | x | x | ~ |
+| Definitions · where a name is defined, its uses, the peek, back | x | x | ~ |
+| What the agent writes · a file at a time, follow, code in colors | x | x | ~ |
+| The terminal below · several, in tabs, their titles, colors, scrolling, copying, the size | x | x | ~ |
+| The list of commands and keys (`/help`) | x | x | ~ |
+| Narrow and low windows · one thing at a time from 360 points on | x | x | ~ |
+| Light and dark, with the system | x | ~ | ~ |
+| Notices of the system | x | ~ |  |
+| Drafts · of messages, comments and intents are there the next time | x | x |  |
+| Speed · a long session, a long answer, many sessions, a large diff, a huge paste, nothing drawn while nothing moves | x | ~ |  |
 
 ## What the agent can do
 
