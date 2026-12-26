@@ -1,0 +1,214 @@
+/// All that a checkout changed since its branch left the main one, with what isn't committed.
+namespace agent.checkout
+
+/// How deep below a folder checkouts are looked for, and how many are told.
+priv const DEEP: u64 = 3
+priv const MOST: u64 = 20
+
+/// The most new files that are shown, and the largest of them.
+pub const NEW: u64 = 200
+pub const LARGE: u64 = 1_048_576
+
+/// The tree without anything in it, which every repository knows.
+priv const EMPTY: str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+priv fn git(at: str, args: Vec<str>) -> Option<str> needs { rt.World } { agent.spaces.git(at, args) }
+
+/// The checkout that a folder is in, or those below it.
+pub fn agent.checkouts(at: str) -> Vec<str> needs { rt.World } {
+    if git(at, ["rev-parse", "--show-toplevel"]) is .Some(top) { return [text.trim_end(top).to_owned()] }
+    let out: Vec<str> = []
+    look(at, DEEP, mut out)
+    out
+}
+
+priv fn look(at: str, deep: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    let .Ok(all) = try std.sys.Fs.list(at) else { return }
+    for e in all {
+        if !(e.kind is .Dir) || e.name.starts_with(".") || e.name == "node_modules" || e.name == "target" { continue }
+        if out.len() == MOST { return }
+        let d = std.path.join(at, e.name)
+        if rt.exists(std.path.join(d, ".git")) { out.push(d) } else if deep > 1 { look(d, deep - 1, mut out) }
+    }
+}
+
+/// What a change is compared with: the commit where it left the branch `base`, or else the main one,
+/// and the name of that. Without either it is the last commit.
+priv fn base_of(at: str, head: str, base: str) -> (str, str) needs { rt.World } {
+    let all: Vec<str> = if base != "" { [base.clone()] } else { ["origin/HEAD", "origin/main", "origin/master", "main", "master"] }
+    let commit = ""
+    let name = ""
+    for b in all {
+        if git(at, ["merge-base", head.clone(), b.clone()]) is .Some(c) {
+            commit = text.trim(c).to_owned()
+            name = b.clone()
+            break
+        }
+    }
+    if name == "" {
+        commit = match git(at, ["rev-parse", "--verify", "-q", head.clone()]) { .Some(c) => text.trim(c).to_owned(), .None => EMPTY.clone() }
+    }
+    if name == "origin/HEAD" {
+        if git(at, ["rev-parse", "--abbrev-ref", name.clone()]) is .Some(n) { name = text.trim(n).to_owned() }
+    }
+    (commit, if text.strip_prefix(name, "origin/") is .Some(short) { short.to_owned() } else { name })
+}
+
+/// The branch that is checked out, if one is.
+pub fn agent.branch_at(at: str) -> str needs { rt.World } {
+    match git(at, ["symbolic-ref", "--short", "-q", "HEAD"]) { .Some(n) => text.trim(n).to_owned(), .None => "" }
+}
+
+/// Most commits that are told of a change.
+priv const COMMITS: str = "-200"
+
+priv fn commits(at: str, from: str, to: str) -> Vec<protocol.Commit> needs { rt.World } {
+    let form = "--format=%H%x1f%an%x1f%at%x1f%s"
+    let all = git(at, ["log", "--reverse", COMMITS.clone(), form, "$from..$to", "--"]) ?? ""
+    let out: Vec<protocol.Commit> = []
+    for l in text.lines(all) {
+        let l = l.to_owned()
+        let f = l.split("\u{1f}")
+        if f.len() < 4 { continue }
+        let .Ok(when) = try rt.whole(f[2]) else { continue }
+        out.push(protocol.Commit { sha: f[0].clone(), by: f[1].clone(), at: when * 1000, subject: f[3].clone() })
+    }
+    out
+}
+
+/// The change of `branch` against `base`: with what isn't committed while the branch is checked out,
+/// and otherwise its commits. Without a branch it is what is checked out, and without a base the main
+/// branch counts. Fails if Git has no such branch, or can't show it.
+pub fn agent.review(at: str, branch: str, base: str) -> protocol.Reviewed needs { rt.World } fails { agent.Why } {
+    let now = agent.branch_at(at)
+    let here = branch == "" || branch == now
+    let head = if here { "HEAD" } else { branch.clone() }
+    if !here && git(at, ["rev-parse", "--verify", "-q", "refs/heads/$head"]) is .None {
+        fail agent.said("There is no branch $branch any more.")
+    }
+    let (from, name) = base_of(at, head, base)
+    let told = if here { changes_since(at, from)? } else { diff(at, [from.clone(), head.clone(), "--"])? }
+    protocol.Reviewed {
+        diff: told,
+        commits: if from == EMPTY { [] } else { commits(at, from, head) },
+        branch: if here { now } else { branch.clone() },
+        // On the main branch itself nothing is merged into anything.
+        base: name,
+        kept: false,
+    }
+}
+
+/// Where the change of `branch` against `base` is, for a model that works elsewhere and is to find it:
+/// nothing of the change itself.
+pub fn agent.whereabouts(at: str, branch: str, base: str) -> str needs { rt.World } {
+    let now = agent.branch_at(at)
+    let here = branch == "" || branch == now
+    let head = if here { "HEAD" } else { branch.clone() }
+    let .Some(last) = git(at, ["rev-parse", "--verify", "-q", head.clone()]) else { return "The code is in $at.\n" }
+    let (from, name) = base_of(at, head, base)
+    let branch = if here { now } else { branch.clone() }
+    let out = "The change is in the checkout $at"
+    if branch != "" { out.push(", on the branch $branch") }
+    let of = if name != "" && name != branch { ", where it left $name" } else { "" }
+    let last = text.trim(last).to_owned()
+    let (more, to) = if here { (" and what isn't committed", "") } else { (" (another branch is checked out)", " $last") }
+    out.push(".\nBase: $from$of\nHead: $last$more\nAll of it: cd ${quoted(at)} && git diff $from$to\n")
+    out
+}
+
+/// A path as a shell takes it.
+priv fn quoted(path: str) -> str {
+    let plain = true
+    for c in path.chars() {
+        if !std.text.is_alphanumeric(std.text.Char(c)) && !(c < 128 && "/._-+@".contains(std.text.from_scalar(c))) { plain = false }
+    }
+    if plain { path.clone() } else { "'${path.replace("'", r"'\''")}'" }
+}
+
+/// How many files a diff changes, and how many lines it adds and takes away.
+pub fn agent.count_changes(diff: str) -> (u64, u64, u64) {
+    let (files, add, del): (u64, u64, u64) = (0, 0, 0)
+    // How many lines of the old and the new file the part still has.
+    let (a, b): (u64, u64) = (0, 0)
+    for l in text.lines(diff) {
+        if a == 0 && b == 0 {
+            if l.starts_with("diff --git ") { files += 1 }
+            else if text.strip_prefix(l, "@@ -") is .Some(rest) {
+                let words: Vec<str> = []
+                for w in move std.text.split(rest.to_owned().replace("+", " "), " ") { if w != "" { words.push(w) } }
+                a = if words.len() > 0 { long(words[0]) } else { 0 }
+                b = if words.len() > 1 { long(words[1]) } else { 0 }
+            }
+            continue
+        }
+        let c = if l == "" { ' ' } else { l.byte(0) }
+        if c == '\\' { continue }
+        if c == '+' { add += 1 } else if a > 0 { a -= 1 }
+        if c == '-' { del += 1 } else if b > 0 { b -= 1 }
+    }
+    (files, add, del)
+}
+
+/// The length in `FROM,LENGTH`, or 1.
+priv fn long(s: str) -> u64 {
+    let .Some((_, n)) = text.split_once(s, ",") else { return 1 }
+    rt.whole(n) ?? 0
+}
+
+priv fn diff(at: str, args: Vec<str>) -> str needs { rt.World } fails { agent.Why } { diff_by(agent.spaces.git_in(at), args)? }
+
+priv fn diff_by(move git: rt.Program, args: Vec<str>) -> str needs { rt.World } fails { agent.Why } {
+    // A look into a repository within goes by the settings of that one.
+    git.args.append_cloned(["-c", "core.quotepath=off", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--ignore-submodules=dirty"])
+    git.args.append_cloned(args)
+    told_by(git)?
+}
+
+/// What Git says, or why it says nothing.
+priv fn told_by(git: rt.Program) -> str needs { rt.World } fails { agent.Why } {
+    let r = git.run() catch { e => fail agent.said("Git can't be started: ${rt.io_text(e)}.") }
+    if r.ok { return r.out }
+    let said = text.lines(r.err)
+    fail agent.said("Git can't show the changes: ${if said.is_empty() { "It didn't say why." } else { said[0].to_owned() }}")
+}
+
+/// The changes of a checkout since a commit, new files among them.
+priv fn changes_since(at: str, from: str) -> str needs { rt.World } fails { agent.Why } {
+    let out = diff(at, [from.clone(), "--"])?
+    let all = git(at, ["ls-files", "-z", "--others", "--exclude-standard"]) ?? ""
+    let new: Vec<str> = []
+    for f in move all.split("\0") {
+        if new.len() == NEW { break }
+        if f == "" { continue }
+        if (try std.sys.Fs.stat(std.path.join(at, f))) is .Ok(m) && m.kind is .File && m.len <= LARGE { new.push(f) }
+    }
+    if !new.is_empty() { out.push(new_files(at, new)?) }
+    out
+}
+
+/// The diff of files that Git doesn't have yet. It is told that they are to come, in an index that
+/// is nobody's, so that one look shows them all and the repository stays as it is.
+priv fn new_files(at: str, files: Vec<str>) -> str needs { rt.World } fails { agent.Why } {
+    let apart = make_apart() catch { e => fail agent.said("No temporary folder can be made: ${rt.io_text(e)}.") }
+    defer std.sys.Fs.remove_tree(apart) ?? ()
+    let git = agent.spaces.git_in(at)
+    // A split index would leave a part of itself in the repository.
+    git.args.append_cloned(["-c", "core.splitIndex=false"])
+    git.set("GIT_INDEX_FILE", std.path.join(apart, "index"))
+    git.set("GIT_OBJECT_DIRECTORY", apart)
+    git.set("GIT_LITERAL_PATHSPECS", "1")
+    let add = git.clone()
+    add.args.append_cloned(["add", "--intent-to-add", "--force", "--"])
+    add.args.append_cloned(files)
+    let _ = told_by(add)?
+    diff_by(git, ["--"])?
+}
+
+/// A folder of its own, that whoever makes it takes away again.
+priv fn make_apart() -> str needs { rt.World } fails { std.sys.IoError } {
+    let tmp = rt.Own.env().lookup("TMPDIR") ?? "/tmp"
+    let id = std.Uuid.v4() catch { std.os.Errno { code } => fail std.sys.io_of(code, tmp) }
+    let at = std.path.join(tmp, "cheaphand-${id.text().replace("-", "")}")
+    std.sys.Fs.create_dir_mode(at, 0o700)?
+    at
+}
