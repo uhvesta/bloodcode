@@ -1,0 +1,58 @@
+namespace rt.wait.tests
+
+/// How often this thread gave up the processor by itself.
+priv fn naps() -> u64 needs { std.sys.Fs } {
+    let said = std.sys.Fs.read_text("/proc/thread-self/status") ?? ""
+    for l in said.split("\n") { if l.starts_with("voluntary_ctxt_switches:") { return rt.whole(l[24..].trim()) ?? 0 } }
+    0
+}
+
+priv linear struct Late { to: std.sync.Sink<u8> }
+
+priv fn late(move l: Late) needs { rt.World } {
+    let Late { to } = move l
+    std.sys.Clock.sleep(std.time.millis(1_200))
+    let _ = to.send(7)
+    std.sync.Sink.release(move to)
+}
+
+test "waiting for a pipe and for others takes nothing until there is something" {
+    provide { rt.Real } {
+        let (from, into) = rt.pipe()?
+        defer std.sys.Fs.close_quiet(move from)
+        defer std.sys.Fs.close_quiet(move into)
+        let ch: std.sync.Channel<u8> = std.sync.Channel.new(0)
+        let own = ch.sink()
+        let slot = std.sync.IoSlot.new()
+        let crew = rt.Crew.new()
+        let said: Vec<str> = []
+        let (had, took) = ch.with_receiver { rx =>
+            let words = slot.chan<u8>(rx)
+            let there = slot.io(from.borrow(), std.sys.Interest.of(.Readable)) catch { _ => std.sync.WaitSource.none() }
+            let all = [there, words.source()]
+            let (had, begun) = (naps(), std.sys.Clock.now())
+            let first = (try rt.wait_any(mut slot, all, .Some(std.sync.wait_clock_ns() + 2_300 * rt.MILLI))).ok()
+            let (had, took) = (naps() - had, std.sys.Clock.now() - begun)
+            said.push("${first ?? .Some(9)}")
+            // What another thread sends wakes it, and so does the pipe.
+            match std.sys.Thread.spawn(Late { to: own.share() }, rt.named("late"), { move l => late(move l) }) {
+                .Ok(t) => crew.keep(move t)
+                .Err(e) => late(rt.arg_of(move e))
+            }
+            said.push("${(try rt.wait_any(mut slot, all, .None)).ok() ?? .None}")
+            said.push("${slot.chan_recv<u8>(words).ok()}")
+            let _ = try std.sys.Fs.write_all(into, "x")
+            said.push("${(try rt.wait_any(mut slot, all, .None)).ok() ?? .None}")
+            let _ = try slot.remove(there)
+            let _ = slot.remove_chan<u8>(move words)
+            (had, took)
+        }
+        rt.Crew.end(move crew)
+        let _ = try std.sync.IoSlot.close(move slot)
+        std.sync.Sink.release(move own)
+        std.sync.Channel.release(move ch)
+        assert said == ["Option.None", "Option.Some { value: 1 }", "Option.Some { value: 7 }", "Option.Some { value: 0 }"]
+        assert took >= 2_300 * rt.MILLI && took < 4_000 * rt.MILLI
+        assert had <= 1
+    }
+}

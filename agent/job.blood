@@ -10,7 +10,8 @@ const KEPT_LOG: u64 = 16_777_216
 priv const MOST_NEWS: u64 = 65_536
 /// How often its output is looked at.
 priv const LOOK: u64 = 100_000_000
-/// How often it is looked whether it ended: soon after its start, and then less and less.
+/// How often it is looked whether it ended, where the system doesn't tell: soon after its start, and
+/// then less and less.
 priv const SOON: u64 = 500_000
 priv const LATE: u64 = 20_000_000
 /// How much of a background command's output the model is told at its end.
@@ -99,7 +100,7 @@ priv fn start(job: agent.Job) -> i32 needs { std.sys.Fs, rt.Own, rt.Groups } fai
 
 /// Runs the command to its end, and tells what comes of it. When `control` closes, nobody is there
 /// any more who wanted it, so it is ended without a word.
-pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, tell: |agent.JobNews| -> () from { tell }) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, rt.Own, rt.Groups } {
+pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, tell: |agent.JobNews| -> () from { tell }) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, rt.Own, rt.Groups } {
     let from = std.sys.Clock.now()
     let group = start(job) catch { e => {
         let why = match agent.no_way_in(job.cwd) {
@@ -113,6 +114,7 @@ pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, t
     // A year at most, which is no limit.
     let deadline = from.saturating_add(std.num.clamp(job.timeout, 1, 365 * 86_400) * 1_000_000_000)
     let limited = job.timeout > 0 && !job.background
+    let waits = Waits.new(control, group)
     let background = job.background
     let too_long = false
     let shown: u64 = 0
@@ -145,15 +147,16 @@ pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, t
                 if !background && news(job.log, mut shown, st.len) is .Some(text) { tell(.Output(text)) }
             }
         }
-        match control.recv_timeout(pause) {
-            .Ok(.Detach) => if !background {
+        match waits.next(if limited { std.num.min(look, deadline) } else { look }, pause) {
+            .Said(.Detach) => if !background {
                 background = true
                 limited = false
                 tell(.Detached(agent.read_output(job.log, job.limit).0))
             }
-            .Ok(.Kill(why)) => { status = why; break }
-            .Err(.Timeout) => {}
-            .Err(.Closed) => {
+            .Said(.Kill(why)) => { status = why; break }
+            .Late => {}
+            .Nobody => {
+                Waits.close(move waits)
                 rt.Groups.kill(group)
                 gone(group)
                 return
@@ -161,6 +164,7 @@ pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, t
         }
         pause = std.num.min(pause + pause / 4, LATE)
     }
+    Waits.close(move waits)
     if !over { rt.Groups.kill(group) }
     let ms = (std.sys.Clock.now() - from) / 1_000_000
     // What it left running on purpose, detached with nohup, goes on where it ended by itself.
@@ -173,6 +177,46 @@ pub fn agent.Job.run(job: agent.Job, control: std.sync.Channel<agent.Control>, t
     if whole && !background { let _ = try rt.remove_file(job.log) }
     else if too_long { let _ = try cut(job.log) }
     tell(.Done(agent.JobDone { text: said, status, ok, ms }))
+}
+
+/// What a command that runs waits for: that it ends, and what is to be done with it.
+priv linear struct Waits { slot: std.sync.IoSlot, control: std.sync.ChanSource<agent.Control>, end: Option<std.os.Fd>, sources: Vec<std.sync.WaitSource> }
+
+priv enum Next { Said(agent.Control), Late, Nobody }
+
+priv fn Waits.new(control: std.sync.Channel<agent.Control>, group: i32) -> Waits needs { std.sys.Fs, std.sys.Poll, rt.Groups } {
+    let slot = std.sync.IoSlot.new()
+    let says = control.with_receiver { rx => slot.chan<agent.Control>(rx) }
+    let sources = [says.source()].to_vec()
+    let end = rt.Groups.end_of(group)
+    let there = false
+    if end is .Some(fd) && (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) { sources.push(src); there = true }
+    if !there && std.mem.replace(mut end, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    Waits { slot: move slot, control: move says, end: move end, sources }
+}
+
+/// The next that is said, at the latest when it is `until` or the command is over. Where the system
+/// doesn't tell of that, it takes no longer than `pause`.
+priv fn Waits.next(mut w: Waits, until: u64, pause: u64) -> Next needs { std.sys.Clock, std.sys.Poll } {
+    let now = std.sys.Clock.now()
+    let left = until.saturating_sub(now)
+    if w.end is .None { left = std.num.min(left, pause) }
+    let ready = (try rt.wait_any(mut w.slot, w.sources, .Some(std.sync.wait_clock_ns() + left))).ok() ?? .None
+    if ready is .None { return .Late }
+    let got: Result<agent.Control, std.sync.TryRecvError> = w.slot.chan_recv<agent.Control>(w.control)
+    if got is .Ok(c) { return .Said(c.clone()) }
+    if got is .Err(.Closed) { return .Nobody }
+    // Its end may be told a moment before the system knows how it ended.
+    if ready == .Some(1) && std.sys.Clock.now() - now < SOON { std.sys.Clock.sleep(std.time.nanos(50_000)) }
+    .Late
+}
+
+priv fn Waits.close(move w: Waits) needs { std.sys.Fs, std.sys.Poll } {
+    let Waits { slot, control, end, sources } = move w
+    if sources.len() > 1 { let _ = try slot.remove(sources[1]) }
+    let _ = slot.remove_chan<agent.Control>(move control)
+    let _ = try std.sync.IoSlot.close(move slot)
+    if move end is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
 /// Waits until the system has no more of it than that it ended.

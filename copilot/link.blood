@@ -24,7 +24,8 @@ pub linear struct Link<M> {
 const GOODBYE: u64 = 3_000_000_000
 /// How long after its last word its end may come.
 const LAST_BREATH: u64 = 1_000_000_000
-/// How often it is looked whether it still lives: a program that it left behind may hold its pipe.
+/// How often it is looked whether it still lives, where the system doesn't tell that it ended: a
+/// program that it left behind may hold its pipe.
 const LOOK: u64 = 500_000_000
 /// How long to wait before a pipe that was full is tried again.
 const FULL: u64 = 2_000_000
@@ -48,7 +49,7 @@ pub fn start<M: ?Discard + std.Portable + Hears>(how: How, nr: u64) -> (Client<M
 }
 
 /// Reads and writes until the runtime is gone, which this sees to.
-pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std.sys.Fs, std.sys.Process, std.sys.Poll } {
+pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, rt.Groups } {
     let Link { common, said, child, from } = move l
     defer std.sync.Shared.release_mutex_with(move common) { move s => State.end(move s) }
     defer std.sync.Channel.release(move said)
@@ -60,7 +61,12 @@ pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std
         defer { let _ = slot.remove_chan<Out>(move words) }
         let p = Pump { frames: Frames.new(), bytes: std.bytes.Bytes.new() }
         let src = slot.io(from.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return .None }
-        p.go(common, mut slot, words, src, from, mut child)
+        let end = rt.Groups.end_of(child.pid().to_i32())
+        let ends: Option<std.sync.WaitSource> = if end is .Some(fd) { (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))).ok() } else { .None }
+        let exit = p.go(common, mut slot, words, src, ends, from, mut child)
+        if ends is .Some(e) { let _ = try slot.remove(e) }
+        if move end is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        exit
     }
     over(common, exit)
     let patience: u64 = if common.with_mutex({ mut s => s.dies }) { 0 } else { GOODBYE }
@@ -82,8 +88,11 @@ priv struct Pump {
 }
 
 /// Until it ended, or can't be talked to any more. Gives how it ended, where it has.
-priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<State<M>>>, mut slot: std.sync.IoSlot, words: std.sync.ChanSource<Out>, src: std.sync.WaitSource, from: std.os.Fd, mut child: std.sys.IoChild) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Poll } {
+priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<State<M>>>, mut slot: std.sync.IoSlot, words: std.sync.ChanSource<Out>, src: std.sync.WaitSource, ends: Option<std.sync.WaitSource>, from: std.os.Fd, mut child: std.sys.IoChild) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Poll } {
     let looked = std.sync.wait_clock_ns()
+    let ended = false
+    let sources = [src, words.source()].to_vec()
+    if ends is .Some(e) { sources.push(e) }
     loop {
         // All that is to be said by now goes out in one piece.
         loop {
@@ -109,22 +118,26 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
         if p.shut && p.until is .Some(_) && !p.closed { p.closed = true; child.close_stdin(); p.until = .Some(now + GOODBYE) }
         if p.closed && (p.until ?? 0) <= now { return .None }
 
-        if now >= looked + LOOK || p.closed {
+        if ended || p.closed || (ends is .None && now >= looked + LOOK) {
             looked = now
             if (try child.try_wait()) is .Ok(.Some(exit)) {
                 // What it said before that is still there.
                 loop {
-                    let ready = (try std.sync.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + LAST_WORDS))).ok() ?? .None
+                    let ready = (try rt.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + LAST_WORDS))).ok() ?? .None
                     if ready is .None || !p.read(common, from) { break }
                 }
                 return .Some(exit)
             }
         }
 
-        let due = looked + if p.closed { CLOSING } else { LOOK }
-        if !p.rest.is_empty() { due = std.num.min(due, now + FULL) }
-        for t in [ends_at, p.until] { if t is .Some(t) { due = std.num.min(due, t) } }
-        let ready = std.sync.wait_any(mut slot, [src, words.source()], .Some(due)) catch { _ => return last_breath(mut child) }
+        // It is told of a moment before the system knows how it ended.
+        let look: Option<u64> = if ended { .Some(now + rt.MILLI) } else if ends is .Some { .None } else { .Some(looked + if p.closed { CLOSING } else { LOOK }) }
+        let full: Option<u64> = if p.rest.is_empty() { .None } else { .Some(now + FULL) }
+        let due: Option<u64> = .None
+        for t in [look, full, ends_at, p.until] { if t is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
+        // What ended stays so.
+        let ready = rt.wait_any(mut slot, sources[..if ended { 2 } else { sources.len() }], due) catch { _ => return last_breath(mut child) }
+        if ready == .Some(2) { ended = true }
         if ready == .Some(0) && !p.read(common, from) { return last_breath(mut child) }
     }
 }
