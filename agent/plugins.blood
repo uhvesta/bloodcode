@@ -1,0 +1,436 @@
+/// Plugins: folders in the format of Copilot CLI, Claude Code and the Agent Plugins specification,
+/// which bundle skills, sub-agents, slash commands, MCP servers and hooks, and may bring profiles
+/// and tools for cheaphand as well. This file only reads them; each part then goes the way of the
+/// user's own.
+namespace agent
+
+/// A sub-agent with instructions of its own, from a Markdown file with front matter.
+@derive(Eq, Show)
+pub struct AgentKind {
+    pub name: str
+    pub description: str = ""
+    /// The model it runs on, or empty for the session's.
+    pub model: str = ""
+    pub prompt: str = ""
+    pub path: str = ""
+}
+
+/// A message the user keeps in a Markdown file and sends as `/name`.
+@derive(Eq, Show)
+pub struct Prompt {
+    pub name: str
+    pub description: str = ""
+    pub text: str
+    pub path: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Plugin {
+    pub name: str = ""
+    pub description: str = ""
+    pub version: str = ""
+    pub root: str = ""
+    /// It came with the project and not from the user.
+    pub project: bool = false
+    pub skills: Vec<Skill> = []
+    pub agents: Vec<AgentKind> = []
+    pub prompts: Vec<Prompt> = []
+    /// Its MCP servers by name, an object.
+    pub mcp: std.json.Value = serde.none()
+    /// Its hook settings, each a whole file.
+    pub hooks: Vec<std.json.Value> = []
+    /// Its profiles and tools.
+    pub ways: Ways = Ways {}
+    /// It has programs of its own in `bin/`, which commands find by name.
+    pub bin: bool = false
+    /// Where its programs may keep things, if they ask for such a folder.
+    pub data: Option<str> = .None
+    /// The plugins it says it can't do without.
+    pub needs: Vec<str> = []
+    /// Parts that cheaphand has no use for, by name.
+    pub unused: Vec<str> = []
+}
+
+/// What is in it, such as `2 skills, 1 hook file`.
+pub fn Plugin.brings(p: Plugin) -> str {
+    let out: Vec<str> = []
+    for (n, what) in [
+        (p.skills.len(), "skill"), (p.agents.len(), "agent"), (p.prompts.len(), "command"), (p.ways.drafts.len(), "profile")
+        (p.ways.tools.len(), "tool"), (p.mcp.len(), "MCP server"), (p.hooks.len(), "hook file"), (if p.bin { 1 } else { 0 }, "folder of programs")
+    ] {
+        if n > 0 { out.push(text.plural(n, what)) }
+    }
+    if out.is_empty() { "nothing cheaphand uses" } else { std.text.join(out, ", ") }
+}
+
+/// Whether it holds programs that run as the user without asking.
+pub fn Plugin.runs(p: Plugin) -> bool { !p.hooks.is_empty() || p.mcp.len() > 0 }
+
+/// Where a plugin may keep its manifest, the first that is there wins.
+pub const MANIFESTS: [str; 4] = [".plugin/plugin.json", "plugin.json", ".github/plugin/plugin.json", ".claude-plugin/plugin.json"]
+/// Where the Agent Plugins format keeps what only Copilot reads.
+priv const COPILOT_PART: str = "com.github.copilot"
+/// The names under which plugins know their own folder.
+pub const ROOT_VARS: [str; 3] = ["COPILOT_PLUGIN_ROOT", "CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT"]
+/// The names under which they know the folder for what they keep.
+pub const DATA_VARS: [str; 3] = ["COPILOT_PLUGIN_DATA", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA"]
+/// In a manifest that cheaphand wrote: what isn't named in it is left out.
+pub const ONLY_NAMED: str = "only_named"
+
+/// The user's plugins, then a trusted project's, on or off. The first of a name wins.
+pub fn find_plugins(c: Config, base: str, trusted: bool, mut notes: Vec<str>) -> Vec<Plugin> needs { std.sys.Fs } {
+    let out: Vec<Plugin> = []
+    for d in c.plugins {
+        let before = out.len()
+        add_plugins(c.home, d, false, mut out)
+        if out.len() == before { notes.push("There is no plugin in $d.") }
+    }
+    add_plugins(c.home, plugins_dir(c.home), false, mut out)
+    if trusted { add_plugins(c.home, std.path.join(base, ".cheaphand/plugins"), true, mut out) }
+    out
+}
+
+pub fn plugins_dir(home: str) -> str { std.path.join(home, "plugins") }
+
+/// Adds the plugin at `dir`, or else those in the folders under it.
+priv fn add_plugins(home: str, dir: str, project: bool, mut out: Vec<Plugin>) needs { std.sys.Fs } {
+    let found: Vec<Plugin> = []
+    match read_plugin(home, dir) {
+        .Some(p) => found.push(p)
+        .None => for n in names_in(dir) { if read_plugin(home, std.path.join(dir, n)) is .Some(p) { found.push(p.clone()) } }
+    }
+    for p in move found { if !out.any({ x => x.name == p.name }) { out.push(Plugin { project, ..p }) } }
+}
+
+/// What the names in a plugin's files stand for.
+priv struct Vars {
+    root: str
+    data: str
+    /// The options that the manifest asks the user for.
+    options: std.json.Value
+}
+
+/// `whole` with the plugin's folders written out. Its options are looked for in the environment,
+/// where Claude Code has them for hooks. In JSON a path stands inside a text, so it is escaped
+/// as one.
+priv fn Vars.fill(v: Vars, whole: str, json: bool) -> str {
+    let out = whole.clone()
+    for (names, to) in [(ROOT_VARS, v.root.clone()), (DATA_VARS, v.data.clone())] {
+        let to = if json { std.text.trim_matches(serde.string(to).encode(), "\"") } else { to.clone() }
+        for name in names { out = out.replace("$${$name}", to) }
+    }
+    let option = "$${user_config."
+    while (try out.find(option)).ok() is .Some(at) {
+        let .Some(end) = (try out.find_from("}", at)).ok() else { break }
+        let key = out[at + option.len()..end].clone()
+        let given: Option<str> = match v.options.under(key).get_view("default") {
+            .Some(.Str(s)) => .Some(s.clone())
+            .Some(.Number { value }) => .Some(value.text.clone())
+            .Some(.Bool(on)) => .Some("$on")
+            _ => .None
+        }
+        let fallback = match given {
+            .Some(g) if !(g.contains("}") || g.contains("\"") || g.contains("\\") || g.contains("$")) => ":-$g"
+            _ => ""
+        }
+        out = "${out[0..at]}$${CLAUDE_PLUGIN_OPTION_${std.text.upper(key)}$fallback}${out[end + 1..]}"
+    }
+    out
+}
+
+priv fn Vars.read(v: Vars, path: str) -> std.json.Value needs { std.sys.Fs } { serde.parse(v.fill(read_file(path) ?? "", true)) ?? .Null }
+
+/// The path that a plugin names in itself, unless it leads out of it, or to what Git keeps there,
+/// which isn't a part of it and which trust doesn't look at.
+priv fn within_plugin(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let at = std.path.join(root, without_dots(name))
+    let real = (try rt.canonical(at)).ok()?
+    let whole = (try rt.canonical(root)).ok()?
+    let own = agent.paths.within(real, whole)?
+    if rt.parts_of(own).contains(".git") { .None } else { .Some(at) }
+}
+
+/// Without `./` before it.
+priv fn without_dots(name: str) -> str {
+    let at: u64 = 0
+    while name[at..].starts_with("./") { at += 2 }
+    name[at..].clone()
+}
+
+/// One path or a list of them.
+priv fn paths_named(v: std.json.Value) -> Vec<str> { if v.as_str() is .Some(s) { [s] } else { texts_of(v) } }
+
+/// Reads the plugin at `root`. `home` is cheaphand's own folder, where plugins may keep things.
+pub fn read_plugin(home: str, root: str) -> Option<Plugin> needs { std.sys.Fs } {
+    let manifest = ""
+    let first: std.json.Value = .Null
+    for f in MANIFESTS {
+        let .Some(whole) = read_file(std.path.join(root, f)) else { continue }
+        let v: std.json.Value = serde.parse(whole) ?? .Null
+        if v.is_object() { manifest = std.path.join(root, f); first = v; break }
+    }
+    let lone = std.path.join(root, "SKILL.md")
+    if manifest == "" && !rt.exists(lone) { return .None }
+    let own = first.text("name").to_owned()
+    let name = if own == "" { agent.paths.name_of(root) } else { own.replace("/", "-") }
+    let data = std.path.join(home, "plugin-data/$name")
+    let vars = Vars { root: root.clone(), data: data.clone(), options: first.under("userConfig") }
+    let m = vars.read(manifest)
+    let p = Plugin {
+        description: text.one_line(m.text("description"))
+        version: m.text("version").to_owned()
+        root: root.clone()
+        needs: needs_of(m)
+        mcp: plugin_servers(m, root, vars)
+        hooks: plugin_hooks(m, root, vars)
+        name: name.clone()
+    }
+    if read_file(lone) is .Some(t) { if read_skill(t, name, lone) is .Some(s) { p.skills.push(s.clone()) } }
+    for d in part_paths(m, "skills", true, root) { collect_skills(d, 0, mut p.skills) }
+    for d in part_paths(m, "agents", false, root) { collect_agents(d, mut p.agents) }
+    for d in part_paths(m, "commands", false, root) { collect_prompts(d, mut p.prompts) }
+    named_prompts(m.under("commands"), root, mut p.prompts)
+    for s in mut p.skills {
+        s.know(ROOT_VARS, root)
+        s.know(DATA_VARS, data)
+    }
+    for a in mut p.agents { a.prompt = vars.fill(a.prompt, false) }
+    for c in mut p.prompts { c.text = vars.fill(c.text, false) }
+    for d in part_paths(m, "profiles", false, root) { p.ways.add_profiles(d, true) }
+    for d in part_paths(m, "tools", false, root) { p.ways.add_tools(d, true) }
+    p.bin = rt.is_dir(std.path.join(root, "bin"))
+    if asks_for(p, data) { p.data = .Some(data) }
+    p.unused = unused_of(m, root)
+    .Some(p)
+}
+
+/// Whether something in it names the folder for what it keeps.
+priv fn asks_for(p: Plugin, data: str) -> bool {
+    for h in p.hooks {
+        let whole = h.encode()
+        if whole.contains(data) { return true }
+        for n in DATA_VARS { if whole.contains(n) { return true } }
+    }
+    if p.mcp.encode().contains(data) { return true }
+    for s in p.skills { for k in s.knows { if k.1 == data { return true } } }
+    p.prompts.any({ c => c.text.contains(data) }) || p.agents.any({ a => a.prompt.contains(data) })
+}
+
+/// The skills, agents and commands in the usual folders of `root`, or those that `entry` names. For a
+/// plugin that has no manifest.
+pub fn read_words(root: str, entry: std.json.Value) -> Plugin needs { std.sys.Fs } {
+    let p = Plugin { description: text.one_line(entry.text("description")), root: root.clone() }
+    for d in part_paths(entry, "skills", false, root) { collect_skills(d, 0, mut p.skills) }
+    for d in part_paths(entry, "agents", false, root) { collect_agents(d, mut p.agents) }
+    for d in part_paths(entry, "commands", false, root) { collect_prompts(d, mut p.prompts) }
+    for s in mut p.skills { s.know(ROOT_VARS, root) }
+    p
+}
+
+priv fn needs_of(m: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in m.list("dependencies") {
+        let n = v.as_str() ?? v.text("name").to_owned()
+        if n != "" { out.push(n) }
+    }
+    out
+}
+
+/// What it brings that cheaphand doesn't use.
+priv fn unused_of(m: std.json.Value, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for (key, files, what) in [
+        ("lspServers", ".lsp.json|com.github.copilot/lsp.json", "language servers"), ("extensions", "com.github.copilot/extensions", "extensions")
+        ("outputStyles", "output-styles", "output styles"), ("workflows", "workflows", "workflows"), ("themes", "themes", "themes")
+        ("monitors", "monitors/monitors.json", "monitors"), ("channels", "", "channels")
+    ] {
+        let v = m.under(key)
+        // `extensions` in an Agent Plugins manifest is a client's data, not a part.
+        let there = !v.is_null() && !(key == "extensions" && v.is_object()) || !m.under("experimental").under(key).is_null()
+        for f in files.split("|") { if f != "" && rt.exists(std.path.join(root, f)) { there = true } }
+        if there { out.push(what.clone()) }
+    }
+    if paths_named(m.under("mcpServers")).any({ f => f.ends_with(".mcpb") || f.ends_with(".dxt") }) { out.push("MCP bundles") }
+    out
+}
+
+/// The files and folders of one kind of part: those the manifest names, or the usual folder. With
+/// `more`, the usual one counts in any case.
+priv fn part_paths(m: std.json.Value, key: str, more: bool, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let v = m.under(key)
+    let names = paths_named(v)
+    if !m.flag(ONLY_NAMED) && (v.is_null() || more) {
+        names.push(key.clone())
+        names.push("$COPILOT_PART/$key")
+    }
+    those_within(root, names)
+}
+
+priv fn those_within(root: str, names: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for n in names { if within_plugin(root, n) is .Some(at) { out.push(at.clone()) } }
+    out
+}
+
+/// The commands that a manifest lists by name, each a file or its text.
+priv fn named_prompts(v: std.json.Value, root: str, mut out: Vec<Prompt>) needs { std.sys.Fs } {
+    let .Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        let c = values.get(i)
+        let path = within_plugin(root, c.text("source"))
+        if path is .Some(p) && !rt.is_file(p) { path = .None }
+        let whole: Option<str> = match path { .Some(p) => read_file(p), .None => .None }
+        let .Some(p) = Prompt.read(keys.get(i), whole ?? c.text("content").to_owned(), path ?? root.clone()) else { continue }
+        if c.text("description") != "" { p.description = text.one_line(c.text("description")) }
+        if !out.any({ x => x.name == p.name }) { out.push(p) }
+    }
+}
+
+/// The items of a list, or what isn't one by itself.
+priv fn each_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    match v {
+        .List { items } => for i in 0..items.len() { out.push(items.get(i).clone()) }
+        _ => out.push(v.clone())
+    }
+    out
+}
+
+/// The usual hook files, and what the manifest names or holds itself.
+priv fn plugin_hooks(m: std.json.Value, root: str, vars: Vars) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let own = m.under("hooks")
+    let files: Vec<str> = if m.flag(ONLY_NAMED) { [] } else { ["hooks.json", "hooks/hooks.json", "$COPILOT_PART/hooks/hooks.json"] }
+    for f in paths_named(own) {
+        let f = without_dots(f)
+        if !files.contains(f) { files.push(f) }
+    }
+    let all: Vec<std.json.Value> = []
+    for f in those_within(root, files) { all.push(vars.read(f)) }
+    all.append_move(each_of(own))
+    all.retain { h => h.is_object() && h.len() > 0 }
+    all
+}
+
+priv fn plugin_servers(m: std.json.Value, root: str, vars: Vars) -> std.json.Value needs { std.sys.Fs } {
+    let own = m.under("mcpServers")
+    let files: Vec<str> = if m.flag(ONLY_NAMED) { [] } else { [".mcp.json", "mcp.json"] }
+    files.append_move(paths_named(own))
+    let all: Vec<std.json.Value> = []
+    for f in those_within(root, files) { all.push(vars.read(f)) }
+    all.append_move(each_of(own))
+    let out = serde.none()
+    for v in all {
+        let inner = v.under("mcpServers")
+        let list = if inner.is_object() { inner } else { v.clone() }
+        let .Object { keys, values } = list else { continue }
+        for i in 0..keys.len() {
+            let s = values.get(i).clone()
+            if !s.is_object() { continue }
+            // A program in the plugin's own folder.
+            let command = s.text("command").to_owned()
+            if command.starts_with("./") { serde.put_key(mut s, "command", serde.string(std.path.join(root, command[2..].clone()))) }
+            serde.put_key(mut out, keys.get(i).clone(), s)
+        }
+    }
+    out
+}
+
+/// Folders of commands and agents may have folders in them, this deep.
+priv const DEEPEST_WORDS: u64 = 3
+
+/// The Markdown files of a folder, or `at` if it is one itself, with their names, without what
+/// ends them, and their texts.
+priv fn markdown_in(at: str) -> Vec<(str, str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, str)> = []
+    if rt.is_file(at) { add_markdown(at, mut out) } else { markdown_under(at, 0, mut out) }
+    out
+}
+
+priv fn markdown_under(dir: str, depth: u64, mut out: Vec<(str, str, str)>) needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for n in names_in(dir) {
+        let at = std.path.join(dir, n)
+        if rt.is_dir(at) { dirs.push(at) } else { add_markdown(at, mut out) }
+    }
+    if depth < DEEPEST_WORDS { for d in dirs { markdown_under(d, depth + 1, mut out) } }
+}
+
+priv fn add_markdown(path: str, mut out: Vec<(str, str, str)>) needs { std.sys.Fs } {
+    let name = agent.paths.name_of(path)
+    for end in [".agent.md", ".prompt.md", ".md"] {
+        if text.strip_suffix(name, end) is .Some(stem) {
+            // It tells people what is in the folder.
+            if std.text.eq_ignore_ascii_case(stem, "readme") { return }
+            if read_file(path) is .Some(whole) { out.push((stem.to_owned(), whole.clone(), path.clone())) }
+            return
+        }
+    }
+}
+
+/// Adds the sub-agents in the Markdown files of `at`; the first of a name wins.
+pub fn collect_agents(at: str, mut out: Vec<AgentKind>) needs { std.sys.Fs } {
+    for (stem, whole, path) in markdown_in(at) {
+        let .Some((head, prompt)) = split_front(whole) else { continue }
+        let name = head.get("name")
+        if name == "" { name = stem.clone() }
+        // `inherit` and the short names other tools use don't name a model here.
+        let model = head.get("model")
+        if !model.contains("-") { model = "" }
+        if !out.any({ a => a.name == name }) {
+            out.push(AgentKind { name, description: text.one_line(head.get("description")), model, prompt, path: path.clone() })
+        }
+    }
+}
+
+/// Adds the slash commands in the Markdown files of `at`; the first of a name wins.
+pub fn collect_prompts(at: str, mut out: Vec<Prompt>) needs { std.sys.Fs } {
+    for (name, whole, path) in markdown_in(at) {
+        if out.any({ p => p.name == name }) { continue }
+        if Prompt.read(name, whole, path) is .Some(p) { out.push(p.clone()) }
+    }
+}
+
+/// The command in a Markdown file, unless nothing is in there to send.
+priv fn Prompt.read(name: str, whole: str, path: str) -> Option<Prompt> {
+    let description = ""
+    let body = text.trim(whole).to_owned()
+    if split_front(whole) is .Some((head, b)) {
+        description = text.one_line(head.get("description"))
+        body = b.clone()
+    }
+    if body == "" { return .None }
+    if description == "" { description = text.first_line(body, 80) }
+    .Some(Prompt { name: name.clone(), description, text: body, path: path.clone() })
+}
+
+/// The message it sends: `$ARGUMENTS` stands for what follows its name, and `$1` to `$9` for
+/// its words. Without either, what follows is added at the end.
+pub fn Prompt.fill(p: Prompt, args: str) -> str {
+    let words = text.words(args)
+    let out = ""
+    let used = false
+    let at: u64 = 0
+    while (try p.text.find_from("$", at)).ok() is .Some(i) {
+        out.push(p.text[at..i])
+        at = i + 1
+        let digits: u64 = 0
+        while at + digits < p.text.len() && std.text.is_ascii_digit(p.text.byte(at + digits)) { digits += 1 }
+        if p.text[at..].starts_with("ARGUMENTS") {
+            out.push(args)
+            used = true
+            at += 9
+        } else if digits == 1 && p.text.byte(at) != '0' {
+            // `$10` is money, not a word and a zero.
+            let n = (p.text.byte(at) - '1').to_u64()
+            if n < words.len() { out.push(words[n]) }
+            used = true
+            at += 1
+        } else { out.push("$") }
+    }
+    out.push(p.text[at..])
+    if !used && args != "" {
+        out.push("\n\n")
+        out.push(args)
+    }
+    out
+}

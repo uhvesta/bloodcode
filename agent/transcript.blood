@@ -1,0 +1,218 @@
+/// The conversation as the model sees it, kept beside the runtime's own copy so that the model can
+/// edit it: folded from session events, written as one JSON item per line, read back, checked and
+/// turned into the events that the runtime imports.
+namespace agent.transcript
+
+@derive(Eq, Show)
+pub struct ToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: std.json.Value
+}
+
+@derive(Eq, Show)
+pub enum Item {
+    /// `files` are its pictures, as the runtime has them.
+    User { text: str, files: Vec<std.json.Value> }
+    Assistant { text: str, calls: Vec<ToolCall> }
+    Tool { call: str, text: str }
+}
+
+/// The edited conversation can't be used. The text is for the model.
+@derive(Eq, Show)
+pub enum BadTranscript {
+    Json { line: u64, why: str }
+    Call(u64)
+    Role { line: u64, role: str }
+    NoTask
+}
+
+pub fn BadTranscript.text(b: BadTranscript) -> str {
+    match b {
+        .Json { line, why } => "line $line isn't valid JSON ($why)"
+        .Call(line) => "line $line has a tool call without an id or a name"
+        .Role { line, role } => "line $line has the role ${text.quoted(role)}; it has to be user, assistant or tool"
+        .NoTask => "it has no user message left, so there would be no task"
+    }
+}
+
+/// Folds one session event into `items`; anything that isn't part of the conversation is ignored.
+pub fn fold(mut items: Vec<Item>, kind: str, data: std.json.Value) {
+    match kind {
+        "user.message" => {
+            let whole = data.text("content").to_owned()
+            if whole == "" { whole = data.text("transformedContent").to_owned() }
+            items.push(.User { text: whole, files: agent.items_of(data.under("attachments")) })
+        }
+        "assistant.message" => {
+            let calls: Vec<ToolCall> = []
+            for r in agent.items_of(data.under("toolRequests")) {
+                calls.push(ToolCall { id: r.text("toolCallId").to_owned(), name: r.text("name").to_owned(), arguments: r.under("arguments") })
+            }
+            let whole = data.text("content").to_owned()
+            if whole != "" || !calls.is_empty() { items.push(.Assistant { text: whole, calls }) }
+        }
+        "tool.execution_complete" => {
+            let good = data.under("result").text("content").to_owned()
+            let bad = data.under("error").text("message").to_owned()
+            items.push(.Tool { call: data.text("toolCallId").to_owned(), text: if good == "" { bad } else { good } })
+        }
+        "session.compaction_complete" => if data.flag("success") && data.text("summaryContent") != "" {
+            items.clear()
+            items.push(.User { text: "$SUMMARY\n\n${data.text("summaryContent")}", files: [] })
+        }
+        _ => {}
+    }
+}
+
+pub fn encode(items: Vec<Item>) -> str {
+    let out = ""
+    for it in items {
+        let line = match it {
+            .User { text: t, .. } => serde.obj([("role", serde.string("user")), ("content", serde.string(t))])
+            .Tool { call, text: t } => serde.obj([("role", serde.string("tool")), ("tool_call_id", serde.string(call)), ("content", serde.string(t))])
+            .Assistant { text: t, calls } => {
+                let v = serde.obj([("role", serde.string("assistant")), ("content", serde.string(t))])
+                if !calls.is_empty() {
+                    let list = calls.map { c => serde.obj([("id", serde.string(c.id)), ("name", serde.string(c.name)), ("arguments", c.arguments.clone())]) }
+                    serde.put_key(mut v, "tool_calls", serde.list(list))
+                }
+                v
+            }
+        }
+        out.push(line.encode())
+        out.push("\n")
+    }
+    out
+}
+
+pub fn decode(whole: str) -> Vec<Item> fails { BadTranscript } {
+    let out: Vec<Item> = []
+    let n: u64 = 0
+    for line in text.lines(whole) {
+        n += 1
+        if text.is_blank(line) { continue }
+        let v = serde.parse(line) catch { e => fail .Json { line: n, why: serde.text(e) } }
+        let said = v.text("content").to_owned().replace("\0", "\u{fffd}")
+        let role = v.text("role").to_owned()
+        match role {
+            "user" => out.push(.User { text: said, files: [] })
+            "tool" => out.push(.Tool { call: v.text("tool_call_id").to_owned(), text: said })
+            "assistant" => {
+                let calls: Vec<ToolCall> = []
+                for c in agent.items_of(v.under("tool_calls")) {
+                    let (id, name) = (c.text("id").to_owned(), c.text("name").to_owned())
+                    if id == "" || name == "" { fail .Call(n) }
+                    calls.push(ToolCall { id, name, arguments: c.under("arguments") })
+                }
+                out.push(.Assistant { text: said, calls })
+            }
+            _ => fail .Role { line: n, role }
+        }
+    }
+    out
+}
+
+/// Makes an edited conversation one that a model accepts: every tool call is followed by its
+/// result, taken from the edit, or else from `results`; results without a call go; and it ends on
+/// something to answer. An edit that leaves no user message is refused.
+pub fn mend(edited: Vec<Item>, results: Vec<Item>) -> Vec<Item> fails { BadTranscript } {
+    let out: Vec<Item> = []
+    for it in edited {
+        match it {
+            .User { text: t, .. } => if !text.is_blank(t) { out.push(it.clone()) }
+            .Assistant { text: t, calls } => if t != "" || !calls.is_empty() {
+                out.push(it.clone())
+                for c in calls {
+                    let found = result_of(edited, c.id)
+                    if found is .None { found = result_of(results, c.id) }
+                    out.push(.Tool { call: c.id.clone(), text: found ?? "[removed]" })
+                }
+            }
+            .Tool { .. } => {}
+        }
+    }
+    if !out.any({ it => it is .User { .. } }) { fail .NoTask }
+    if out[out.len() - 1] is .Assistant { .. } { out.push(.User { text: "Your context now holds your edited version. Go on.", files: [] }) }
+    out
+}
+
+priv fn result_of(items: Vec<Item>, id: str) -> Option<str> {
+    for it in items { if it is .Tool { call, text } && call == id { return .Some(text.clone()) } }
+    .None
+}
+
+/// What a user's messages had with them goes along with those that an edit kept.
+pub fn with_files(mut edited: Vec<Item>, was: Vec<Item>) {
+    let had: Vec<(str, Vec<std.json.Value>)> = []
+    for it in was { if it is .User { text, files } && !files.is_empty() { had.push((text.clone(), files.clone())) } }
+    for i in 0..edited.len() {
+        let .User { text: whole, .. } = edited[i] else { continue }
+        let own = whole.clone()
+        for j in 0..had.len() {
+            if had[j].0 != own { continue }
+            edited[i] = .User { text: own, files: had[j].1.clone() }
+            let _ = try had.remove(j)
+            break
+        }
+    }
+}
+
+/// Pictures with their bytes, since the runtime takes no others back, and a file may be another by
+/// now. What else was attached goes.
+pub fn pictures(files: Vec<std.json.Value>) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for a in files {
+        if a.text("type") == "blob" {
+            out.push(blob_of(a.text("data").to_owned(), a.text("mimeType").to_owned(), a.text("displayName").to_owned()))
+            continue
+        }
+        let path = a.text("path").to_owned()
+        // It may be another file by now.
+        let .Ok((bytes, kind)) = try agent.read_picture(path, agent.picture.MOST_SENT) else { continue }
+        let name = match text.rsplit_once(path, "/") { .Some((_, n)) => n.to_owned(), .None => path.clone() }
+        out.push(blob_of(std.enc.base64_str(bytes, .Standard), kind, name))
+    }
+    out
+}
+
+priv fn blob_of(data: str, kind: str, name: str) -> std.json.Value {
+    serde.obj([("type", serde.string("blob")), ("data", serde.string(data)), ("mimeType", serde.string(kind)), ("displayName", serde.string(name))])
+}
+
+/// How a summary begins, which stands as a message of the user's.
+pub const SUMMARY: str = "Summary of the conversation so far:"
+
+priv fn record(kind: str, move data: std.json.Value) -> std.json.Value { serde.obj([("type", serde.string(kind)), ("data", data)]) }
+
+/// Providers refuse every request with a call that has anything else.
+priv fn as_object(a: std.json.Value) -> std.json.Value {
+    if a.is_object() { a.clone() } else if a.is_null() { serde.none() } else { serde.obj([("input", a.clone())]) }
+}
+
+/// The records that `session.history.importConversation` takes.
+pub fn import_events(items: Vec<Item>) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    for n in 0..items.len() {
+        match items[n] {
+            .User { text: t, files } => out.push(record("user.message", serde.obj([("content", serde.string(t)), ("attachments", serde.list(pictures(files)))])))
+            .Assistant { text: t, calls } => {
+                let asks = calls.map { c =>
+                    serde.obj([("toolCallId", serde.string(c.id)), ("name", serde.string(c.name)), ("arguments", as_object(c.arguments))])
+                }
+                out.push(record("assistant.message", serde.obj([
+                    ("messageId", serde.string("cheaphand-${n + 1}")), ("content", serde.string(t)), ("toolRequests", serde.list(asks))
+                ])))
+                for c in calls {
+                    out.push(record("tool.execution_start", serde.obj([
+                        ("toolCallId", serde.string(c.id)), ("toolName", serde.string(c.name)), ("arguments", as_object(c.arguments))
+                    ])))
+                }
+            }
+            .Tool { call, text: t } => out.push(record("tool.execution_complete", serde.obj([
+                ("toolCallId", serde.string(call)), ("success", serde.flag(true)), ("result", serde.obj([("content", serde.string(t))]))
+            ])))
+        }
+    }
+    out
+}

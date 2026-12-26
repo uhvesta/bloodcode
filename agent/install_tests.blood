@@ -1,0 +1,129 @@
+namespace agent
+
+priv fn git_in(dir: str, args: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let all: Vec<str> = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    for a in args.split(" ") { all.push(a.clone()) }
+    let o = rt.Program { args: all, dir: dir.clone() }.run()?
+    assert o.ok
+    text.trim(o.out).to_owned()
+}
+
+/// What adding it fails with, or nothing.
+priv fn add_fails(home: str, source: str) -> str needs { rt.World } {
+    match try add_plugin(home, source) { .Ok(_) => "", .Err(e) => e.text() }
+}
+
+test "a plugin comes and goes" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let source = t.join("mine")?
+        put_files(source, [("plugin.json", r#"{"name": "kit"}"#), ("skills/a/SKILL.md", "---\nname: a\ndescription: b\n---\n")])?
+        let added = add_plugin(home, source)?
+        assert added.plugin.name == "kit" && !added.plugin.runs()
+        assert rt.exists("${added.at}/skills/a/SKILL.md")
+        assert (try add_plugin(home, source)) is .Err(.There(n)) && n == "kit"
+        for name in ["../home", "", ".", "nope"] { assert (try remove_plugin(home, name)).is_err() }
+        remove_plugin(home, "kit")?
+        assert std.sys.Fs.list(plugins_dir(home))?.is_empty()
+        assert (try add_plugin(home, home)) is .Err(.NoPlugin(_))
+    }
+}
+
+test "a plugin from a repository" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let from = t.join("tools.git")?
+        put_files(from, [("SKILL.md", "---\nname: s\ndescription: d\n---\n")])?
+        for args in ["init -q", "add .", "commit -q -m x"] { let _ = git_in(from, args)? }
+        let added = add_plugin(t.path(), "file://$from")?
+        assert added.plugin.name == "tools"
+        assert (try add_plugin(t.path(), "file:///nowhere/at/all")) is .Err(.Fetch { .. })
+    }
+}
+
+test "a marketplace offers plugins and they are updated" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let source = t.join("market")?
+        put_files(source, [
+            (".claude-plugin/marketplace.json",
+                r#"{"plugins": [{"name": "a", "source": "./plugins/a"}, {"name": "out", "source": "../home"}, {"name": "b", "source": {"source": "url", "url": "file:///nowhere"}}]}"#)
+            ("plugins/a/plugin.json", r#"{"name": "a", "version": "1"}"#)
+        ])?
+        assert add_fails(home, source).ends_with("a, out, b")
+        assert (try add_plugin(home, "nope@$source")) is .Err(.NotOffered { .. })
+        assert (try add_plugin(home, "out@$source")) is .Err(.NotOffered { .. })
+        assert (try add_plugin(home, "b@$source")) is .Err(.Fetch { .. })
+        assert add_plugin(home, "a@$source")?.plugin.version == "1"
+        assert updatable_plugins(home) == ["a"]
+        assert update_plugin(home, "a")? is .None
+        put_files(source, [("plugins/a/plugin.json", r#"{"name": "a", "version": "2"}"#)])?
+        assert update_plugin(home, "a")? is .Some(new) && new.plugin.version == "2"
+        assert update_plugin(home, "a")? is .None
+        // What can't be fetched leaves the plugin as it is.
+        std.sys.Fs.remove_tree(source)?
+        assert (try update_plugin(home, "a")).is_err()
+        assert read_plugin(home, "${plugins_dir(home)}/a") is .Some(_)
+        assert (try update_plugin(home, "../home")) is .Err(.Unknown { .. })
+    }
+}
+
+/// Repositories of skills, marketplaces whose entries are all there is of a plugin, branches
+/// and commits, as they are found in the open.
+test "what has no manifest is a plugin too" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.join("home")?
+        let source = t.join("many")?
+        for n in ["a", "b", "c"] { put_files(source, [("skills/$n/SKILL.md", "---\ndescription: d\n---\n")])? }
+        put_files(source, [(".gitignore", "built\n"), ("built/big", "x")])?
+        for args in ["init -q -b main", "add .", "commit -q -m x"] { let _ = git_in(source, args)? }
+        let first = git_in(source, "rev-parse HEAD")?
+        let a = add_plugin(home, source)?
+        assert a.plugin.name == "many" && a.plugin.skills.len() == 3
+        assert !rt.exists("${a.at}/built") && !rt.exists("${a.at}/.git")
+        assert update_plugin(home, "many")? is .None
+
+        let list = "{\"plugins\": [
+            {\"name\": \"some\", \"source\": \"./\", \"strict\": false, \"skills\": [\"./skills/a\", \"./skills/b\"]},
+            {\"name\": \"old\", \"source\": {\"source\": \"git-subdir\", \"url\": \"file://$source\", \"path\": \"skills/c\", \"sha\": \"$first\"}},
+            {\"name\": \"far\", \"source\": {\"source\": \"npm\", \"package\": \"x\"}}]}"
+        put_files(source, [(".claude-plugin/marketplace.json", list)])?
+        for args in ["checkout -q -b next", "add .", "commit -q -m y"] { let _ = git_in(source, args)? }
+        let some = add_plugin(home, "some@file://$source#next")?
+        assert some.plugin.name == "some" && some.plugin.skills.len() == 2
+        assert update_plugin(home, "some")? is .None
+        let _ = git_in(source, "config uploadpack.allowAnySHA1InWant true")?
+        assert add_plugin(home, "old@$source")?.plugin.brings() == "1 skill"
+        assert add_fails(home, "far@$source").contains("npm")
+        assert (try add_plugin(home, "some@file://$source#--upload-pack=x")) is .Err(.Fetch { .. })
+    }
+}
+
+priv fn config_at(home: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let env: Map<str, str> = Map.new()
+    env.insert("CHEAPHAND_HOME", home.clone())
+    Config.load(env)?
+}
+
+test "what is switched off is remembered by name" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = t.path().clone()
+        switch_plugin(config_at(home)?, "a", false)?
+        switch_plugin(config_at(home)?, "a", false)?
+        switch_plugin(config_at(home)?, "b", false)?
+        switch_skill(config_at(home)?, "s", false)?
+        assert config_at(home)?.plugins_off == ["a", "b"] && config_at(home)?.skills_off == ["s"]
+        switch_plugin(config_at(home)?, "a", true)?
+        switch_skill(config_at(home)?, "s", true)?
+        assert config_at(home)?.plugins_off == ["b"] && config_at(home)?.skills_off.is_empty()
+    }
+}

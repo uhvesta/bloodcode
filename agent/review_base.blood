@@ -1,0 +1,308 @@
+/// review-base, where an agent's change is a pull request that its user reviews: its program `rb`
+/// writes there, and what it keeps is read from its file.
+namespace agent.review_base
+
+/// Who an agent of cheaphand is there.
+const US: str = "CheapHand"
+
+/// The variables by which `rb` marks what an agent's session writes, and one that keeps it from
+/// another machine's reviews: for those it would push the branch.
+pub const SESSION: str = "RB_AGENT_SESSION"
+const META: str = "RB_AGENT_META"
+const REMOTE: str = "RB_REMOTE"
+
+/// The mark on what the user said in cheaphand.
+const VIA: (str, str) = ("via", "cheaphand")
+
+/// Longest that it may take. It asks GitHub for the pull requests that a branch stands on.
+const LONGEST: u64 = 60 * rt.SECOND
+
+/// What review-base keeps, as far as it matters here.
+@derive(serde.Json)
+priv struct State { reviews: Vec<Kept> = [] }
+
+@derive(serde.Json)
+priv struct Kept {
+    number: u64 = 0
+    path: str = ""
+    repo: Option<str> = .None
+    title: Option<str> = .None
+    base: str = ""
+    branch: Option<str> = .None
+    comments: Vec<agent.RbComment> = []
+    context: Vec<Context> = []
+    /// When it was put away, in seconds of Unix time.
+    archived: Option<u64> = .None
+    closed: Option<Closed> = .None
+}
+
+@derive(serde.Json)
+priv struct Closed { at: u64 = 0 }
+
+/// How a review stands there.
+@derive(Eq, Show)
+pub struct agent.RbStands {
+    pub number: u64 = 0
+    pub comments: Vec<agent.RbComment> = []
+    /// When it was closed, merged or put away, in milliseconds of Unix time: the end of that
+    /// second, since that is all that is known.
+    pub closed: Option<u64> = .None
+}
+
+@derive(serde.Json)
+priv struct Context { kind: str = "", body: Option<str> = .None }
+
+/// A comment on a line there, and what was said to it.
+@derive(serde.Json, Eq, Show)
+pub struct agent.RbComment {
+    pub id: u64 = 0
+    pub path: str = ""
+    pub line: u32 = 0
+    /// The first line, if it is about several.
+    pub from: Option<u32> = .None
+    side: str = ""
+    /// What the line held.
+    pub text: Option<str> = .None
+    author: str = ""
+    body: str = ""
+    /// In seconds of Unix time.
+    pub at: u64 = 0
+    pub resolved: bool = false
+    replies: Vec<Reply> = []
+    verdict: Option<str> = .None
+    meta: Option<Meta> = .None
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct Reply {
+    author: str = ""
+    body: str = ""
+    at: u64 = 0
+    meta: Option<Meta> = .None
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct Meta {
+    session: Option<str> = .None
+    extra: std.BTreeMap<str, str>
+}
+
+/// Who said something there.
+@derive(Eq, Show)
+pub enum agent.RbBy {
+    /// The user, in the browser or in their editor.
+    User
+    /// The user, in cheaphand.
+    Here
+    /// The agent of the session that asks.
+    Agent
+    /// Another agent, or anybody else.
+    Other(str)
+}
+
+/// One thing that was said there, and when, in seconds of Unix time.
+@derive(Eq, Show)
+pub struct agent.RbSaid {
+    pub by: agent.RbBy
+    pub text: str
+    pub at: u64
+}
+
+pub fn agent.RbComment.spot(c: agent.RbComment) -> protocol.Spot {
+    protocol.Spot { file: c.path.clone(), side: if c.side == "base" { .Old } else { .New }, line: c.line }
+}
+
+/// The user agreed with what an agent found.
+pub fn agent.RbComment.accepted(c: agent.RbComment) -> bool { c.verdict == .Some("accepted") }
+
+/// All that was said, the oldest first. `me` is who the user is there. Only what has their name
+/// and no agent's mark is taken for theirs.
+pub fn agent.RbComment.said(c: agent.RbComment, me: str, session: str) -> Vec<agent.RbSaid> {
+    let out: Vec<agent.RbSaid> = [agent.RbSaid { by: by_of(c.author, c.meta, me, session), text: text.trim(c.body).to_owned(), at: c.at }]
+    for r in c.replies { out.push(agent.RbSaid { by: by_of(r.author, r.meta, me, session), text: text.trim(r.body).to_owned(), at: r.at }) }
+    out
+}
+
+priv fn by_of(author: str, meta: Option<Meta>, me: str, session: str) -> agent.RbBy {
+    if meta is .Some(m) {
+        if m.session is .Some(s) { return if s == session { .Agent } else { .Other(author.clone()) } }
+        if m.extra.get_view(VIA.0) is .Some(v) && v == VIA.1 { return .Here }
+    }
+    if author == me { .User } else { .Other(author.clone()) }
+}
+
+/// The file in which review-base keeps its reviews.
+pub fn agent.rb_file(env: Map<str, str>) -> Option<str> {
+    if agent.var_of(env, "RB_HOME") is .Some(home) { return .Some(std.path.join(home, "state.json")) }
+    .Some(std.path.join(agent.var_of(env, "HOME")?, ".rb/state.json"))
+}
+
+priv fn state(env: Map<str, str>) -> Option<State> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(agent.rb_file(env)?)).ok()?
+    (try serde.decode_bytes<State>(bytes)).ok()
+}
+
+/// How these reviews stand, by their numbers. `.None` if that can't be read now, and nothing for a
+/// review that is gone.
+pub fn agent.rb_stands(env: Map<str, str>, numbers: Vec<u64>) -> Option<Vec<agent.RbStands>> needs { std.sys.Fs } {
+    let all = state(env)?
+    let out: Vec<agent.RbStands> = []
+    for one in all.reviews {
+        let r = one.clone()
+        if !numbers.contains(r.number) { continue }
+        let at = if r.closed is .Some(c) { Option<u64>.Some(c.at) } else { r.archived }
+        out.push(agent.RbStands { number: r.number, comments: r.comments.clone(), closed: if at is .Some(s) { .Some(s * 1000 + 999) } else { .None } })
+    }
+    .Some(out)
+}
+
+/// Who the user is in review-base: it goes by the same.
+pub fn agent.rb_user(env: Map<str, str>, root: str) -> str needs { rt.World } {
+    let own = text.trim(env.lookup("GIT_AUTHOR_NAME") ?? "").to_owned()
+    if own != "" { return own }
+    let git = text.trim(agent.spaces.git(root, ["config", "user.name"]) ?? "").to_owned()
+    if git != "" { return git }
+    let user = text.trim(env.lookup("USER") ?? "").to_owned()
+    if user != "" { user } else { "you" }
+}
+
+/// Whether a command sends a review with review-base's own program.
+pub fn agent.is_rb_submit(command: str) -> bool {
+    let named = false
+    let word = ""
+    for c in command.chars() {
+        if !text.is_space(c) && !agent.shell.has_char(";&|()", c) { word.push_scalar(c); continue }
+        if named && word == "submit" { return true }
+        if word == "rb" || word.ends_with("/rb") { named = true }
+        word = ""
+    }
+    named && word == "submit"
+}
+
+priv fn without(s: str, start: str) -> Option<str> { if text.strip_prefix(s, start) is .Some(r) { .Some(r.to_owned()) } else { .None } }
+
+/// What review-base has under review in these checkouts, on the branch that each is on.
+pub fn agent.rb_reviews(env: Map<str, str>, roots: Vec<str>) -> Vec<protocol.Sent> needs { rt.World } {
+    let real = roots.map { r => agent.real_path(r) }
+    let out: Vec<protocol.Sent> = []
+    let all = state(env) ?? State {}
+    for one in all.reviews {
+        let r = one.clone()
+        let root = agent.real_path(r.path)
+        if !real.contains(root) { continue }
+        let branch = agent.branch_at(root)
+        let named = r.branch ?? ""
+        if named != "" && named != branch { continue }
+        let base = without(r.base, "refs/rb/base/") ?? without(r.base, "refs/heads/") ?? r.base.clone()
+        let .Ok(now) = try agent.review(root, "", base) else { continue }
+        let (files, add, del) = agent.count_changes(now.diff)
+        let body: Option<str> = .None
+        for c in r.context { if c.kind == "description" { body = .Some(c.clone().body ?? "") } }
+        let slug = r.repo ?? "local/${agent.paths.name_of(root)}"
+        out.push(protocol.Sent {
+            branch, base, body, files, add, del
+            title: r.title.clone() ?? ""
+            rb: if r.number > 0 { .Some(protocol.RbReview { number: r.number, link: "http://localhost:7420/$slug/pull/${r.number}" }) } else { .None }
+            root
+        })
+    }
+    out
+}
+
+/// The program `rb`, to be run with a session's environment.
+pub struct agent.ReviewBase {
+    env: Map<str, str>
+    program: str
+}
+
+/// For whom it writes: the agent of a session, or the user.
+@derive(Eq, Show)
+pub enum agent.RbFor {
+    /// With the kind of chat that says it, if that is beside the session.
+    Agent { session: str, kind: str }
+    User
+}
+
+/// `.None` where it isn't installed. Another program is called `rb` as well.
+pub fn agent.ReviewBase.find(env: Map<str, str>) -> Option<agent.ReviewBase> needs { rt.World } {
+    let path = env.lookup("PATH")?
+    for d in path.split(":") {
+        if !d.starts_with("/") { continue }
+        let r = agent.ReviewBase { env: env.clone(), program: std.path.join(d, "rb") }
+        if !rt.is_file(r.program) { continue }
+        let .Ok(version) = try r.run("/", .User, ["--version"], "") else { continue }
+        if version.starts_with("rb ") && version.len() > 3 && std.text.is_ascii_digit(version.byte(3)) { return .Some(r) }
+    }
+    .None
+}
+
+/// Opens the change as a pull request there, or brings the one of that checkout up to date. It fails
+/// with why it wasn't taken.
+pub fn agent.ReviewBase.submit(b: agent.ReviewBase, s: protocol.Sent, session: str) -> protocol.RbReview needs { rt.World } fails { agent.Why } {
+    // Against the last commit, that is named: the next one is part of the change.
+    let base = if s.base == "" { commit_of(s.root, "HEAD") ?? fail agent.said("there is no commit yet") } else {
+        if commit_of(s.root, s.base) is .Some(_) { s.base.clone() } else { "origin/${s.base}" }
+    }
+    let args: Vec<str> = ["submit", s.root.clone(), "--as", US.clone(), "--json", "--base", base]
+    if s.title != "" { args.append_move(["--title", s.title.clone()]) }
+    if s.body is .Some(_) { args.append_move(["--body", "-"]) }
+    let v = b.json(s.root, .Agent { session: session.clone(), kind: "" }, args, s.body ?? "")?
+    let number = v.under("number").as_u64() ?? fail agent.said("it gave no number")
+    protocol.RbReview { number, link: v.text("link").to_owned() }
+}
+
+priv fn commit_of(at: str, name: str) -> Option<str> needs { rt.World } {
+    .Some(text.trim(agent.spaces.git(at, ["rev-parse", "--verify", "-q", "$name^{commit}"])?).to_owned())
+}
+
+/// Puts what the user said about a line on it. It fails with why it wasn't taken.
+pub fn agent.ReviewBase.comment(b: agent.ReviewBase, root: str, review: u64, at: protocol.Spot, said: str) needs { rt.World } fails { agent.Why } {
+    let args: Vec<str> = ["comment", "${at.file}:${at.line}", "-", "--in", "$review", "--json"]
+    if at.side is .Old { args.push("--base") }
+    let _ = b.json(root, .User, args, said)?
+}
+
+/// Answers the comment `id`. It fails with why it wasn't taken.
+pub fn agent.ReviewBase.reply(b: agent.ReviewBase, root: str, review: u64, id: u64, by: agent.RbFor, said: str) needs { rt.World } fails { agent.Why } {
+    let args: Vec<str> = ["reply", "$id", "-", "--in", "$review", "--json"]
+    if by is .Agent { kind, .. } { args.append_move(["--as", if kind == "" { US.clone() } else { "$US @$kind" }]) }
+    let _ = b.json(root, by, args, said)?
+}
+
+/// Resolves the comment `id` for the user, or opens it again. It fails with why it didn't.
+pub fn agent.ReviewBase.resolve(b: agent.ReviewBase, root: str, review: u64, id: u64, on: bool) needs { rt.World } fails { agent.Why } {
+    let _ = b.json(root, .User, ["resolve", "$id", if on { "--reviewer" } else { "--undo" }, "--in", "$review", "--json"], "")?
+}
+
+priv fn agent.ReviewBase.json(b: agent.ReviewBase, at: str, by: agent.RbFor, args: Vec<str>, input: str) -> std.json.Value needs { rt.World } fails { agent.Why } {
+    let out = b.run(at, by, args, input)?
+    serde.parse(out) catch { e => fail agent.said("its answer can't be read: ${serde.text(e)}") }
+}
+
+priv fn agent.ReviewBase.run(b: agent.ReviewBase, at: str, by: agent.RbFor, args: Vec<str>, input: str) -> str needs { rt.World } fails { agent.Why } {
+    let env = b.env.clone()
+    for (k, v) in agent.quiet_git(at, b.env) { env.insert(k.clone(), v.clone()) }
+    env.insert("GIT_TERMINAL_PROMPT", "0")
+    env.insert(REMOTE.clone(), "off")
+    match by {
+        .Agent { session, .. } => {
+            env.insert(SESSION.clone(), session.clone())
+            env.insert(META.clone(), "tool=$US,resume=cheaphand -r $session")
+        }
+        .User => {
+            let _ = env.remove(SESSION)
+            env.insert(META.clone(), "${VIA.0}=${VIA.1}")
+        }
+    }
+    let all: Vec<str> = [b.program.clone()]
+    all.append_cloned(args)
+    let ran = try rt.Program { args: all, dir: at[0..].clone(), env: .Some(env), input: input[0..].clone(), limit: LONGEST }.run()
+    match ran {
+        .Err(e) => fail agent.said(if e.kind is .TimedOut { "it took too long" } else { "it can't be started: ${rt.io_text(e)}" })
+        .Ok(r) => {
+            if r.ok { return r.out.clone() }
+            let why = text.trim(r.err).to_owned()
+            fail agent.said(without(why, "rb: ") ?? why)
+        }
+    }
+}

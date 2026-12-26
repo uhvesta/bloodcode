@@ -1,4 +1,481 @@
+/// Profiles: how a chat treats its model. Each is a Markdown file whose text is the system prompt
+/// and whose front matter names the tools, who looks after the context and the models it is for.
+///
+/// There is one for each kind of chat: a session, a chat beside it, one that works out an intent, one
+/// that answers questions, and those that the user adds. A profile with `models` is what its kind
+/// goes by with those. A file of the user's can add one, take the place of another, or say only what
+/// is different in it.
+///
+/// The model that a chat starts with picks among those of its kind, and the chat keeps it, so that a
+/// switch of models doesn't change what the conversation rests on.
 namespace agent
+
+/// The profile of sessions from before there were any. It also names the kind of chat that a session
+/// is.
+pub const FIRST: str = "full"
+
+/// What users call that kind.
+priv const MAIN: str = "main"
+
+/// Stands for every model that is small, in a profile's `models`.
+priv const SMALL: str = "small"
+
+priv const BUILT_IN: [(str, str); 5] = [
+    ("lean", agent.embedded.LEAN), ("full", agent.embedded.FULL), ("side", agent.embedded.SIDE)
+    ("intent", agent.embedded.INTENT), ("ask", agent.embedded.ASK)
+]
+
+/// How many profiles may start from one another in a row.
+priv const DEEP: u64 = 8
+
+@derive(Eq, Show)
+pub struct Profile {
+    pub name: str = ""
+    pub description: str = ""
+    /// The models it is picked for: patterns, or `small`.
+    pub models: Vec<str> = []
+    /// cheaphand's own tools and the runtime's by name, `custom` and `mcp` for all of those, and
+    /// `SERVER/*` or `SERVER/TOOL`.
+    pub tools: Vec<str> = []
+    /// The model may edit its context, which is written to a file before each command.
+    pub edited: bool = false
+    /// Each command's result ends with the time, the size of the context and the model calls.
+    pub meter: bool = false
+    /// The system prompt, with `{context}` and `{tools}` still in it.
+    pub prompt: str = ""
+    /// The kind of chat that it is for: the name of another one, or its own.
+    pub kind: str = ""
+    /// The one that it only changes, or nothing for one that stands by itself.
+    pub of: str = ""
+    /// The model that a new chat of this kind begins with, and how hard it thinks.
+    pub model: str = ""
+    pub effort: str = ""
+    /// What it isn't told of.
+    pub without: Vec<Told> = []
+    /// Where one can start a chat of this kind.
+    pub offered: Offered = .Both
+    /// Which of the places it is from decides, the first being the user's own.
+    pub place: u64 = 0
+    /// Where it is from; nowhere for one that is built in.
+    pub path: Option<str> = .None
+    /// The whole file, to copy.
+    pub source: str = ""
+}
+
+/// What a system prompt goes on with after the text of its profile.
+@derive(Copy, Eq, Show)
+pub enum Told {
+    /// The list of skills.
+    Skills
+    /// What `AGENTS.md` and the like say.
+    Instructions
+}
+
+/// Where a kind of chat is there to be picked.
+@derive(Copy, Eq, Show)
+pub enum Offered {
+    /// Beside a session.
+    Chat
+    /// For a comment on a change, to answer it.
+    Review
+    Both
+}
+
+pub fn Offered.in_chats(o: Offered) -> bool { !(o is .Review) }
+
+pub fn Offered.in_reviews(o: Offered) -> bool { !(o is .Chat) }
+
+/// A profile or a tool whose file can't be used.
+@derive(Eq, Show)
+pub struct Broken { pub name: str, pub path: str, pub why: str }
+
+pub fn Broken.text(b: Broken) -> str { "${b.path}: ${b.why}" }
+
+@derive(Copy, Eq, Show)
+priv enum Context { Kept, Edited }
+
+@derive(Eq, Show)
+priv struct Head {
+    of: Option<str> = .None
+    description: Option<str> = .None
+    models: Option<Vec<str>> = .None
+    tools: Option<Vec<str>> = .None
+    context: Option<Context> = .None
+    meter: Option<bool> = .None
+    model: Option<str> = .None
+    effort: Option<str> = .None
+    without: Option<Vec<Told>> = .None
+    offered: Option<Offered> = .None
+}
+
+/// A profile as its file has it.
+@derive(Eq, Show)
+pub struct Draft {
+    pub name: str
+    priv head: Head
+    /// Empty where the file leaves it out.
+    priv prompt: str
+    priv path: Option<str>
+    priv source: str
+}
+
+// ── The keys of the front matter ─────────────────────────────────────────────────────────────
+
+priv const HEAD_KEYS: str = "`of`, `description`, `models`, `tools`, `context`, `meter`, `model`, `effort`, `without`, `offered`"
+
+priv fn read_head(front: str) -> Head fails { Why } {
+    let y = Yaml.read(front) catch { e => fail said(e.why) }
+    let .Map(all) = y else { fail said("invalid type: ${y.kind()}, expected struct Head") }
+    let h = Head {}
+    for i in 0..all.len() {
+        let key = all[i].0.clone()
+        if !HEAD_KEYS.contains("`$key`") {
+            fail said("unknown field `$key`, expected one of $HEAD_KEYS${places_of(front, key).0}")
+        }
+        for j in 0..i { if all[j].0 == key { fail said("duplicate field `$key`") } }
+        read_key(mut h, key, all[i].1) catch { e => fail said(if e.text.starts_with("data ") { e.text } else { "$key: ${e.text}${places_of(front, key).1}" }) }
+    }
+    h
+}
+
+priv fn read_key(mut h: Head, key: str, y: Yaml) fails { Why } {
+    // Without a value it is as if it weren't there.
+    if y is .Plain(_) && y.scalar() is .Some(.Null) { return }
+    match key {
+        "of" => h.of = .Some(raw_text(y)?)
+        "description" => h.description = .Some(raw_text(y)?)
+        "model" => h.model = .Some(raw_text(y)?)
+        "effort" => h.effort = .Some(raw_text(y)?)
+        "models" => h.models = .Some(yaml_words_of(y)?)
+        "tools" => h.tools = .Some(yaml_words_of(y)?)
+        "meter" => {
+            let .Some(.Bool(on)) = y.scalar() else { fail said("invalid type: ${y.kind()}, expected a boolean") }
+            h.meter = .Some(on)
+        }
+        "context" => h.context = .Some(match variant_of(y)? {
+            "kept" => .Kept
+            "edited" => .Edited
+            other => fail said("unknown variant `$other`, expected `kept` or `edited`")
+        })
+        "offered" => h.offered = .Some(match variant_of(y)? {
+            "chat" => .Chat
+            "review" => .Review
+            "both" => .Both
+            other => fail said("unknown variant `$other`, expected one of `chat`, `review`, `both`")
+        })
+        _ => h.without = .Some(tolds_of(y)?)
+    }
+}
+
+/// A scalar as it stands there, whatever it would be by itself.
+priv fn raw_text(y: Yaml) -> str fails { Why } {
+    match y { .Plain(s) | .Text(s) | .Tagged(s) => s.clone(), .List(_) | .Map(_) => fail said("invalid type: ${y.kind()}, expected a string") }
+}
+
+priv fn variant_of(y: Yaml) -> str fails { Why } {
+    match y { .Plain(s) | .Text(s) | .Tagged(s) => s.clone(), .List(_) | .Map(_) => fail said("invalid type: ${y.kind()}, expected a YAML tag starting with '!'") }
+}
+
+/// One text with commas, or a list.
+priv fn yaml_words_of(y: Yaml) -> Vec<str> fails { Why } {
+    let out: Vec<str> = []
+    match y {
+        .List(all) => for x in all { out.push(x.as_text() ?? fail said("data did not match any variant of untagged enum Words")) }
+        _ => {
+            let one = y.as_text() ?? fail said("data did not match any variant of untagged enum Words")
+            for w in one.split(",") { out.push(w.clone()) }
+        }
+    }
+    for w in mut out { w = text.trim(w).to_owned() }
+    out.retain { w => w != "" }
+    out
+}
+
+priv fn tolds_of(y: Yaml) -> Vec<Told> fails { Why } {
+    let out: Vec<Told> = []
+    match y {
+        .List(all) => for x in all { out.push(told_as(x)?) }
+        _ => out.push(told_as(y)?)
+    }
+    out
+}
+
+priv fn told_as(y: Yaml) -> Told fails { Why } {
+    match y.as_text() {
+        .Some("skills") => .Skills
+        .Some("instructions") => .Instructions
+        _ => fail said("data did not match any variant of untagged enum Tolds")
+    }
+}
+
+pub fn Draft.read(name: str, whole: str, path: Option<str>) -> Draft fails { Why } {
+    let (front, prompt) = split_front(whole) ?? fail said("it has to begin with --- and lines such as \"tools: bash, edit\", closed by another ---")
+    let head = if text.is_blank(front.text) { Head {} } else { read_head(front.text)? }
+    if head.of == .Some(MAIN) { head.of = .Some(FIRST) }
+    Draft { name: name.clone(), head, prompt, path: path.clone(), source: whole.clone() }
+}
+
+/// The one that it only changes.
+priv fn Draft.base(d: Draft) -> Option<str> {
+    if d.head.of is .Some(of) { return .Some(of.clone()) }
+    if d.head.tools is .None || d.prompt == "" { .Some(d.name.clone()) } else { .None }
+}
+
+/// The whole of it, with what `base` has where it says nothing itself. `place` is its own.
+priv fn Draft.over(d: Draft, base: Option<Profile>, place: u64) -> Profile fails { Why } {
+    let h = d.head
+    let again = base is .Some(b) && b.name == d.name
+    let b = base.clone() ?? Profile {}
+    let edited = match h.context { .Some(c) => c == Context.Edited, .None => b.edited }
+    let prompt = if d.prompt != "" { d.prompt.clone() } else { b.prompt.clone() }
+    if edited != prompt.contains("{context}") {
+        fail said(if edited {
+            "with \"context: edited\" the prompt has to tell the model of its file, as {context}"
+        } else {
+            "the prompt speaks of {context}, which there is only with \"context: edited\""
+        })
+    }
+    let named = h.models is .Some(_)
+    let kind = if again || b.kind != "" && named { b.kind.clone() } else if named { FIRST } else { d.name.clone() }
+    if named && again && kind == d.name && kind != FIRST {
+        fail said("it is for every model. For some of them write another file, with \"of: $kind\" and \"models\"")
+    }
+    Profile {
+        name: d.name.clone()
+        description: match h.description { .Some(t) => text.one_line(t), .None => b.description.clone() }
+        // One that is only changed stays where it was among the others.
+        place: if again && !named { b.place } else { place }
+        models: match h.models { .Some(m) => m.clone(), .None => if again { b.models.clone() } else { [] } }
+        tools: h.tools.clone() ?? b.tools.clone()
+        meter: h.meter ?? if h.context is .None && b.name != "" { b.meter } else { edited }
+        edited
+        prompt
+        kind
+        of: d.base() ?? ""
+        model: text.trim(h.model.clone() ?? b.model.clone()).to_owned()
+        effort: text.trim(h.effort.clone() ?? b.effort.clone()).to_owned()
+        without: h.without.clone() ?? b.without.clone()
+        offered: h.offered ?? b.offered
+        path: d.path.clone()
+        source: d.source.clone()
+    }
+}
+
+/// Whether it is the one that its kind of chat goes by with any model that has none of its own.
+pub fn Profile.leads(p: Profile) -> bool { p.kind == p.name }
+
+/// Whether it is what sessions go by.
+pub fn Profile.is_main(p: Profile) -> bool { p.kind == FIRST }
+
+pub fn Profile.tells(p: Profile, what: Told) -> bool { !p.without.contains(what) }
+
+// ── Tools of the user's ──────────────────────────────────────────────────────────────────────
+
+/// A tool that runs a command of the user's. Its file is JSON.
+@derive(Eq, Show)
+pub struct CustomTool {
+    pub name: str
+    pub description: str
+    /// The JSON schema of its arguments.
+    pub parameters: std.json.Value
+    pub command: str
+    /// Seconds it may run; `.None` takes the setting.
+    pub timeout: Option<u64> = .None
+    pub path: str = ""
+}
+
+@derive(serde.Json) @serde.Json(strict: true)
+priv struct ToolFile {
+    @serde.Json(required: true) description: str
+    parameters: Map<str, std.json.Value>
+    @serde.Json(required: true) command: str
+    timeout: Option<u64>
+}
+
+priv fn is_plain_name(s: str, dash: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_' || dash && b == '-') { return false }
+    }
+    true
+}
+
+pub fn CustomTool.read(name: str, whole: str, path: str) -> CustomTool fails { Why } {
+    let f: ToolFile = serde.decode(whole) catch { e => fail said(serde.text(e)) }
+    if !is_plain_name(name, true) || name.len() > 64 {
+        fail said("a tool's name, which is that of its file, has only letters, digits, - and _")
+    }
+    if name == "custom" || name == "mcp" { fail said("a tool can't be called $name, which stands for many") }
+    for (key, v) in [("description", f.description.clone()), ("command", f.command.clone())] {
+        if text.is_blank(v) { fail said("\"$key\" is empty") }
+    }
+    let parameters = serde.none()
+    for k in f.parameters.keys_view() { if f.parameters.get_view(k) is .Some(v) { serde.put_key(mut parameters, k.clone(), v.to_owned()) } }
+    if parameters.get_view("type") is .Some(t) && t.as_str() != .Some("object") {
+        fail said("\"parameters\" has to be a JSON schema of the type object")
+    }
+    match parameters.get_view("properties") {
+        .Some(p) => if !p.is_object() { fail said("\"properties\" of the parameters has to be an object") }
+        .None => {}
+    }
+    if parameters.get_view("properties") is .None { serde.put_key(mut parameters, "properties", serde.none()) }
+    serde.put_key(mut parameters, "type", serde.string("object"))
+    CustomTool {
+        name: name.clone(), description: text.trim(f.description).to_owned(), parameters, command: f.command.clone(), timeout: f.timeout, path: path.clone()
+    }
+}
+
+/// The arguments as the command finds them in its environment. They stand on its standard
+/// input too, where any name and any length will do.
+pub fn CustomTool.vars(t: CustomTool, args: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let n = keys.get(i)
+            let v = values.get(i)
+            if !is_plain_name(n, false) || v.is_null() { continue }
+            let said = v.as_str() ?? v.encode()
+            if said.len() <= 65_536 && !said.contains("\0") { out.push(("arg_$n", said)) }
+        }
+    }
+    if std.path.parent_view(t.path) is .Some(dir) { out.push(("CHEAPHAND_TOOLS", dir.to_owned())) }
+    out
+}
+
+// ── Where they come from ─────────────────────────────────────────────────────────────────────
+
+/// The files of `dir` that end so, each with its name without that.
+priv fn files_in(dir: str, end: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for n in names_in(dir) {
+        if n.ends_with(end) && n.len() > end.len() { out.push((n[..n.len() - end.len()].clone(), std.path.join(dir, n))) }
+    }
+    out
+}
+
+priv fn read_way(path: str) -> str needs { std.sys.Fs } fails { Why } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path } => fail said("it can't be read: ${rt.io_text(std.sys.IoError { kind, path })}")
+        std.Malformed { .. } => fail said("it can't be read: stream did not contain valid UTF-8")
+    }
+}
+
+/// Profiles and tools from the files of one place.
+@derive(Eq, Show)
+pub struct Ways {
+    pub drafts: Vec<Draft> = []
+    pub tools: Vec<CustomTool> = []
+    pub broken: Vec<Broken> = []
+    pub broken_tools: Vec<Broken> = []
+}
+
+/// Adds the profiles in a folder. With `others`, it is one that other programs may have files
+/// in, and what doesn't look like a profile is none.
+pub fn Ways.add_profiles(mut w: Ways, dir: str, others: bool) needs { std.sys.Fs } {
+    for (name, path) in files_in(dir, ".md") {
+        let whole = try read_way(path)
+        if w.knows(name) || others && !(whole is .Ok(t) && looks_like_profile(t)) { continue }
+        try { w.drafts.push(Draft.read(name, whole?, .Some(path.clone()))?) } catch { Why { text: why } => w.broken.push(Broken { name: name.clone(), path: path.clone(), why }) }
+    }
+}
+
+priv fn looks_like_profile(whole: str) -> bool {
+    let .Some((h, _)) = split_front(whole) else { return false }
+    for l in text.lines(h.text) { if l.starts_with("tools:") || l.starts_with("of:") { return true } }
+    false
+}
+
+/// Adds the tools in a folder, in the same way.
+pub fn Ways.add_tools(mut w: Ways, dir: str, others: bool) needs { std.sys.Fs } {
+    for (name, path) in files_in(dir, ".json") {
+        let whole = try read_way(path)
+        if w.knows_tool(name) || others && !(whole is .Ok(t) && looks_like_tool(t)) { continue }
+        try { w.tools.push(CustomTool.read(name, whole?, path)?) } catch { Why { text: why } => w.broken_tools.push(Broken { name: name.clone(), path: path.clone(), why }) }
+    }
+}
+
+priv fn looks_like_tool(whole: str) -> bool {
+    let v: std.json.Value = serde.parse(whole) ?? .Null
+    v.text("command") != "" && v.text("description") != ""
+}
+
+priv fn Ways.names(w: Ways) -> Vec<str> {
+    let out = w.drafts.map { d => d.name.clone() }
+    for b in w.broken { out.push(b.name.clone()) }
+    out
+}
+
+priv fn Ways.knows(w: Ways, name: str) -> bool { w.drafts.any({ d => d.name == name }) || w.broken.any({ b => b.name == name }) }
+
+priv fn Ways.knows_tool(w: Ways, name: str) -> bool { w.tools.any({ t => t.name == name }) || w.broken_tools.any({ b => b.name == name }) }
+
+/// Adds the tools of `more` whose name isn't taken.
+priv fn Ways.add_tools_of(mut w: Ways, more: Ways) {
+    for t in more.tools { if !w.knows_tool(t.name) { w.tools.push(t.clone()) } }
+    for b in more.broken_tools { if !w.knows_tool(b.name) { w.broken_tools.push(b.clone()) } }
+}
+
+/// The whole of the profile `name`, from the place `from` on, or `.None` where there is none.
+priv fn whole_profile(places: [Ways], name: str, from: u64, deep: u64) -> Option<Result<Profile, Broken>> {
+    let at = from
+    while at < places.len() && !places[at].knows(name) { at += 1 }
+    if at >= places.len() { return .None }
+    let w = places[at]
+    for b in w.broken { if b.name == name { return .Some(.Err(b.clone())) } }
+    let i = w.drafts.find_index({ d => d.name == name })?
+    .Some(try whole_draft(places, w.drafts[i], at, deep))
+}
+
+priv fn whole_draft(places: [Ways], d: Draft, at: u64, deep: u64) -> Profile fails { Broken } {
+    try {
+        let base: Option<Result<Profile, Broken>> = match d.base() {
+            .Some(b) if b == d.name => .Some(whole_profile(places, b, at + 1, deep + 1) ?? fail said(
+                if d.head.of is .Some(_) { "there is no other $b that it could change" }
+                    else if d.head.tools is .None { "missing field `tools`" }
+                    else { "the system prompt is missing after the second ---" }
+            ))
+            .Some(b) => {
+                if deep >= DEEP { fail said("it goes round in circles by way of $b") }
+                .Some(whole_profile(places, b, 0, deep + 1) ?? fail said("there is no profile $b that it could start from"))
+            }
+            .None => .None
+        }
+        let under: Option<Profile> = match base {
+            .Some(.Ok(p)) => .Some(p)
+            .Some(.Err(b)) => fail said("it starts from another. ${b.text()}")
+            .None => .None
+        }
+        d.over(under, at)?
+    } catch { Why { text: why } => fail Broken { name: d.name.clone(), path: d.path.clone() ?? "", why } }
+}
+
+/// The profiles and tools there are, and how a new session comes to its profile.
+@derive(Eq, Show)
+pub struct Profiles {
+    /// The first of a name wins, also where it can't be used.
+    pub list: Vec<Profile> = []
+    pub tools: Vec<CustomTool> = []
+    pub broken: Vec<Broken> = []
+    /// The names that others than the user have files for, so that there is something under theirs.
+    pub given: Vec<str> = []
+    /// The one for every model that no rule names; empty goes by the model.
+    priv fixed: str = ""
+    priv rules: Vec<(str, str)> = []
+}
+
+priv fn built_in() -> Ways {
+    let out = Ways {}
+    for (name, whole) in BUILT_IN { try { out.drafts.push(Draft.read(name, whole, .None)?) } catch { Why { .. } => {} } }
+    out
+}
+
+/// Why no profile can be picked.
+@derive(Eq, Show)
+pub enum Unpicked {
+    /// It depends on whether the model is a small one, which Copilot's list may say.
+    Unsure
+    Bad(str)
+}
 
 /// Reads the setting `profile_rules`: each rule's model and profile.
 pub fn read_rules(rules: Vec<str>) -> Vec<(str, str)> fails { Why } {
@@ -14,4 +491,179 @@ pub fn read_rules(rules: Vec<str>) -> Vec<(str, str)> fails { Why } {
 
 priv fn no_rule(r: str) -> Why { said("${text.quoted(r)} is no rule; write one like 'MODEL*: lean'") }
 
-// TODO(port): the rest of profile.rs.
+/// Those that come with the program, and nothing else.
+pub fn Profiles.built_in() -> Profiles { Profiles.of([built_in()], "", []) }
+
+/// The profiles in `profiles/` and the tools in `tools/` of each folder, then those of
+/// plugins, and after them the built-in ones.
+pub fn Profiles.gather(dirs: Vec<str>, plugins: Vec<Ways>, fixed: str, move rules: Vec<(str, str)>) -> Profiles needs { std.sys.Fs } {
+    let places: Vec<Ways> = []
+    for d in dirs {
+        let w = Ways {}
+        w.add_profiles(std.path.join(d, "profiles"), false)
+        w.add_tools(std.path.join(d, "tools"), false)
+        places.push(w)
+    }
+    for w in plugins { places.push(w.clone()) }
+    places.push(built_in())
+    Profiles.of(places, fixed, rules)
+}
+
+priv fn Profiles.of(places: Vec<Ways>, fixed: str, move rules: Vec<(str, str)>) -> Profiles {
+    let out = Profiles { fixed: if fixed == "auto" { "" } else { fixed.clone() }, rules }
+    for i in 1..places.len() { out.given.append_move(places[i].names()) }
+    let tools = Ways {}
+    let known: Set<str> = Set.new()
+    for w in places {
+        tools.add_tools_of(w)
+        for name in w.names() {
+            if !known.insert(name.clone()) { continue }
+            match whole_profile(places, name, 0, 0) {
+                .Some(.Ok(p)) => out.list.push(p)
+                .Some(.Err(b)) => out.broken.push(b)
+                .None => {}
+            }
+        }
+    }
+    let Ways { tools, broken_tools, .. } = tools
+    out.broken.append_move(broken_tools)
+    out.tools = tools
+    out
+}
+
+/// The profile of this name, or what is wrong with it.
+pub fn Profiles.get(all: Profiles, name: str) -> view Profile from { all } fails { Why } {
+    let name: view str = if name == MAIN { FIRST } else { name }
+    for b in all.broken {
+        // A tool may have the same name.
+        if b.name == name && (std.path.extension_view(b.path) ?? "md") == "md" { fail said("The profile $name can't be used. ${b.text()}.") }
+    }
+    for p in all.list { if p.name == name { return p } }
+    let names = std.text.join(all.list.map { p => p.name.clone() }, ", ")
+    fail said("There is no profile $name here. There are: $names.")
+}
+
+/// The kinds of chats: those that others are only the change of for some models.
+pub fn Profiles.kinds(all: Profiles) -> Vec<Profile> { all.list.filter({ p => p.leads() }) }
+
+/// Lets every session and sub-agent go by this one, whatever the settings say.
+pub fn Profiles.fix(mut all: Profiles, name: str) {
+    all.fixed = name.clone()
+    all.rules.clear()
+}
+
+/// Whether the settings name only profiles that there are.
+pub fn Profiles.check(all: Profiles) fails { Why } {
+    if all.fixed != "" { let _ = all.get(all.fixed)? }
+    for r in all.rules { let _ = all.get(r.1)? }
+}
+
+/// The profile for a chat of this kind that starts with `model`; no kind is a session. `sizes`
+/// says which models are small, and with `ask` what it doesn't know is worth asking for.
+pub fn Profiles.pick(all: Profiles, kind: str, model: str, sizes: Map<str, bool>, ask: bool) -> view Profile from { all } fails { Unpicked } {
+    let kind: view str = if kind == "" { FIRST } else { kind }
+    let bare = agent.core.tier_of(model).0
+    if kind == FIRST {
+        let name: view str = all.fixed
+        for r in all.rules { if fits_model(r.0, model, bare) { name = r.1; break } }
+        if name != "" { return all.get(name) catch { e => fail Unpicked.Bad(e.text) } }
+    }
+    let of: Vec<u64> = []
+    let places: Vec<u64> = []
+    for i in 0..all.list.len() {
+        if all.list[i].kind == kind {
+            of.push(i)
+            if !places.contains(all.list[i].place) { places.push(all.list[i].place) }
+        }
+    }
+    places.sort()
+    for place in places {
+        // In one place the narrowest goes first: a name before a pattern, and that before all
+        // that are small and all there are.
+        let best: Option<(u64, u64)> = .None
+        for i in of {
+            let p = all.list[i]
+            if p.place != place { continue }
+            for m in p.models {
+                let wide: u64 = if m == SMALL { 2 } else if m == "*" { 3 } else if m.contains("*") { 1 } else { 0 }
+                if best is .Some((b, _)) && b <= wide { continue }
+                if m != SMALL {
+                    if fits_model(m, model, bare) { best = .Some((wide, i)) }
+                    continue
+                }
+                let small = match sizes.get_cloned(bare) {
+                    .Some(s) => s
+                    .None => if ask && model != "" {
+                        // One of the others may be narrower.
+                        if has_narrow(all, of, place, model, bare) { continue }
+                        fail Unpicked.Unsure
+                    } else { sounds_small(bare) }
+                }
+                if small { best = .Some((wide, i)) }
+            }
+        }
+        if best is .Some((_, i)) { return all.list[i] }
+    }
+    if kind != FIRST { return all.get(kind) catch { e => fail Unpicked.Bad(e.text) } }
+    fail Unpicked.Bad("No profile is for the model $model. Name one with --profile or the setting \"profile\".")
+}
+
+priv fn fits_model(pattern: str, model: str, bare: str) -> bool { fits(pattern, model) || fits(pattern, bare) }
+
+priv fn has_narrow(all: Profiles, of: Vec<u64>, place: u64, model: str, bare: str) -> bool {
+    for i in of {
+        if all.list[i].place != place { continue }
+        for m in all.list[i].models { if m != SMALL && m != "*" && fits_model(m, model, bare) { return true } }
+    }
+    false
+}
+
+/// Whether Copilot calls a model a small one: by its category, else by what it costs. `.None` where
+/// the list says neither.
+pub fn is_small(m: std.json.Value) -> Option<bool> {
+    match m.text("modelPickerCategory") {
+        "lightweight" => return .Some(true)
+        "versatile" | "powerful" => return .Some(false)
+        _ => {}
+    }
+    match m.text("modelPickerPriceCategory") {
+        "low" => return .Some(true)
+        "medium" | "high" | "very_high" => return .Some(false)
+        _ => {}
+    }
+    let cost = m.get_view("billing")?.get_view("multiplier")?.as_f64()?
+    .Some(cost < 1.0)
+}
+
+/// Whether a model's name says that it is a small one, for models that no list knows: by a word in
+/// it, or by a size such as `30b`.
+priv fn sounds_small(model: str) -> bool {
+    let name = std.text.lower(model)
+    let word = ""
+    for c in "$name ".chars() {
+        if std.text.is_alphanumeric(std.text.Char(c)) { word.push_scalar(c); continue }
+        if "|fast|flash|haiku|lite|micro|mini|nano|small|tiny|".contains("|$word|") && word != "" { return true }
+        if word.ends_with("b") {
+            if (try std.num.parse_u64(word[..word.len() - 1])).ok() is .Some(n) && n < 100 { return true }
+        }
+        word = ""
+    }
+    false
+}
+
+/// What Copilot said of its models when they were last listed, so that a session needn't wait.
+pub fn load_sizes(home: str) -> Map<str, bool> needs { std.sys.Fs } {
+    let .Some(t) = read_file(std.path.join(home, "cache/models.json")) else { return Map.new() }
+    serde.decode<Map<str, bool>>(t) ?? Map.new()
+}
+
+pub fn save_sizes(home: str, sizes: Map<str, bool>) needs { rt.Disk } {
+    // Without it they are asked for again.
+    let dir = std.path.join(home, "cache")
+    let _ = try rt.make_dirs(dir, 0o777)
+    let names = sizes.keys()
+    names.sort()
+    let sorted: Map<str, bool> = Map.new()
+    for n in names { sorted.insert(n.clone(), sizes.get_cloned(n) ?? false) }
+    let _ = try write_whole(std.path.join(dir, "models.json"), serde.encode(sorted))
+}

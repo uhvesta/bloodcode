@@ -30,4 +30,123 @@ pub fn ServersOff.turn(mut o: ServersOff, name: str, on: bool) {
 
 pub fn ServersOff.by_itself(o: ServersOff, name: str) -> bool { o.names.contains(name) }
 
-// TODO(port): the rest of mcp.rs, `switch_server` and `mcp_servers`.
+/// Turns the server `name` on or off for good, or with an empty name all of them. Those that are off
+/// by themselves stay so when all are turned on again. It fails if the settings can't be read or
+/// written.
+pub fn switch_server(c: Config, name: str, on: bool) needs { rt.Disk } fails { ConfigError } {
+    if name == "" {
+        c.save_key("mcp", if on { .Null } else { serde.flag(false) })?
+        return
+    }
+    switch_name(c, "mcp_off", name, on)?
+    let here = c.read_again()?
+    if on && here.mcp.under(name).flag("disabled") { c.change_key("mcp_servers", { now => without_disabled(now, name) })? }
+}
+
+priv fn without_disabled(now: std.json.Value, name: str) -> std.json.Value {
+    let all = now.clone()
+    let s = all.under(name)
+    if s.is_object() {
+        serde.drop_key(mut s, "disabled")
+        serde.put_key(mut all, name.clone(), s)
+    }
+    all
+}
+
+/// The files a repository keeps servers in, and the key each holds them under.
+priv const PROJECT_FILES: [(str, str); 3] = [(".mcp.json", "mcpServers"), (".github/mcp.json", "mcpServers"), (".vscode/mcp.json", "servers")]
+
+/// Every configured server by name as the runtime takes it, an object. A setting in `config.json`
+/// wins over a repository's of the same name, and those of plugins come last. Those that the user
+/// turned off are among them, to be turned on again. `notes` gets a line for each other server that
+/// is left out.
+pub fn mcp_servers(c: Config, env: Map<str, str>, root: str, trusted: bool, plugins: Vec<Plugin>, mut notes: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
+    let found = members_of(c.mcp)
+    let own = found.len()
+    if trusted {
+        for (file, key) in PROJECT_FILES {
+            let .Some(whole) = read_file(std.path.join(root, file)) else { continue }
+            match try serde.parse(whole) {
+                .Ok(v) => found.append_move(v.members(key))
+                .Err(e) => notes.push("$file isn't valid JSON (${serde.text(e)}), so its MCP servers are left out.")
+            }
+        }
+    }
+    for p in plugins { found.append_move(members_of(p.mcp)) }
+    // The names by which the servers of plugins know the project.
+    let env = env.clone()
+    if !env.contains("CLAUDE_PROJECT_DIR") { env.insert("CLAUDE_PROJECT_DIR", root.clone()) }
+    let out = serde.none()
+    for i in 0..found.len() {
+        let (name, v) = found[i].clone()
+        // In the user's own settings that is their word on the name.
+        if out.get_view(name) is .Some(_) || i >= own && v.flag("disabled") { continue }
+        match try server_of(v, env) {
+            .Ok(s) => serde.put_key(mut out, name, s)
+            .Err(e) => if !c.servers_off.has(name) { notes.push("The MCP server $name ${e.text}, so it is left out.") }
+        }
+    }
+    out
+}
+
+priv fn members_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys.get(i).clone(), values.get(i).clone())) } }
+    out
+}
+
+priv fn server_of(v: std.json.Value, env: Map<str, str>) -> std.json.Value fails { Why } {
+    let missing: Vec<str> = []
+    let tools = v.texts("tools")
+    if tools.is_empty() { tools.push("*") }
+    let (url, command) = (v.text("url").to_owned(), v.text("command").to_owned())
+    if url == "" && command == "" { fail said("has neither a command nor a url") }
+    let s = serde.none()
+    if url == "" {
+        let args: Vec<str> = []
+        for a in v.texts("args") { args.push(expand_env(a, env, mut missing)) }
+        let vars = expand_all(v, "env", env, mut missing)
+        s = serde.obj([
+            ("type", serde.string("local")), ("command", serde.string(command)), ("args", serde.texts(args)), ("env", vars), ("tools", serde.texts(tools))
+        ])
+        let cwd = v.text("cwd").to_owned()
+        if cwd != "" { serde.put_key(mut s, "cwd", serde.string(cwd)) }
+    } else {
+        let kind = if v.text("type") == "sse" { "sse" } else { "http" }
+        let at = expand_env(url, env, mut missing)
+        s = serde.obj([
+            ("type", serde.string(kind)), ("url", serde.string(at)), ("headers", expand_all(v, "headers", env, mut missing)), ("tools", serde.texts(tools))
+        ])
+    }
+    if !missing.is_empty() { fail said("needs ${std.text.join(missing, ", ")} in the environment") }
+    s
+}
+
+priv fn expand_all(v: std.json.Value, key: str, env: Map<str, str>, mut missing: Vec<str>) -> std.json.Value {
+    let out = serde.none()
+    for (k, x) in v.members(key) { serde.put_key(mut out, k.clone(), serde.string(expand_env(x.as_str() ?? "", env, mut missing))) }
+    out
+}
+
+/// `s` with each `${NAME}` read from the environment, so that a token need not stand in a file.
+/// `${NAME:-text}` has a default.
+priv fn expand_env(s: str, env: Map<str, str>, mut missing: Vec<str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while (try s.find_from("$${", at)).ok() is .Some(open) {
+        let .Some(end) = (try s.find_from("}", open + 2)).ok() else { break }
+        out.push(s[at..open])
+        let inner = s[open + 2..end].clone()
+        let name = inner.clone()
+        let fallback: Option<str> = .None
+        if text.split_once(inner, ":-") is .Some((n, f)) { name = n.to_owned(); fallback = .Some(f.to_owned()) }
+        if name.starts_with("env:") { name = name[4..].clone() }
+        match env.lookup(name) {
+            .Some(x) => out.push(x)
+            .None => match fallback { .Some(f) => out.push(f), .None => missing.push(name) }
+        }
+        at = end + 1
+    }
+    out.push(s[at..])
+    out
+}

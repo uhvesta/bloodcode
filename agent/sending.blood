@@ -1,0 +1,231 @@
+/// How an agent's change gets to its user for review: the command `cheaphand review` writes down what
+/// it is asked for in a folder of the session, and the server takes it from there. So it works in a
+/// sandbox as well, which the server can't be reached from. What is laid out under
+/// a session goes the same way, with `cheaphand intents lay`.
+///
+/// The skills that tell of them come with the program.
+namespace agent.sending
+
+/// The variable that names the folder, for the commands of a session's agent.
+pub const SENDS: str = "CHEAPHAND_SENDS"
+
+pub const NAME: str = "send-review"
+pub const TREE: str = "lay-out"
+/// How a tree is written, for an agent that doesn't have the skill in its conversation any more.
+const LAID: str = "It is a list of what goes under this session, each with a \"title\", an \"intent\" if it is clear what done means and else \"open\", and with \"under\" for what goes under that. What this session itself is for goes under the id \"this\""
+/// How the files end with what is laid out under a session.
+const TREES: str = "tree"
+
+/// Longest description that is taken.
+const MOST_BODY: u64 = 200_000
+
+/// Where the commands of a session leave what they send.
+pub fn agent.sends_of(home: str, session: str) -> str { std.path.join(agent.session_dir(home, session), "sends") }
+
+/// Has `cheaphand` in a command mean the program that runs here, wherever that is.
+pub fn agent.name_program(home: str, mut env: Map<str, str>) needs { std.sys.Fs, std.sys.Process } {
+    let .Ok(own) = try std.sys.Process.self_path() else { return }
+    if agent.paths.name_of(own) == "cheaphand" { name_as(own, home, mut env) }
+}
+
+priv fn name_as(own: str, home: str, mut env: Map<str, str>) needs { std.sys.Fs, std.sys.Process } {
+    let dir = std.path.join(home, "${agent.OWN}/bin")
+    let link = std.path.join(dir, "cheaphand")
+    if !((try std.sys.Fs.read_link(link)) is .Ok(to) && to == own) {
+        // Another one in its place at once, for a command that starts meanwhile.
+        if (try put_link(own, dir, link)).is_err() { return }
+    }
+    let path = env.lookup("PATH") ?? ""
+    if !path.starts_with("$dir:") && path != dir { env.insert("PATH", "$dir:$path") }
+}
+
+priv fn put_link(own: str, dir: str, link: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let new = std.path.join(dir, "new-${std.sys.Process.pid()}")
+    rt.make_dirs(dir, 0o777)?
+    std.sys.Fs.symlink(own, new)?
+    std.sys.Fs.rename(new, link)?
+}
+
+/// Reads what is to be reviewed in the checkout around `cwd`, and leaves it in `to`. What comes back
+/// says it in a line. It fails with why there is nothing to send, for the agent.
+pub fn agent.send_review(to: str, cwd: str, title: str, body: Option<str>, base: str) -> str needs { rt.World } fails { agent.Why } {
+    let top = agent.spaces.git(cwd, ["rev-parse", "--show-toplevel"])
+    let .Some(top) = top else { fail agent.said("This folder is in no Git checkout. Run it in the one that you changed") }
+    let root = text.trim_end(top).to_owned()
+    if base != "" && agent.spaces.git(root, ["rev-parse", "--verify", "-q", "$base^{commit}"]) is .None {
+        fail agent.said("Git knows no branch or commit $base")
+    }
+    let r = agent.review(root, "", base)?
+    let (files, add, del) = agent.count_changes(r.diff)
+    let into = if r.base == "" { "the last commit" } else { r.base.clone() }
+    if files == 0 { fail agent.said("Nothing is changed against $into") }
+    if body is .Some(b) && b.len() > MOST_BODY { fail agent.said("The description is too long") }
+    let branch = agent.branch_at(root)
+    let title = text.one_line(title)
+    let whole: Option<str> = .None
+    if body is .Some(b) { whole = .Some(described(b)?) } else if !was_described(to, root, branch) {
+        fail agent.said("It needs a title and a description: add --title TITLE --body - and give that on standard input. ${sections()}")
+    }
+    let sent = protocol.Sent {
+        base: if base == "" { base_ref(root, r.base) } else { base[0..].clone() }
+        branch, root, title, body: whole, files, add, del
+    }
+    let _ = leave(to, "json", serde.encode(sent))?
+    "Sent to the user for review: ${text.plural(files, "file")}, +$add −$del against $into."
+}
+
+/// Leaves what is to be laid out under the session in `to`, and says by which name. It fails with what
+/// is wrong with it, for the agent.
+pub fn agent.send_tree(to: str, whole: str) -> str needs { rt.World } fails { agent.Why } {
+    let _ = protocol.Laid.read(whole) catch { e => fail agent.said("${e.why} $LAID") }
+    leave(to, TREES, whole)?
+}
+
+priv fn leave(to: str, kind: str, whole: str) -> str needs { rt.World } fails { agent.Why } {
+    let name = "${agent.now_ms()}-${std.sys.Process.pid()}.$kind"
+    try {
+        rt.make_dirs(to, 0o777)?
+        agent.write_whole(std.path.join(to, name), whole)?
+    } catch { e => fail agent.said("It can't be sent: ${rt.io_text(e)}") }
+    name
+}
+
+/// What was left to be laid out under a session, the oldest first, or only that of this name. It is
+/// gone from there then.
+pub fn agent.take_trees(from: str, name: Option<str>) -> Vec<Vec<protocol.Laid>> needs { std.sys.Fs } {
+    let out: Vec<Vec<protocol.Laid>> = []
+    for p in left_in(from, TREES) {
+        if name is .Some(n) && agent.paths.name_of(p) != n { continue }
+        let read: Option<Vec<protocol.Laid>> = match agent.read_file(p) { .Some(t) => (try protocol.Laid.read(t)).ok(), .None => .None }
+        agent.took_send(p, read is .Some(_))
+        if read is .Some(all) { out.push(all.clone()) }
+    }
+    out
+}
+
+priv fn left_in(from: str, kind: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<str> = []
+    // One that is only what a name ends with has no such end.
+    for e in std.sys.Fs.list(from) ?? [] { if e.name.ends_with(".$kind") && e.name.len() > kind.len() + 1 { all.push(std.path.join(from, e.name)) } }
+    all.sort()
+    all
+}
+
+/// Whether the review that this brings up to date has a description. `to` is in the folder where that
+/// is kept; what can't be read there is no reason to refuse.
+priv fn was_described(to: str, root: str, branch: str) -> bool needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read(agent.paths.beside(to, agent.ABOUT)) {
+        .Ok(b) => b
+        .Err(e) => return !(e.kind is .NotFound)
+    }
+    let .Ok(about) = try serde.decode_bytes<protocol.About>(bytes) else { return true }
+    for a in about.attachments {
+        if a.target == root && a.review is .Some(r) && r.branch == branch && r.body != "" { return true }
+    }
+    false
+}
+
+/// The branch `base` as Git finds it again: that of `origin`, where it is that one which the change
+/// was compared with, as on the main branch itself.
+priv fn base_ref(at: str, base: str) -> str needs { rt.World } {
+    if base == "" { return "" }
+    let far = "origin/$base"
+    let left = agent.spaces.git(at, ["merge-base", "HEAD", far.clone()])
+    if left is .Some(_) && agent.spaces.git(at, ["merge-base", "HEAD", base.clone()]) != left { far } else { base[0..].clone() }
+}
+
+/// What was left in a session's folder, the oldest first: each with its file, which stays until
+/// [[agent.took_send]] takes it away.
+pub fn agent.read_sends(from: str) -> Vec<(str, Option<protocol.Sent>)> needs { std.sys.Fs } {
+    let out: Vec<(str, Option<protocol.Sent>)> = []
+    for p in left_in(from, "json") {
+        let sent: Option<protocol.Sent> = match try std.sys.Fs.read(p) {
+            .Ok(b) => (try serde.decode_bytes<protocol.Sent>(b)).ok()
+            .Err(_) => .None
+        }
+        if sent is .Some(s) && !s.root.starts_with("/") { sent = .None }
+        out.push((p.clone(), sent))
+    }
+    out
+}
+
+/// The file has been dealt with. One that couldn't be read is kept beside the others, by another
+/// name.
+pub fn agent.took_send(file: str, read: bool) needs { std.sys.Fs } {
+    if read { let _ = try rt.remove_file(file) } else {
+        let stem = match text.rsplit_once(file, ".") { .Some((s, _)) => s.to_owned(), .None => file[0..].clone() }
+        let _ = try std.sys.Fs.rename(file, "$stem.damaged")
+    }
+}
+
+/// The sections of a description, and whether one can do without each. What they are for, and how
+/// they are written, only stands in the skill.
+const SECTIONS: [(str, bool); 7] = [
+    ("What", true), ("Why", true), ("Approach", true), ("When it fails", false), ("Tradeoffs", false), ("Gotchas", false), ("Tested", true)
+]
+
+/// What a description is made of, for an agent that doesn't have the skill in its conversation.
+priv fn sections() -> str { "It has the sections ${named(true)}, and ${named(false)} where there is something to say" }
+
+priv fn named(always: bool) -> str {
+    let all: Vec<str> = []
+    for (name, a) in SECTIONS { if a == always { all.push("**$name:**") } }
+    std.text.join(all, ", ")
+}
+
+priv fn begins_in_word(s: str) -> bool {
+    for c in s.chars() { return text.is_word(c) }
+    false
+}
+
+/// Which section a line begins, and what stands behind its name. Models don't all write it the same.
+priv fn section_of(line: str) -> Option<(u64, str)> {
+    let whole = text.trim_start(line).to_owned()
+    let from = agent.skip_all(whole, "#* ").to_owned()
+    if from.len() == whole.len() { return .None }
+    for i in 0..SECTIONS.len {
+        let name = SECTIONS[i].0.clone()
+        if from.len() < name.len() || !std.text.eq_ignore_ascii_case(from[0..from.floor_char_boundary(name.len())], name) { continue }
+        let rest = from[name.len()..].clone()
+        if begins_in_word(rest) { continue }
+        let after = agent.skip_all(rest, "*: ").to_owned()
+        // Not a sentence in bold that begins with that word.
+        let head = rest[0..rest.len() - after.len()].clone()
+        return if after == "" || head.contains(":") { .Some((i, after)) } else { .None }
+    }
+    .None
+}
+
+/// A part of a description: its section, its lines, and what it says.
+priv struct Part { at: Option<u64> = .None, lines: Vec<str> = [], text: str = "" }
+
+/// Whether a section says nothing.
+priv fn is_empty(whole: str) -> bool {
+    let t = text.trim(whole).to_owned()
+    let said = agent.skip_all(t, ".-* ").to_owned()
+    while said != "" && ".-* ".contains(said[said.floor_char_boundary(said.len() - 1)..]) { said = said[0..said.len() - 1].clone() }
+    said == "" || agent.is_one_of(text.lower(said), ["none", "n/a", "nothing"])
+}
+
+/// A description without the sections that say nothing. It fails with the names of those that it lacks.
+priv fn described(body: str) -> str fails { agent.Why } {
+    let parts: Vec<Part> = [Part {}]
+    let fence = false
+    for l in text.lines(body) {
+        let line = l.to_owned()
+        let head = if fence { Option<(u64, str)>.None } else { section_of(line) }
+        if text.trim_start(line).starts_with("```") { fence = !fence }
+        if head is .Some((at, said)) { parts.push(Part { at: .Some(at), text: said.clone(), lines: [line] }) } else {
+            let i = parts.len() - 1
+            parts[i].text.push(line)
+            parts[i].lines.push(line)
+        }
+    }
+    parts.retain { p => p.at is .None || !is_empty(p.text) }
+    let lacks: Vec<str> = []
+    for i in 0..SECTIONS.len { if SECTIONS[i].1 && !parts.any({ p => p.at == .Some(i) }) { lacks.push("**${SECTIONS[i].0}:**") } }
+    if !lacks.is_empty() { fail agent.said("The description lacks ${std.text.join(lacks, ", ")}. ${sections()}") }
+    let lines: Vec<str> = []
+    for p in parts { lines.append_cloned(p.lines) }
+    text.trim(std.text.join(lines, "\n")).to_owned()
+}
