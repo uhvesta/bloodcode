@@ -507,20 +507,20 @@ The third mark has `~` where the types that go over the wire are read and writte
 |---|---|---|---|
 | `server.info` · `version`, `build`, `protocol`, `pid`, `sessions` (how many are open) | x | x | x |
 | `server.stop` · `stopped`: without `force` it is `false`, and the server stays, while a session is at work | x | x | x |
-| `file.put` · `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in … | x |  | x |
+| `file.put` · `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in … | x | x | x |
 | `file.read` · `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most | x | x | x |
 | `file.write` · the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is … | x | x | x |
-| `folder.files` · `files`: the paths in it that Git doesn't ignore, those that it has before new ones, 100,000 at most | x |  | x |
-| `folder.github` · `repo`, as `OWNER/REPO`, and `branch`, the one that is checked out if GitHub has it. Both are empty for a folder that … | x |  | x |
+| `folder.files` · `files`: the paths in it that Git doesn't ignore, those that it has before new ones, 100,000 at most | x | x | x |
+| `folder.github` · `repo`, as `OWNER/REPO`, and `branch`, the one that is checked out if GitHub has it. Both are empty for a folder that … | x | x | x |
 | `folder.info` · `root`, `trusted`, `has_files` (whether trust would load anything), `skills`, `agents`, `profiles`, `kinds` (the … | x | x | x |
 | `folder.trust` · the same, after trusting the folder. Sessions opened from then on load its instructions, skills and MCP servers | x | x | x |
 | `folder.worktree` · `cwd`: the folder of a Git worktree on the branch `name`, beside the repository, and `known`: whether it was there … | x | x | x |
-| `settings.get` · `path`, and `settings`: for each its `key`, `kind` (`text`, `flag`, `number`, `list`, `object`), `value` as text … | x |  | x |
+| `settings.get` · `path`, and `settings`: for each its `key`, `kind` (`text`, `flag`, `number`, `list`, `object`), `value` as text … | x | x | x |
 | `settings.set` · the same, after the change. An empty value or `default` takes the setting out of the file. Open sessions keep what they … | x | x | x |
-| `kinds.add` · the same, with the new one | x |  | x |
-| `kinds.get` · `dir` (where your own files are), `tools` to pick from (`name`, `about`) and `kinds`: the kinds of chats and what they … | x |  | x |
-| `kinds.remove` · the same. Your own file goes, so one that is `given` is as it was | x |  | x |
-| `kinds.set` · the same, after the change. Without a value it is taken back. It is an error, and nothing changes, if the kind couldn't … | x |  | x |
+| `kinds.add` · the same, with the new one | x | x | x |
+| `kinds.get` · `dir` (where your own files are), `tools` to pick from (`name`, `about`) and `kinds`: the kinds of chats and what they … | x | x | x |
+| `kinds.remove` · the same. Your own file goes, so one that is `given` is as it was | x | x | x |
+| `kinds.set` · the same, after the change. Without a value it is taken back. It is an error, and nothing changes, if the kind couldn't … | x | x | x |
 | `plugin.add` · `plugin`, as in the list, and `notes`: what its user should know, such as that it runs programs. If `source` is a … | x | x | x |
 | `plugin.list` · `plugins`, those that are switched off too: `name`, `description`, `version`, `root`, `project` (it comes with the … | x | x | x |
 | `plugin.remove` · `name` | x | x | x |
@@ -536,11 +536,11 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.start` · Has an agent begin this one, or go on with it, whether the others run or not | x | x | x |
 | `intents.stop` · Stops its agent, and what that has in the background unless somebody watches the session. What was said and done stays | x | x | x |
 | `intents.undo` · Takes back what the agent of this session laid out last, and gives `said`, which says what that came to | x | x | x |
-| `link.begin` · The connection's name, the same on each wire, how many lines came so far, and the token if this is the port | x |  | x |
-| `link.end` · It leaves for good | x |  | x |
-| `link.made` · How many lines the server has. `known` is `false` for a name that is new to it. The rest is the server's version, the … | x |  | x |
-| `link.ping` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | x |  | x |
-| `link.pong` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | x |  | x |
+| `link.begin` · The connection's name, the same on each wire, how many lines came so far, and the token if this is the port | x | x | x |
+| `link.end` · It leaves for good | x | x | x |
+| `link.made` · How many lines the server has. `known` is `false` for a name that is new to it. The rest is the server's version, the … | x | x | x |
+| `link.ping` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | x | x | x |
+| `link.pong` · Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead | x | x | x |
 | `move.back` · Goes on with one that went, as it was then. The other one stays where it is | x | x | x |
 | `move.begin` · `at`: how many bytes of it are there from an earlier time | x | x | x |
 | `move.drop` · Forgets the move. At B everything is as it was before it. After `move.settle` it only clears up at A | x | x | x |
@@ -622,7 +622,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x |  | x |
 | `pull.update` · The same, once the checkout has all that is new. It fails where that would lose something: changes that aren't … | x | x | x |
 | `review.diff` · `diff`: all that a checkout changed since its branch left the main one, with what isn't committed and new files; the … | x | x | x |
-| `review.list` · `checkouts`: the Git checkout that the folder is in, or those up to three folders below it | x |  | x |
+| `review.list` · `checkouts`: the Git checkout that the folder is in, or those up to three folders below it | x | x | x |
 | `review.read` · The same for a change that the session's agent sent for review, which is an attachment in `about`, of the `kind` … | x | x | x |
 | `code.names` · Where names in the code of a checkout are defined. `get` is `names`, for the names in the files `paths` with their … | x |  | x |
 | `notes.change` · The same. They are kept with the session, and nobody but its clients sees them until they are sent. A text that begins … | x | x | x |
