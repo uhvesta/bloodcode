@@ -18,6 +18,27 @@ Icons are the letters of a font, `boxes/fonts/Icons.otf`, which `scripts/icons.p
 
 As in the Rust app: `State` holds all there is to know, an `Action` is something that happened, and `reduce` changes the state and asks for work by a `Request`. Whoever embeds the page answers requests with further actions. The pages read the state and never change it.
 
+## How to embed it
+
+`review.Piece` is the page as one thing. Whoever embeds it
+
+- makes it by `Piece.new(fonts, name, view, mac)`, gives it the colours of the app by `piece.page.skin = dress.skin()`, and says by `.Settings` whether definitions can be followed,
+- tells it what happens by `piece.hear(..)`, which `easel.Easel.part` sends for the pointer and the keys, and by `piece.send(action)` for all else. A key for which `hear` says `false` is the app's own,
+- does what it asks for: each `piece.asks()` is a `Request`, whose answer is an `Action`, and `piece.wishes` are for the clipboard,
+- draws it by `piece.draw(w, h, now)` whenever `piece.stale` says so, and puts `piece.frame` on the window by `easel`,
+- calls `piece.rested()` when `REST` milliseconds have gone by since `piece.hovers` last changed, for the card of a name,
+- has its own keys for `piece.define(peek)`, `piece.send(.GoBack)` and `piece.close_peek()`: F12, Alt+F12, Alt+Left and Escape in CheapHand.
+
+The rows of a terminal are drawn by `boxes.Page.grid`, of cells that whoever reads the shell fills in.
+
+## The pages
+
+| | |
+|---|---|
+| `review.pull` | The pull request as GitHub shows it: `page` over `head`, `talk` (the conversation), `files` with `lines` (Files changed) and `defs` (a definition under its line). `list` keeps only those rows that show, and stays where it is while files above it are read. |
+| `review.code` | The editor as Visual Studio Code shows it: `page` over `tree` (the folders), `panel` (the pull request), `sheet` (a file and its changes), `cards` (threads under a line), `bars`, `about` and `quick` (quick open). |
+| `review.markdown`, `review.syntax`, `review.diff`, `review.inline` | What both need: Markdown in blocks, colours of code, diffs, and which words of a line changed. |
+
 ## What is there, and what isn't
 
 CheapHand shows one review in a piece of its window. What can't be reached from there isn't here: the lists of reviews and of comments, searches in them, stacks, tags and archives of reviews, the finishing of pull requests by hand, chips and cards of agents' sessions, the Calls panel, verdicts of an agent on its own work, and review-base's own terminal, which CheapHand hides.

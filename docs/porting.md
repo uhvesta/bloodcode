@@ -19,7 +19,11 @@ The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `59
 | `tui` | `term` | Blood has a package `tui` |
 | `cli` | `cli` | the program `cheaphand` |
 | `testkit` | `testkit` | |
-| `desktop`, and what it uses of review-base | `desktop`, `review` | |
+| (gpui) | `boxes` | layout, text and clicks as plain values, without a window |
+| (gpui) | `easel` | draws that by Blood's `ui`, and hears its input |
+| (review-base-app, knowledge-base-app) | `review` | the page with a pull request and the editor, see [its notes](../review/README.md) |
+| | `pictures` | pictures of the pages without a display, to hold against those of the Rust app |
+| `desktop` | `desktop` | |
 
 `crates/core/src/shell/parse.rs` is `agent/shell/parse.blood`. A package has one namespace for what others use, `agent`, and a file whose private names would clash with another's has one of its own below it, such as `agent.shell.parse`. Tests stand in `parse_tests.blood` beside it, with the names of the Rust tests as their titles, in words: `a_file_comes_in` is `test "a file comes in"`.
 

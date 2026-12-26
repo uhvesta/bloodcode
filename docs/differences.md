@@ -59,3 +59,17 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - Folders are gone through by the names in them, and not as the disk happens to list them. That shows where several losses are told in one line.
 - A program whose output is longer than 128 MB counts as one that failed. The Rust app takes all of it.
 - (From the Rust app) A large file that came with a move and was laid out in a checkout that was there stays when that move is dropped. It is in none of the copies, so nothing knows of it.
+
+## The page with a review
+
+- Letters are drawn by other means, so their edges differ. In code of 13 points small letters are a pixel lower, and light text on dark is a little thinner. Places and colours are the same; of a page between 0.2 and 2 of a hundred points differ, all of them of letters and icons.
+- `ui` can't turn off the joined letters of a font on every platform, so the fonts come without them. It doesn't slant a font either, as GPUI does for comments, so there is a slanted JetBrains Mono, made by `scripts/fonts.py`.
+- Icons are letters of a font and not drawings, since `ui` draws no SVG. They stand up to half a pixel elsewhere.
+- The pointer looks the same everywhere: `ui` has no other pointers. What it should look like is known (`Frame.cursor_at`).
+- The page is one thing for the window, which reads no names of buttons or lines to somebody who can't see it. The Rust app names them.
+- What an input method has not finished yet isn't shown in the page's own fields. What it sends in the end is taken.
+- Lines are broken by the rules of UAX #14 that matter to prose and code, and words are marked by those of UAX #29, not by all of both. Text that is cut ends after a whole character, not a whole cluster.
+- The editor has no bars to scroll by. The wheel, two fingers and the keys scroll it.
+- An editor moves to the side by as much as its longest line needs from the start. GPUI measures some lines and grows as others come into view.
+- In Unified a mark over removed and added lines copies all of them. GPUI's copies those of the side where it began.
+- Times of day go by one distance from Greenwich that whoever embeds the page says, and not by the rules of a time zone.
