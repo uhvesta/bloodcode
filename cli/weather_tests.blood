@@ -1,0 +1,117 @@
+/// A port that leads to another one, over a wire that can be slow or cut.
+namespace cli.weather
+
+struct Sky {
+    /// Bytes a second that the wire carries, 0 for all it can, and whether it is there.
+    speed: u64 = 0
+    there: bool = true
+    over: bool = false
+    /// All that went over it.
+    went: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub linear struct Weather {
+    pub port: u16
+    priv sky: std.sync.Shared<std.sync.Mutex<Sky>>
+    priv crew: rt.Crew
+}
+
+linear struct Gate { listener: std.os.Fd, to: u16, sky: std.sync.Shared<std.sync.Mutex<Sky>> }
+
+linear struct Way { from: std.os.Fd, to: std.os.Fd, sky: std.sync.Shared<std.sync.Mutex<Sky>> }
+
+/// How often a wire looks whether it is still there, in milliseconds.
+const LOOK: u64 = 10
+
+pub fn Weather.new(to: u16) -> Weather needs { rt.World } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 }) catch { e => testkit.stop(rt.io_text(e)) }
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let sky = std.sync.Shared.new_mutex(Sky {})
+    let crew = rt.Crew.new()
+    match std.sys.Thread.spawn(Gate { listener: move listener, to, sky: sky.share() }, rt.named("gate"), { move g => serve(move g) }) {
+        .Ok(t) => crew.keep(move t)
+        .Err(e) => { let_go(rt.arg_of(move e)); testkit.stop<()>("no thread") }
+    }
+    Weather { port, sky: move sky, crew: move crew }
+}
+
+pub fn Weather.there(w: Weather, on: bool) { w.sky.with_mutex { mut s => s.there = on } }
+pub fn Weather.speed(w: Weather, most: u64) { w.sky.with_mutex { mut s => s.speed = most } }
+pub fn Weather.went(w: Weather) -> str { w.sky.with_mutex { mut s => std.text.from_utf8_lossy(s.went.view_of()) } }
+
+pub fn Weather.end(move w: Weather) {
+    let Weather { port: _, sky, crew } = move w
+    sky.with_mutex { mut s => s.over = true }
+    rt.Crew.end(move crew)
+    std.sync.Shared.release_mutex_with(move sky) { move _s => }
+}
+
+fn let_go(move g: Gate) needs { std.sys.Net } {
+    let Gate { listener, to: _, sky } = move g
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex_with(move sky) { move _s => }
+}
+
+fn over(s: std.sync.Shared<std.sync.Mutex<Sky>>) -> bool { s.with_mutex { mut s => s.over } }
+fn is_there(s: std.sync.Shared<std.sync.Mutex<Sky>>) -> bool { s.with_mutex { mut s => s.there } }
+
+fn serve(move g: Gate) needs { rt.World } {
+    let crew = rt.Crew.new()
+    while !over(g.sky) {
+        let near = match try std.sys.Net.accept(g.listener) {
+            .Ok(s) => move s
+            .Err(_) => { cli.kit.wait(2); continue }
+        }
+        if !is_there(g.sky) { std.sys.Net.close_quiet(move near); continue }
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(g.to), .None) {
+            .Ok(far) => pair(move near, move far, g.sky, mut crew)
+            .Err(_) => std.sys.Net.close_quiet(move near)
+        }
+    }
+    let_go(move g)
+    rt.Crew.end(move crew)
+}
+
+/// Both ways of a connection, each on a thread that has the two ends for itself.
+fn pair(move near: std.os.Fd, move far: std.os.Fd, sky: std.sync.Shared<std.sync.Mutex<Sky>>, mut crew: rt.Crew) needs { rt.World } {
+    let near2 = rt.Wires.second(near) catch { e => { std.sys.Net.close_quiet(move near); std.sys.Net.close_quiet(move far); return testkit.stop(rt.io_text(e)) } }
+    let far2 = rt.Wires.second(far) catch { e => { std.sys.Net.close_quiet(move near); std.sys.Net.close_quiet(move near2); std.sys.Net.close_quiet(move far); return testkit.stop(rt.io_text(e)) } }
+    go(Way { from: move near, to: move far, sky: sky.share() }, mut crew)
+    go(Way { from: move far2, to: move near2, sky: sky.share() }, mut crew)
+}
+
+fn go(move w: Way, mut crew: rt.Crew) needs { rt.World } {
+    match std.sys.Thread.spawn(move w, rt.named("wire"), { move w => carry(move w) }) {
+        .Ok(t) => crew.keep(move t)
+        .Err(e) => carry(rt.arg_of(move e))
+    }
+}
+
+fn carry(move w: Way) needs { rt.World } {
+    let Way { from, to, sky } = move w
+    let slot = std.sync.IoSlot.new()
+    let src = slot.io(from.borrow(), std.sys.Interest.of(.Readable)) ?? std.sync.WaitSource.none()
+    let some = std.bytes.Bytes.new()
+    let cut = false
+    while src.is_valid() {
+        cut = !is_there(sky) || over(sky)
+        if cut { break }
+        let ready = std.sync.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + LOOK * rt.MILLI)) catch { _ => break }
+        if ready is .None { continue }
+        some.clear()
+        let n = std.sys.Net.recv_upto(from, mut some, 2048) ?? 0
+        if n == 0 { break }
+        let speed = sky.with_mutex { mut s => s.speed }
+        if speed > 0 { cli.kit.wait(n * 1000 / speed) }
+        sky.with_mutex { mut s => s.went.push_bytes(some.view_of()) }
+        if (try std.sys.Net.send(to, some.view_of())).is_err() { break }
+    }
+    if src.is_valid() { let _ = try slot.remove(src) }
+    let _ = try std.sync.IoSlot.close(move slot)
+    // The other way may still have something to say.
+    if cut { rt.Wires.cut(from); rt.Wires.cut(to) } else { let _ = try std.sys.Net.shutdown_write(to) }
+    std.sys.Net.close_quiet(move from)
+    std.sys.Net.close_quiet(move to)
+    std.sync.Shared.release_mutex_with(move sky) { move _s => }
+}

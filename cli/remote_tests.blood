@@ -1,0 +1,562 @@
+/// A session on another machine, with the real `ssh` and `sshd`. The other machine is this one, as
+/// it looks to whoever signs in: another home, another cheaphand folder, and a wire in between that
+/// can be slow or cut.
+namespace cli.remote.tests
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+priv fn says(s: str) -> testkit.Say { testkit.says(s) }
+
+/// The `sshd` of this machine, or the one that `$CHEAPHAND_TEST_SSHD` names.
+priv fn sshd_program() -> Option<str> needs { rt.World } {
+    if rt.Own.env().lookup("CHEAPHAND_TEST_SSHD") is .Some(at) { return .Some(at) }
+    for at in ["/usr/sbin/sshd", "/usr/bin/sshd"] { if rt.exists(at) { return .Some(at.clone()) } }
+    .None
+}
+
+linear struct Box {
+    /// The machine that sessions run on.
+    w: testkit.World
+    weather: cli.weather.Weather
+    /// What the user's own machine has.
+    near: std.r#test.TempDir
+    sshd: i32
+}
+
+/// A port for a program that is yet to start. The system gives none of these to anybody who asks for
+/// any, as the other tests do meanwhile.
+priv fn free_port() -> u16 needs { rt.World } {
+    let port = 20_000 + std.sys.Clock.now() / 1000 % 12_000
+    while true {
+        if (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 1 })) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return port.to_u16()
+        }
+        port += 1
+    }
+    0
+}
+
+/// `None` where there is nothing to test with, which is said.
+priv fn Box.new(script: testkit.Script) -> Option<Box> needs { rt.World, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let sshd: Option<str> = if std.os.linux() { sshd_program() } else { .None }
+    let .Some(w) = testkit.World.new(script)? else { return .None }
+    let .Some(sshd) = sshd else {
+        testkit.World.end(move w)
+        std.sys.Stdio.eprintln("Not tested: there is no sshd here, or none that these tests know.")
+        return .None
+    }
+    let near = match try std.r#test.TempDir.new_in("/tmp", "t") { .Ok(d) => move d, .Err(e) => { testkit.World.end(move w); fail e } }
+    let at = near.path()
+    let own = rt.Own.env()
+    for n in ["host", "user"] {
+        let o = cli.kit.run_in(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "$at/$n"], at, own)
+        check(o.code == 0, o.err)
+    }
+    let _ = try rt.make_dirs("$at/home", 0o700)
+    let _ = try rt.write_into("$at/keys", agent.text_of_file("$at/user.pub") ?? "")
+    let _ = try rt.make_dirs(w.path(".local/bin"), 0o755)
+    let _ = try std.sys.Fs.symlink(cli.kit.program(), w.path(".local/bin/cheaphand"))
+    // As root it wants this one, though it is empty.
+    let _ = try rt.make_dirs("/run/sshd", 0o755)
+    let port = free_port()
+    // The variables of the other machine. PATH is what its profile makes of it.
+    let env: Vec<str> = []
+    for one in cli.kit.envs(w.env()) { if !one.starts_with("PATH=") { env.push("\"$one\"") } }
+    let _ = try rt.write_into("$at/sshd_config", "Port $port\nListenAddress 127.0.0.1\nHostKey $at/host\nAuthorizedKeysFile $at/keys\nStrictModes no\nPidFile none\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin yes\nSetEnv ${std.text.join(env, " ")}\n")
+    let pid = cli.kit.beside([sshd, "-D", "-e", "-f", "$at/sshd_config"], at, own, "$at/sshd.log")
+    let weather = cli.weather.Weather.new(port)
+    let _ = try rt.write_into("$at/ssh_config", "Host box\nHostName 127.0.0.1\nPort ${weather.port}\nIdentityFile $at/user\nIdentitiesOnly yes\nUserKnownHostsFile $at/known\nStrictHostKeyChecking accept-new\n")
+    let b = Box { w: move w, weather: move weather, near: move near, sshd: pid }
+    let from = std.sys.Clock.now()
+    while true {
+        let ran = cli.kit.run_in(["ssh", "-F", b.at("ssh_config"), "-o", "BatchMode=yes", "box", "true"], b.near.path(), own)
+        if ran.code == 0 { break }
+        check(std.sys.Clock.now() < from + 10 * rt.SECOND, "sshd doesn't let anyone in: ${ran.err}\n${agent.text_of_file(b.at("sshd.log")) ?? ""}")
+        cli.kit.wait(100)
+    }
+    .Some(move b)
+}
+
+priv fn Box.end(move b: Box) needs { rt.World } {
+    // It would wait half an hour for a window that was killed.
+    let _ = b.there(["stop"])
+    let Box { w, weather, near, sshd } = move b
+    cli.kit.finish(sshd)
+    cli.weather.Weather.end(move weather)
+    near.close_quiet()
+    testkit.World.end(move w)
+}
+
+priv fn Box.at(b: Box, n: str) -> str { "${b.near.path()}/$n" }
+
+/// The program on the other machine.
+priv fn Box.there(b: Box, args: Vec<str>) -> cli.kit.Did needs { rt.World } { cli.kit.cheaphand(b.w, args) }
+
+/// What programs have on the user's own machine.
+priv fn Box.env(b: Box) -> Map<str, str> needs { rt.World } {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", rt.Own.env().lookup("PATH") ?? "")
+    env.insert("HOME", b.near.path())
+    env.insert("CHEAPHAND_HOME", b.at("home"))
+    env.insert("CHEAPHAND_SSH", "ssh -F ${b.at("ssh_config")}")
+    env
+}
+
+priv fn Box.open(b: Box, args: Vec<str>) -> cli.pty.Window needs { rt.World } { cli.pty.Window.of(args, b.near.path(), b.env()) }
+
+priv fn text_at(at: str) -> str needs { std.sys.Fs } { agent.text_of_file(at) ?? "" }
+
+/// As many times as `what` stands in it.
+priv fn times(all: str, what: str) -> u64 {
+    let n: u64 = 0
+    for _ in all.split(what) { n += 1 }
+    n - 1
+}
+
+@timeout(ms: 900000)
+test "a session on another machine" {
+    provide { rt.Real } {
+        let .Some(b) = Box.new(testkit.Script.new([
+            testkit.bash("pwd && for i in 1 2 3 4 5 6 7 8; do echo \"line $$i\"; sleep 0.5; done"), says("It counted to **eight**."), says("A red square."),
+        ]))? else { return }
+        defer Box.end(move b)
+        // The settings of the window are of this machine.
+        rt.write_into(b.at("home/config.json"), "{\"details\":\"all\",\"model\":\"of-this-machine\"}")?
+        {
+            let t = b.open(["--host", "box:work", "count", "for", "me"])
+            defer cli.pty.Window.close(move t)
+            t.sees("box:")
+            t.sees("on box")
+            t.sees("line 2")
+            check(t.text().contains(b.w.path("work")), t.text())
+
+            // The wire is cut in the middle of the turn, and nothing that was missed stays away.
+            b.weather.there(false)
+            t.sees("Connecting to box again")
+            t.press("and more\r")
+            cli.kit.wait(3000)
+            assert !t.text().contains("eight.")
+            b.weather.there(true)
+            t.sees("It counted to eight.")
+            for n in 1..9 { check(times(t.text(), "line $n") == 1, "line $n in\n${t.text()}") }
+            t.until("the end of that", { s => !s.contains("Connecting") })
+            t.sees("A red square.")
+
+            // The conversation is written here, and not there.
+            t.press("/export talk.md\r")
+            // The folder's name is longer than in Rust, and the line may be broken anywhere.
+            t.until("where it was written", { s => s.contains("Wrote the conversation to") && s.contains("machine.") })
+            let talk = text_at(b.at("talk.md"))
+            check(talk.contains("count for me"), talk)
+            assert !rt.exists(b.w.path("work/talk.md"))
+
+            t.press("\x04")
+            assert t.wait() == 0
+        }
+        let env = b.env()
+        env.insert("TERM", "dumb")
+        let list = cli.kit.run_in([cli.kit.program(), "--host", "box", "-c"], b.near.path(), env)
+        check(list.err.contains("needs a terminal"), list.err)
+        {
+            // Without a folder it is that of the latest session.
+            let t = b.open(["--host", "box", "-c"])
+            defer cli.pty.Window.close(move t)
+            t.sees("It counted to eight.")
+            t.sees("A red square.")
+            // What new sessions begin with there is a setting of that machine, and says so.
+            t.press("/settings permissions never\r")
+            t.sees("on box")
+            // The wire takes its time.
+            for _ in 0..200 {
+                if cli.kit.text_at(cli.kit.json(b.w.read("home/config.json")), "permissions") == "never" { break }
+                let _ = t.listen(50)
+            }
+            assert cli.kit.text_at(cli.kit.json(b.w.read("home/config.json")), "permissions") == "never"
+            let here = text_at(b.at("home/config.json"))
+            check(!here.contains("permissions"), here)
+        }
+        assert b.w.model.asked().len() == 3
+    }
+}
+
+@timeout(ms: 900000)
+test "a machine that gets another cheaphand is there again after it" {
+    provide { rt.Real } {
+        let .Some(b) = Box.new(testkit.Script.new([says("First."), says("Second.")]))? else { return }
+        defer Box.end(move b)
+        let t = b.open(["--host", "box:work", "one"])
+        defer cli.pty.Window.close(move t)
+        t.sees("First.")
+        let at = b.w.path(".local/bin/cheaphand")
+        std.sys.Fs.rename(at, b.w.path("aside"))?
+        assert b.there(["stop"]).code == 0
+        t.sees("cheaphand isn't on box")
+        t.press("two\r")
+        std.sys.Fs.rename(b.w.path("aside"), at)?
+        t.sees("Second.")
+    }
+}
+
+@timeout(ms: 900000)
+test "a slow wire and a picture" {
+    provide { rt.Real } {
+        let .Some(b) = Box.new(testkit.Script.new([says("A red square."), says("Done.")]))? else { return }
+        defer Box.end(move b)
+        let t = b.open(["--host", "box:work"])
+        defer cli.pty.Window.close(move t)
+        t.sees("on box")
+        t.sees("scripted")
+        b.weather.speed(30_000)
+        // Noise, so that it doesn't get smaller on the way.
+        let n: u64 = 1
+        let picture = std.bytes.Bytes.new()
+        picture.push_bytes(b"\x89PNG\r\n\x1a\n")
+        for _ in 0..200_000 {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+            picture.push_byte((n >> 33 & 0xff).to_u8())
+        }
+        rt.write_into(b.at("shot.png"), picture.view_of())?
+        t.press("what is this? @${b.at("shot.png")}\r")
+        // It is longer on its way than a wire may be silent, but it moves.
+        t.sees("A red square.")
+        let kept = std.sys.Fs.list(b.w.path("home/received"))?
+        assert kept.len() == 1
+        assert cli.kit.run(b.w, ["cmp", b.w.path("home/received/${kept[0].name}"), b.at("shot.png")]).code == 0
+    }
+}
+
+@timeout(ms: 900000)
+test "why there is no connection" {
+    provide { rt.Real } {
+        let .Some(b) = Box.new(testkit.Script.new([]))? else { return }
+        defer Box.end(move b)
+        shows(b, ["--host=-x"], "names no machine")
+        shows(b, ["--host", "box", "-p", "hi"], "ssh box 'cd FOLDER")
+        b.w.write("home/config.json", "{\"model\": 3}")
+        shows(b, ["--host", "box"], "On box:")
+        b.w.write("home/config.json", "{}")
+        {
+            let t = answer(b, "The Copilot runtime isn't on box yet", "n\r")
+            defer cli.pty.Window.close(move t)
+            t.sees("cheaphand setup")
+            assert t.wait() != 0
+        }
+        let _ = try std.sys.Fs.remove(b.w.path(".local/bin/cheaphand"))
+        assert !rt.exists(b.w.path(".local/bin/cheaphand"))
+        {
+            let t = answer(b, "cheaphand isn't on box", "n\r")
+            defer cli.pty.Window.close(move t)
+            assert t.wait() != 0
+        }
+        {
+            // This machine's own is copied there.
+            let t = answer(b, "Copy this one", "\r")
+            defer cli.pty.Window.close(move t)
+            t.sees("The Copilot runtime isn't on box yet")
+            assert cli.kit.run(b.w, ["cmp", b.w.path(".local/bin/cheaphand"), cli.kit.program()]).code == 0
+        }
+        b.weather.there(false)
+        shows(b, ["--host", "box"], "box can't be reached")
+    }
+}
+
+/// It says this and fails.
+priv fn shows(b: Box, args: Vec<str>, part: str) needs { rt.World } {
+    let t = b.open(args)
+    defer cli.pty.Window.close(move t)
+    t.sees(part)
+    check(t.wait() != 0, part)
+}
+
+priv fn answer(b: Box, part: str, key: str) -> cli.pty.Window needs { rt.World } {
+    let t = b.open(["--host", "box"])
+    t.sees(part)
+    t.press(key)
+    move t
+}
+
+/// A server that `ssh` started has no terminal, and must not get one from the user's own shells.
+@timeout(ms: 900000)
+test "a terminal there leaves the server alone" {
+    provide { rt.Real } {
+        let .Some(b) = Box.new(testkit.Script.new([]))? else { return }
+        defer Box.end(move b)
+        let start = "'cd / && (exec setsid cheaphand serve > /dev/null 2>&1 < /dev/null &)'"
+        let line = "ssh -F ${b.at("ssh_config")} box \"PATH=\\$$PATH:\\$$HOME/.local/bin; sh -c $start\""
+        let ran = cli.kit.run_in(["sh", "-c", line], b.near.path(), rt.Own.env())
+        check(ran.code == 0, ran.err)
+        let c = cli.kit.connect(b.w.path("home"))
+        defer client.Client.end(move c)
+        let shell = c.call("shell.open", serde.obj([("session", serde.string("s")), ("cwd", serde.string(b.w.path("work"))), ("cols", serde.num(80)), ("rows", serde.num(20))])) catch { e => testkit.stop(e.text()) }
+        let _ = c.call("shell.close", serde.obj([("shell", shell.get("id") ?? .Null)])) catch { e => testkit.stop<std.json.Value>(e.text()) }
+        cli.kit.wait(500)
+        assert (try c.info()).is_ok()
+    }
+}
+
+/// A port that the user forwards by hand, as with `ssh -L`.
+@timeout(ms: 900000)
+test "through a port of ones own" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([says("Hi there.")]))? else { return }
+        defer testkit.World.end(move w)
+        let port = free_port()
+        let server = cli.kit.beside([cli.kit.program(), "serve", "--port", "$port"], w.path("work"), w.env())
+        defer cli.kit.finish(server)
+        let near = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer near.close_quiet()
+        let weather = cli.weather.Weather.new(port)
+        defer cli.weather.Weather.end(move weather)
+        let from = std.sys.Clock.now()
+        while w.read("home/token") == "" {
+            check(std.sys.Clock.now() < from + 10 * rt.SECOND, "no token")
+            cli.kit.wait(20)
+        }
+        for (token, part) in [("", "CHEAPHAND_TOKEN"), ("wrong", "The token is wrong.")] {
+            let t = by_port(weather.port, w.path("work"), near.path(), token)
+            defer cli.pty.Window.close(move t)
+            t.sees(part)
+        }
+        let t = by_port(weather.port, w.path("work"), near.path(), w.read("home/token"))
+        defer cli.pty.Window.close(move t)
+        t.sees("Hi there.")
+        t.sees("on localhost:${weather.port}")
+        // The list of sessions, which can be a megabyte, isn't waited for where a folder is named.
+        let went = weather.went()
+        check(went.contains("\"method\":\"session.open\"") && !went.contains("\"method\":\"session.list\""), went)
+    }
+}
+
+priv fn by_port(port: u16, work: str, near: str, token: str) -> cli.pty.Window needs { rt.World } {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", near.clone())
+    env.insert("CHEAPHAND_TOKEN", token.clone())
+    cli.pty.Window.of(["--connect", "$port", "-C", work.clone(), "hello", "there"], near, env)
+}
+
+/// The desktop app has the program beside it, where no PATH leads, and says to run it.
+@timeout(ms: 900000)
+test "a terminal finds the program that serves it" {
+    provide { rt.Real } {
+        let .Some(w) = testkit.World.new(testkit.Script.new([]))? else { return }
+        defer testkit.World.end(move w)
+        let env = w.env()
+        env.insert("PATH", "/usr/bin:/bin")
+        env.insert("SHELL", "/bin/sh")
+        let server = cli.kit.beside([cli.kit.program(), "serve"], w.path("work"), env)
+        defer cli.kit.finish(server)
+        let c = cli.kit.connect(w.path("home"))
+        defer client.Client.end(move c)
+        let shell = c.call("shell.open", serde.obj([("session", serde.string("s")), ("cwd", serde.string(w.path("work"))), ("cols", serde.num(200)), ("rows", serde.num(20))])) catch { e => testkit.stop(e.text()) }
+        // cheaphand --version > said; echo over >> said
+        let line = "Y2hlYXBoYW5kIC0tdmVyc2lvbiA+IHNhaWQ7IGVjaG8gb3ZlciA+PiBzYWlkCg=="
+        let _ = c.call("shell.write", serde.obj([("shell", shell.get("id") ?? .Null), ("data", serde.string(line))])) catch { e => testkit.stop<std.json.Value>(e.text()) }
+        let from = std.sys.Clock.now()
+        while !w.read("work/said").contains("over") {
+            check(std.sys.Clock.now() < from + 20 * rt.SECOND, "it says nothing")
+            cli.kit.wait(20)
+        }
+        check(w.read("work/said").starts_with("cheaphand "), w.read("work/said"))
+    }
+}
+
+/// Waits until a machine that was added is connected.
+priv fn up(mut t: cli.pty.Window, name: str) needs { rt.World } {
+    let from = std.sys.Clock.now()
+    while true {
+        t.press("/machine\r")
+        t.sees("Machines")
+        let there = false
+        for l in t.text().split("\n") { if l.contains(name) && l.contains("connected") { there = true } }
+        t.press("\x1b")
+        t.until("the list gone", { s => !s.contains("among") && !s.contains("Machines") })
+        if there { return }
+        check(std.sys.Clock.now() < from + 20 * rt.SECOND, t.text())
+        cli.kit.wait(200)
+    }
+}
+
+/// One window on this machine and two others: one that lets the user in at once, and one that is
+/// slow, that `ssh` doesn't know yet, and whose key has a passphrase.
+@timeout(ms: 900000)
+test "several machines in one window" {
+    provide { rt.Real } {
+        let counts = "for i in 1 2 3 4 5 6 7 8; do echo \"line $$i\"; sleep 0.5; done"
+        let .Some(a) = Box.new(testkit.Script.new([testkit.bash(counts), says("It counted to **eight**.")]))? else { return }
+        defer Box.end(move a)
+        let .Some(b) = Box.new(testkit.Script.new([says("Slowly, but I am here.")]))? else { return }
+        defer Box.end(move b)
+        let .Some(here) = testkit.World.new(testkit.Script.new([says("Here I am.")]))? else { return }
+        defer testkit.World.end(move here)
+        here.set("details", serde.string("all"))
+        b.weather.speed(40_000)
+        assert cli.kit.run_in(["ssh-keygen", "-q", "-p", "-P", "", "-N", "open sesame", "-f", b.at("user")], b.near.path(), rt.Own.env()).code == 0
+        std.sys.Fs.remove(b.at("known"))?
+        let slow = text_at(b.at("ssh_config")).replace("Host box", "Host slow").replace("accept-new", "ask")
+        rt.write_into(a.at("both"), "${text_at(a.at("ssh_config"))}$slow")?
+        let env = here.env()
+        env.insert("CHEAPHAND_SSH", "ssh -F ${a.at("both")}")
+        {
+            let t = cli.pty.Window.of(["hello"], here.path("work"), env)
+            defer cli.pty.Window.close(move t)
+            t.sees("Here I am.")
+            t.press("/machine box\r")
+            up(mut t, "box")
+            t.press("/machine slow\r")
+            t.sees("ssh asks, for slow")
+            t.sees("fingerprint is")
+            // Enter alone is no yes.
+            t.press("\r")
+            t.press("yes")
+            t.sees("> yes")
+            t.press("\r")
+            t.sees("Enter passphrase for key")
+            t.press("open sesame")
+            t.sees("> •••••••••••")
+            t.press("\r")
+            t.until("the way", { s => !s.contains("ssh asks") })
+            up(mut t, "slow")
+            assert !t.said().contains("sesame")
+            let list = here.read("home/config.json")
+            check(list.contains("\"box\"") && list.contains("\"slow\""), list)
+
+            // A session there, whose wire is cut in the middle of a turn.
+            t.press("/machine box\r")
+            t.sees("New session there")
+            t.press("\r")
+            t.sees("on box")
+            t.sees("scripted")
+            t.press("count for me\r")
+            t.sees("line 2")
+            a.weather.there(false)
+            t.sees("Connecting to box again")
+            cli.kit.wait(3000)
+            a.weather.there(true)
+            t.sees("It counted to eight.")
+            for n in 1..9 { check(times(t.text(), "line $n") <= 1, t.text()) }
+            // And one on the slow machine, straight from there.
+            t.press("/machine slow\r")
+            t.sees("New session there")
+            t.press("\r")
+            t.sees("on slow")
+            t.press("are you there?\r")
+            t.sees("Slowly, but I am here.")
+
+            // All are in one list, wherever the window is.
+            t.press("/resume hello\r")
+            t.sees("on this computer")
+            t.press("\r")
+            t.sees("Here I am.")
+            t.until("this machine", { s => !s.contains("on slow") })
+            t.press("\x04")
+            assert t.wait() == 0
+        }
+        // A machine that is away has its sessions in the list all the same.
+        a.weather.there(false)
+        {
+            let t = cli.pty.Window.of([], here.path("work"), env)
+            defer cli.pty.Window.close(move t)
+            t.sees("scripted")
+            t.press("/resume count\r")
+            t.sees("on box")
+            t.press("\r")
+            t.sees("Connecting to box again")
+            a.weather.there(true)
+            t.sees("It counted to eight.")
+        }
+        assert b.w.model.asked().len() == 1
+    }
+}
+
+/// Runs a line with `git` as Ann, and gives what it says.
+priv fn git(at: str, line: str) -> str needs { rt.World } {
+    let who = "git -c user.name=Ann -c user.email=ann@example.org -c init.defaultBranch=main "
+    let o = cli.kit.run_in(["sh", "-ec", line.replace("git ", who)], at, rt.Own.env())
+    check(o.code == 0, "$line: ${o.out}${o.err}")
+    text.trim(o.out).to_owned()
+}
+
+/// From this machine to another and back, with code that is nowhere else, over a wire that is cut in
+/// the middle of it.
+@timeout(ms: 900000)
+test "a session moves to another machine and back" {
+    provide { rt.Real } {
+        let .Some(b) = Box.new(testkit.Script.new([testkit.bash("echo three >>a.txt"), says("Three is there.")]))? else { return }
+        defer Box.end(move b)
+        let .Some(here) = testkit.World.new(testkit.Script.new([testkit.bash("echo two >>a.txt"), says("Two is there."), says("Home again.")]))? else { return }
+        defer testkit.World.end(move here)
+        let work = here.path("work")
+        let there = b.w.path("work")
+        assert cli.kit.run(here, ["rm", "-rf", there.clone(), "$work/.git"]).code == 0
+        here.write("work/a.txt", "one\n")
+        here.write("work/.gitignore", ".env\n")
+        let _ = git(work, "git init -q; git add .; git commit -qm first; git checkout -qb try")
+        let _ = git(work, "head -c 3000000 /dev/urandom >new.bin; echo KEY=1 >.env")
+        let env = here.env()
+        env.insert("CHEAPHAND_SSH", "ssh -F ${b.at("ssh_config")}")
+        let t = cli.pty.Window.of(["-m", "scripted", "write two"], work, env)
+        defer cli.pty.Window.close(move t)
+        t.sees("Two is there.")
+        t.press("/move box\r")
+        t.sees("Moving sessions is off.")
+        t.press("/settings move_sessions on\r")
+        t.sees("move_sessions is true")
+        t.press("/move box\r")
+        t.sees("There is no other machine")
+        t.press("/machine box\r")
+        up(mut t, "box")
+        // Whoever has the other machine is asked too.
+        t.press("/move box\r")
+        t.sees("Moving sessions is off on box")
+        assert cli.kit.run_in([cli.kit.program(), "config", "move_sessions", "on"], b.near.path(), b.w.env()).code == 0
+
+        b.weather.speed(400_000)
+        t.press("/move\r")
+        t.sees("Move this session to")
+        t.press("\r")
+        t.sees("to box?")
+        t.sees("the branch try")
+        t.sees(".env")
+        t.press("\r")
+        t.sees("% of 3 MB")
+        t.until("some of it", { s => !s.contains(" 0% of") && s.contains("% of") })
+        b.weather.there(false)
+        cli.kit.wait(4000)
+        // Nothing of it shows there, and nothing went here.
+        assert (std.sys.Fs.list(b.w.path("home/sessions")) ?? []).is_empty()
+        assert rt.exists("$work/new.bin")
+        b.weather.speed(0)
+        b.weather.there(true)
+        t.sees("Moved here from")
+        t.sees("on box")
+        assert text_at("$there/a.txt") == "one\ntwo\n"
+        assert cli.kit.run(here, ["cmp", "$there/new.bin", "$work/new.bin"]).code == 0
+        assert !rt.exists("$there/.env")
+        let state = "git status --porcelain --branch; git log --format=%H"
+        check(git(there, state) == git(work, state), git(there, state))
+
+        // The one that stayed is no longer the one to go on with.
+        let on = cli.kit.cheaphand(here, ["-c", "-p", "more"])
+        check(on.err.contains("no session to continue"), on.err)
+        let list = cli.kit.cheaphand(here, ["sessions"])
+        check(list.out.contains("moved to box"), list.out)
+
+        t.press("write three\r")
+        t.sees("Three is there.")
+        let asked = serde.encode(b.w.model.asked()[0])
+        assert asked.contains("write two") && asked.contains("Two is there.")
+        t.press("/move here\r")
+        t.sees("to this computer?")
+        t.press("\r")
+        t.until("back", { s => s.contains("Moved here from") && !s.contains("to this computer") })
+        check(text_at("$work/a.txt") == "one\ntwo\nthree\n", t.text())
+        t.press("are you back?\r")
+        t.sees("Home again.")
+        let all = here.model.asked()
+        assert serde.encode(all[all.len() - 1]).contains("Three is there.")
+        assert text_at("$work/.env") == "KEY=1\n"
+
+        t.press("/quit\r")
+        assert t.wait() == 0
+    }
+}
