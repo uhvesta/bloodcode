@@ -40,4 +40,4 @@ Of 18,000 of these scripts with 4.4 million lines, all were the same but one, in
 
 After each step the two have to want the same done, every event, call and answer to the byte, and have to stand the same: 29 flags, 12 counts, the conversation, the messages to go back to, what is owed, held, parked and summarized. Files that one writes, only it reads, under the same path for both.
 
-In 260 sessions with 78,000 steps there was no difference but the one that differences.md names.
+In 1,600 sessions with 439,000 steps there was no difference but the one that differences.md names.

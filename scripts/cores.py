@@ -146,6 +146,8 @@ class Session:
         self.pills = []
         self.is_ = None
         self.opening = self.stopped = False
+        # A user who says and takes back faster than the runtime answers.
+        self.hasty = r.random() < 0.2
         own = r.random() < 0.5
         self.opts = dict(own_provider=own, compact=r.random() < 0.8, compact_keep=r.choice(["", " names "]), autopilot_turns=r.choice([0, 2, 5]),
                          goal_turns=r.choice([0, 3]), most_credits=r.choice([0, 0, 1]), plan_model=r.choice(["", "", "planner", "claude-haiku-4.5"]),
@@ -503,6 +505,22 @@ class Session:
             ("background", dict(call="c1")), ("kill", dict(id="t"))])
         return self.tell(what, **params)
 
+    def haste(self):
+        r = self.r
+        x = r.random()
+        if x < 0.25:
+            return self.tell("prompt", text=r.choice([w for w in WORDS if w.strip()]), queue=r.random() < 0.1)
+        if x < 0.5:
+            return self.tell(r.choice(["unqueue", "take_back", "take_back"]), id=r.choice(self.waits or [0]) if r.random() < 0.3 else 0)
+        if x < 0.55:
+            return self.tell("force")
+        if x < 0.7 and self.queue:
+            name = r.choice(list(self.queue))
+            return self.reads(self.queue.pop(name), name if r.random() < 0.7 else None)
+        if self.calls:
+            return self.answer(*self.calls.pop(0 if r.random() < 0.6 else r.randrange(len(self.calls))))
+        return self.tell("prompt", text="more")
+
     def edit(self):
         """The model edits what it has of its context: leaves out some of it, or writes something else."""
         r = self.r
@@ -592,6 +610,8 @@ class Session:
             self.opening = False
             how = r.choice([""] * 24 + ["setup"] + ["runtime"] * 4)
             return self.do(dict(op="opened", how=how, why=r.choice(["no tier", "Model gone", "broken"])))
+        if self.hasty and self.is_["is"][2] and r.random() < 0.6:
+            return self.haste()
         x = r.random()
         if self.judge and x < 0.1:
             return self.do(dict(op="judged", id=self.judge.pop(0), how=r.choice(["", "no", "err"]), why="hm"))
