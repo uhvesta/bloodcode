@@ -1,0 +1,539 @@
+/// cheaphand's own record of its sessions, one folder each under `sessions/`. The runtime keeps the
+/// conversations; this says which are cheaphand's, and where each ran.
+namespace agent
+
+/// How a session came about that an agent handed something off to.
+pub const HANDED: str = "handed"
+/// How a session came to be that goes on with one of Copilot CLI's.
+pub const FROM_CLI: str = "copilot"
+
+/// How a session came from another one.
+@derive(serde.Json, Eq, Show)
+pub struct Origin {
+    /// The session it came from, or empty.
+    pub from: str = ""
+    /// `fork`, `rewind`, `agent` for one that the agent of that session started because its user
+    /// asked for it, `handed` for one that it handed something off to, `copilot` for a copy of one of
+    /// Copilot CLI, or the kind of a chat beside it, such as `side` or `intent`.
+    pub how: str = ""
+    /// The message it stops before, or empty for all of them.
+    pub at: str = ""
+    /// For a chat beside a session, the one that it goes on from since a rewind.
+    @serde.Json(skip: true) pub again: str = ""
+    /// The rewind that it came from was taken back, and nothing was said in it since.
+    @serde.Json(skip: true) pub undone: bool = false
+    /// The call that handed it off, and whether that has its result.
+    @serde.Json(skip: true) pub call: str = ""
+    @serde.Json(skip: true) pub done: bool = false
+}
+
+/// Whether it is a chat beside a session, which is in no list of them.
+pub fn Origin.is_beside(o: Origin) -> bool { !is_one_of(o.how, ["", "fork", "rewind", "agent", HANDED, FROM_CLI]) }
+
+/// The one that a rewind left for this one.
+priv fn Origin.rewound(o: Origin) -> Option<str> {
+    let from = if o.how == "rewind" { o.from.clone() } else { o.again.clone() }
+    if from == "" { .None } else { .Some(from) }
+}
+
+/// How a copy of `id`, which came about in this way, came about.
+pub fn Origin.copied(o: Origin, id: str, rewind: bool, at: str) -> Origin {
+    let beside = o.is_beside()
+    Origin {
+        // The copy of a chat beside a session is one as well.
+        from: if beside { o.from.clone() } else { id.clone() }
+        how: if beside { o.how.clone() } else if rewind { "rewind" } else { "fork" }
+        at: at.clone()
+        again: if beside && rewind { id.clone() } else { "" }
+    }
+}
+
+/// What a session's agent is still to hear with the next message.
+@derive(serde.Json, Eq, Show)
+pub struct Owed {
+    /// Messages of the user's that show as said, as the model was to get them.
+    pub said: Vec<str> = []
+    /// Those that still waited.
+    pub waits: Vec<str> = []
+    /// What the harness has to say.
+    pub notices: Vec<str> = []
+    /// The last message that the model had read by then. While the session is closed it may read
+    /// more of these.
+    pub after: str = ""
+}
+
+pub fn Owed.is_none(o: Owed) -> bool { o.said.is_empty() && o.waits.is_empty() && o.notices.is_empty() }
+
+@derive(serde.Json, Eq, Show)
+pub struct SessionInfo {
+    @serde.Json(omit: true) pub id: str = ""
+    pub cwd: str = ""
+    /// The folder with what it is about, where it doesn't work in that itself.
+    @serde.Json(skip: true) pub about: str = ""
+    pub title: str = ""
+    pub model: str = ""
+    pub effort: str = ""
+    pub mode: protocol.AgentMode = .Chat
+    pub permissions: Option<protocol.Permissions> = .None
+    /// The rules that hold for it alone.
+    @serde.Json(skip: true) pub rules: Vec<protocol.Rule> = []
+    /// What it worked toward, if that wasn't reached.
+    pub goal: str = ""
+    /// The named agent whose instructions it follows.
+    pub agent: str = ""
+    /// The profile it keeps; empty in one from before there were any.
+    pub profile: str = ""
+    /// When it was last used, in milliseconds of Unix time.
+    pub used: u64 = 0
+    /// When it was begun; 0 in one from before that was written down.
+    pub created: u64 = 0
+    /// The user gave it its title.
+    pub named: bool = false
+    /// What its agent is to hear with the first message, while none was sent.
+    @serde.Json(skip: true) pub hears: str = ""
+    /// What was said and noted that its agent didn't hear before it was closed.
+    @serde.Json(skip: true) pub owed: Owed = Owed {}
+    /// Its last turn was at work or failed, where that is known.
+    @serde.Json(skip: true) pub unfinished: Option<bool> = .None
+    /// What its agent is to hear with the next message, since it came from another machine.
+    @serde.Json(skip: true) pub came: str = ""
+    @serde.Json(flatten: true) pub origin: Origin = Origin {}
+    /// Its record, if that can't be read, and then little of the rest is known.
+    @serde.Json(omit: true) pub damaged: Option<str> = .None
+}
+
+/// What it is called in a list.
+pub fn SessionInfo.called(s: SessionInfo) -> str {
+    if s.damaged is .None { return s.title.clone() }
+    if s.title == "" { "Damaged session ${text.first_chars(s.id, 8)}" } else { "${s.title} (damaged)" }
+}
+
+/// What there is to say of a record that can't be read.
+pub fn SessionInfo.damage(s: SessionInfo) -> Option<str> {
+    let .Some(path) = s.damaged else { return .None }
+    let lost = if s.cwd == "" { "its title, folder and model" } else { "some of what it says" }
+    .Some("The record of this session can't be read, so $lost may be lost: $path. The conversation is kept elsewhere. The next message writes the record anew and keeps the old one as $OLD.")
+}
+
+/// What a file is known by: another one under its name, or a change to it, has another.
+@derive(Copy, Eq, Show)
+pub struct Mark { priv dev: u64, priv inode: u64, priv size: u64, priv changed: i64 }
+
+/// `None` without a file, and for one that changed a moment ago: it could change again without
+/// getting another time.
+pub fn Mark.of(path: str) -> Option<Mark> needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(st) = try rt.stat(path) else { return .None }
+    if std.i64.div_floor(st.changed.ns, 1_000_000_000) + 2 >= (now_ms() / 1000).to_i64() { return .None }
+    .Some(Mark { dev: st.dev, inode: st.inode, size: st.len, changed: st.changed.ns })
+}
+
+/// One of a file that isn't there, for a test.
+pub fn Mark.fixed(size: u64) -> Option<Mark> { .Some(Mark { dev: 1, inode: 1, size, changed: 1 }) }
+
+/// What was read of the files of many sessions, so that a list of them reads only those anew that
+/// changed. The Rust app has one for the whole program, and here whoever lists again and again holds
+/// it, see [[Records]].
+pub struct Known<T> { priv all: Map<str, (Mark, T)> }
+
+pub fn Known.new<T>() -> Known<T> { Known { all: Map.new() } }
+
+/// What is known of `path` as long as it has the same mark.
+pub fn Known.get<T: std.Clone>(k: Known<T>, path: str, mark: Option<Mark>) -> Option<T> {
+    let .Some(m) = mark else { return .None }
+    let .Some((had, t)) = k.all.lookup(path) else { return .None }
+    if had == m { .Some(t) } else { .None }
+}
+
+/// Keeps what was read. A read that fails may do better the next time, so it isn't put here, and
+/// neither is one without a mark.
+pub fn Known.put<T>(mut k: Known<T>, path: str, mark: Option<Mark>, move t: T) { if mark is .Some(m) { k.all.insert(path.clone(), (m, t)) } }
+
+/// Lets go of those that aren't `there` any more. There are `count` that are.
+pub fn Known.keep<T>(mut k: Known<T>, count: u64, there: str -> bool) { if k.all.len() > count { k.all.retain { p, _ => there(p) } } }
+
+/// Lists sessions again and again, and reads only what changed since.
+pub struct Records { priv sessions: Known<Option<SessionInfo>>, priv abouts: Known<protocol.About> }
+
+pub fn Records.new() -> Records { Records { sessions: Known.new(), abouts: Known.new() } }
+
+/// [[list_sessions]].
+pub fn Records.list(mut r: Records, home: str) -> Vec<SessionInfo> needs { std.sys.Fs, std.sys.Clock } {
+    let all = r.all(home)
+    all.retain { s => !s.origin.is_beside() }
+    all
+}
+
+/// [[sessions_beside]].
+pub fn Records.beside(mut r: Records, home: str) -> Vec<SessionInfo> needs { std.sys.Fs, std.sys.Clock } {
+    let all = r.all(home)
+    all.retain { s => s.origin.is_beside() }
+    all
+}
+
+/// [[load_about]].
+pub fn Records.about(mut r: Records, home: str, id: str) -> protocol.About needs { std.sys.Fs, std.sys.Clock } {
+    if !is_name(id) { return protocol.About {} }
+    let path = std.path.join(session_dir(home, id), ABOUT)
+    let mark = Mark.of(path)
+    if r.abouts.get(path, mark) is .Some(a) { return a }
+    let a = read_about(home, id) catch { _ => return protocol.About {} }
+    r.abouts.put(path, mark, a.clone())
+    a
+}
+
+priv fn Records.all(mut r: Records, home: str) -> Vec<SessionInfo> needs { std.sys.Fs, std.sys.Clock } {
+    let ids = ids_in(home)
+    let out: Vec<SessionInfo> = []
+    for id in ids {
+        let path = record_of(home, id)
+        let mark = Mark.of(path)
+        if r.sessions.get(path, mark) is .Some(s) {
+            if s is .Some(s) { out.push(s) }
+            continue
+        }
+        match try read_session(home, id) {
+            .Ok(s) => {
+                r.sessions.put(path, mark, s.clone())
+                if s is .Some(s) { out.push(s) }
+            }
+            .Err(_) => out.push(unread(home, id))
+        }
+    }
+    let there: Set<str> = Set.new()
+    for id in ids { let _ = there.insert(id.clone()) }
+    r.sessions.keep(ids.len(), { p => there.contains(id_of(p)) })
+    r.abouts.keep(ids.len(), { p => there.contains(id_of(p)) })
+    latest_first(mut out)
+    out
+}
+
+/// The session that a file belongs to.
+priv fn id_of(path: str) -> str { std.path.file_name(std.path.parent(path) ?? "") ?? "" }
+
+/// Where a record that couldn't be read is put.
+pub const OLD: str = "session.json.damaged"
+priv const OLD_ABOUT: str = "about.json.damaged"
+
+/// Now, in milliseconds of Unix time.
+pub fn now_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+
+/// The time of day here, and the day too where that isn't today.
+pub fn clock(ms: u64) -> str needs { std.sys.Clock } {
+    // Beyond what is counted in nanoseconds there is no time of a session.
+    if ms > 9_000_000_000_000 { return "" }
+    let at = std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }
+    let t = std.time.local(at) ?? std.time.utc(at)
+    let wall = std.sys.Clock.wall()
+    let now = std.time.local(wall) ?? std.time.utc(wall)
+    let time = "${two(t.time.hour.to_u64())}:${two(t.time.minute.to_u64())}"
+    if t.date == now.date { return time }
+    if t.date.year == now.date.year { return "${std.time.month_short(t.date.month)} ${t.date.day.to_u64()} $time" }
+    "${std.time.format_date(t.date)} $time"
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// A time as the web writes it, in milliseconds of Unix time, or 0 for anything else.
+pub fn time_of(s: str) -> u64 {
+    let t = std.time.parse_rfc3339(s) catch { _ => return 0 }
+    std.num.max(std.i64.div_floor(t.ns, 1_000_000), 0).to_u64()
+}
+
+pub fn session_dir(home: str, id: str) -> str { std.path.join(std.path.join(home, "sessions"), id) }
+
+pub fn save_session(home: str, s: SessionInfo) needs { rt.Disk } fails { std.sys.IoError } {
+    let dir = session_dir(home, s.id)
+    rt.make_dirs(dir, 0o777)?
+    let at = std.path.join(dir, "session.json")
+    if rt.exists(at) && load_session(home, s.id) is .Some(had) && had.damaged is .Some(_) { std.sys.Fs.rename(at, std.path.join(dir, OLD))? }
+    let s = s.clone()
+    if s.owed.is_none() { s.owed = Owed {} }
+    write_whole(at, serde.encode(s))?
+}
+
+/// Writes down a new session that nobody has opened yet, and gives its id. Its agent hears `hears`
+/// with the first message.
+pub fn write_session(home: str, title: str, cwd: str, hears: str) -> str needs { rt.Disk, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let id = new_id()
+    write_session_as(home, id, title, cwd, hears)?
+    id
+}
+
+/// A name that nothing else has.
+pub fn new_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    let id = std.Uuid.v4() catch { _ => std.Uuid.v7_from(now_ms(), std.sys.Clock.now(), now_ms()) }
+    id.text()
+}
+
+/// The same with an id that was given to it before.
+pub fn write_session_as(home: str, id: str, title: str, cwd: str, hears: str) needs { rt.Disk, std.sys.Clock } fails { std.sys.IoError } {
+    let now = now_ms()
+    save_session(home, SessionInfo {
+        id: id.clone(), title: title.clone(), named: title != "", cwd: cwd.clone(), hears: hears.clone(), used: now, created: now,
+    })?
+}
+
+/// Where the comments on what a session did are.
+pub fn notes_path(home: str, id: str) -> str { std.path.join(session_dir(home, id), "notes.json") }
+
+/// Changes the record of a session that isn't open: an open one writes its own. One that can't be
+/// read now stays as it is.
+pub fn edit_session(home: str, id: str, change: (mut SessionInfo) -> ()) needs { rt.Disk } fails { std.sys.IoError } {
+    let .Some(s) = read_session(home, id)? else { return }
+    change(mut s)
+    save_session(home, s)?
+}
+
+/// Takes away the record of a session that nobody has opened yet.
+pub fn drop_session(home: str, id: str) needs { std.sys.Fs } fails { Why } {
+    if load_session(home, id) is .Some(s) && s.hears != "" { forget_session(home, id)? }
+}
+
+/// Whether an id is a name in the folder of the sessions, and never a way out of it.
+priv fn is_name(id: str) -> bool { id != "" && !id.contains("/") && !id.contains("\0") && !id.starts_with(".") }
+
+priv fn record_of(home: str, id: str) -> str { std.path.join(session_dir(home, id), "session.json") }
+
+pub fn load_session(home: str, id: str) -> Option<SessionInfo> needs { std.sys.Fs } { read_session(home, id) catch { _ => .Some(unread(home, id)) } }
+
+/// What is known of a session whose record can't be read now.
+priv fn unread(home: str, id: str) -> SessionInfo needs { std.sys.Fs } {
+    let s = salvaged("", record_of(home, id))
+    s.id = id.clone()
+    s
+}
+
+/// The record of a session, if there is one. The error is one of reading it, which may pass.
+priv fn read_session(home: str, id: str) -> Option<SessionInfo> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_name(id) { return .None }
+    let path = record_of(home, id)
+    // Without one it isn't saved yet, or is no session.
+    let .Some(bytes) = read_if_there(path)? else { return .None }
+    let read = std.text.from_utf8_lossy(bytes)
+    let s = serde.decode<SessionInfo>(read) catch { _ => salvaged(read, path) }
+    s.id = id.clone()
+    .Some(s)
+}
+
+pub fn read_if_there(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.read(path) {
+        .Ok(b) => .Some(b)
+        .Err(e) => if e.kind is .NotFound | .NotDir { .None } else { fail e }
+    }
+}
+
+/// What can still be read of a damaged record.
+priv fn salvaged(all: str, path: str) -> SessionInfo needs { std.sys.Fs } {
+    let when = (try rt.stat(path)).ok()
+    if when is .None { when = (try rt.stat(std.path.parent(path) ?? path)).ok() }
+    let changed: u64 = if when is .Some(st) { std.num.max(st.modified.ns / 1_000_000, 0).to_u64() } else { 0 }
+    // Only a chat beside a session has this file.
+    let how = word_in(all, "how")
+    if how == "" && rt.exists(paths.beside(path, "said.md")) { how = "side" }
+    let used = value_in(all, "used")
+    SessionInfo {
+        cwd: word_in(all, "cwd")
+        title: word_in(all, "title")
+        model: word_in(all, "model")
+        effort: word_in(all, "effort")
+        profile: word_in(all, "profile")
+        used: if used is .Some(v) { v.as_u64() ?? changed } else { changed }
+        origin: Origin {
+            from: word_in(all, "from")
+            how
+            at: word_in(all, "at")
+            again: word_in(all, "again")
+            undone: value_in(all, "undone") is .Some(v) && v.as_bool() == .Some(true)
+            call: word_in(all, "call")
+        }
+        damaged: .Some(path.clone())
+    }
+}
+
+priv fn value_in(all: str, key: str) -> Option<std.json.Value> {
+    let .Some((_, rest)) = text.split_once(all, "\"$key\":") else { return .None }
+    serde.parse_first(rest)
+}
+
+priv fn word_in(all: str, key: str) -> str { if value_in(all, key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+pub const ABOUT: str = "about.json"
+
+/// What its owner keeps about a session, in a file of its own: the session writes the other one.
+/// Whoever changes it takes [[read_about]].
+pub fn load_about(home: str, id: str) -> protocol.About needs { std.sys.Fs } { read_about(home, id) ?? protocol.About {} }
+
+/// The same for a change to it, which would lose all that can't be read now.
+///
+/// Fails if there is something and it can't be read. A damaged file isn't that: it is put aside when
+/// it is written anew.
+pub fn read_about(home: str, id: str) -> protocol.About needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_name(id) { return protocol.About {} }
+    let bytes = read_if_there(std.path.join(session_dir(home, id), ABOUT))? ?? []
+    serde.decode_bytes<protocol.About>(bytes) ?? protocol.About {}
+}
+
+/// The same, or `None` where there is something that can't be read or is damaged.
+pub fn about_of(home: str, id: str) -> Option<protocol.About> needs { std.sys.Fs } {
+    if !is_name(id) { return .Some(protocol.About {}) }
+    let bytes = read_if_there(std.path.join(session_dir(home, id), ABOUT)) catch { _ => return .None }
+    let .Some(b) = bytes else { return .Some(protocol.About {}) }
+    (try serde.decode_bytes<protocol.About>(b)).ok()
+}
+
+pub fn save_about(home: str, id: str, about: protocol.About) needs { rt.Disk } fails { std.sys.IoError } {
+    let dir = session_dir(home, id)
+    rt.make_dirs(dir, 0o777)?
+    let at = std.path.join(dir, ABOUT)
+    if read_if_there(at)? is .Some(b) && (try serde.decode_bytes<protocol.About>(b)).is_err() { std.sys.Fs.rename(at, std.path.join(dir, OLD_ABOUT))? }
+    write_whole(at, serde.encode(about))?
+}
+
+/// Every session, the latest first, without the chats beside them.
+pub fn list_sessions(home: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let all = all_sessions(home)
+    all.retain { s => !s.origin.is_beside() }
+    all
+}
+
+/// The chats beside sessions, the latest first, also those that were left with a rewind.
+pub fn sessions_beside(home: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let all = all_sessions(home)
+    all.retain { s => s.origin.is_beside() }
+    all
+}
+
+/// Has a chat stand beside another session than it did.
+pub fn put_beside(home: str, id: str, main: str) needs { rt.Disk } fails { std.sys.IoError } {
+    edit_session(home, id, { mut s => if s.origin.is_beside() { s.origin.from = main.clone() } })?
+}
+
+/// The sessions that were left at a rewind, each with the one that goes on in its place: the last
+/// one, where there are several. Once a rewind is taken back, that is the one that it had left.
+/// `all` has the latest first.
+pub fn left_for(all: Vec<SessionInfo>) -> Map<str, str> {
+    let next: Map<str, str> = Map.new()
+    for s in all {
+        let .Some(from) = s.origin.rewound() else { continue }
+        if s.origin.undone { next.insert(s.id.clone(), from) } else if !next.contains(from) { next.insert(from, s.id.clone()) }
+    }
+    next
+}
+
+/// Which session goes on in the place of this one, if it was left.
+pub fn goes_on_in(next: Map<str, str>, id: str) -> Option<str> {
+    let now = next.lookup(id)?
+    // No more often than there are any, should they go round.
+    for _ in 0..next.len() { now = next.lookup(now) ?? break }
+    .Some(now)
+}
+
+priv fn ids_in(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let there = std.sys.Fs.list(std.path.join(home, "sessions")) ?? []
+    there.map { e => e.name.clone() }
+}
+
+priv fn all_sessions(home: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let out: Vec<SessionInfo> = []
+    for id in ids_in(home) { if load_session(home, id) is .Some(s) { out.push(s) } }
+    latest_first(mut out)
+    out
+}
+
+priv fn latest_first(mut all: Vec<SessionInfo>) { all.sort_by { a, b => if a.used == b.used { a.id.cmp(b.id) } else { b.used.cmp(a.used) } } }
+
+/// Forgets a session. The runtime's own record of it is another matter.
+pub fn forget_session(home: str, id: str) needs { std.sys.Fs } fails { Why } {
+    if load_session(home, id) is .None { fail said("there is none") }
+    std.sys.Fs.remove_tree(session_dir(home, id)) catch { e => fail said(rt.io_text(e)) }
+}
+
+/// Whether the disk that `dir` is on has no room for a page of text.
+pub fn is_full(dir: str) -> bool needs { std.sys.Fs } { (try room_in(dir)) is .Err(e) && no_room(e) }
+
+/// Whether a page of text can be written in `dir`.
+pub fn room_in(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, n) = std.sys.Fs.temp_seed(dir)
+    let at = std.path.join(dir, ".room-$pid-$n")
+    let fd = rt.open_mode(at, .CreateNew, 0o600)?
+    let wrote = try std.sys.Fs.write_all(fd, " ".repeat(32_768))
+    std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.remove(at)
+    wrote?
+}
+
+/// Why something couldn't be read or written, in plain words. Text that isn't UTF-8 has its own way to
+/// fail here, see [[NO_TEXT]].
+pub fn in_words(e: std.sys.IoError) -> str {
+    if e.kind is .Denied { return "you have no permission" }
+    if rt.errno_of(e.kind) == .Some(std.os.EROFS) { return "the disk can only be read" }
+    rt.io_text(e)
+}
+
+/// What the Rust app says of a file that isn't UTF-8.
+pub const NO_TEXT: str = "it isn't text in UTF-8"
+
+/// Why nothing can be done in a folder, if so: it is gone, or closed to the user.
+pub fn no_way_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    // Whoever may go in can ask for what is in there, too.
+    match try rt.stat(std.path.join(dir, ".")) {
+        .Ok(_) => .None
+        .Err(e) => .Some(if e.kind is .Denied { "can't be entered (you have no permission)" } else { "is gone" })
+    }
+}
+
+pub fn no_room(e: std.sys.IoError) -> bool { is_code(e, std.os.ENOSPC) || is_code(e, if std.os.linux() { 122 } else { 69 }) }
+
+priv fn is_code(e: std.sys.IoError, code: i32) -> bool { e.kind is .Other(c) && c == code }
+
+/// Where the program `name` writes what goes wrong: `server` or `runtime`.
+pub fn log_path(home: str, name: str) -> str { std.path.join(home, "logs/$name.log") }
+
+/// Most of a log that is kept.
+priv const MOST_LOG: u64 = 1_048_576
+/// How long the whole output of a command stays after it was too long for the model.
+priv const OUTPUT_STAYS: i64 = 14 * 86_400_000_000_000
+/// Most of all that output together, but for that of the last day.
+pub const MOST_OUTPUT: u64 = 1_073_741_824
+priv const DAY: i64 = 86_400_000_000_000
+
+/// Opens a log to add to. One that has grown long is put aside first.
+pub fn open_log(home: str, name: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = log_path(home, name)
+    rt.make_dirs(std.path.join(home, "logs"), 0o777)?
+    if (try rt.stat(path)) is .Ok(st) && st.len > MOST_LOG { std.sys.Fs.rename(path, "$path.old")? }
+    rt.open_mode(path, .Append, 0o600)?
+}
+
+/// Whether nobody has the output of a command open to write to it.
+priv fn is_let_go(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
+    let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    free
+}
+
+struct Output { age: i64, size: u64, path: str }
+
+/// Removes the output that commands left behind weeks ago, and the oldest where it is too much. That
+/// of a command that still runs stays, however long it was quiet.
+pub fn sweep_output(home: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let all: Vec<Output> = []
+    for id in ids_in(home) {
+        let dir = session_dir(home, id)
+        for f in std.sys.Fs.list(dir) ?? [] {
+            if !f.name.starts_with("output-") { continue }
+            let path = std.path.join(dir, f.name)
+            let .Ok(st) = try std.sys.Fs.stat(path) else { continue }
+            let age = std.num.max(now - st.modified.ns, 0)
+            if age > DAY { all.push(Output { age, size: st.len, path }) }
+        }
+    }
+    all.sort_by { a, b => if a.age != b.age { a.age.cmp(b.age) } else if a.size != b.size { a.size.cmp(b.size) } else { a.path.cmp(b.path) } }
+    let sum: u64 = 0
+    for o in all {
+        sum = sum.saturating_add(o.size)
+        if (o.age > OUTPUT_STAYS || sum > MOST_OUTPUT) && is_let_go(o.path) { let _ = try rt.remove_file(o.path) }
+    }
+}

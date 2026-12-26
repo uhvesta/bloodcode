@@ -1,0 +1,192 @@
+namespace agent.tests
+
+test "a full disk is known by its error and a closed folder too" {
+    provide { rt.Real } {
+        if std.os.target() is .Linux {
+            let fd = std.sys.Fs.open("/dev/full", .WriteOnly)?
+            let wrote = try std.sys.Fs.write_all(fd, "x")
+            std.sys.Fs.close_quiet(move fd)
+            assert wrote is .Err(e) && agent.no_room(e)
+        }
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        assert !agent.is_full(t.path()) && (try agent.room_in(t.path())).is_ok()
+        assert std.sys.Fs.list(t.path())?.len() == 0
+        assert agent.no_way_in(t.path()) is .None
+        let gone = t.join("gone")?
+        assert !agent.is_full(gone) && (try agent.room_in(gone)).is_err()
+        assert agent.no_way_in(gone) == .Some("is gone")
+    }
+}
+
+test "old output goes and too much of it too" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = t.join("sessions/s")?
+        rt.make_dirs(dir, 0o755)?
+        let now = std.sys.Clock.wall().ns
+        let put = [("output-1-1.txt", 0i64, agent.MOST_OUTPUT), ("output-1-2.txt", 0, agent.MOST_OUTPUT), ("output-2-1.txt", 3, 5), ("said.md", 90, agent.MOST_OUTPUT)]
+        for (name, days, size) in put { put_output(dir, name, now, days, size)? }
+        agent.sweep_output(t.path())
+        // What the last day brought doesn't count.
+        assert left_in(dir)? == ["output-1-1.txt", "output-1-2.txt", "output-2-1.txt", "said.md"]
+        rt.remove_file(std.path.join(dir, "output-2-1.txt"))?
+        rt.remove_file(std.path.join(dir, "output-1-1.txt"))?
+        put_output(dir, "output-1-2.txt", now, 2, agent.MOST_OUTPUT / 2)?
+        put_output(dir, "output-3-1.txt", now, 4, agent.MOST_OUTPUT / 4)?
+        put_output(dir, "output-4-1.txt", now, 5, agent.MOST_OUTPUT / 2)?
+        put_output(dir, "output-5-1.txt", now, 15, 5)?
+        agent.sweep_output(t.path())
+        assert left_in(dir)? == ["output-1-2.txt", "output-3-1.txt", "said.md"]
+    }
+}
+
+/// None of it is on the disk.
+priv fn put_output(dir: str, name: str, now: i64, days: i64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(dir, name), .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, size)?
+    std.sys.Fs.set_times_fd(fd, .Omit, .At { value: std.time.Timestamp { ns: now - days * 86_400_000_000_000 } })?
+}
+
+priv fn left_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(dir)?.map { e => e.name.clone() } }
+
+test "only a file that changed is read anew" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let at = t.join("f")?
+        rt.write_into(at, "1")?
+        // Another change now could go unseen, so it isn't remembered yet.
+        assert agent.Mark.of(at) is .None && agent.Mark.of(t.join("none")?) is .None
+        assert agent.Mark.of("/etc/passwd") is .Some(_)
+    }
+    let known: agent.Known<u8> = agent.Known.new()
+    let (one, two) = (agent.Mark.fixed(1), agent.Mark.fixed(2))
+    known.put("f", .None, 1)
+    assert known.get("f", .None) is .None && known.get("f", one) is .None
+    known.put("f", one, 2)
+    assert known.get("f", one) == .Some(2) && known.get("f", two) is .None && known.get("f", .None) is .None
+    known.put("f", two, 4)
+    assert known.get("f", two) == .Some(4) && known.get("f", one) is .None
+    known.keep(1, { _ => false })
+    assert known.get("f", two) == .Some(4)
+    known.keep(0, { _ => false })
+    assert known.get("f", two) is .None
+}
+
+test "sessions are listed with the latest first" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        for (id, used) in [("a", 1u64), ("b", 3), ("c", 2)] {
+            agent.save_session(t.path(), agent.SessionInfo { id: id.clone(), used, origin: agent.Origin { from: "x", how: "fork" } })?
+        }
+        rt.make_dirs(t.join("sessions/empty")?, 0o755)?
+        let all = agent.list_sessions(t.path())
+        assert all.map({ s => s.id.clone() }) == ["b", "c", "a"]
+        assert all[0].origin.how == "fork"
+        assert agent.load_session(t.path(), "../sessions/a") is .None
+        let r = agent.Records.new()
+        assert r.list(t.path()) == all && r.list(t.path()) == all && r.beside(t.path()).is_empty()
+    }
+}
+
+priv fn rewind(id: str, from: str, undone: bool) -> agent.SessionInfo {
+    agent.SessionInfo { id: id.clone(), origin: agent.Origin { from: from.clone(), how: "rewind", undone } }
+}
+
+priv fn goes_on(all: Vec<agent.SessionInfo>, id: str) -> str { agent.goes_on_in(agent.left_for(all), id) ?? "-" }
+
+test "a rewind is followed until it is taken back" {
+    let all = [rewind("c", "b", false), rewind("b", "a", false)].to_vec()
+    assert goes_on(all, "a") == "c" && goes_on(all, "c") == "-"
+    all[0].origin.undone = true
+    assert goes_on(all, "a") == "b"
+    assert goes_on(all, "b") == "-" && goes_on(all, "c") == "b"
+    all[1].origin.undone = true
+    assert goes_on(all, "a") == "-" && goes_on(all, "c") == "a"
+    // Another rewind of the same one.
+    all.insert(0, rewind("d", "a", false))?
+    assert goes_on(all, "c") == "d"
+}
+
+test "a damaged record is not a lost session" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let at = t.join("sessions/s/session.json")?
+        rt.make_dirs(t.join("sessions/s")?, 0o755)?
+        rt.write_into(at, r#"{"cwd":"/w","title":"Fix \"it\"","model":"m","us"#)?
+        let .Some(s) = agent.load_session(t.path(), "s") else { assert false; return }
+        assert s.cwd == "/w" && s.model == "m"
+        assert s.called() == "Fix \"it\" (damaged)"
+        for rubbish in [std.bytes.of_str("x"), std.bytes.of_str(""), std.bytes.of_str("[1]"), [0xff, 0]] {
+            rt.write_into(at, rubbish)?
+            let all = agent.list_sessions(t.path())
+            assert all[0].called() == "Damaged session s"
+            assert all[0].used > 0 && (all[0].damage() ?? "").contains("sessions/s/session.json")
+        }
+        agent.save_session(t.path(), agent.load_session(t.path(), "s") ?? agent.SessionInfo {})?
+        assert agent.load_session(t.path(), "s") is .Some(s) && s.damaged is .None
+        assert rt.exists(t.join("sessions/s/session.json.damaged")?)
+    }
+}
+
+test "what cannot be read now is not written over" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let home = t.path().clone()
+        // A folder under its name is there and can't be read, for root too.
+        let (record, about) = (t.join("sessions/s/session.json")?, t.join("sessions/s/about.json")?)
+        rt.make_dirs(record, 0o755)?
+        rt.make_dirs(about, 0o755)?
+        assert (try agent.edit_session(home, "s", { mut s => s.title = "T" })).is_err()
+        assert rt.is_dir(record) && !rt.exists("$record.damaged")
+        assert agent.load_session(home, "s") is .Some(s) && s.damaged is .Some(_)
+        assert (try agent.read_about(home, "s")).is_err()
+        assert (try agent.save_about(home, "s", protocol.About {})).is_err()
+        assert (try agent.read_about(home, "none")).is_ok()
+        rt.remove_dir(about)?
+        rt.write_into(about, "{\"tags\":[")?
+        agent.save_about(home, "s", agent.read_about(home, "s")?)?
+        assert std.sys.Fs.read_text("$about.damaged")? == "{\"tags\":["
+    }
+}
+
+test "a session of an earlier version is read" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        rt.make_dirs(t.join("sessions/s")?, 0o755)?
+        rt.write_into(t.join("sessions/s/session.json")?, r#"{"cwd":"/w","title":"T","model":"m","effort":"","used":5,"named":true,"from":"","how":"","at":""}"#)?
+        let .Some(s) = agent.load_session(t.path(), "s") else { assert false; return }
+        assert s.title == "T" && s.named && s.mode == .Chat && s.permissions is .None
+    }
+}
+
+test "a record is written as the Rust app writes it" {
+    let s = agent.SessionInfo { id: "s", cwd: "/w", used: 5, created: 4, permissions: .Some(.Edits), origin: agent.Origin { from: "a", how: "side", again: "b" } }
+    assert serde.encode(s) == r#"{"cwd":"/w","title":"","model":"","effort":"","mode":"chat","permissions":"edits","goal":"","agent":"","profile":"","used":5,"created":4,"named":false,"from":"a","how":"side","at":"","again":"b"}"#
+    let full = agent.SessionInfo {
+        about: "/x", rules: [protocol.Rule { verdict: .Allow, rule: "bash", keep: .Session }], hears: "h", owed: agent.Owed { said: ["1"], after: "e" }, unfinished: .Some(true), came: "c",
+        origin: agent.Origin { undone: true, call: "k", done: true },
+    }
+    let wrote = serde.encode(full)
+    assert wrote == r#"{"cwd":"","about":"/x","title":"","model":"","effort":"","mode":"chat","permissions":null,"rules":[{"verdict":"allow","rule":"bash","keep":"session"}],"goal":"","agent":"","profile":"","used":0,"created":0,"named":false,"hears":"h","owed":{"said":["1"],"waits":[],"notices":[],"after":"e"},"unfinished":true,"came":"c","from":"","how":"","at":"","undone":true,"call":"k","done":true}"#
+    assert serde.decode<agent.SessionInfo>(wrote)? == full
+}
+
+test "a time is read and told" {
+    assert agent.time_of("1970-01-01T00:00:01.5Z") == 1500
+    assert agent.time_of("2026-01-02T03:04:05+01:00") == 1_767_319_445_000
+    assert agent.time_of("yesterday") == 0 && agent.time_of("1960-01-01T00:00:00Z") == 0
+    provide { std.sys.Clock.Fixed } {
+        assert agent.clock(3_660_000) == "01:01" || agent.clock(3_660_000).len() == 5
+        assert agent.clock(86_400_000 * 40).starts_with("Feb ")
+        assert agent.clock(86_400_000 * 400).starts_with("1971-02-0")
+        assert agent.clock(std.u64.MAX) == ""
+    }
+}
