@@ -1,0 +1,214 @@
+/// Go, Java, Python, Rust and Starlark, read by langserve: what every name in a file is, and what
+/// a file defines. The Rust app has readers of its own for this, `rb-names`.
+///
+/// All of it is held in memory. langserve is given the files that belong to the checkout and gets
+/// nothing else from the disk but the build files that say where packages lie, so no link leads it
+/// anywhere.
+// TODO(port): TypeScript and JavaScript, which `rb-names` reads and langserve doesn't. They are searched as other languages are (scan.blood).
+namespace names.index
+
+/// A definition, as a page shows it.
+@derive(Eq, Show)
+pub struct Place {
+    pub name: str
+    pub kind: str
+    pub path: str
+    /// 1-based line, and the 0-based byte column of the name in it.
+    pub line: u32
+    pub col: u32
+}
+
+/// How a definition is known.
+@derive(Copy, Eq, Show)
+pub enum How {
+    Read
+    /// What it is a member of isn't known, and these have its name.
+    Guess
+    /// It is of the language or a library, and not in the checkout.
+    Outside
+}
+
+/// A name in a file.
+@derive(Eq, Show)
+pub struct Name { pub line: u32, pub col: u32, pub len: u32, pub how: How, pub to: Vec<Place> }
+
+/// A function, type or constant of a file.
+@derive(Eq, Show)
+pub struct Listed {
+    pub place: Place
+    /// Its last line, 1-based.
+    pub end: u32
+    /// What it's in, from the outside in: `["Query"]`.
+    pub owners: Vec<str>
+}
+
+/// Whether files of this name are read.
+pub fn reads(path: str) -> bool {
+    match langserve.detect(langserve.base_of(path)) { .Some(l) => !l.plain(), .None => false }
+}
+
+/// The files that say how a language's files belong together.
+pub fn is_manifest(path: str) -> bool {
+    match langserve.base_of(path) { "Cargo.toml" | "go.mod" | "go.work" | "pyproject.toml" | "setup.cfg" | "setup.py" | "MODULE.bazel" | "pom.xml" | "settings.gradle" | "build.gradle" | "settings.gradle.kts" | "build.gradle.kts" => true, _ => false }
+}
+
+/// Whether a file is worth giving to [[Index.new]].
+pub fn wants(path: str) -> bool { reads(path) || is_manifest(path) }
+
+pub struct Index {
+    root: str
+    ws: langserve.Workspace
+    paths: Vec<str> = []
+}
+
+/// Reads the files, each a path below `root` and its text.
+pub fn Index.new(root: str, move files: Vec<(str, str)>) -> Index needs { std.sys.Fs, std.sys.Env } {
+    let ws = langserve.Workspace.new()
+    ws.root = root.clone()
+    let x = Index { root: root.clone(), ws }
+    for (path, whole) in move files {
+        let full = std.path.join(root, path)
+        if is_manifest(path) { x.ws.manifests.push(full.clone()) }
+        if !reads(path) { continue }
+        if x.ws.put(full, whole) { x.paths.push(path) }
+    }
+    x.paths.sort()
+    x.ws.manifests.sort()
+    x.ws.rescan()
+    x
+}
+
+pub fn Index.has(x: Index, path: str) -> bool { x.paths.contains(path) }
+
+priv fn Index.own(x: Index, full: str) -> Option<str> {
+    let rest = text.strip_prefix(full, x.root)?
+    let rest = (text.strip_prefix(rest, "/") ?? rest).to_owned()
+    if x.has(rest) { .Some(rest) } else { .None }
+}
+
+/// Where each line starts.
+priv fn starts(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = [0]
+    for i in 0..b.len() { if b[i] == '\n' { out.push((i + 1).to_u32()) } }
+    out
+}
+
+/// The 1-based line of a byte, and its column.
+priv fn spot(lines: Vec<u32>, at: u32) -> (u32, u32) {
+    let (lo, hi) = (0u64, lines.len())
+    while lo + 1 < hi { let m = (lo + hi) / 2; if lines[m] <= at { lo = m } else { hi = m } }
+    ((lo + 1).to_u32(), at - lines[lo])
+}
+
+priv fn kind_of(k: u8) -> str {
+    match k {
+        1 => "class", 2 => "interface", 3 => "enum", 4 => "struct", 5 => "alias", 6 | 7 | 8 => "function", 9 => "field",
+        10 => "const", 11 => "variable", 12 => "module", 14 => "macro", 15 => "variant", 16 => "target", 17 => "rule", _ => "variable",
+    }
+}
+
+/// The lines of the files that something was found in.
+struct Book { lines: Map<u32, Vec<u32>> = Map.new() }
+
+priv fn Index.where_is(x: Index, mut b: Book, file: u32, at: u32) -> (u32, u32) {
+    if b.lines.get_view(file) is .None {
+        b.lines.insert(file, if x.ws.w.x.files[file.to_u64()].text is .Some(t) { starts(t) } else { [0] })
+    }
+    let .Some(l) = b.lines.get_view(file) else { return (1, 0) }
+    spot(l, at)
+}
+
+/// The place of a declaration, if it is in the checkout.
+priv fn Index.place(x: Index, mut b: Book, r: langserve.Ref) -> Option<Place> {
+    let path = x.own(x.ws.w.x.path(r.file))?
+    let s = x.ws.w.x.sym(r)
+    let (line, col) = x.where_is(mut b, r.file, s.at)
+    .Some(Place { name: x.ws.w.x.name(r), kind: kind_of(s.kind), path, line, col })
+}
+
+/// What each name written in a file is, in order.
+pub fn Index.names(x: Index, path: str) -> Vec<Name> {
+    let out: Vec<Name> = []
+    let .Some(file) = x.ws.w.x.find(std.path.join(x.root, path)) else { return out }
+    let b = Book {}
+    x.ws.ask { mut q =>
+        let .Some(d) = q.doc(file) else { return }
+        for i in 0..d.toks.len() {
+            let t = d.toks[i]
+            let word = t.kind == langserve.T_IDENT && !langserve.is_keyword(d.lang, t.h)
+            // A label is a text.
+            if !word && !(d.lang is .Starlark && t.kind == langserve.T_STR) { continue }
+            q.fuel = 4000
+            let h = q.at(d, i)
+            if !word && !h.found() { continue }
+            let to: Vec<Place> = []
+            let outside = h.def == langserve.DEF_BUILTIN
+            if h.def == langserve.DEF_LOCAL {
+                let l = d.f.locals[h.local.to_u64()]
+                let (line, col) = x.where_is(mut b, file, l.at)
+                let kind = if l.param { "parameter" } else { match l.how { langserve.L_TPARAM => "type parameter", langserve.L_CONST => "const", langserve.L_USE => "import", _ => "variable" } }
+                to.push(Place { name: std.text.from_utf8_lossy(d.src[l.at.to_u64()..l.nend.to_u64()]), kind, path: path.clone(), line, col })
+            } else if h.def == langserve.DEF_SYM {
+                let all: Vec<langserve.Ref> = [h.r]
+                for r in h.more { all.push(r) }
+                if x.ws.w.x.sym(h.r).kind == langserve.K_MODULE && h.ty.k == langserve.TY_PKG && h.ty.r.file != h.r.file && h.ty.r.file != langserve.NONE {
+                    // A module in a file of its own is that file.
+                    if x.own(x.ws.w.x.path(h.ty.r.file)) is .Some(p) { to.push(Place { name: x.ws.w.x.name(h.r), kind: "module", path: p, line: 1, col: 0 }) }
+                } else { for r in all { if to.len() < 50 && x.place(mut b, r) is .Some(p) { to.push(p) } } }
+                outside = to.is_empty()
+            } else if h.def == langserve.DEF_AT {
+                if x.own(x.ws.w.x.path(h.r.file)) is .Some(p) {
+                    let (line, col) = x.where_is(mut b, h.r.file, h.r.sym)
+                    to.push(Place { name: d.tok_text(i), kind: "field", path: p, line, col })
+                }
+            } else if h.def == langserve.DEF_FILE {
+                for l in q.locs(d, h) { if x.own(l.path) is .Some(p) { to.push(Place { name: p.clone(), kind: "module", path: p, line: 1, col: 0 }) } }
+                outside = to.is_empty()
+            }
+            let (line, col) = x.where_is(mut b, file, t.at)
+            out.push(Name { line, col, len: t.end - t.at, how: if outside { .Outside } else if h.weak || h.vague { .Guess } else { .Read }, to })
+        }
+    }
+    // Names in the fields of a format string come after all others.
+    out.sort_by { a, b => if a.line != b.line { a.line.cmp(b.line) } else { a.col.cmp(b.col) } }
+    out
+}
+
+/// A type that is only declared: `class Later;`.
+priv fn Index.is_bare(x: Index, file: u32, s: langserve.Sym) -> bool {
+    if !langserve.is_type_kind(s.kind) { return false }
+    let .Some(t) = x.ws.w.x.files[file.to_u64()].text else { return false }
+    let b: [u8] = t
+    let i = s.at.to_u64()
+    while i < b.len() && (is_letter(b[i])) { i += 1 }
+    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+    i < b.len() && b[i] == ';' && x.ws.w.x.files[file.to_u64()].file.lang is .Java
+}
+
+priv fn is_letter(b: u8) -> bool { b >= 0x80 || b == '_' || b == '$' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// What a file defines, for an outline of it.
+pub fn Index.listed(x: Index, path: str) -> Vec<Listed> {
+    let out: Vec<Listed> = []
+    let .Some(file) = x.ws.w.x.find(std.path.join(x.root, path)) else { return out }
+    let b = Book {}
+    let f = x.ws.w.x.files[file.to_u64()].file
+    for i in 0..f.syms.len() {
+        let s = f.syms[i]
+        let listed = langserve.is_type_kind(s.kind) || langserve.is_callable(s.kind) || s.kind == langserve.K_CONST || s.kind == langserve.K_RULE || s.kind == langserve.K_MACRO
+        if !listed || s.flags & langserve.S_LOCAL != 0 { continue }
+        if x.is_bare(file, s) { continue }
+        let .Some(place) = x.place(mut b, langserve.Ref { file, sym: i.to_u32() }) else { continue }
+        let owners: Vec<str> = []
+        let up = s.parent
+        while up != langserve.NONE && owners.len() < 32 {
+            owners.push(f.sym_name(up))
+            up = f.syms[up.to_u64()].parent
+        }
+        owners.reverse()
+        let (end, _) = x.where_is(mut b, file, if s.end > s.at { s.end - 1 } else { s.at })
+        out.push(Listed { place, end, owners })
+    }
+    out.sort_by { a, b => if a.place.line != b.place.line { a.place.line.cmp(b.place.line) } else { a.place.col.cmp(b.place.col) } }
+    out
+}

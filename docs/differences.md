@@ -82,3 +82,15 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
 - The time beside a message goes by how far the time here is ahead of UTC (`view.Wall`), and not by the rules of a time zone.
+
+## The connection to the server
+
+- Answers and what the server tells come in one queue, in the order in which they came, and an answer has the number of its question. The Rust app has a channel for each question.
+- A carry of a session is stopped by its number (`Fleet.stop`), and not by letting go of a handle. A thread that waits for a program hears of it within 50 ms.
+- The end of a connection that somebody waits for (`Client.end`) takes four seconds at most.
+
+## Where names are defined
+
+- Where `uh` is installed it is asked, as in the Rust app. Otherwise [langserve](https://github.com/uhvesta/langserve) reads the code, and not the crate `rb-names`, which has readers of its own over tree-sitter. Both go by the same rules (a name leads to its definition, or to all of that name where nobody knows whose member it is), but not by the same code, so in odd places one finds what the other doesn't.
+- Go, Python and Rust are read by both. Java and Starlark are read name by name here; there they are only searched for what looks like a definition. TypeScript and JavaScript are searched like that here, and read name by name there.
+- langserve makes the program about 1.7 MB larger.
