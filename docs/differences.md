@@ -7,3 +7,11 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A struct is only read from an object. serde also takes a list with the fields in their order, which nobody writes.
 - Where a text has more than one fault, the Rust app names the one that comes first in it. Here a fault in the JSON itself is named before one in what it says. A key that stands twice in a struct is a failure there; here the last one counts, as in a map.
 - (From the Rust app) `session.later` with an unknown command in `then` is answered with `There is no method session.later.`, since the names of all commands are in serde's words.
+
+## Files on the disk
+
+- A program has no global variable in Blood. What the Rust app remembers for the whole program of the records it listed (`SEEN` in `store.rs` and `elsewhere.rs`) is a value here, `agent.Records` and `agent.Foreigners`, which whoever lists again and again holds. Without one, everything is read anew.
+- When the system refuses something, the reason is always "Permission denied (os error 13)": the services of Blood don't tell `EPERM` from `EACCES`.
+- A file that is written whole goes through a name with a random number beside it, where the Rust app counts.
+- Files whose names aren't UTF-8 stay behind when a session of Copilot CLI is copied. The Rust app copies them.
+- The sandbox asks for the user that the program acts as, not for the one that started it. They are the same unless somebody makes the program setuid.
