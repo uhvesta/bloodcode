@@ -1,0 +1,389 @@
+/// The sessions that Copilot CLI and others keep who use its runtime. They are only read: whoever
+/// goes on with one goes on in a copy, since the CLI may have it open and writes to the same files.
+namespace agent.elsewhere
+
+/// What the CLI calls itself in its records, and what cheaphand does.
+priv const CLI: str = "github/cli"
+pub const OURS: str = "cheaphand"
+/// The one format of its events that is known.
+priv const FORMAT: u64 = 1
+/// What the first record of a session has that is in none of the CLI's lists.
+pub const HIDDEN: str = "detachedFromSpawningParentSessionId"
+/// How much of the beginning is looked at, where the first message has to be found.
+priv const FIRST: u64 = 4_194_304
+/// What is written at once.
+priv const PIECE: u64 = 65_536
+
+/// What a copy's agent is told, since the calls it sees there are of other tools.
+pub const TOLD: str = "This conversation was held in Copilot CLI until here, which has other tools and other instructions. Only those you have now count."
+
+/// A session of Copilot CLI, or of another program that has its runtime.
+@derive(Eq, Show)
+pub struct agent.Foreign {
+    pub id: str = ""
+    /// The program that made it, by its name.
+    pub by: str = ""
+    pub cwd: str = ""
+    /// The repository on GitHub that it was held in, as `OWNER/REPO`, if that is known.
+    pub repo: str = ""
+    pub title: str = ""
+    pub used: u64 = 0
+    pub created: u64 = 0
+    /// Why it can't be gone on with, or empty.
+    pub cant: str = ""
+    /// What was said in it.
+    pub file: str = ""
+}
+
+/// The part of `workspace.yaml` that says something here.
+@derive(Eq, Show)
+pub struct Record {
+    pub cwd: Option<str> = .None
+    pub name: Option<str> = .None
+    pub summary: Option<str> = .None
+    pub client_name: Option<str> = .None
+    pub last_client_name: Option<str> = .None
+    pub repository: Option<str> = .None
+    pub created_at: Option<str> = .None
+    pub updated_at: Option<str> = .None
+}
+
+/// Why one can't be gone on with.
+@derive(Eq, Show)
+pub enum agent.CantCopy {
+    None(str)
+    Newer(str)
+    Broken
+    /// In the words of the system.
+    Io(str)
+}
+
+pub fn agent.CantCopy.text(e: agent.CantCopy) -> str {
+    match e {
+        .None(id) => "There is no session $id."
+        .Newer(id) => "This session was made by a newer Copilot CLI than cheaphand knows. `copilot --resume=$id` opens it."
+        .Broken => "The record of this session of Copilot CLI can't be read."
+        .Io(why) => "The session of Copilot CLI can't be copied: $why."
+    }
+}
+
+/// Where the Copilot runtime, and so the CLI too, keeps its sessions.
+pub fn kept_in(env: Map<str, str>) -> str {
+    let own = env.get("COPILOT_HOME") ?? ""
+    let home = if own != "" { own } else { std.path.join(env.get("HOME") ?? "/", ".copilot") }
+    std.path.join(home, "session-state")
+}
+
+priv fn is_name(id: str) -> bool { id != "" && !id.contains("/") && !id.contains("\0") && !id.starts_with(".") }
+
+/// A program by the name that people know it by.
+priv fn program(client: Option<str>) -> str {
+    let c = client.clone() ?? ""
+    if c == "" || c == CLI { return "Copilot CLI" }
+    let low = text.lower(c)
+    if low.contains("vscode") || low.contains("vs-code") { return "VS Code" }
+    if low.starts_with("github") && low.contains("app") { return "Copilot app" }
+    if text.strip_prefix(c, "github/") is .Some(rest) { rest.to_owned() } else { c[0..].clone() }
+}
+
+/// The first event, if it is one that a session begins with, and the first thing the user said if
+/// that is asked for.
+priv fn beginning(file: str, said: bool) -> Option<(std.json.Value, str)> needs { std.sys.Fs } {
+    let .Ok(read) = try rt.Lines.open(file, 0, FIRST) else { return .None }
+    defer read.close()
+    let line = std.bytes.Bytes.new()
+    let v = first_event(next_text(mut read, mut line) ?? "")
+    let .Some(v) = v else { return .None }
+    let first = ""
+    while said && first == "" {
+        let .Some(l) = next_text(mut read, mut line) else { break }
+        if !l.starts_with("{\"type\":\"user.message\"") { continue }
+        if (try serde.parse(l)) is .Ok(v) { first = text.trim(v.under("data").text("content").to_owned()).to_owned() }
+    }
+    .Some((v, first))
+}
+
+priv fn first_event(line: str) -> Option<std.json.Value> {
+    let .Ok(v) = try serde.parse(line) else { return .None }
+    if v.text("type") == "session.start" { .Some(v) } else { .None }
+}
+
+/// The next line as a text, or `None` at the end and where it is none.
+priv fn next_text(mut read: rt.Lines, mut line: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
+    let got = try read.next(mut line)
+    if got != .Ok(true) { return .None }
+    let s: Option<str> = try line.to_str()
+    s
+}
+
+/// Its files: the folder that it has, or the one file that it is in, as in the CLI's first months,
+/// and what was said in it.
+priv fn files_of(all: str, id: str) -> Option<(Option<str>, str)> needs { std.sys.Fs } {
+    let dir = std.path.join(all, id)
+    let events = std.path.join(dir, "events.jsonl")
+    if rt.is_file(events) { return .Some((.Some(dir), events)) }
+    let alone = std.path.join(all, "$id.jsonl")
+    if rt.is_file(alone) { .Some((.None, alone)) } else { .None }
+}
+
+/// What the runtime keeps of a session beside what was said.
+pub fn record_of(dir: str) -> Option<Record> needs { std.sys.Fs } {
+    let .Some(all) = agent.text_of_file(std.path.join(dir, "workspace.yaml")) else { return .None }
+    Record.read(all)
+}
+
+/// `None` for a damaged one.
+pub fn Record.read(all: str) -> Option<Record> {
+    let .Ok(y) = try agent.Yaml.read(all) else { return .None }
+    let r = Record {}
+    let entries = match y {
+        .Map(e) => e
+        .Plain(s) => if s == "" { return .Some(r) } else { return .None }
+        _ => return .None
+    }
+    let seen: Vec<str> = []
+    for (k, v) in entries {
+        if !agent.is_one_of(k, KEYS) { continue }
+        if seen.contains(k) { return .None }
+        seen.push(k.clone())
+        let word: Option<str> = match v {
+            .Plain(s) => if v.scalar() == .Some(.Null) { .None } else { .Some(s.clone()) }
+            .Text(s) | .Tagged(s) => .Some(s.clone())
+            .List(_) | .Map(_) => return .None
+        }
+        match k {
+            "cwd" => r.cwd = word
+            "name" => r.name = word
+            "summary" => r.summary = word
+            "client_name" => r.client_name = word
+            "last_client_name" => r.last_client_name = word
+            "repository" => r.repository = word
+            "created_at" => r.created_at = word
+            _ => r.updated_at = word
+        }
+    }
+    .Some(r)
+}
+
+priv const KEYS: [str; 8] = ["cwd", "name", "summary", "client_name", "last_client_name", "repository", "created_at", "updated_at"]
+
+/// The first line of a title, not too long.
+priv fn short(t: str) -> str {
+    let lines = text.lines(t)
+    if lines.is_empty() { "" } else { text.first_line(lines[0].to_owned(), 80) }
+}
+
+/// What is known of the one that is called `id`. `None` for one of cheaphand's, or that holds
+/// nothing yet.
+priv fn read(all: str, id: str) -> Option<agent.Foreign> needs { std.sys.Fs } {
+    let .Some((dir, file)) = files_of(all, id) else { return .None }
+    let .Ok(meta) = try rt.stat(file) else { return .None }
+    if meta.len == 0 { return .None }
+    // Without its record, or with a damaged one, there is still the conversation.
+    let had: Option<Record> = if dir is .Some(d) { record_of(d) } else { .None }
+    let r = had ?? Record {}
+    if r.client_name == .Some(OURS) { return .None }
+    let title = ""
+    for t in [r.name, r.summary] { if title == "" && t is .Some(t) { title = text.trim(t).to_owned() } }
+    let f = agent.Foreign {
+        id: id.clone()
+        by: program(r.client_name)
+        cwd: r.cwd ?? ""
+        repo: r.repository ?? ""
+        used: if meta.modified.ns >= 0 { (meta.modified.ns / 1_000_000).to_u64() } else { time(r.updated_at) }
+        created: time(r.created_at)
+        file
+    }
+    let .Some((first, said)) = beginning(f.file, title == "") else {
+        f.title = short(title)
+        f.cant = agent.CantCopy.Broken.text()
+        return .Some(f)
+    }
+    f.title = short(if title == "" { said } else { title })
+    let d = first.under("data")
+    // One that a program made for itself, which the CLI leaves out as well.
+    if d.text(HIDDEN) != "" { return .None }
+    if f.cwd == "" { f.cwd = d.under("context").text("cwd").to_owned() }
+    if f.created == 0 { f.created = agent.time_of(d.text("startTime")) }
+    // The CLI writes one as soon as it starts. It is worth nothing until something is said.
+    if f.title == "" && meta.len < FIRST { return .None }
+    if d.num("version") > FORMAT { f.cant = agent.CantCopy.Newer(id.clone()).text() }
+    .Some(f)
+}
+
+priv fn time(t: Option<str>) -> u64 { if t is .Some(t) { agent.time_of(t) } else { 0 } }
+
+/// Lists them again and again, and reads only what changed since. The Rust app keeps that for the
+/// whole program, see [[agent.Records]].
+pub struct agent.Foreigners { priv seen: agent.Known<(Option<agent.Mark>, Option<agent.Foreign>)> }
+
+pub fn agent.Foreigners.new() -> agent.Foreigners { agent.Foreigners { seen: agent.Known.new() } }
+
+/// What is known of one, read anew only where its files changed. What can't be read may be a moment
+/// later.
+priv fn agent.Foreigners.one(mut all: agent.Foreigners, home: str, id: str) -> Option<agent.Foreign> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((dir, file)) = files_of(home, id) else { return .None }
+    let record: Option<agent.Mark> = if dir is .Some(d) { agent.Mark.of(std.path.join(d, "workspace.yaml")) } else { .None }
+    let mark = agent.Mark.of(file)
+    if all.seen.get(file, mark) is .Some((had, f)) { if had == record { return f } }
+    let f = read(home, id)
+    let whole = record is .None || (dir is .Some(d) && record_of(d) is .Some(_))
+    if whole && (f is .None || (f is .Some(f) && f.cant == "")) { all.seen.put(file, mark, (record, f.clone())) }
+    f
+}
+
+/// [[agent.list_foreign]].
+pub fn agent.Foreigners.list(mut all: agent.Foreigners, env: Map<str, str>, home: str, known: Vec<agent.SessionInfo>) -> Vec<agent.Foreign> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<agent.Foreign> = []
+    let there: u64 = 0
+    let dir = kept_in(env)
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let id = if text.strip_suffix(e.name, ".jsonl") is .Some(id) { id.to_owned() } else { e.name.clone() }
+        if !is_name(id) || rt.exists(agent.session_dir(home, id)) { continue }
+        // What has both is one.
+        if id != e.name && rt.exists(std.path.join(std.path.join(dir, id), "events.jsonl")) { continue }
+        if all.one(dir, id) is .Some(f) { out.push(f) }
+        there += 1
+    }
+    all.seen.keep(there, { p => rt.exists(p) })
+    out.retain { f => !known.any({ k => is_copy_of(k, f.id) && k.created >= f.used }) }
+    out.sort_by { a, b => b.used.cmp(a.used) }
+    out
+}
+
+/// The sessions of Copilot CLI and of others with its runtime, the latest first, also those that
+/// can't be gone on with, each with the reason. Those that a session here went on with are left out
+/// until they are written to again.
+pub fn agent.list_foreign(env: Map<str, str>, home: str, known: Vec<agent.SessionInfo>) -> Vec<agent.Foreign> needs { std.sys.Fs, std.sys.Clock } {
+    let all = agent.Foreigners.new()
+    all.list(env, home, known)
+}
+
+priv fn is_copy_of(s: agent.SessionInfo, id: str) -> bool { s.origin.how == agent.FROM_CLI && s.origin.from == id }
+
+/// Whether `id` is a session of another program and none of cheaphand's.
+pub fn agent.is_foreign(env: Map<str, str>, home: str, id: str) -> bool needs { std.sys.Fs } {
+    is_name(id) && agent.load_session(home, id) is .None && read(kept_in(env), id) is .Some(_)
+}
+
+/// Copies a session of Copilot CLI, and gives the id under which cheaphand has it from then on.
+pub fn agent.copy_foreign(env: Map<str, str>, home: str, id: str) -> str needs { rt.Disk, std.sys.Clock, std.sys.Random } fails { agent.CantCopy } {
+    if !is_name(id) { fail .None(id.clone()) }
+    let all = kept_in(env)
+    let of = read(all, id) ?? fail .None(id.clone())
+    let (from, _) = files_of(all, id) ?? fail .None(id.clone())
+    let (first, _) = beginning(of.file, false) ?? fail .Broken
+    if first.under("data").num("version") > FORMAT { fail .Newer(id.clone()) }
+    let new = agent.new_id()
+    let to = std.path.join(all, new)
+    let copied = try copy_all(home, of, from, to, new)
+    if copied is .Err(why) {
+        // It was made here a moment ago.
+        let _ = try std.sys.Fs.remove_tree(to)
+        fail why
+    }
+    new
+}
+
+priv fn copy_all(home: str, of: agent.Foreign, from: Option<str>, to: str, new: str) needs { rt.Disk, std.sys.Clock } fails { agent.CantCopy } {
+    try {
+        if from is .Some(from) { copy_dir(from, to)? } else { std.sys.Fs.create_dir_mode(to, 0o700)? }
+        let (model, effort) = copy_events(of.file, to, of.id, new)?
+        put_record(from, to, of, new)?
+        let now = agent.now_ms()
+        agent.save_session(home, agent.SessionInfo {
+            id: new.clone(), cwd: of.cwd.clone(), title: of.title.clone(), model, effort, used: now, created: now
+            origin: agent.Origin { from: of.id.clone(), how: agent.FROM_CLI }
+        })?
+    } catch {
+        std.sys.IoError { kind, path } => fail agent.CantCopy.Io(rt.io_text(std.sys.io(kind, path)))
+        serde.Bad { why } => fail agent.CantCopy.Io(why)
+    }
+}
+
+/// What stays behind: the locks belong to whoever has the first one open, and what is still to be
+/// counted for GitHub counts once.
+priv const LEFT: [str; 5] = ["events.jsonl", "workspace.yaml", ".lock", ".hold", "-survival-pending.json"]
+
+/// Copies what goes with the conversation, but no links, which could lead anywhere.
+priv fn copy_dir(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(to, 0o700)?
+    for e in std.sys.Fs.list(from)? {
+        let (at, there) = (std.path.join(from, e.name), std.path.join(to, e.name))
+        if e.kind is .Dir {
+            copy_dir(at, there)?
+        } else if e.kind is .File && !LEFT.any({ n => e.name.ends_with(n) }) {
+            // It may have been taken away meanwhile.
+            rt.copy_into(at, there) catch { e => if !(e.kind is .NotFound) { fail e } }
+        }
+    }
+}
+
+/// Copies the conversation up to its last whole line, under its new id. Gives the model and the
+/// effort that it was held with at the end.
+priv fn copy_events(from: str, to: str, id: str, new: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, serde.Bad } {
+    let read = rt.Lines.open(from, 0, std.u64.MAX)?
+    defer read.close()
+    let out = rt.open_mode(std.path.join(to, "events.jsonl"), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move out)
+    let line = std.bytes.Bytes.new()
+    let ready = std.bytes.Bytes.new()
+    let first = true
+    let (model, effort, long) = ("", "", false)
+    // A last line without an end is being written.
+    while read.next(mut line)? && line.byte(line.len() - 1) == '\n' {
+        if first || begins(line, "session.model_change") || begins(line, "session.resume") {
+            let v: std.json.Value = .Null
+            match try event_of(line) {
+                .Ok(x) => v = x
+                // The runtime passes over a damaged line too.
+                .Err(e) => if first { fail e }
+            }
+            let d = v.under("data")
+            let new_model = "${d.text("newModel")}${d.text("selectedModel")}"
+            if new_model != "" {
+                if model != new_model || d.text("reasoningEffort") != "" { effort = d.text("reasoningEffort").to_owned() }
+                model = new_model
+                long = d.text("contextTier") == "long_context"
+            }
+            if first && d.text("sessionId") == id {
+                serde.put_key(mut d, "sessionId", serde.string(new))
+                serde.put_key(mut d, HIDDEN.clone(), serde.string(OURS))
+                serde.put_key(mut v, "data", d)
+                line.clear()
+                line.push_bytes(v.encode())
+                line.push_byte('\n')
+            }
+        }
+        first = false
+        ready.push_bytes(line)
+        if ready.len() >= PIECE {
+            std.sys.Fs.write_all(out, ready)?
+            ready.clear()
+        }
+    }
+    std.sys.Fs.write_all(out, ready)?
+    (if long { "$model${protocol.LONG}" } else { model }, effort)
+}
+
+priv fn begins(line: std.bytes.Bytes, kind: str) -> bool { std.bytes.starts_with(line, "{\"type\":\"$kind\"") }
+
+priv fn event_of(line: std.bytes.Bytes) -> std.json.Value fails { serde.Bad } {
+    let s = line.to_str() catch { _ => fail serde.Bad { why: "invalid unicode code point" } }
+    serde.parse(s)?
+}
+
+priv fn put_record(from: Option<str>, to: str, of: agent.Foreign, new: str) needs { rt.Disk } fails { std.sys.IoError } {
+    let had: Option<str> = if from is .Some(f) { agent.text_of_file(std.path.join(f, "workspace.yaml")) } else { .None }
+    // One that has none, or a damaged one, gets what is known.
+    let all = if had is .Some(t) && Record.read(t) is .Some(_) { t } else { "id: ${of.id}\ncwd: ${serde.string(of.cwd).encode()}\n" }
+    let out = ""
+    for l in text.lines(all) {
+        if text.split_once(l, ": ") is .Some((k, v)) {
+            if k == "id" && text.trim(v) == of.id { out.push("id: $new\n"); continue }
+            if k == "client_name" || k == "last_client_name" { continue }
+        }
+        out.push("$l\n")
+    }
+    agent.write_whole(std.path.join(to, "workspace.yaml"), "${out}client_name: $OURS\n")?
+}

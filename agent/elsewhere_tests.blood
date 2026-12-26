@@ -1,0 +1,125 @@
+namespace agent.tests
+
+priv const DAMAGED: str = "{\"type\":\"session.model_change\",\"data\":{\"newM"
+priv const START: str = "{\"type\":\"session.start\",\"data\":{\"sessionId\":\"ID\",\"version\":1,\"selectedModel\":\"m-1\",\"reasoningEffort\":\"low\",\"context\":{\"cwd\":\"/w\"}},\"id\":\"e1\"}"
+
+priv fn make(all: str, id: str, record: str, events: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = std.path.join(all, id)
+    rt.make_dirs(std.path.join(d, "files"), 0o777)?
+    rt.write_into(std.path.join(d, "workspace.yaml"), record.replace("ID", id))?
+    rt.write_into(std.path.join(d, "events.jsonl"), events.replace("ID", id))?
+}
+
+/// Everything that is in a folder, by path.
+priv fn all_of(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    for e in std.sys.Fs.list(dir)? {
+        let p = std.path.join(dir, e.name)
+        if rt.is_dir(p) { for x in move all_of(p)? { out.push(x) } }
+        out.push((p.clone(), std.sys.Fs.read(p) ?? []))
+    }
+    out
+}
+
+test "the sessions of the cli are found and copied and never touched" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let home = t.join("home")?
+        let all = t.join("copilot/session-state")?
+        let env: Map<str, str> = Map.new()
+        env.insert("COPILOT_HOME", t.join("copilot")?)
+        assert agent.list_foreign(env, home, []).is_empty()
+        let record = "id: ID\ncwd: /w\nclient_name: github/cli\nlast_client_name: github/cli\nname: |-\n  Fix it\n\n  id: x\ncreated_at: 2026-12-25T09:42:15.048Z\n"
+        let change = "{\"type\":\"session.model_change\",\"data\":{\"previousModel\":\"m-1\",\"newModel\":\"m-2\",\"reasoningEffort\":\"high\"},\"id\":\"e2\"}"
+        make(all, "a", record, "$START\n$change\n$DAMAGED\n{\"type\":\"user.mes")?
+        rt.write_into(std.path.join(all, "a/inuse.12.lock"), "12")?
+        rt.write_into(std.path.join(all, "a/files/plan.md"), "# Plan")?
+        std.sys.Fs.symlink("/etc/passwd", std.path.join(all, "a/files/link"))?
+        // An older one, which doesn't say whose it is.
+        make(all, "b", "id: ID\ncwd: /w\nsummary: Old\n", "$START\n")?
+        make(all, "ours", "id: ID\nclient_name: cheaphand\n", "$START\n")?
+        // Without a record that can be read there is still what was said, and an early one is a file.
+        let said = "{\"type\":\"user.message\",\"data\":{\"content\":\"Why is it slow?\\nReally.\"}}"
+        make(all, "bare", "id: [", "$START\n$said\n")?
+        rt.write_into(std.path.join(all, "early.jsonl"), "${START.replace("ID", "early")}\n$said\n")?
+        make(all, "app", "id: ID\ncwd: /gone\nrepository: o/r\nclient_name: github/copilot-app\nname: From the app\n", "$START\n")?
+        make(all, "newer", record, START.replace("\"version\":1", "\"version\":2"))?
+        make(all, "no-json", record, "\n")?
+        rt.make_dirs(std.path.join(all, "empty"), 0o777)?
+        rt.make_dirs(std.path.join(all, ".locks"), 0o777)?
+        let before = all_of(all)?
+
+        let list = agent.list_foreign(env, home, [])
+        let names = list.map { f => "${f.id}|${f.title}|${f.by}|${text.first_chars(f.cant, 20)}" }
+        names.sort()
+        assert names == [
+            "app|From the app|Copilot app|", "a|Fix it|Copilot CLI|", "bare|Why is it slow?|Copilot CLI|", "b|Old|Copilot CLI|"
+            "early|Why is it slow?|Copilot CLI|", "newer|Fix it|Copilot CLI|This session was mad", "no-json|Fix it|Copilot CLI|The record of this s"
+        ]
+        let app = list.filter { f => f.id == "app" }
+        assert app[0].repo == "o/r" && app[0].cwd == "/gone"
+        assert agent.is_foreign(env, home, "a") && !agent.is_foreign(env, home, "ours")
+
+        let new = agent.copy_foreign(env, home, "a") catch { e => return assert e.text() == "" }
+        let .Some(s) = agent.load_session(home, new) else { return assert false }
+        assert s.model == "m-2" && s.effort == "high" && s.title == "Fix it"
+        assert s.origin.from == "a" && s.origin.how == agent.FROM_CLI
+        let to = std.path.join(all, new)
+        let events = std.sys.Fs.read_text(std.path.join(to, "events.jsonl"))?
+        assert events.contains(new) && !events.contains("\"a\"")
+        assert text.lines(events).len() == 3
+        // The CLI has its own in its list.
+        assert events.contains(agent.elsewhere.HIDDEN)
+        let record = std.sys.Fs.read_text(std.path.join(to, "workspace.yaml"))?
+        assert record.starts_with("id: $new\n")
+        assert record.contains("  id: x\n") && !record.contains("github")
+        assert rt.exists(std.path.join(to, "files/plan.md"))
+        assert !rt.exists(std.path.join(to, "inuse.12.lock")) && !rt.exists(std.path.join(to, "files/link"))
+        assert rt.stat(to)?.mode & 0o777 == 0o700 && rt.stat(std.path.join(to, "events.jsonl"))?.mode & 0o777 == 0o600
+
+        // It is the copy's now, until the CLI goes on with its own.
+        let known = agent.list_sessions(home)
+        assert agent.list_foreign(env, home, known).len() == 6
+        for id in ["bare", "early"] {
+            let new = agent.copy_foreign(env, home, id) catch { e => return assert e.text() == "" }
+            let to = std.path.join(all, new)
+            assert std.sys.Fs.read_text(std.path.join(to, "workspace.yaml"))? == "id: $new\ncwd: \"/w\"\nclient_name: cheaphand\n"
+            let events = std.sys.Fs.read_text(std.path.join(to, "events.jsonl"))?
+            assert events.contains(new) && events.contains("slow")
+            assert agent.load_session(home, new) is .Some(s) && s.cwd == "/w"
+            std.sys.Fs.remove_tree(to)?
+        }
+        for (id, why) in [("newer", "newer"), ("no-json", "can't be read"), ("../a", "no session")] {
+            let said = agent.copy_foreign(env, home, id) catch { e => e.text() }
+            assert said.contains(why)
+        }
+        std.sys.Fs.remove_tree(to)?
+        assert all_of(all)? == before
+    }
+}
+
+test "those that did not change are not read again" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let all = t.join("session-state")?
+        let env: Map<str, str> = Map.new()
+        env.insert("COPILOT_HOME", t.path().clone())
+        make(all, "a", "id: ID\nname: One\n", "$START\n")?
+        let events = std.path.join(all, "a/events.jsonl")
+        let record = std.path.join(all, "a/workspace.yaml")
+        let old = std.sys.Clock.wall().ns - 100_000_000_000
+        for p in [events.clone(), record.clone()] {
+            let fd = std.sys.Fs.open(p, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.set_times_fd(fd, .Omit, .At { value: std.time.Timestamp { ns: old } })?
+        }
+        let seen = agent.Foreigners.new()
+        assert seen.list(env, t.path(), []).map({ f => f.title.clone() }) == ["One"]
+        rt.write_into(record, "id: a\nname: Two\n")?
+        assert seen.list(env, t.path(), []).map({ f => f.title.clone() }) == ["Two"]
+        rt.remove_file(events)?
+        assert seen.list(env, t.path(), []).is_empty()
+    }
+}
