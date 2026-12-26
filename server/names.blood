@@ -1,0 +1,124 @@
+/// Asks `cheaphand names` where names in code are defined. One process reads one checkout, from the
+/// first question about it until nobody asked for a while.
+namespace server
+
+/// A million lines take seconds.
+priv const LONGEST: u64 = 120 * rt.SECOND
+/// Checkouts that are kept in mind at a time.
+priv const MOST_READ: u64 = 3
+
+/// A program that reads a checkout.
+priv struct NamesReader { child: std.sys.IoChild, lines: protocol.Lines, used: u64 }
+
+/// Another one at work on the same checkout is waited for.
+priv linear struct NamesSlot { root: str, one: std.sync.Shared<std.sync.Mutex<Option<NamesReader>>> }
+
+/// Those that are kept in mind, for all helpers that ask.
+linear struct Names { priv all: std.sync.Shared<std.sync.Mutex<Vec<NamesSlot>>> }
+
+fn Names.new() -> Names { Names { all: std.sync.Shared.new_mutex(Vec.new_linear<NamesSlot>()) } }
+fn Names.share(n: Names) -> Names { Names { all: n.all.share() } }
+
+/// The last share ends the programs.
+fn Names.release(move n: Names) needs { std.sys.Process } {
+    let Names { all } = move n
+    std.sync.Shared.release_mutex_with(move all) { move all => Vec.drain_with(move all) { move s => NamesSlot.end(move s) } }
+}
+
+priv fn NamesSlot.end(move s: NamesSlot) needs { std.sys.Process } {
+    let NamesSlot { one, root: _ } = move s
+    std.sync.Shared.release_mutex_with(move one) { move r => if move r is .Some(r) { NamesReader.end(move r) } }
+}
+
+/// This program, also after an update put another in its place.
+priv fn program() -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let running = "/proc/self/exe"
+    if rt.exists(running) { running } else { std.sys.Process.self_path()? }
+}
+
+priv fn start_reader(env: Map<str, str>) -> NamesReader needs { rt.World } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program()?)
+    cmd.args.push("names")
+    cmd.cwd = "/"
+    let vars = env.clone()
+    // It goes on into code that nests deeply, which takes room.
+    vars.insert("RUST_MIN_STACK", "67108864")
+    cmd.env = .Some(rt.env_list(vars))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() })?
+    NamesReader { child, lines: protocol.Lines.new(), used: std.sys.Clock.now() }
+}
+
+priv fn NamesReader.end(move r: NamesReader) needs { std.sys.Process } {
+    let NamesReader { child, .. } = move r
+    std.sys.IoChild.abort(move child)
+}
+
+/// What it says next, or nothing where it ended or takes too long.
+priv fn NamesReader.answer(mut r: NamesReader) -> Option<str> needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LONGEST
+    let r#buf = std.bytes.Bytes.new()
+    while true {
+        let all = r.lines.take()
+        if !all.is_empty() { return .Some(all[0].clone()) }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        r#buf.clear()
+        let n = r.child.read_stdout_within(mut r#buf, until - now) catch { _ => return .None }
+        if n == 0 { return .None }
+        r.lines.feed(r#buf)
+    }
+    .None
+}
+
+/// The reader of a checkout, or the place for one.
+priv fn Names.slot(n: Names, root: str) -> NamesSlot needs { std.sys.Process } {
+    let gone = Vec.new_linear<NamesSlot>()
+    let got = n.all.with_mutex { mut all =>
+        for i in 0..all.len_linear() { if all[i].root == root { return NamesSlot { root: root.clone(), one: all[i].one.share() } } }
+        if all.len_linear() >= MOST_READ {
+            // The one that nobody asked for the longest makes room, but none that is at work.
+            let (at, last): (Option<u64>, Option<u64>) = (.None, .None)
+            for i in 0..all.len_linear() {
+                let used = all[i].one.try_with_mutex { mut r => if r is .Some(r) { r.used } else { 0 } }
+                if used is .Some(u) && (last is .None || u < (last ?? 0)) { at = .Some(i); last = .Some(u) }
+            }
+            if at is .Some(i) { if (try all.remove(i)) is .Ok(s) { gone.push_linear(move s) } }
+        }
+        let one = std.sync.Shared.new_mutex<Option<NamesReader>>(.None)
+        all.push_linear(NamesSlot { root: root.clone(), one: one.share() })
+        NamesSlot { root: root.clone(), one: move one }
+    }
+    Vec.drain_with(move gone) { move s => NamesSlot.end(move s) }
+    got
+}
+
+/// What it says to one question, whose `root` is a full path.
+fn Names.ask(n: Names, env: Map<str, str>, ask: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let slot = n.slot(ask.text("root").to_owned())
+    let said = slot.one.with_mutex { mut r => asked(mut r, env, "${serde.encode(ask)}\n") }
+    NamesSlot.end(move slot)
+    let v = serde.parse(said?) catch { _ => std.json.Value.Null }
+    if v.get_view("error") is .Some(why) && why.as_str_view() is .Some(why) { fail protocol.RpcError.bad("code.names: $why.") }
+    v
+}
+
+priv fn asked(mut slot: Option<NamesReader>, env: Map<str, str>, line: str) -> Result<str, protocol.RpcError> needs { rt.World } {
+    // One that ended since, as it does when nobody asks, is started again.
+    for _ in 0..2 {
+        let r = match move std.mem.replace(mut slot, .None) {
+            .Some(r) => r
+            .None => start_reader(env) catch { e => return .Err(protocol.RpcError.failed("The code can't be read here: ${rt.io_text(e)}.")) }
+        }
+        if (try r.child.write_all(line)).is_err() { NamesReader.end(move r); continue }
+        let answer = r.answer()
+        r.used = std.sys.Clock.now()
+        if answer is .Some(a) {
+            if std.mem.replace(mut slot, .Some(move r)) is .Some(was) { NamesReader.end(move was) }
+            return .Ok(a)
+        }
+        let over = (try r.child.wait_within(20 * rt.MILLI)) is .Ok(.Some(_))
+        NamesReader.end(move r)
+        return .Err(protocol.RpcError.failed(if over { "The code here couldn't be read to the end." } else { "Reading the code here took too long." }))
+    }
+    .Err(protocol.RpcError.failed("The code can't be read here."))
+}

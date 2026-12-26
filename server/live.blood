@@ -1,0 +1,451 @@
+/// An open session, and what happened in it, for clients that join later.
+namespace server
+
+/// How much of a running command's output is kept.
+priv const MOST_OUTPUT: u64 = 262_144
+
+/// How far back the last word of a sub-agent is looked for, and what clients said.
+priv const NEAR: u64 = 64
+
+/// How much is kept as it is, in bytes.
+priv const MUCH: u64 = 65_536
+
+linear struct Live {
+    id: str
+    cwd: str
+    /// The session that it is a chat beside, and what for.
+    beside: Option<(str, str)> = .None
+    /// What it lets happen, which chats beside it are held to.
+    bounds: agent.Bounds = agent.Bounds {}
+    /// It is on the engine of another session.
+    handed: Option<Handed> = .None
+    /// An agent made it.
+    made: bool = false
+    /// Its agent can say how far it is with an intent. One that got its intent since it was opened
+    /// can't.
+    reports: bool = false
+    /// When a turn began that its user asked for, until that is over.
+    began: Option<u64> = .None
+    /// Its user stopped its agent from elsewhere, so that nothing but a message has it go on: what ends
+    /// in the background doesn't.
+    halted: bool = false
+    /// Its engine, unless it is on that of another.
+    engine: Option<agent.Agent>
+    /// It takes commands. Without that the session ends.
+    takes: bool = true
+    /// What happened, the latest in `log` and all before that pressed, and how many that were.
+    log: Vec<protocol.Happened> = []
+    past: Vec<agent.Pressed> = []
+    passed: u64 = 0
+    /// What ran in it without asking when it began.
+    begun: Option<protocol.Permissions> = .None
+    /// The last word on what holds until it changes, by its name.
+    state: std.BTreeMap<str, protocol.Happened> = std.BTreeMap.new()
+    busy: bool = false
+    /// When its turn began.
+    since: u64 = 0
+    tasks: bool = false
+    /// Its conversation is being summarized, which has no turn of its own.
+    compacting: bool = false
+    /// The user's own commands that run.
+    own: Vec<str> = []
+    /// A message is on its way to it.
+    coming: bool = false
+    /// How much of the log is in the file that others can read.
+    written: Option<u64> = .None
+    /// Somebody follows what it writes.
+    paired: bool = false
+    env: Map<str, str>
+    /// Something went wrong since the last message.
+    wrong: bool = false
+    /// What clients said last, and what of it came too late, because the session was ending.
+    said: std.VecDeque<(u64, protocol.Command)> = std.VecDeque.new()
+    late: Vec<(u64, protocol.Command)> = []
+    /// The clients that do something themselves once it is due.
+    does: Vec<u64> = []
+    /// Who takes something back that waits here, and the session above where they do that.
+    from_above: Vec<(u64, str)> = []
+}
+
+/// The name of an event that only matters until the next of its kind.
+priv fn state_of(e: protocol.Event) -> str {
+    match e {
+        .Usage { .. } => "usage"
+        .Mode { .. } => "mode"
+        .Queue { .. } => "queue"
+        .Schedules { .. } => "schedules"
+        .Tasks { .. } => "tasks"
+        .Goal { .. } => "goal"
+        .Intent { .. } => "intent"
+        .Title { .. } => "title"
+        _ => ""
+    }
+}
+
+/// Whether the user wants this done though the session is another one by then.
+fn says(c: protocol.Command) -> bool { c is .Prompt | .Run | .Later | .Shell | .Retry }
+
+/// Whether its user makes the session theirs with this, if an agent made it.
+fn is_theirs(c: protocol.Command) -> bool { c is .Goal | .Schedule | .Rename | .Intent | .Compact || says(c) }
+
+/// Whether it was only an answer to whoever asked for it.
+priv fn momentary(e: protocol.Event) -> bool {
+    e is .Models | .Device | .Points | .Checkpoints | .Plan | .Diff | .Notes | .Pull | .Moved | .Rules | .Mcp | .Context | .Spending | .Aside | .Due | .TakenBack
+}
+
+fn happened_in(p: agent.Pressed) -> Vec<protocol.Happened> {
+    let out: Vec<protocol.Happened> = []
+    for l in text.lines(p.text()) {
+        let v = serde.parse(l) catch { _ => continue }
+        if protocol.Happened.from_params(v) is .Some(h) { out.push(h) }
+    }
+    out
+}
+
+/// About how much memory it takes.
+priv fn size_of(h: protocol.Happened) -> u64 {
+    let n = match h.event {
+        .ToolEnd { output, .. } => output.len()
+        .ToolStart { args, .. } => args.len()
+        .Answer(t) | .Thinking(t) | .User(t) => t.len()
+        _ => 0
+    }
+    n + std.mem.size_of<protocol.Happened>()
+}
+
+fn Live.new(id: str, cwd: str, move engine: Option<agent.Agent>, env: Map<str, str>) -> Live {
+    Live { id: id.clone(), cwd: cwd.clone(), engine: move engine, env: env.clone() }
+}
+
+/// Lets go of it. Its engine is over by then, or this waits until it is.
+fn Live.end(move l: Live) {
+    let Live { engine, .. } = move l
+    if move engine is .Some(a) { agent.Agent.close(move a) }
+}
+
+/// It takes no more commands, and ends once it did what it was told before.
+fn Live.close(mut l: Live) {
+    if l.takes && l.engine is .Some(a) { a.leave() }
+    l.takes = false
+}
+
+/// Tells its engine something of other sessions.
+fn Live.word(l: Live, w: agent.Word) { if l.engine is .Some(a) { let _ = a.word(w) } }
+
+/// Gives its engine a command that no client has to hear of.
+fn Live.order(l: Live, c: protocol.Command) { if l.takes && l.engine is .Some(a) { let _ = a.command(c) } }
+
+/// Passes on what a client says. If the session is ending, the client hears of it at the end.
+fn Live.give(mut l: Live, peer: u64, c: protocol.Command) {
+    if !l.takes { return }
+    l.hears(peer, c)
+    let took = if l.engine is .Some(a) { a.command(c) } else { false }
+    if !took { l.too_late(peer, c) }
+}
+
+/// Keeps in mind what a client says.
+fn Live.hears(mut l: Live, peer: u64, c: protocol.Command) {
+    if !(c is .Abort | .WrapUp | .Kill | .Rename | .Done | .Gone | .TakeBack) { l.halted = false }
+    if !says(c) { return }
+    if l.said.len() == NEAR { let _ = l.said.pop_front() }
+    l.said.push_back((peer, c.clone()))
+}
+
+fn Live.too_late(mut l: Live, peer: u64, c: protocol.Command) { if says(c) { l.late.push((peer, c.clone())) } }
+
+/// Stops what its agent does, until somebody has something to say to it.
+fn Live.halt(mut l: Live) {
+    l.halted = true
+    l.give(0, .Abort)
+}
+
+/// Whether it can go once nobody looks at it. What runs in the background doesn't keep one that was
+/// stopped.
+fn Live.is_through(l: Live) -> bool { !l.at_work() && (l.halted || !l.tasks) }
+
+/// Fills in for the client `who` what only the server knows, and keeps in mind that it is to do
+/// something.
+fn Live.sign(mut l: Live, move c: protocol.Command, who: u64) -> protocol.Command {
+    match move c {
+        .Later { line, then, .. } => {
+            if then.is_empty() && !l.does.contains(who) { l.does.push(who) }
+            .Later { line, then, to: who }
+        }
+        .TakeBack { id, .. } => .TakeBack { id, to: who }
+        .Gone { .. } => .Gone { to: who }
+        .Within { agent, command } => {
+            let within = l.sign(command, who)
+            .Within { agent, command: within }
+        }
+        other => other
+    }
+}
+
+/// What a client was to do is nobody's any more once it has gone.
+fn Live.let_go(mut l: Live, stays: u64 -> bool) {
+    let gone = [to for to in l.does if !stays(to)]
+    if gone.is_empty() { return }
+    l.does.retain { to => !gone.contains(to) }
+    for to in gone { l.order(.Gone { to }) }
+}
+
+/// The session ended before it came to these.
+fn Live.missed(mut l: Live, all: Vec<protocol.Command>) {
+    for c in all {
+        // What was said last is the likelier one of two that are the same.
+        let rest: std.VecDeque<(u64, protocol.Command)> = std.VecDeque.new()
+        let found = false
+        while l.said.pop_back() is .Some(s) {
+            if !found && s.1 == c {
+                found = true
+                l.late.push(s)
+            } else { rest.push_front(s) }
+        }
+        l.said = rest
+    }
+}
+
+/// Whether messages wait in it that nobody holds back.
+priv fn Live.waits(l: Live) -> bool { l.state.get_view("queue") is .Some(h) && is_waiting(h) }
+priv fn is_waiting(h: protocol.Happened) -> bool { h.event is .Queue { list, held } && !held && !list.is_empty() }
+
+/// Whether the model or a command is at work, or something waits for that to be over.
+fn Live.working(l: Live) -> bool { l.busy || l.tasks || l.compacting || !l.own.is_empty() || l.coming || l.waits() }
+
+/// Whether a turn or a command of the user's isn't over.
+fn Live.at_work(l: Live) -> bool {
+    // What is held stays so until the user says something.
+    l.busy || l.compacting || !l.own.is_empty() || l.coming || l.waits()
+}
+
+/// What would end with it, each in a line: commands in the background, and what is done again
+/// and again.
+fn Live.runs(l: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    if l.state.get_view("tasks") is .Some(h) { if h.event is .Tasks(list) { for t in list { out.push(t.command.clone()) } } }
+    if l.state.get_view("schedules") is .Some(h) { if h.event is .Schedules(list) { for t in list { out.push(t.text.clone()) } } }
+    out
+}
+
+/// Whether messages wait in it, be it for its user to go on.
+priv fn Live.has_waiting(l: Live) -> bool {
+    let .Some(h) = l.state.get_view("queue") else { return false }
+    h.event is .Queue { list, .. } && !list.is_empty()
+}
+
+/// Whether something runs on after its turns.
+fn Live.has_tasks(l: Live) -> bool { l.tasks }
+
+/// How long its turn has gone on, in milliseconds.
+fn Live.works(l: Live) -> u64 needs { std.sys.Clock } { if l.busy { (std.sys.Clock.now() - l.since) / rt.MILLI } else { 0 } }
+
+/// Whether it still takes commands.
+fn Live.open(l: Live) -> bool { l.takes || (l.handed is .Some(h) && !h.leaves) }
+
+/// What a client that joins has to hear.
+fn Live.replay(l: Live) -> Vec<protocol.Happened> {
+    let out = l.all()
+    l.state.for_each { _, h => out.push(h.clone()) }
+    out
+}
+
+/// All that happened.
+fn Live.all(l: Live) -> Vec<protocol.Happened> {
+    let out: Vec<protocol.Happened> = []
+    for p in l.past { out.append_move(happened_in(p)) }
+    for h in l.log { out.push(h.clone()) }
+    out
+}
+
+/// Whether more is kept as it is than has to be.
+fn Live.is_much(l: Live) -> bool {
+    let n: u64 = 0
+    for h in l.log { n += size_of(h) }
+    n > MUCH
+}
+
+/// Presses what is over and written down, once that is much.
+fn Live.press(mut l: Live) {
+    if l.busy || !l.is_much() || l.written != .Some(l.passed + l.log.len()) { return }
+    let whole = ""
+    for h in l.log { whole.push("${serde.encode(h.to_params())}\n") }
+    l.past.push(agent.Pressed.of(whole))
+    l.passed += l.log.len()
+    l.log = []
+}
+
+/// A message is on its way to it.
+fn Live.told(mut l: Live) {
+    l.coming = true
+    l.halted = false
+}
+
+/// What was on its way came to it, and it was no message.
+fn Live.done(mut l: Live) { l.coming = false }
+
+/// What the file with its conversation lacks, and whether there is none of this run yet. While
+/// it works, what is still growing waits for the next time.
+fn Live.unwritten(mut l: Live) -> (bool, Vec<protocol.Happened>) {
+    let was = l.written ?? 0
+    let from = std.num.min(if was > l.passed { was - l.passed } else { 0 }, l.log.len())
+    let to = l.log.len()
+    if l.busy { for i in from..l.log.len() { if l.log[i].event is .ToolOutput | .Delta { to = i; break } } }
+    let new = l.written is .None
+    l.written = .Some(l.passed + to)
+    (new, l.log.slice(from, to))
+}
+
+/// What runs in it without asking.
+fn Live.permissions(l: Live) -> Option<protocol.Permissions> {
+    if l.state.get_view("mode") is .Some(h) { if h.event is .Mode { permissions, .. } { return .Some(permissions) } }
+    l.begun
+}
+
+fn Live.title(l: Live) -> str {
+    if l.state.get_view("title") is .Some(h) { if h.event is .Title(t) { return t.clone() } }
+    ""
+}
+
+/// Takes in what happened. Pieces grow together, and a whole replaces its pieces.
+fn Live.remember(mut l: Live, h: protocol.Happened) needs { std.sys.Clock } {
+    let main = h.agent is .None
+    if main {
+        match h.event {
+            .Compacting => l.compacting = true
+            .Compacted { .. } | .Uncompacted | .Pill { .. } | .Idle { .. } => l.compacting = false
+            _ => {}
+        }
+    }
+    match h.event {
+        .Busy if main => {
+            if !l.busy {
+                l.since = std.sys.Clock.now()
+                // It goes on, also without a new message.
+                l.wrong = false
+            }
+            l.busy = true
+            l.coming = false
+        }
+        .Idle { aborted } if main => {
+            l.busy = false
+            // What came during a turn that was stopped is held there, and begins none.
+            if aborted && l.has_waiting() { l.coming = false }
+        }
+        .User { .. } | .Told { .. } if main => {
+            l.wrong = false
+            if !l.busy && h.event is .User { l.began = .Some(agent.now_ms()) }
+            // One that is still starting gets to it later, and mustn't be let go of before.
+            if l.busy { l.coming = false }
+        }
+        // What came before was only shown again.
+        .Ready { permissions, .. } if main => {
+            l.began = .None
+            l.begun = .Some(permissions)
+        }
+        .Error { .. } if main => {
+            l.wrong = true
+            l.coming = false
+        }
+        .Tasks { list } if main => l.tasks = !list.is_empty()
+        .ToolStart { id, tool, .. } if tool == "!" => l.own.push(id.clone())
+        .ToolEnd { id, .. } => l.own.retain { o => o != id }
+        _ => {}
+    }
+    if momentary(h.event) { return }
+    if h.event is .Unsaid(t) { l.unsaid(h.agent, t); return }
+    if main {
+        let name = state_of(h.event)
+        if name != "" { l.state.insert(name, h.clone()); return }
+    }
+    if h.event is .Again {
+        // It is written anew, with the thoughts that came between.
+        let at = l.log.len()
+        let most = NEAR
+        while at > 0 && most > 0 {
+            at -= 1
+            most -= 1
+            if l.log[at].agent != h.agent { continue }
+            if l.log[at].event is .Delta { let _ = try l.log.remove(at) }
+            else if !(l.log[at].event is .Thinking) { break }
+        }
+        return
+    }
+    // Of what waits for a sub-agent only the latest is told too.
+    if h.event is .Queue { list, .. } {
+        if l.last_of({ o => o.agent == h.agent && o.event is .Queue }) is .Some(at) { let _ = try l.log.remove(at) }
+        if !list.is_empty() { l.log.push(h.clone()) }
+        return
+    }
+    // What a sub-agent used changes with every step, and only the latest of it is told.
+    if h.event is .Agent { call, .. } {
+        if l.last_of({ o => o.event is .Agent { call: c, .. } && c == call }) is .Some(at) { l.log[at] = h.clone(); return }
+    }
+    // Several may write at the same time.
+    let from = if l.log.len() > NEAR { l.log.len() - NEAR } else { 0 }
+    let at = l.log.len()
+    while at > from {
+        at -= 1
+        if l.log[at].agent != h.agent { continue }
+        if grow(mut l.log[at], h) { return }
+        break
+    }
+    // A sub-agent's output comes whole with its command's end too.
+    if !main && h.event is .ToolOutput { return }
+    l.log.push(h.clone())
+}
+
+/// Takes the message `t` out again.
+priv fn Live.unsaid(mut l: Live, of: Option<str>, t: str) {
+    let at = l.last_of({ o => is_said(o, of, t) })
+    if at is .None {
+        if (try l.past.pop()) is .Ok(p) {
+            let all = happened_in(p)
+            l.passed -= std.num.min(all.len(), l.passed)
+            all.append_move(std.mem.replace(mut l.log, []))
+            l.log = all
+            at = l.last_of({ o => is_said(o, of, t) })
+        }
+    }
+    if at is .Some(i) { let _ = try l.log.remove(i) }
+}
+
+priv fn is_said(h: protocol.Happened, of: Option<str>, t: str) -> bool { h.agent == of && h.event is .User(x) && x == t }
+
+priv fn Live.last_of(l: Live, is: protocol.Happened -> bool) -> Option<u64> {
+    let at = l.log.len()
+    while at > 0 {
+        at -= 1
+        if is(l.log[at]) { return .Some(at) }
+    }
+    .None
+}
+
+/// Whether the event became part of the one before, or came in its place.
+priv fn grow(mut last: protocol.Happened, h: protocol.Happened) -> bool {
+    let joins = match h.event {
+        .Delta { .. } => last.event is .Delta
+        .Thinking { .. } => last.event is .Thinking
+        .ToolOutput { id, .. } => last.event is .ToolOutput { id: a, .. } && a == id
+        .Answer { .. } => if last.event is .Delta { last = h.clone(); return true } else { false }
+        .ToolEnd { id, .. } => if last.event is .ToolOutput { id: a, .. } && a == id { last = h.clone(); return true } else { false }
+        _ => false
+    }
+    if !joins { return false }
+    let more = match h.event { .Delta(t) | .Thinking(t) => t, .ToolOutput { text, .. } => text, _ => return false }
+    last.event = match move std.mem.replace(mut last.event, .Waits) {
+        .Delta { text } => { text.push(more); .Delta { text } }
+        .Thinking { text } => { text.push(more); .Thinking { text } }
+        .ToolOutput { id, text } => {
+            text.push(more)
+            // It comes whole with its command's end. Until then its latest part is enough.
+            if text.len() > MOST_OUTPUT {
+                let from = text.len() - MOST_OUTPUT / 2
+                while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+                text = text[from..].clone()
+            }
+            .ToolOutput { id, text }
+        }
+        other => other
+    }
+    true
+}

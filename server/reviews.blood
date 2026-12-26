@@ -1,0 +1,120 @@
+/// Changes that agents sent their users for review: they are taken in beside the session, opened in
+/// review-base where that is installed, and read when somebody opens one.
+namespace server.reviews
+
+/// Largest change that is kept as it was sent.
+priv const MOST_KEPT: u64 = 4_194_304
+
+/// The file that says that the user knows of review-base.
+priv const TOLD: str = "own/review-base-told"
+
+/// How the change was when it was sent, for when its checkout is gone.
+priv fn kept_at(home: str, session: str, id: u64) -> str { std.path.join(agent.session_dir(home, session), "reviews/$id.json") }
+
+priv fn kept(home: str, session: str, id: u64) -> Option<protocol.Reviewed> needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(kept_at(home, session, id)) catch { _ => return .None }
+    (try serde.decode<protocol.Reviewed>(t)).ok()
+}
+
+/// What there is to look for.
+struct Look {
+    home: str
+    env: Map<str, str>
+    session: str
+    cwd: str
+    /// The agent sent something with review-base's own program.
+    rb: bool
+    /// Checkouts in which it answered comments: their reviews are brought up to date.
+    answered: Vec<str>
+}
+
+/// What came of it: whether something is new, and what the user is to know.
+struct Took { any: bool = false, says: Vec<str> = [] }
+
+/// Takes in what a session's commands left, and with `rb` what review-base has of its checkouts.
+fn Look.take(l: Look, shelf: server.Shelf) -> Took needs { rt.World } { shelf.alone { => l.take_all(shelf) } }
+
+priv fn Look.take_all(l: Look, shelf: server.Shelf) -> Took needs { rt.World } {
+    let took = Took {}
+    for (file, sent) in move agent.read_sends(agent.sends_of(l.home, l.session)) {
+        let .Some(sent) = sent else {
+            agent.took_send(file, false)
+            took.says.push("The agent sent you a change for review, but what it left can't be read. Ask it to send it again.")
+            continue
+        }
+        let sent = l.open(sent, mut took)
+        // It stays there until it is taken in, and is looked at again then.
+        if l.keep(shelf, sent, mut took) { agent.took_send(file, true) }
+    }
+    if l.rb { for sent in agent.rb_reviews(l.env, agent.checkouts(l.cwd)) { let _ = l.keep(shelf, sent, mut took) } }
+    l.follow(shelf, mut took)
+    took
+}
+
+/// Opens the change in review-base. Without that it only shows on cheaphand's own page.
+priv fn Look.open(l: Look, sent: protocol.Sent, mut took: Took) -> protocol.Sent needs { rt.World } {
+    let .Some(rb) = agent.ReviewBase.find(l.env) else {
+        let told = std.path.join(l.home, TOLD)
+        if !rt.exists(told) {
+            took.says.push("The review is on cheaphand's own page. With review-base installed (brew install uhvesta/tap/rb, or github.com/uhvesta/knowledge-base), reviews open there too, for your browser and your editor.")
+            if std.path.parent_view(told) is .Some(up) { let _ = try rt.make_dirs(up, 0o777) }
+            let _ = try rt.write_into(told, "")
+        }
+        return sent.clone()
+    }
+    match try rb.submit(sent, l.session) {
+        .Ok(there) => protocol.Sent { rb: .Some(there), ..sent.clone() }
+        .Err(why) => {
+            took.says.push("review-base didn't take the review: ${server.without_dots(why.text)}. It is on cheaphand's own page.")
+            sent.clone()
+        }
+    }
+}
+
+priv fn Look.keep(l: Look, shelf: server.Shelf, s: protocol.Sent, mut took: Took) -> bool needs { rt.World } {
+    let now = try agent.review(s.root, s.branch, s.base)
+    let id = server.tree.sent(shelf, l.home, l.session, s, agent.now_ms()) catch { e => {
+        took.says.push(e.message.clone())
+        return false
+    } }
+    took.any = true
+    if now is .Ok(now) && now.diff.len() <= MOST_KEPT {
+        let at = kept_at(l.home, l.session, id)
+        if std.path.parent_view(at) is .Some(up) { let _ = try rt.make_dirs(up, 0o777) }
+        let _ = try agent.write_whole(at, serde.encode(now))
+    }
+    true
+}
+
+/// Brings the reviews up to date for which comments were answered, if the agent changed
+/// something then.
+priv fn Look.follow(l: Look, shelf: server.Shelf, mut took: Took) needs { rt.World } {
+    if l.answered.is_empty() { return }
+    for a in shelf.about(l.home, l.session).attachments {
+        let .Some(r) = a.review else { continue }
+        if !l.answered.contains(a.target) { continue }
+        let .Ok(now) = try agent.review(a.target, r.branch, r.base) else { continue }
+        let .Some(was) = kept(l.home, l.session, a.id) else { continue }
+        if now.branch != r.branch { continue }
+        if now.diff == was.diff && now.commits == was.commits {
+            if server.tree.answered(shelf, l.home, l.session, a.id) { took.any = true }
+            continue
+        }
+        let (files, add, del) = agent.count_changes(now.diff)
+        let sent = protocol.Sent { root: a.target.clone(), branch: r.branch.clone(), base: r.base.clone(), files, add, del }
+        if r.rb is .Some(_) { sent = l.open(sent, mut took) }
+        let _ = l.keep(shelf, sent, mut took)
+    }
+}
+
+/// The change of a review as it is now, or as it was when it was sent.
+fn read(shelf: server.Shelf, home: str, session: str, id: u64) -> protocol.Reviewed needs { rt.World } fails { protocol.RpcError } {
+    let .Some((root, r)) = server.tree.review_of(shelf, home, session, id) else { fail protocol.RpcError.failed("That review isn't there any more.") }
+    match try agent.review(root, r.branch, r.base) {
+        .Ok(now) => now
+        .Err(why) => {
+            let .Some(kept) = kept(home, session, id) else { fail protocol.RpcError.failed(why.text.clone()) }
+            protocol.Reviewed { kept: true, ..kept }
+        }
+    }
+}
