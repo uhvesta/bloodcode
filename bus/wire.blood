@@ -1,0 +1,170 @@
+/// The talk with the bus: who one is, messages out and in, and which of them belong together.
+namespace bus
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Answer, Failure, Signal, Other }
+
+@derive(Eq, Show)
+pub struct Message {
+    pub kind: Kind
+    pub serial: u32 = 0
+    /// The number of the call that this answers.
+    pub to: u32 = 0
+    pub path: str = ""
+    pub interface: str = ""
+    /// What is called, or what happened.
+    pub member: str = ""
+    /// The name of a failure.
+    pub failure: str = ""
+    pub destination: str = ""
+    pub sender: str = ""
+    pub body: Vec<Value> = []
+}
+
+/// A longer one is none: nothing that is asked for here comes near this.
+priv const LONGEST: u64 = 16 << 20
+
+priv fn field(code: u8, move v: Value) -> Value { .Group([.Byte(code), Value.any(v)]) }
+
+pub fn Message.bytes(m: Message) -> Vec<u8> {
+    let body: Vec<u8> = []
+    for v in m.body { put(mut body, v) }
+    let kind: u8 = match m.kind { .Call => 1, .Answer => 2, .Failure => 3, .Signal => 4, .Other => 0 }
+    let out: Vec<u8> = ['l', kind, 0, 1]
+    put_number(mut out, body.len().to_u32())
+    put_number(mut out, m.serial)
+    let fields: Vec<Value> = []
+    if !m.path.is_empty() { fields.push(field(1, .Path(m.path.clone()))) }
+    for (code, words) in [(2u8, m.interface.clone()), (3, m.member.clone()), (4, m.failure.clone())] { if !words.is_empty() { fields.push(field(code, .Text(words.clone()))) } }
+    if m.to != 0 { fields.push(field(5, .Count(m.to))) }
+    if !m.destination.is_empty() { fields.push(field(6, .Text(m.destination.clone()))) }
+    if !m.sender.is_empty() { fields.push(field(7, .Text(m.sender.clone()))) }
+    if !m.body.is_empty() { fields.push(field(8, .Sign(signs(m.body)))) }
+    put(mut out, .List { of: "(yv)", all: fields })
+    fill(mut out, 8)
+    out.append_move(body)
+    out
+}
+
+/// How long the message is that begins here, once that can be told.
+priv fn long_of(b: Vec<u8>) -> Option<u64> fails { Broken } {
+    if b.len() < 16 { return .None }
+    if b[0] != 'l' && b[0] != 'B' || b[3] != 1 { fail Broken { why: "This is no message." } }
+    let r = Reading { bytes: b[0..16].to_vec(), at: 4, big: b[0] == 'B' }
+    let body = r.number()?.to_u64()
+    let _ = r.number()?
+    let head = r.number()?.to_u64()
+    let long = 16 + (head + 7) / 8 * 8 + body
+    if long > LONGEST { fail Broken { why: "A message is too long." } }
+    .Some(long)
+}
+
+pub fn Message.read(move bytes: Vec<u8>) -> Message fails { Broken } {
+    let big = bytes[0] == 'B'
+    let m = Message { kind: match bytes[1] { 1 => .Call, 2 => .Answer, 3 => .Failure, 4 => .Signal, _ => .Other } }
+    let r = Reading { bytes, at: 4, big }
+    let _ = r.number()?
+    m.serial = r.number()?
+    let types = ""
+    let .List { all, .. } = r.value("a(yv)", 0)? else { fail Broken { why: "It has no head." } }
+    for f in all {
+        let .Group(both) = f else { continue }
+        let .Byte(code) = both[0] else { continue }
+        let it = both[1].bare()
+        let words = it.words() ?? ""
+        match code {
+            1 => m.path = words
+            2 => m.interface = words
+            3 => m.member = words
+            4 => m.failure = words
+            5 => m.to = it.count() ?? 0
+            6 => m.destination = words
+            7 => m.sender = words
+            8 => if it is .Sign(s) { types = s.clone() }
+            _ => {}
+        }
+    }
+    r.align(8)?
+    m.body = r.values(types, 0)?
+    m
+}
+
+/// A connection to the bus of somebody's desktop.
+pub struct Wire {
+    /// What is to be sent.
+    out: Vec<u8>
+    came: Vec<u8> = []
+    /// It took us as who we are.
+    greeted: bool = false
+    last: u32 = 0
+}
+
+/// It says who one is by what the system says of the socket, and asks for a name right away.
+pub fn Wire.new() -> Wire {
+    let w = Wire { out: [] }
+    let words = "\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n"
+    for i in 0..words.len() { w.out.push(words.byte(i)) }
+    let _ = w.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", [])
+    w
+}
+
+/// What is to be sent now.
+pub fn Wire.sends(mut w: Wire) -> Vec<u8> { std.mem.take(mut w.out) }
+
+/// Calls something, and gives the number that the answer has.
+pub fn Wire.call(mut w: Wire, destination: str, path: str, interface: str, member: str, move body: Vec<Value>) -> u32 {
+    w.last += 1
+    let m = Message { kind: .Call, serial: w.last, path: path[0..].clone(), interface: interface[0..].clone(), member: member[0..].clone(), destination: destination[0..].clone(), body }
+    w.out.append_move(m.bytes())
+    w.last
+}
+
+/// Hears from now on of what happens there.
+pub fn Wire.follow(mut w: Wire, interface: str, member: str) {
+    let _ = w.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", [.Text("type='signal',interface='$interface',member='$member'")])
+}
+
+/// These bytes came.
+pub fn Wire.feed(mut w: Wire, bytes: [u8]) { w.came.append_copy(bytes.to_vec()) }
+
+/// The next message that is whole. After a failure nothing can be made of what comes.
+pub fn Wire.next(mut w: Wire) -> Option<Message> fails { Broken } {
+    while !w.greeted {
+        let end: Option<u64> = .None
+        for i in 0..w.came.len() { if w.came[i] == '\n' { end = .Some(i); break } }
+        let .Some(at) = end else {
+            if w.came.len() > 16_384 { fail Broken { why: "The bus says something else." } }
+            return .None
+        }
+        let line = std.text.from_utf8_lossy(w.came[0..at])
+        w.came.drop_front(at + 1)
+        if line.starts_with("OK") { w.greeted = true } else if !line.starts_with("DATA") { fail Broken { why: "The bus doesn't take us: ${line.replace("\r", "")}" } }
+    }
+    let .Some(long) = long_of(w.came)? else { return .None }
+    if w.came.len() < long { return .None }
+    let one = w.came[0..long].to_vec()
+    w.came.drop_front(long)
+    .Some(Message.read(one)?)
+}
+
+/// Where the bus listens, by what the environment says of it: the first place that is a path.
+pub fn places(address: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        for part in one[5..].clone().split(",") { if part.starts_with("path=") { out.push(plain(part[5..].clone())) } }
+    }
+    out
+}
+
+/// Signs that an address can't have stand there as `%2f`.
+fn plain(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() && nibble(s.byte(i + 1)) is .Some(a) && nibble(s.byte(i + 2)) is .Some(b) { out.push(a * 16 + b); i += 3 } else { out.push(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn nibble(b: u8) -> Option<u8> { if b >= '0' && b <= '9' { .Some(b - '0') } else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) } else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) } else { .None } }

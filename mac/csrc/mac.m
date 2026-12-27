@@ -138,6 +138,14 @@ static BOOL files_let_go(NSView *me, SEL _cmd, id<NSDraggingInfo> it) {
     return YES;
 }
 
+// Before all other windows, also out of the Dock.
+void ch_mac_front(void) {
+    NSWindow *w = window_now();
+    [NSApp activateIgnoringOtherApps:YES];
+    if (w.miniaturized) [w deminiaturize:nil];
+    [w makeKeyAndOrderFront:nil];
+}
+
 // ------------------------------------------------------------ keys
 
 // The keys that write are given to the input method before the program hears of them, so Option-M is a

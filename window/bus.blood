@@ -1,0 +1,104 @@
+/// The desktop around the window on Linux, by D-Bus: notices, whether it is dark, a dialog for a
+/// folder, and a file in its folder. Where there is no bus, there is none of it.
+namespace window
+
+/// The bus of the desktop. Nobody is waited for: what there is, is sent and read at each step of the
+/// window.
+linear struct Bus {
+    fd: Option<std.os.Fd> = .None
+    says: bus.Services
+    /// It says whether the desktop is dark, so nobody else is asked.
+    knows_looks: bool = false
+}
+
+fn Bus.open(env: Map<str, str>) -> Bus needs { rt.World } {
+    let b = Bus { says: bus.Services.new() }
+    if !(std.os.target() is .Linux) { return b }
+    let all = bus.places(env.lookup("DBUS_SESSION_BUS_ADDRESS") ?? "")
+    if env.lookup("XDG_RUNTIME_DIR") is .Some(d) && !d.is_empty() { all.push(std.path.join(d, "bus")) }
+    for at in all {
+        let .Ok(fd) = try rt.Sockets.connect(at) else { continue }
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        if move std.mem.replace(mut b.fd, .Some(move fd)) is .Some(old) { std.sys.Net.close_quiet(move old) }
+        break
+    }
+    b.step()
+    b
+}
+
+/// Whether there is one, or none any more.
+fn Bus.there(b: Bus) -> bool { b.fd is .Some(_) }
+
+/// Sends what is to be said, and takes in what came.
+fn Bus.step(mut b: Bus) needs { rt.World } {
+    let lost = false
+    if b.fd is .Some(fd) {
+        let out = b.says.wire.sends()
+        // What is said here is far less than there is room for.
+        if !out.is_empty() && (try std.sys.Net.send(fd, out)) is .Err(_) { lost = true }
+        let got = std.bytes.Bytes.new()
+        loop {
+            match (try std.sys.Net.recv_upto(fd, mut got, 65_536)) {
+                .Ok(0) => { lost = true; break }
+                .Ok(_) => {}
+                .Err(e) => { if e.kind != .WouldBlock { lost = true }; break }
+            }
+        }
+        if got.len() > 0 { b.says.wire.feed(got.view_of()) }
+    }
+    if lost { b.leave() }
+}
+
+/// The next thing that somebody did, or that came of what was asked.
+fn Bus.next(mut b: Bus) -> Option<bus.Told> needs { rt.World } {
+    loop {
+        match (try b.says.wire.next()) {
+            .Ok(.Some(m)) => if b.says.hears(m) is .Some(t) { return .Some(t) }
+            .Ok(.None) => return .None
+            .Err(_) => { b.leave(); return .None }
+        }
+    }
+}
+
+priv fn Bus.leave(mut b: Bus) needs { rt.World } { if move std.mem.replace(mut b.fd, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) } }
+
+fn Bus.end(move b: Bus) needs { rt.World } {
+    let Bus { fd, says: _, knows_looks: _ } = move b
+    if move fd is .Some(it) { std.sys.Net.close_quiet(move it) }
+}
+
+/// Opens a page, a file or a folder in the program that the system has for it.
+fn open_there(what: str) needs { rt.World } {
+    if std.os.macos() { let _ = try rt.Program { args: ["open", what.clone()], limit: 5 * rt.SECOND }.run(); return }
+    // It may last as long as what it starts, which outlives the window.
+    let cmd = std.sys.argv_command(["xdg-open", what.clone()])
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+
+/// Opens a page in the browser. What is no page is opened nowhere.
+fn open_page(url: str) needs { Needs } {
+    if !(std.os.target() is .Linux) { let _ = try ui.desktop.open_url(url); return }
+    let low = text.lower(url)
+    if (low.starts_with("https://") || low.starts_with("http://") || low.starts_with("mailto:")) && !text.has_space(url) { open_there(url) }
+}
+
+/// Takes in what the desktop told.
+fn Bus.listen(mut b: Bus, mut w: desktop.Shell) needs { Needs } {
+    b.step()
+    while b.next() is .Some(t) {
+        match t {
+            .Pressed(tag) => { let n: Option<u64> = try std.num.parse_u64(tag); if n is .Some(talk) { w.send(.Front(talk)); to_the_front() } }
+            .Dark(on) => { b.knows_looks = true; w.darkens(on) }
+            .Folder(.Some(at)) => w.send(.InFolder(.Some(at.clone())))
+            .Folder(.None) => {}
+            // The box for a path is what is left.
+            .NoDialog => w.send(.Palette(.Some(.Folder)))
+            .NotShown(path) => open_there(std.path.parent(path) ?? "/")
+        }
+    }
+    b.step()
+}

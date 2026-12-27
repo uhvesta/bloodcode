@@ -9,6 +9,7 @@ The Blood version of `crates/desktop`. It is drawn by our own `boxes` and Blood'
 | `desktop` | What the window is at, what happens to it, and its pages in `boxes`. It has no window, no clock, no file and no thread, so everything in it is tested as plain values, and `blood test desktop` needs no C compiler. In `desktop/scene` is the server that answers from a script, with the days of work that the tests go through. |
 | `scenes` | Goes through the same days and writes a picture wherever they ask for one, to hold against those of the Rust app. |
 | `mac` | What a Mac has and `ui` doesn't: see [below](#what-of-macos-is-used). |
+| `bus` | D-Bus, as far as the window needs it on Linux: see [below](#what-of-linux-is-used). It gets bytes and gives bytes, so all of it is tested without a desktop. |
 | `window` | The program `cheaphand-desktop`: opens the window by `easel` and `ui.app`, does what `desktop` asks for, and tells it what comes back. |
 
 ## State and drawing
@@ -86,7 +87,19 @@ gpui puts every box on a whole dot of the screen, and `boxes` does the same, by 
 
 `mac` is one file of Objective-C, `mac/csrc/mac.m`, and a service in Blood, `mac.Sys`, that asks it. It gives the view and the window of `ui` the methods that they lack and what happens there waits in a list that the window goes through at each of its steps. On Linux the package has nothing in it: `mac.Sys` says nothing, and no C is compiled.
 
-On Linux `ui.desktop` can do none of it.
+### What of Linux is used
+
+`ui.desktop` can do none of that on Linux, so `window/bus.blood` asks the desktop by D-Bus. The window sends and reads at each of its steps, and waits for nobody. Without a bus, what is in brackets stands in.
+
+| | |
+|---|---|
+| Notices, and a press on one | `org.freedesktop.Notifications` (nothing) |
+| The folder dialog | `org.freedesktop.portal.FileChooser` (the box for a path) |
+| Light or dark, and when that changes | `org.freedesktop.portal.Settings` (`gsettings`, each time the window comes to the front) |
+| A file in its folder | `org.freedesktop.FileManager1` (its folder, by `xdg-open`) |
+| Pages in the browser | `xdg-open` |
+| Copied files and pictures | `term.clipboard` |
+| To the front, when `/app` in a terminal or a notice asks for it | `window/csrc/front.c`, on X11. On Wayland no program may do that by itself. |
 
 The workflow `app` builds CheapHand.app on a runner by `scripts/mac-app.sh`, goes through its window by `scripts/mac/try.sh` (keys, the menus, files let go of, the pointer, a terminal, a review, its place, as the Finder opens it), and keeps the app and the pictures.
 

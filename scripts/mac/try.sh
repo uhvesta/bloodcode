@@ -34,6 +34,13 @@ exec 9> "$work/in"
 for _ in $(seq 100); do [ -s "$work/world" ] && break; sleep 0.2; done
 grep -q '^cd ' "$work/world" || { say "The demo doesn't run. Is \$CHEAPHAND_TEST_RUNTIME set?"; exit 1; }
 
+# The scripted model's commands are written for the sed of Linux, which takes -i without a name.
+mkdir "$work/bin"
+printf '#!/bin/sh\n[ "$1" = -i ] || exec /usr/bin/sed "$@"\nshift\nexec /usr/bin/sed -i "" "$@"\n' > "$work/bin/sed"
+chmod +x "$work/bin/sed"
+echo "export PATH='$work/bin:$PATH'" >> "$work/world"
+home=$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")
+
 start() {
   # TERM says that the environment is whole, and no shell is asked for it.
   (. "$work/world"; export TERM=xterm-256color; exec "$app/Contents/MacOS/cheaphand-desktop" "$@") > "$work/log" 2>&1 &
@@ -123,16 +130,98 @@ holds "the review opens" gone 'send me a review'
 see 13-review
 hand key escape
 
+# What the keys bring, each told by what is there then.
+clean() { hand key escape; sleep 0.4; hand click $(box); hand key cmd+a backspace; sleep 0.3; }
+brings() { hand key "$1"; holds "$1 brings $2" until_reads "$3" 12; }
+clean
+hand type "one"; hand key shift+enter; hand type "two"
+holds "Shift-Enter begins a line" until_reads '= "one' 6
+holds "and no more than that" gone '= "onetwo"'
+clean; brings up "the last message back" '= "send me a review"'
+clean; brings cmd+f "a search" '= "/find '
+clean; brings cmd+shift+m "the models" 'quick-2'; see 16-models
+clean; brings cmd+, "the settings" 'Search the settings'; see 17-settings; hand key escape
+brings cmd+shift+x "the archive" 'Search the archive'; hand key escape; sleep 0.5
+hand key cmd+b; holds "cmd+b hides the sessions" gone 'Filter sessions'; hand key cmd+b
+brings cmd+shift+r "all changes" 'All changes'; sleep 2; see 18-changes; hand key escape; sleep 0.5
+clean; hand key cmd+0 f2; sleep 0.5; hand key cmd+a; hand type "Shop"; hand key enter
+holds "F2 renames a session" until_reads 'AXButton "Shop"' 12
+hand other $(middle Shop); holds "the right button brings what can be done with it" until_reads 'Archive' 6; see 19-row; hand key escape
+clean; hand key cmd+k; sleep 0.5; hand type "archive"; sleep 0.5; see 20-go; hand key escape
+
+# Everything larger, and back.
+wide() { hand said 2>/dev/null | sed -n 's/.*AXButton "send" \[[-0-9]* [-0-9]* \([0-9]*\) .*/\1/p'; }
+was=$(wide); hand key cmd+=; sleep 1; is=$(wide); see 21-larger; hand key cmd+-; sleep 1
+holds "Cmd and + makes it all larger ($was, $is), and - smaller again" [ "$is" -gt "$was" ] && holds "as it was" [ "$(wide)" = "$was" ]
+
+# What is marked, copied and pasted goes by the clipboard of the system.
+hand double $(middle "send me a review"); hand key cmd+c; sleep 0.5
+holds "two clicks mark a word, which Cmd-C copies ($(pbpaste))" grep -qxE 'send|me|a|review' <(pbpaste; echo)
+clean; printf 'from elsewhere' | pbcopy; hand key cmd+v; holds "Cmd-V pastes a text" until_reads '= "from elsewhere"' 6
+clean; osascript -e 'set the clipboard to (read (POSIX file "'"$pictures/1-start.png"'") as «class PNGf»)'; hand key cmd+v; holds "and a picture" until_reads 'Picture' 10; see 22-picture
+clean; osascript -e 'set the clipboard to (POSIX file "'"$work/notes.txt"'")'; hand key cmd+v; holds "and a file from the Finder" until_reads 'notes.txt' 6
+clean
+
+# Scrolling: by lines as a mouse, by points as a trackpad, and by keys that are held.
+top() { hand said 2>/dev/null | grep -A400 'AXButton "~' | grep AXStaticText | sed -n 1,3p; }
+hand key cmd+end; sleep 0.5; was=$(top); hand wheel 600 300 8; sleep 1; is=$(top); holds "the wheel scrolls" [ "$was" != "$is" ]
+hand key cmd+end; sleep 0.5; hand swipe 600 300 400; sleep 1; holds "a trackpad scrolls" [ "$was" != "$(top)" ]; see 23-swiped
+hand key cmd+end; sleep 0.5; holds "Cmd-End goes to the end" [ "$was" = "$(top)" ]
+hand hold pageup 20; sleep 0.5; one=$(top); hand key cmd+home; sleep 0.5; holds "PageUp that is held gets to the begin" [ "$one" = "$(top)" ]
+hand key cmd+end
+hand hold x 9; holds "a letter that is held is written again and again" until_reads '= "xxxxxxxxxx"' 6; clean
+
+# Light and dark, with the system.
+dark() { osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to '"$1"; sleep 2; }
+light=$(hand color 640 80); dark true; is=$(hand color 640 80); see 24-dark; dark false
+holds "it turns dark with the system ($light, $is)" [ "$light" -gt 200 -a "$is" -lt 90 ]
+holds "and light again" [ "$(hand color 640 80)" = "$light" ]
+
+# An input method: what it is at stands in the box, and what comes of it is written.
+if hand source com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese; then
+  hand key k a n a; sleep 1; see 25-japanese; hand said | grep AXTextArea
+  hand key enter; sleep 0.5; hand said | grep AXTextArea
+  holds "an input method writes" reads 'かな'
+  hand source com.apple.keylayout.US
+fi
+clean
+
+# Nothing is done while nothing moves.
+took() { ps -o cputime= -p "$pid" | awk -F: '{ t = 0; for (i = 1; i <= NF; i++) t = t * 60 + $i; print int(t * 100) }'; }
+hand move 640 80; sleep 2; was=$(took); sleep 10; is=$(took)
+holds "it rests ($((is - was)) hundredths of a second in ten)" [ $((is - was)) -lt 60 ]
+
+# The whole screen, and back.
+was=$(hand window)
+full() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXFullScreen" of window 1 to '"$1"; sleep 4; }
+full true; is=$(hand window); see 26-full; full false
+holds "it fills the screen ($is) and goes back" [ "$was" != "$is" -a "$was" = "$(hand window)" ]
+
+# A window in a terminal has its session shown here, also out of the Dock.
+term() { (. "$work/world"; export TERM=xterm-256color; APP="$app/Contents/MacOS/cheaphand" expect -c 'set timeout 40; set stty_init "rows 40 columns 120"; spawn $env(APP); sleep 6; send "/app\r"; expect "desktop app"; sleep 1; send "/quit\r"; expect eof'); }
+osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXMinimized" of window 1 to true'; sleep 2
+holds "it can be put away" eval '! hand window > /dev/null 2>&1'
+term > "$work/term" 2>&1
+holds "/app in a terminal brings it back" hand window
+holds "with the session of the terminal" until_reads 'What should we work on?' 20
+see 27-app
+hand click $(middle Shop); sleep 1; hand click $(box); hand type "for tomorrow"; sleep 1
+
 # It stands where it stood.
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set position of window 1 to {120, 90}' -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set size of window 1 to {980, 640}'
 sleep 2; was=$(hand window); see 14-smaller
 menu cheaphand "Quit cheaphand"
 holds "the menu ends it" ended
 start
+holds "what wasn't sent is there again" eval 'click_on Shop; until_reads "= \"for tomorrow\"" 12'
 holds "it opens where it was ($was)" [ "$was" = "$(hand window)" ]
 say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
 hand key cmd+w
-holds "Cmd-W ends it" ended; kill "$pid" 2> /dev/null
+holds "Cmd-W ends it" ended
+id=$(grep -rl '"Shop"' "$home/sessions" | sed -n '1s|.*/sessions/\([^/]*\)/.*|\1|p')
+start --session "$id"
+holds "it begins with the session that is asked for ($id)" until_reads 'The coupon was taken off' 20
+hand key cmd+w; ended; kill "$pid" 2> /dev/null
 cat "$work/log"
 
 # As the Finder opens it: in the root, and without what a shell sets.
@@ -143,6 +232,8 @@ pid=$(pgrep -nf "$app/Contents/MacOS/cheaphand-desktop")
 holds "the Finder opens it" [ -n "$pid" ]
 screencapture -x "$pictures/finder.png"
 hand type "without a click"
+open "$app"; sleep 2
+holds "to open it twice opens one" [ "$(pgrep -f "$app/Contents/MacOS/cheaphand-desktop" | wc -l)" -eq 1 ]
 holds "keys come to it without a click" until_reads '= "without a click"' 6
 see 15-finder
 osascript -e 'tell application "cheaphand" to quit' || hand key cmd+q

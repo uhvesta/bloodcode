@@ -5,7 +5,9 @@
 //   build/hand PID move|click|double|other X Y      places are from the window's upper left corner
 //   build/hand PID drag X Y X2 Y2
 //   build/hand PID wheel X Y LINES
+//   build/hand PID swipe X Y POINTS                 two fingers on a trackpad, and what goes on after them
 //   build/hand PID key cmd+shift+a                  names: letters, enter, tab, escape, up, ..
+//   build/hand PID hold KEY TIMES                   holds it down until it came so many times more
 //   build/hand PID type TEXT
 //   build/hand PID files X Y FILE..                 carries files there from a window of its own
 //   build/hand PID said                             the tree that a screen reader reads
@@ -13,8 +15,11 @@
 //   build/hand PID window                           where the window is: x y width height
 //   build/hand PID pointer                          arrow, hand, text or other
 //   build/hand PID shot FILE.png
+//   build/hand PID color X Y                        how bright the window is there, 0 to 255
+//   build/hand PID source NAME                      an input method, as com.apple.keylayout.US
 import AppKit
 import ApplicationServices
+import Carbon
 
 func stop(_ why: String) -> Never { FileHandle.standardError.write((why + "\n").data(using: .utf8)!); exit(1) }
 var args = Array(CommandLine.arguments.dropFirst())
@@ -48,7 +53,7 @@ func walk(_ from: CGPoint, _ to: CGPoint, _ t: CGEventType) {
 let codes: [String: CGKeyCode] = [
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23,
     "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "enter": 36, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
-    "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "backspace": 51, "escape": 53, "f12": 111, "home": 115, "pageup": 116, "delete": 117, "end": 119, "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126,
+    "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "backspace": 51, "escape": 53, "f2": 120, "f10": 109, "f12": 111, "home": 115, "pageup": 116, "delete": 117, "end": 119, "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126,
 ]
 
 func name(_ e: AXUIElement, _ key: String) -> String {
@@ -119,6 +124,45 @@ case "drag":
 case "wheel":
     mouse(.mouseMoved, place(0))
     CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: Int32(number(2)), wheel2: 0, wheel3: 0)!.post(tap: .cghidEventTap)
+case "swipe":
+    let at = place(0), far = number(2)
+    mouse(.mouseMoved, at)
+    // Phases as a trackpad has them: 1 begins, 2 goes on, 4 ends, and the same for what goes on by itself.
+    func roll(_ y: CGFloat, _ phase: Int64, _ after: Int64) {
+        let e = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: Int32(y), wheel2: 0, wheel3: 0)!
+        e.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        e.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+        e.setIntegerValueField(.scrollWheelEventMomentumPhase, value: after)
+        e.location = at
+        e.post(tap: .cghidEventTap)
+        rest(16)
+    }
+    for i in 0..<10 { roll(far / 20, i == 0 ? 1 : 2, 0) }
+    roll(0, 4, 0)
+    for i in 0..<10 { roll(far / 20, 0, i == 0 ? 1 : 2) }
+    roll(0, 0, 3)
+case "hold":
+    guard args.count == 2, let code = codes[args[0]], let times = Int(args[1]) else { stop("usage: hold KEY TIMES") }
+    for n in 0...times {
+        let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)!
+        e.flags = []
+        e.setIntegerValueField(.keyboardEventAutorepeat, value: n > 0 ? 1 : 0)
+        e.post(tap: .cghidEventTap)
+        rest(33)
+    }
+    let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)!
+    e.flags = []
+    e.post(tap: .cghidEventTap)
+case "source":
+    let all = TISCreateInputSourceList(nil, true).takeRetainedValue() as! [TISInputSource]
+    func id(_ s: TISInputSource) -> String { Unmanaged<CFString>.fromOpaque(TISGetInputSourceProperty(s, kTISPropertyInputSourceID)).takeUnretainedValue() as String }
+    guard let one = all.first(where: { id($0) == args[0] }) else { stop("There is no \(args[0]). There is \(all.map(id).filter { $0.contains("inputmethod") }.joined(separator: " "))") }
+    // A method is turned on with all that belongs to it.
+    for s in all where args[0].hasPrefix(id(s)) { let r = TISEnableInputSource(s); if r != noErr { print("\(id(s)) can't be enabled: \(r)") } }
+    let r = TISSelectInputSource(one)
+    if r != noErr { stop("It can't be selected: \(r)") }
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
+    print(id(TISCopyCurrentKeyboardInputSource().takeRetainedValue()))
 case "key":
     for one in args {
         var parts = one.components(separatedBy: "+")
@@ -204,5 +248,17 @@ case "shot":
     p.arguments = ["-x", "-o", "-l", String(window().0), args[0]]
     try p.run()
     p.waitUntilExit()
+case "color":
+    let file = NSTemporaryDirectory() + "hand-\(getpid()).png"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    p.arguments = ["-x", "-o", "-l", String(window().0), file]
+    try p.run()
+    p.waitUntilExit()
+    guard let data = FileManager.default.contents(atPath: file), let map = NSBitmapImageRep(data: data) else { stop("There is no picture.") }
+    try? FileManager.default.removeItem(atPath: file)
+    let scale = CGFloat(map.pixelsWide) / window().1.width
+    guard let c = map.colorAt(x: Int(number(0) * scale), y: Int(number(1) * scale))?.usingColorSpace(.deviceRGB) else { stop("There is no such place.") }
+    print(Int((c.redComponent + c.greenComponent + c.blueComponent) / 3 * 255))
 default: stop("There is no \(what).")
 }

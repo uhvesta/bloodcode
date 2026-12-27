@@ -1,0 +1,237 @@
+/// What a message carries, and its bytes, by the D-Bus specification.
+namespace bus
+
+@derive(Eq, Show)
+pub enum Value {
+    Byte(u8)
+    Flag(bool)
+    Int(i32)
+    Count(u32)
+    Long(i64)
+    Large(u64)
+    Real(f64)
+    Text(str)
+    /// The name of an object.
+    Path(str)
+    /// The types of other values.
+    Sign(str)
+    /// All of one type, which is written down for a list that is empty.
+    List { of: str, all: Vec<Value> }
+    Group(Vec<Value>)
+    Entry { key: Box<Value>, value: Box<Value> }
+    /// One that says its type itself.
+    Any(Box<Value>)
+}
+
+/// A message that isn't one.
+@derive(Eq, Show)
+pub struct Broken { pub why: str }
+
+pub fn Value.any(move v: Value) -> Value { .Any(Box.new(v)) }
+
+/// An entry of a map from names to anything, whose type is `{sv}`.
+pub fn Value.option(name: str, move v: Value) -> Value { .Entry { key: Box.new(Value.Text(name[0..].clone())), value: Box.new(Value.any(v)) } }
+
+/// Such a map.
+pub fn Value.options(move all: Vec<Value>) -> Value { .List { of: "{sv}", all } }
+
+/// What is in it where it says its type itself, however often.
+pub fn Value.bare(v: Value) -> Value {
+    let it = v.clone()
+    while it is .Any(inner) { let next = inner.get().clone(); it = next }
+    it
+}
+
+pub fn Value.words(v: Value) -> Option<str> { match v.bare() { .Text(s) => .Some(s.clone()), .Path(s) => .Some(s.clone()), _ => .None } }
+pub fn Value.count(v: Value) -> Option<u32> { if v.bare() is .Count(n) { .Some(n) } else { .None } }
+
+/// What a map from names has under this one.
+pub fn Value.under(v: Value, name: str) -> Option<Value> {
+    let .List { all, .. } = v.bare() else { return .None }
+    for e in all { if e is .Entry { key, value } && key.get() is .Text(k) && k == name { return .Some(value.get().bare()) } }
+    .None
+}
+
+/// Its type, in letters.
+pub fn Value.sign(v: Value) -> str {
+    match v {
+        .Byte(_) => "y"
+        .Flag(_) => "b"
+        .Int(_) => "i"
+        .Count(_) => "u"
+        .Long(_) => "x"
+        .Large(_) => "t"
+        .Real(_) => "d"
+        .Text(_) => "s"
+        .Path(_) => "o"
+        .Sign(_) => "g"
+        .Any(_) => "v"
+        .List { of, .. } => "a$of"
+        .Group(all) => "(${signs(all)})"
+        .Entry { key, value } => "{${key.get().sign()}${value.get().sign()}}"
+    }
+}
+
+pub fn signs(all: Vec<Value>) -> str { let out = ""; for v in all { out.push(v.sign()) }; out }
+
+/// Where a value of this type may begin.
+priv fn step_of(of: u8) -> u64 {
+    match of {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+// ------------------------------------------------------------ writing
+
+fn fill(mut out: Vec<u8>, step: u64) { while out.len() % step != 0 { out.push(0) } }
+
+priv fn put_whole(mut out: Vec<u8>, n: u64, bytes: u64) {
+    fill(mut out, bytes)
+    for i in 0..bytes { out.push((n >> (8 * i) & 0xff).to_u8()) }
+}
+
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    // It has none within.
+    for i in 0..s.len() { if s.byte(i) != 0 { out.push(s.byte(i)) } }
+    out.push(0)
+}
+
+fn put_number(mut out: Vec<u8>, n: u32) { put_whole(mut out, n.to_u64(), 4) }
+
+/// Writes a value behind others, which begin at a place that all may begin at.
+fn put(mut out: Vec<u8>, v: Value) {
+    match v {
+        .Byte(b) => out.push(b)
+        .Flag(on) => put_number(mut out, if on { 1 } else { 0 })
+        .Int(n) => put_number(mut out, n.to_u32())
+        .Count(n) => put_number(mut out, n)
+        .Long(n) => put_whole(mut out, n.to_u64(), 8)
+        .Large(n) => put_whole(mut out, n, 8)
+        .Real(x) => put_whole(mut out, x.to_bits(), 8)
+        .Text(s) | .Path(s) => { put_number(mut out, (s.len() - zeros(s)).to_u32()); put_text(mut out, s) }
+        .Sign(s) => { out.push((s.len() - zeros(s)).to_u8()); put_text(mut out, s) }
+        .Any(inner) => { put(mut out, .Sign(inner.get().sign())); put(mut out, inner.get()) }
+        .Group(all) => { fill(mut out, 8); for one in all { put(mut out, one) } }
+        .Entry { key, value } => { fill(mut out, 8); put(mut out, key.get()); put(mut out, value.get()) }
+        .List { of, all } => {
+            put_number(mut out, 0)
+            let at = out.len() - 4
+            fill(mut out, step_of(if of.is_empty() { 'y' } else { of.byte(0) }))
+            let from = out.len()
+            for one in all { put(mut out, one) }
+            let long = out.len() - from
+            for i in 0..4 { out[at + i] = (long >> (8 * i) & 0xff).to_u8() }
+        }
+    }
+}
+
+priv fn zeros(s: str) -> u64 { let n: u64 = 0; for i in 0..s.len() { if s.byte(i) == 0 { n += 1 } }; n }
+
+// ------------------------------------------------------------ reading
+
+/// Bytes that are read from the front.
+struct Reading { bytes: Vec<u8>, at: u64 = 0, big: bool = false }
+
+priv fn Reading.take(mut r: Reading, n: u64) -> u64 fails { Broken } {
+    if n > r.bytes.len() - r.at { fail Broken { why: "It ends too soon." } }
+    r.at += n
+    r.at - n
+}
+
+fn Reading.align(mut r: Reading, step: u64) fails { Broken } { while r.at % step != 0 { let _ = r.take(1)? } }
+
+priv fn Reading.whole(mut r: Reading, bytes: u64) -> u64 fails { Broken } {
+    r.align(bytes)?
+    let from = r.take(bytes)?
+    let n: u64 = 0
+    for i in 0..bytes { n = n << 8 | r.bytes[from + (if r.big { i } else { bytes - 1 - i })].to_u64() }
+    n
+}
+
+fn Reading.number(mut r: Reading) -> u32 fails { Broken } { r.whole(4)?.to_u32() }
+
+priv fn Reading.text(mut r: Reading, long: u64) -> str fails { Broken } {
+    let from = r.take(long)?
+    let _ = r.take(1)?
+    std.text.from_utf8_slice(r.bytes[from..from + long]) catch { _ => fail Broken { why: "A text is none." } }
+}
+
+/// The first type of these, whole.
+fn first_of(types: str) -> str fails { Broken } {
+    if types.is_empty() { fail Broken { why: "A type is missing." } }
+    let first = types.byte(0)
+    if first == 'a' { return "a${first_of(types[1..].clone())?}" }
+    if first != '(' && first != '{' { return types[0..1].clone() }
+    let deep: u64 = 0
+    for i in 0..types.len() {
+        let b = types.byte(i)
+        if b == '(' || b == '{' { deep += 1 }
+        if b == ')' || b == '}' { deep -= 1; if deep == 0 { return types[0..i + 1].clone() } }
+    }
+    fail Broken { why: "A type doesn't end." }
+}
+
+/// Values may stand in one another, but not without an end.
+priv const DEEPEST: u64 = 32
+
+fn Reading.values(mut r: Reading, types: str, deep: u64) -> Vec<Value> fails { Broken } {
+    let out: Vec<Value> = []
+    let rest = types[0..].clone()
+    while !rest.is_empty() {
+        let one = first_of(rest)?
+        out.push(r.value(one, deep)?)
+        rest = rest[one.len()..].clone()
+    }
+    out
+}
+
+fn Reading.value(mut r: Reading, of: str, deep: u64) -> Value fails { Broken } {
+    if deep > DEEPEST { fail Broken { why: "It goes too deep." } }
+    match of.byte(0) {
+        'y' => { let at = r.take(1)?; .Byte(r.bytes[at]) }
+        'b' => .Flag(r.number()? != 0)
+        'n' => { let n = r.whole(2)?.to_i32(); .Int(if n >= 0x8000 { n - 0x10000 } else { n }) }
+        'q' => .Count(r.whole(2)?.to_u32())
+        'i' => .Int(r.number()?.to_i32())
+        // `h` is the place of a file that came along.
+        'u' | 'h' => .Count(r.number()?)
+        'x' => .Long(r.whole(8)?.to_i64())
+        't' => .Large(r.whole(8)?)
+        'd' => .Real(std.f64.from_bits(r.whole(8)?))
+        's' => { let n = r.number()?.to_u64(); .Text(r.text(n)?) }
+        'o' => { let n = r.number()?.to_u64(); .Path(r.text(n)?) }
+        'g' => { let at = r.take(1)?; let n = r.bytes[at].to_u64(); .Sign(r.text(n)?) }
+        'v' => {
+            let at = r.take(1)?
+            let n = r.bytes[at].to_u64()
+            let own = r.text(n)?
+            if first_of(own)? != own { fail Broken { why: "One value has several types." } }
+            Value.any(r.value(own, deep + 1)?)
+        }
+        '(' => { r.align(8)?; .Group(r.values(of[1..of.len() - 1].clone(), deep + 1)?) }
+        '{' => {
+            r.align(8)?
+            let both = r.values(of[1..of.len() - 1].clone(), deep + 1)?
+            if both.len() != 2 { fail Broken { why: "An entry has a name and a value." } }
+            .Entry { key: Box.new(both[0].clone()), value: Box.new(both[1].clone()) }
+        }
+        'a' => {
+            let long = r.number()?.to_u64()
+            let inner = of[1..].clone()
+            r.align(step_of(inner.byte(0)))?
+            if long > r.bytes.len() - r.at { fail Broken { why: "A list ends too late." } }
+            let end = r.at + long
+            let all: Vec<Value> = []
+            while r.at < end {
+                let was = r.at
+                all.push(r.value(inner, deep + 1)?)
+                if r.at == was { fail Broken { why: "A list of nothing has no end." } }
+            }
+            .List { of: inner, all }
+        }
+        _ => fail Broken { why: "There is no type ${of[0..1]}." }
+    }
+}

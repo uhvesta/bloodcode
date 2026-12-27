@@ -81,6 +81,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 ## The desktop app
 
 - JetBrains Mono is drawn as the font has it. On Linux gpui draws it with its hints, which makes it a little taller and bolder.
+- PageUp and PageDown scroll at once by all that was asked for, however far, since the rows on the way are measured then. The Rust app goes on over some pictures, and by three pages at most.
 - What is found in a long conversation shows at once with what stands above it. The Rust app draws the entry above a frame later.
 - A list of sessions or intents that was asked for again before the first answer came counts only once: each asking has a number, and an answer to an older one is dropped. The Rust app stops waiting for it.
 - The messages that were sent from a folder before come in a moment after a session is opened, and not with it: whoever has the disk reads them. What was sent meanwhile is put behind them.
@@ -90,7 +91,9 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The app on a Mac is called `CheapHand.app`, and says so to the system by the same name as the Rust app's, `dev.cheaphand.desktop`: of the two only one should be in the folder with the applications.
 - HTML in an answer shows as the text in it, without its tags, and a picture in one by its words.
 - Text that is fainter because something lies over it is drawn in the mixed colour, and not seen through a layer. What shows is the same but for pictures, which stay as bright.
-- On Linux, which colours the system has is asked for when the window comes to the front, since `ui` doesn't tell of a change.
+- On Linux without D-Bus, or without a portal for settings, which colours the system has is asked for when the window comes to the front.
+- On Wayland `/app` in a terminal shows the session in the window, but doesn't bring that to the front: the compositor would have to be asked by `ui`.
+- After Ctrl-Home in a long session, whoever pulls the bar at the side goes where they pull it. In the Rust app the next page that comes takes them back to the begin.
 - On a Mac all that can be read or pressed has a name for a screen reader. On Linux nothing has.
 
 ## The connection to the server
