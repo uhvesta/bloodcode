@@ -21,6 +21,8 @@ pub struct Start {
     pub cwd: str
     /// The session to resume, or empty for a new one.
     pub resume: str = ""
+    /// How many turns the end of what was said in it has at least, which is told at once.
+    pub glance: u64 = 0
     /// What was asked for in place of the settings. A session that is resumed keeps its own model,
     /// effort, mode and permissions otherwise.
     pub model: str = ""
@@ -122,8 +124,8 @@ pub fn Common.kill(c: Common) needs { std.sys.Process, std.sys.Clock } {
 @derive(Eq, Show)
 pub enum Report {
     Happened { session: str, h: protocol.Happened }
-    /// Much happened to the session itself, one after the other, as where it is told again what was
-    /// said in it. A channel keeps the room of the most that ever waited in it.
+    /// All that was said in one that is resumed, once, before it is ready. It is one report, as a
+    /// channel keeps the room of the most that ever waited in it.
     Past { session: str, all: Vec<protocol.Event> }
     /// What it wants of other sessions.
     Wants { session: str, want: Want }
@@ -137,11 +139,12 @@ pub linear struct Agent {
     pub id: str
     /// What chats beside it are held to, until it says something else.
     pub bounds: Bounds
+    /// For one that is resumed, the end of what was said in it, to be shown until [[Report.Past]] says
+    /// all of it. It is empty where nothing can be told yet.
+    pub glance: Option<Vec<protocol.Event>>
     priv to: std.sync.Sink<agent.engine.Said>
     priv thread: std.sys.Thread<()>
 }
-
-fn Agent.new(id: str, bounds: Bounds, move to: std.sync.Sink<agent.engine.Said>, move thread: std.sys.Thread<()>) -> Agent { Agent { id: id.clone(), bounds: bounds.clone(), to: move to, thread: move thread } }
 
 /// Gives it a command. `false` where it is over, so nobody will hear it. What it couldn't take any
 /// more it gives back as [[protocol.Event.Unheard]].
@@ -160,7 +163,7 @@ pub fn Agent.is_over(a: Agent) -> bool { a.thread.is_finished() }
 /// Lets go of it: has it end as [[Agent.leave]] does, and waits until it has.
 pub fn Agent.close(move a: Agent) {
     a.leave()
-    let Agent { to, thread, id: _, bounds: _ } = move a
+    let Agent { to, thread, id: _, bounds: _, glance: _ } = move a
     std.sync.Sink.release(move to)
     std.sys.Thread.join(move thread)
 }
@@ -185,6 +188,8 @@ priv fn first_of_all(all: Vec<str>) -> str {
 pub fn start(how: Start, common: Common, move out: std.sync.Sink<Report>) -> Agent needs { rt.World } fails { CantStart } {
     let b = begun(how) catch { e => { std.sync.Sink.release(move out); fail e } }
     let (id, bounds) = (b.core.session.clone(), b.core.bounds())
+    let records = std.path.join(agent.elsewhere.kept_in(b.env), "$id/events.jsonl")
+    let glance: Option<Vec<protocol.Event>> = if b.core.resumes() { .Some(b.core.glance(records, how.glance)) } else { .None }
     let mail: rt.Mail<agent.engine.Said> = rt.Mail.new()
     let to = mail.sink()
     // Apart from the stack: it is big, and each function that it goes through would hold it, for as
@@ -192,7 +197,7 @@ pub fn start(how: Start, common: Common, move out: std.sync.Sink<Report>) -> Age
     let here: Vec<agent.engine.Engine> = Vec.with_capacity<agent.engine.Engine>(1)
     here.push_linear(agent.engine.Engine.new(b, common.share(), move mail, move out))
     match std.sys.Thread.spawn(move here, rt.named("session"), { move here => agent.engine.live(move here) }) {
-        .Ok(t) => Agent { id, bounds, to: move to, thread: move t }
+        .Ok(t) => Agent { id, bounds, glance, to: move to, thread: move t }
         .Err(err) => {
             std.sync.Sink.release(move to)
             Vec.drain_with(rt.arg_of(move err)) { move e => agent.engine.Engine.give_up(move e) }
@@ -202,7 +207,7 @@ pub fn start(how: Start, common: Common, move out: std.sync.Sink<Report>) -> Age
 }
 
 /// All that a session begins with, read from the disk.
-priv fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart } {
+fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart } {
     let s = how.clone()
     let user = Config.load(s.env) catch { e => fail cant("${e.text()}.") }
     if s.copilot { user.provider = .Null }
@@ -775,11 +780,6 @@ fn Engine.report(e: Engine, move by: Option<str>, move ev: protocol.Event) {
 }
 
 fn Engine.tell(e: Engine, move ev: protocol.Event) { e.report(.None, ev) }
-/// More events than this at once go in pieces of so many.
-priv const MANY: u64 = 256
-
-priv fn Engine.tell_past(e: Engine, move all: Vec<protocol.Event>) { if !all.is_empty() { let _ = e.out.send(.Past { session: e.core.session.clone(), all }) } }
-
 fn Engine.note(e: Engine, whole: str) { e.tell(.Note { text: whole.clone() }) }
 fn Engine.error(e: Engine, whole: str) { e.tell(.Error { text: whole.clone(), way: .None }) }
 fn Engine.want(e: Engine, move w: agent.Want) { let _ = e.out.send(.Wants { session: e.core.session.clone(), want: w }) }
@@ -925,7 +925,7 @@ priv fn Engine.charge_for(mut e: Engine, who: str, charges: Vec<agent.Charge>) n
     e.apply(who, fx)
 }
 
-priv fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
+fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
     match move m {
         .Command(c) => {
             // For these, all that was put aside is read again.
@@ -1199,22 +1199,19 @@ fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
     // And whoever hears of the end of a turn may ask for the list. Where it can't be written is said below.
     if mine && idle && e.core.title != "" { let _ = try agent.save_session(e.core.opts.home, e.own_record()) }
     let all = move std.mem.take(mut fx.events)
-    let told: Vec<protocol.Event> = []
-    let gathers = mine && all.len() > MANY
+    if mine && fx.past is .Some(n) {
+        let (past, rest): (Vec<protocol.Event>, Vec<protocol.Event>) = ([], [])
+        for v in move all { if past.len() < n { past.push(move v) } else { rest.push(move v) } }
+        let _ = e.out.send(.Past { session: e.core.session.clone(), all: past })
+        all = rest
+    }
     for v in move all {
         if e.writes.on && v is .ToolEnd { .. } { e.look_for_changes(who) }
         // A message that was only now sent says no time of its own.
         let new = v is .User { .. } && !past
-        if !gathers {
-            e.show(who, move v)
-            if new && mine { e.tell(.Sent { at: agent.now_ms() }) }
-            continue
-        }
-        told.push(move v)
-        if new { told.push(.Sent { at: agent.now_ms() }) }
-        if told.len() >= MANY { e.tell_past(move std.mem.take(mut told)) }
+        e.show(who, move v)
+        if new && mine { e.tell(.Sent { at: agent.now_ms() }) }
     }
-    e.tell_past(move told)
     if mine && !fx.charges.is_empty() { e.core.ledger.save(e.c.home, who) }
     if fx.kill && mine {
         if fx.leave { e.leave_subs(who) }
@@ -1224,7 +1221,7 @@ fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
         e.leave_subs(who)
         e.stop_jobs_of(who)
     }
-    if fx.models is .Some(_) { e.ask_models(who, .Core(.Models { more: false })) }
+    if fx.models is .Some(listing) { e.list_models(who, listing) }
     if fx.account is .Some(a) { e.is_account(a) }
     if fx.open { e.open(who, fx.anew) }
     for j in fx.judge { e.have_judged(who, j) }
@@ -1382,6 +1379,7 @@ priv fn Engine.setup_of(e: Engine, core: agent.Core) -> agent.SessionSetup needs
     let off = core.servers.off
     let mcp_off = off.names.clone()
     if off.all { mcp_off.push(agent.served.RUNTIMES_OWN.clone()) }
+    for n in e.servers_of_copilot() { mcp_off.push(n.clone()) }
     // The runtime opens nothing in a folder it can't enter. What was said is there to read all the
     // same, and nothing is sent or run before the folder can be entered.
     let cwd = core.ground.cwd.clone()
@@ -1485,13 +1483,14 @@ priv linear struct Judging {
     provider: Option<copilot.NamedProviderConfig>
     spec: agent.JudgeSpec
     cwd: str
+    off: Vec<str>
     who: str
     to: std.sync.Sink<Said>
 }
 
 priv fn run_judging(move j: Judging) needs { rt.World } {
-    let Judging { client, model, provider, spec, cwd, who, to } = move j
-    let (verdict, used) = agent.judge.judge(client, model, provider, spec, cwd)
+    let Judging { client, model, provider, spec, cwd, off, who, to } = move j
+    let (verdict, used) = agent.judge.judge(client, model, provider, spec, cwd, off)
     copilot.Client.release(move client)
     tell(move to, .Judged { who, id: spec.id.clone(), verdict, used })
 }
@@ -1501,7 +1500,7 @@ priv fn Engine.have_judged(mut e: Engine, who: str, spec: agent.JudgeSpec) needs
     let .Some(client) = move client else { return }
     let model = agent.tier_of(if e.c.judge_model == "" { e.core.model } else { e.c.judge_model }).0
     let j = Judging {
-        client: move client, model, provider: e.provider.clone(), spec: agent.JudgeSpec { said: e.core.words.clone(), ..spec.clone() }, cwd: e.core.ground.cwd.clone(), who: who.clone(), to: e.mail.sink(),
+        client: move client, model, provider: e.provider.clone(), spec: agent.JudgeSpec { said: e.core.words.clone(), ..spec.clone() }, cwd: e.core.ground.cwd.clone(), off: e.servers_of_copilot(), who: who.clone(), to: e.mail.sink(),
     }
     match std.sys.Thread.spawn(move j, rt.named("judge"), { move j => run_judging(move j) }) {
         .Ok(t) => e.helpers.keep(move t)

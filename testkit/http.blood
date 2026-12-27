@@ -1,0 +1,134 @@
+/// A small server on this machine for tests, whose answers are made by a value of its own: the
+/// stand-ins for an MCP server on the web and for Copilot's service are such ones.
+namespace testkit
+
+/// What somebody asks for. `token` is what stands behind the kind of the authorization.
+struct HttpAsked { method: str, path: str, query: str, token: str, body: str }
+
+struct HttpReply {
+    status: u64
+    body: std.json.Value = .Null
+    /// More lines of the head, each with its end.
+    more: str = ""
+    /// How many nanoseconds it takes.
+    takes: u64 = 0
+}
+
+/// `me` is the address of the server.
+trait HttpAnswers { fn reply(mut x: Self, q: HttpAsked, me: str) -> HttpReply }
+
+/// What makes the answers. `ends`: whoever is answering is to stop that.
+struct HttpState<T> { x: T, ends: bool = false }
+
+linear struct HttpServer<T> {
+    at: str
+    state: std.sync.Shared<std.sync.Mutex<HttpState<T>>>
+    /// Closes when nobody is to answer there any more.
+    priv open: std.sync.Sink<()>
+    priv crew: rt.Crew
+}
+
+priv linear struct HttpThread<T> { at: str, listener: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<HttpState<T>>>, stop: std.sync.Channel<()> }
+
+/// Fails where there is no port.
+fn HttpServer.new<T: HttpAnswers + std.Portable>(move x: T) -> HttpServer<T> needs { rt.World } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    let port = std.sys.Net.local_port(listener) catch { e => { let _ = try std.sys.Net.close(move listener); fail e } }
+    let at = "http://127.0.0.1:$port"
+    let state = std.sync.Shared.new_mutex(HttpState { x })
+    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let open = stop.sink()
+    let crew = rt.Crew.new()
+    match std.sys.Thread.spawn(HttpThread { at: at.clone(), listener: move listener, state: state.share(), stop: move stop }, rt.named("web"), { move s => serve_http<T>(move s) }) {
+        .Ok(t) => crew.keep(move t)
+        .Err(e) => { open.close(); serve_http<T>(rt.arg_of(move e)) }
+    }
+    HttpServer { at, state: move state, open: move open, crew: move crew }
+}
+
+/// Stops it, and waits until it has.
+fn HttpServer.end<T: HttpAnswers + std.Portable>(move s: HttpServer<T>) {
+    let HttpServer { at: _, state, open, crew } = move s
+    state.with_mutex { mut h => h.ends = true }
+    open.close()
+    std.sync.Sink.release(move open)
+    rt.Crew.end(move crew)
+    std.sync.Shared.release_mutex_with(move state) { move _h => }
+}
+
+priv fn serve_http<T: HttpAnswers + std.Portable>(move s: HttpThread<T>) needs { rt.World } {
+    let HttpThread { at, listener, state, stop } = move s
+    let crew = rt.Crew.new()
+    let slot = std.sync.IoSlot.new()
+    let src = try slot.io(listener.borrow(), std.sys.Interest.of(.Readable))
+    if src is .Ok(src) {
+        stop.with_receiver { rx =>
+            let stopped = slot.chan<()>(rx)
+            while true {
+                let ready = rt.wait_any(mut slot, [src, stopped.source()], .None) catch { _ => break }
+                if ready != .Some(0) { break }
+                let s = std.sys.Net.accept(listener) catch { _ => continue }
+                match std.sys.Thread.spawn(HttpCaller { s: move s, me: at.clone(), state: state.share() }, rt.named("answer"), { move c => answer_http<T>(move c) }) {
+                    .Ok(t) => crew.keep(move t)
+                    .Err(e) => answer_http<T>(rt.arg_of(move e))
+                }
+            }
+            let _ = slot.remove_chan<()>(move stopped)
+        }
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    let _ = try std.sys.Net.close(move listener)
+    rt.Crew.end(move crew)
+    std.sync.Channel.release(move stop)
+    std.sync.Shared.release_mutex_with(move state) { move _h => }
+}
+
+priv linear struct HttpCaller<T> { s: std.os.Fd, me: str, state: std.sync.Shared<std.sync.Mutex<HttpState<T>>> }
+
+priv fn answer_http<T: HttpAnswers + std.Portable>(move c: HttpCaller<T>) needs { rt.World } {
+    let HttpCaller { s, me, state } = move c
+    if read_http<T>(s, state) is .Some(q) {
+        let a = state.with_mutex { mut h => h.x.reply(q, me) }
+        let until = std.sys.Clock.now() + a.takes
+        while std.sys.Clock.now() < until && !state.with_mutex({ mut h => h.ends }) { std.sys.Clock.sleep(std.time.millis(5)) }
+        let body = if a.body.is_null() { "" } else { serde.encode(a.body) }
+        let _ = try std.sys.Net.send(s, "HTTP/1.1 ${a.status} -\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n${a.more}\r\n$body")
+    }
+    let _ = try std.sys.Net.close(move s)
+    std.sync.Shared.release_mutex_with(move state) { move _h => }
+}
+
+priv fn read_http<T: HttpAnswers + std.Portable>(s: std.os.Fd, state: std.sync.Shared<std.sync.Mutex<HttpState<T>>>) -> Option<HttpAsked> needs { rt.World } {
+    let got = std.bytes.Bytes.new()
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try std.sync.IoSlot.close(move slot) }
+    let src = slot.io(s.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return .None }
+    while true {
+        let whole = std.text.from_utf8_lossy(got.view_of())
+        if text.split_once(whole, "\r\n\r\n") is .Some((head, body)) {
+            let q = HttpAsked { method: "", path: "", query: "", token: "", body: body.to_owned() }
+            let need: u64 = 0
+            for l in head.to_owned().split("\r\n") {
+                if q.method == "" {
+                    let words = l.split(" ")
+                    q.method = words[0].clone()
+                    q.path = if words.len() > 1 { words[1].clone() } else { "" }
+                    if text.split_once(words[1], "?") is .Some((p, rest)) { q.path = p.to_owned(); q.query = rest.to_owned() }
+                    continue
+                }
+                let .Some((k, v)) = text.split_once(l, ": ") else { continue }
+                let k = text.lower(k.to_owned())
+                if k == "content-length" { need = std.num.parse_u64(v) ?? 0 }
+                if k == "authorization" { q.token = (text.split_once(v, " ") ?? ("", v)).1.to_owned() }
+            }
+            if q.body.len() >= need { return .Some(q) }
+        }
+        let there = rt.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + 50_000_000)) catch { _ => return .None }
+        if there is .None {
+            if state.with_mutex({ mut h => h.ends }) { return .None }
+            continue
+        }
+        if (std.sys.Net.recv_upto(s, mut got, 65_536) ?? 0) == 0 { return .None }
+    }
+    .None
+}

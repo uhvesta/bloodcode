@@ -2,46 +2,22 @@
 namespace testkit
 
 /// The tokens that it takes now, and how many there ever were.
-priv struct WebTokens {
-    good: Vec<str> = []
-    count: u64 = 0
-    renews: bool = false
-    /// Whoever is answering is to stop that.
-    ends: bool = false
-}
+priv struct WebTokens { good: Vec<str> = [], count: u64 = 0, renews: bool = false }
 
-pub linear struct Web {
-    pub at: str
-    priv tokens: std.sync.Shared<std.sync.Mutex<WebTokens>>
-    /// Closes when nobody is to answer there any more.
-    priv open: std.sync.Sink<()>
-    priv crew: rt.Crew
-}
-
-priv linear struct WebServer { at: str, listener: std.os.Fd, tokens: std.sync.Shared<std.sync.Mutex<WebTokens>>, stop: std.sync.Channel<()> }
+pub linear struct Web { pub at: str, priv server: HttpServer<WebTokens> }
 
 /// Fails where there is no port.
 pub fn Web.new() -> Web needs { rt.World } fails { std.sys.IoError } {
-    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
-    let port = std.sys.Net.local_port(listener) catch { e => { let _ = try std.sys.Net.close(move listener); fail e } }
-    let at = "http://127.0.0.1:$port"
-    let tokens = std.sync.Shared.new_mutex(WebTokens {})
-    let stop: std.sync.Channel<()> = std.sync.Channel.new(0)
-    let open = stop.sink()
-    let crew = rt.Crew.new()
-    match std.sys.Thread.spawn(WebServer { at: at.clone(), listener: move listener, tokens: tokens.share(), stop: move stop }, rt.named("web"), { move s => serve_web(move s) }) {
-        .Ok(t) => crew.keep(move t)
-        .Err(e) => { open.close(); serve_web(rt.arg_of(move e)) }
-    }
-    Web { at, tokens: move tokens, open: move open, crew: move crew }
+    let server = HttpServer.new(WebTokens {})?
+    Web { at: server.at.clone(), server: move server }
 }
 
 /// The tokens that were given out don't count any more. With `renews` whoever had one gets another by
 /// itself.
 pub fn Web.runs_out(w: Web, renews: bool) {
-    w.tokens.with_mutex { mut t =>
-        t.good = []
-        t.renews = renews
+    w.server.state.with_mutex { mut h =>
+        h.x.good = []
+        h.x.renews = renews
     }
 }
 
@@ -64,93 +40,9 @@ pub fn Web.visit(url: str) needs { rt.World } fails { std.sys.IoError } {
 
 /// Stops it, and waits until it has.
 pub fn Web.end(move w: Web) {
-    let Web { at: _, tokens, open, crew } = move w
-    tokens.with_mutex { mut t => t.ends = true }
-    open.close()
-    std.sync.Sink.release(move open)
-    rt.Crew.end(move crew)
-    std.sync.Shared.release_mutex_with(move tokens) { move _t => }
+    let Web { at: _, server } = move w
+    HttpServer.end(move server)
 }
-
-priv fn serve_web(move s: WebServer) needs { rt.World } {
-    let WebServer { at, listener, tokens, stop } = move s
-    let crew = rt.Crew.new()
-    let slot = std.sync.IoSlot.new()
-    let src = try slot.io(listener.borrow(), std.sys.Interest.of(.Readable))
-    if src is .Ok(src) {
-        stop.with_receiver { rx =>
-            let stopped = slot.chan<()>(rx)
-            while true {
-                let ready = rt.wait_any(mut slot, [src, stopped.source()], .None) catch { _ => break }
-                if ready != .Some(0) { break }
-                let s = std.sys.Net.accept(listener) catch { _ => continue }
-                match std.sys.Thread.spawn(WebCaller { s: move s, me: at.clone(), tokens: tokens.share() }, rt.named("answer"), { move c => answer_web(move c) }) {
-                    .Ok(t) => crew.keep(move t)
-                    .Err(e) => answer_web(rt.arg_of(move e))
-                }
-            }
-            let _ = slot.remove_chan<()>(move stopped)
-        }
-    }
-    let _ = try std.sync.IoSlot.close(move slot)
-    let _ = try std.sys.Net.close(move listener)
-    rt.Crew.end(move crew)
-    std.sync.Channel.release(move stop)
-    std.sync.Shared.release_mutex_with(move tokens) { move _t => }
-}
-
-linear struct WebCaller { s: std.os.Fd, me: str, tokens: std.sync.Shared<std.sync.Mutex<WebTokens>> }
-
-priv fn answer_web(move c: WebCaller) needs { rt.World } {
-    let WebCaller { s, me, tokens } = move c
-    if read_web(s, tokens) is .Some(q) {
-        let a = reply_web(q, me, tokens)
-        let body = if a.body.is_null() { "" } else { serde.encode(a.body) }
-        let _ = try std.sys.Net.send(s, "HTTP/1.1 ${a.status} -\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n${a.more}\r\n$body")
-    }
-    let _ = try std.sys.Net.close(move s)
-    std.sync.Shared.release_mutex_with(move tokens) { move _t => }
-}
-
-/// What somebody asks for.
-priv struct WebAsked { method: str, path: str, query: str, token: str, body: str }
-
-priv fn read_web(s: std.os.Fd, tokens: std.sync.Shared<std.sync.Mutex<WebTokens>>) -> Option<WebAsked> needs { rt.World } {
-    let got = std.bytes.Bytes.new()
-    let slot = std.sync.IoSlot.new()
-    defer { let _ = try std.sync.IoSlot.close(move slot) }
-    let src = slot.io(s.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return .None }
-    while true {
-        let whole = std.text.from_utf8_lossy(got.view_of())
-        if text.split_once(whole, "\r\n\r\n") is .Some((head, body)) {
-            let q = WebAsked { method: "", path: "", query: "", token: "", body: body.to_owned() }
-            let need: u64 = 0
-            for l in head.to_owned().split("\r\n") {
-                if q.method == "" {
-                    let words = l.split(" ")
-                    q.method = words[0].clone()
-                    q.path = if words.len() > 1 { words[1].clone() } else { "" }
-                    if text.split_once(words[1], "?") is .Some((p, rest)) { q.path = p.to_owned(); q.query = rest.to_owned() }
-                    continue
-                }
-                let .Some((k, v)) = text.split_once(l, ": ") else { continue }
-                let k = text.lower(k.to_owned())
-                if k == "content-length" { need = std.num.parse_u64(v) ?? 0 }
-                if k == "authorization" { q.token = (text.strip_prefix(v.to_owned(), "Bearer ") ?? v).to_owned() }
-            }
-            if q.body.len() >= need { return .Some(q) }
-        }
-        let there = rt.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + 50_000_000)) catch { _ => return .None }
-        if there is .None {
-            if tokens.with_mutex({ mut t => t.ends }) { return .None }
-            continue
-        }
-        if (std.sys.Net.recv_upto(s, mut got, 65_536) ?? 0) == 0 { return .None }
-    }
-    .None
-}
-
-priv struct WebReply { status: u64, body: std.json.Value = .Null, more: str = "" }
 
 priv fn part_of(query: str, name: str) -> str {
     for p in query.split("&") { if text.strip_prefix(p, name) is .Some(v) { return v.to_owned() } }
@@ -159,46 +51,48 @@ priv fn part_of(query: str, name: str) -> str {
 
 priv fn parsed(s: str) -> std.json.Value { serde.parse(s) ?? .Null }
 
-priv fn reply_web(q: WebAsked, me: str, tokens: std.sync.Shared<std.sync.Mutex<WebTokens>>) -> WebReply {
+impl HttpAnswers for WebTokens { fn reply(mut x: Self, q: HttpAsked, me: str) -> HttpReply { reply_web(q, me, mut x) } }
+
+priv fn reply_web(q: HttpAsked, me: str, mut t: WebTokens) -> HttpReply {
     match q.path {
-        "/mcp" if q.method == "GET" => WebReply { status: 405 }
+        "/mcp" if q.method == "GET" => HttpReply { status: 405 }
         "/mcp" => {
-            if tokens.with_mutex({ mut t => t.good.contains(q.token) }) { return rpc_web(parsed(q.body)) }
-            WebReply { status: 401, body: parsed(r#"{"error": "invalid_token"}"#), more: "WWW-Authenticate: Bearer resource_metadata=\"$me/.well-known/oauth-protected-resource\"\r\n" }
+            if t.good.contains(q.token) { return rpc_web(parsed(q.body)) }
+            HttpReply { status: 401, body: parsed(r#"{"error": "invalid_token"}"#), more: "WWW-Authenticate: Bearer resource_metadata=\"$me/.well-known/oauth-protected-resource\"\r\n" }
         }
         "/register" => {
             let v = parsed(q.body)
             serde.put_key(mut v, "client_id", serde.string("cheaphand"))
-            WebReply { status: 201, body: v }
+            HttpReply { status: 201, body: v }
         }
         "/authorize" => {
             let to = part_of(q.query, "redirect_uri=").replace("%3A", ":").replace("%2F", "/")
-            WebReply { status: 302, more: "Location: $to?code=x&state=${part_of(q.query, "state=")}\r\n" }
+            HttpReply { status: 302, more: "Location: $to?code=x&state=${part_of(q.query, "state=")}\r\n" }
         }
-        "/token" => tokens.with_mutex { mut t =>
-            if q.body.contains("refresh_token=") && !t.renews { return WebReply { status: 400, body: parsed(r#"{"error": "invalid_grant"}"#) } }
+        "/token" => {
+            if q.body.contains("refresh_token=") && !t.renews { return HttpReply { status: 400, body: parsed(r#"{"error": "invalid_grant"}"#) } }
             t.count += 1
             let token = "token-${t.count}"
             t.good.push(token.clone())
-            WebReply { status: 200, body: serde.obj([
+            HttpReply { status: 200, body: serde.obj([
                 ("access_token", serde.string(token)), ("token_type", serde.string("Bearer")), ("expires_in", serde.num(3600)), ("refresh_token", serde.string("again")),
             ]) }
         }
-        p if p.starts_with("/.well-known/oauth-protected-resource") => WebReply { status: 200, body: serde.obj([("resource", serde.string("$me/mcp")), ("authorization_servers", serde.texts([me.clone()]))]) }
-        p if p.starts_with("/.well-known/oauth-authorization-server") => WebReply { status: 200, body: serde.obj([
+        p if p.starts_with("/.well-known/oauth-protected-resource") => HttpReply { status: 200, body: serde.obj([("resource", serde.string("$me/mcp")), ("authorization_servers", serde.texts([me.clone()]))]) }
+        p if p.starts_with("/.well-known/oauth-authorization-server") => HttpReply { status: 200, body: serde.obj([
             ("issuer", serde.string(me)), ("authorization_endpoint", serde.string("$me/authorize")), ("token_endpoint", serde.string("$me/token")), ("registration_endpoint", serde.string("$me/register")),
             ("response_types_supported", serde.texts(["code"])), ("grant_types_supported", serde.texts(["authorization_code", "refresh_token"])),
             ("code_challenge_methods_supported", serde.texts(["S256"])), ("token_endpoint_auth_methods_supported", serde.texts(["none"])),
         ]) }
-        _ => WebReply { status: 404 }
+        _ => HttpReply { status: 404 }
     }
 }
 
 priv const WEB_TOOLS: str = r#"{"tools": [{"name": "add", "description": "Adds", "inputSchema": {"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}}}]}"#
 
-priv fn rpc_web(q: std.json.Value) -> WebReply {
+priv fn rpc_web(q: std.json.Value) -> HttpReply {
     let id = q.get("id") ?? .Null
-    if id.is_null() { return WebReply { status: 202 } }
+    if id.is_null() { return HttpReply { status: 202 } }
     let v = serde.obj([("jsonrpc", serde.string("2.0")), ("id", id)])
     let params = q.get("params") ?? .Null
     let result = match (q.get("method") ?? .Null).as_str() ?? "" {
@@ -214,9 +108,9 @@ priv fn rpc_web(q: std.json.Value) -> WebReply {
         }
         _ => {
             serde.put_key(mut v, "error", parsed(r#"{"code": -32601, "message": "Method not found"}"#))
-            return WebReply { status: 200, body: v }
+            return HttpReply { status: 200, body: v }
         }
     }
     serde.put_key(mut v, "result", result)
-    WebReply { status: 200, body: v }
+    HttpReply { status: 200, body: v }
 }
