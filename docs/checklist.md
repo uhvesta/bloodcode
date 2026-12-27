@@ -84,6 +84,7 @@ Each line has three marks:
 | `mcp on NAME` · also `enable`; `all` | x | x | x |
 | `mcp off NAME` · also `disable`; `all` | x | x | x |
 | `mcp import` · those of Copilot CLI and Claude Code | x | x | x |
+| `use-config [NAME] [on\|off\|show]` · also `use NAME`; `-y`, `--yes`: the setup of Copilot CLI, Claude Code or Antigravity; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `config` · all settings, `config KEY` one, `config KEY VALUE` changes it, `default` takes it back | x | x | x |
 | `intents` · also `todo`: the tree, with how far each is; `--json` | x | x | x |
 | `intents lay -` · for an agent: lays out a goal as drafts | x | x | x |
@@ -104,6 +105,7 @@ Each line has three marks:
 | `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x | x | x |
 | `CHEAPHAND_CONTEXT` · in the commands of a model that edits its context: the file with it | x | x | x |
 | `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
+| `CHEAPHAND_HOOK`, `CHEAPHAND_HOOKS_ALL` · between a session and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | x | x |
 | `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
 | `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
@@ -183,6 +185,7 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `plugins` · list. Paths of plugins, or of folders that hold some, besides those that /plugins has put in. | x | x | x |
 | `plugins_off` · list. Plugins that are switched off, by name. /plugins does the same. | x | x | x |
 | `skills_off` · list. Skills that are switched off, by name. /skills does the same. | x | x | x |
+| `use_config` · list. The programs whose setup is used here too: copilot, claude, agy. /use-config does the same; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `machines` · list. Other machines whose sessions show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
 | `move_sessions` · flag, by itself `false`. Let sessions move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
@@ -290,6 +293,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/profile [NAME]` · list the profiles, or start a new session with one | x | x | x |
 | `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` · the model, tools and prompt of each kind of chat: sessions, side and intent chats, @ask and your own | x | x | x |
 | `/plugins [add SOURCE\|remove NAME\|on NAME\|off NAME]` · the plugins: see, add, update, switch, remove | x | x | x |
+| `/use-config [copilot\|claude\|agy [off]]` · what is set up in another program: see it, use it, stop using it; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `/mcp [on NAME\|off NAME]` · the MCP servers: sign in, turn on and off for good, one or all | x | x | x |
 | `/trust` · load this project's instructions, skills and servers | x | x | x |
 | `/login` · sign in to GitHub Copilot. What it asks the server for is tested and compared, but not the code that GitHub gives | x | ~ | ~ |
@@ -329,6 +333,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/edit`, `/ide` · ours alone: for `/ycode` | x | x |  |
 | `/share` · for `/export` | x | x | x |
 | `/plugin` · for `/plugins` | x | x | x |
+| `/use`, `/inherit` · for `/use-config`; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `/schedule` · for `/schedules` | x | x | x |
 | `/background`, `/bg` · for `/detach` | x | x | x |
 | `/diagnose` · for `/doctor` | x | x | x |
@@ -546,6 +551,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `plugin.list` · `plugins`, those that are switched off too: `name`, `description`, `version`, `root`, `project` (it comes with the … | x | x | x |
 | `plugin.remove` · `name` | x | x | x |
 | `plugin.switch` · `name`, `on` | x | x | x |
+| `use.list`, `use.set` · `name`, `on`, `seen`: the setup of another program; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `plugin.update` · the names of those that were `updated` and of those that are the `same`, and `failed`: why the others are as they were | x | x | x |
 | `skill.list` · `skills`, those that are switched off too: `name`, `description`, `path`, `on`, `told` (the model is told of it) … | x | x | x |
 | `skill.switch` · `name`, `on` | x | x | x |
@@ -949,6 +955,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Marketplaces · `NAME@OWNER/REPO` | x | x |  |
 | Trust · what a project brings waits for it, and what changed is named; a hook's script however the hook names it | x | x | x |
 | Hooks and the user's rules · one that says to ask is heard whatever the rules let run, and one that lets a call run lifts no rule | x | x | x |
+| The setup of Copilot CLI, Claude Code and Antigravity · servers, plugins, hooks, rules, instructions and what new sessions begin with, after a yes; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | MCP servers of Copilot CLI · none of them starts, however its files are written | ~ | x |  |
 | The end of a conversation from the runtime's file · before there is a runtime | x | x | x |
 | What only reads · commands, pipes, loops, Git, gh, find, sed, searches | x | x | x |

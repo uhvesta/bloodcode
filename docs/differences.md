@@ -26,6 +26,13 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A file with a name that isn't UTF-8 is no skill, hook or command. Trust tells of it as the Rust app does.
 - (From the Rust app) The keys of a profile that one takes out on the page of kinds change places in its file: the last one goes where the one that left was.
 
+## What is set up in other programs
+
+- `/use-config` is only here. It was written for the Rust app (its branch `use-config`), which was never released with it. What it does was ported from there with its tests.
+- A command that a hook lets run, and that may hide something the user has a rule about, is asked about, such as `sh -c "$(cat f)"` with a rule against `rm`. The Rust app refuses it.
+- `cheaphand use` is short for `cheaphand use-config` only where the name of one of the three programs follows, or nothing. Otherwise it begins a message, as in `cheaphand use the other parser`.
+- The session in which a shared MCP server runs is kept in `cache/servers` of CheapHand's folder, where the runtime doesn't find the servers of Copilot CLI. It is deleted once the runtime has let go of it, as it would write its record again otherwise.
+
 ## Other sessions
 
 - Sessions that were used in the same millisecond are listed by their ids, and not as the disk happens to list them.
