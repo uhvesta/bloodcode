@@ -173,16 +173,19 @@ priv fn short(t: str) -> str {
     if lines.is_empty() { "" } else { text.first_line(lines[0].to_owned(), 80) }
 }
 
-/// What is known of the one that is called `id`. `None` for one of cheaphand's, or that holds
-/// nothing yet.
-priv fn read(all: str, id: str) -> Option<agent.Foreign> needs { std.sys.Fs } {
+/// What is known of the one that is called `id`. `None` for one of cheaphand's, unless a neighbour
+/// with this folder has it, and for one that holds nothing yet.
+priv fn read(all: str, id: str, neighbour: str) -> Option<agent.Foreign> needs { std.sys.Fs } {
     let .Some((dir, file)) = files_of(all, id) else { return .None }
     let .Ok(meta) = try rt.stat(file) else { return .None }
     if meta.len == 0 { return .None }
     // Without its record, or with a damaged one, there is still the conversation.
     let had: Option<Record> = if dir is .Some(d) { record_of(d) } else { .None }
     let r = had ?? Record {}
-    if r.client_name == .Some(OURS) { return .None }
+    if r.client_name == .Some(OURS) {
+        let s = agent.neighbour.session(neighbour, id)?
+        return .Some(agent.Foreign { id: id.clone(), by: agent.neighbour.BY.clone(), cwd: s.cwd.clone(), title: s.called(), used: s.used, created: s.created, file })
+    }
     let title = ""
     for t in [r.name, r.summary] { if title == "" && t is .Some(t) { title = text.trim(t).to_owned() } }
     let f = agent.Foreign {
@@ -221,12 +224,12 @@ pub fn agent.Foreigners.new() -> agent.Foreigners { agent.Foreigners { seen: age
 
 /// What is known of one, read anew only where its files changed. What can't be read may be a moment
 /// later.
-priv fn agent.Foreigners.one(mut all: agent.Foreigners, home: str, id: str) -> Option<agent.Foreign> needs { std.sys.Fs, std.sys.Clock } {
+priv fn agent.Foreigners.one(mut all: agent.Foreigners, home: str, id: str, neighbour: str) -> Option<agent.Foreign> needs { std.sys.Fs, std.sys.Clock } {
     let .Some((dir, file)) = files_of(home, id) else { return .None }
     let record: Option<agent.Mark> = if dir is .Some(d) { agent.Mark.of(std.path.join(d, "workspace.yaml")) } else { .None }
     let mark = agent.Mark.of(file)
     if all.seen.get(file, mark) is .Some((had, f)) { if had == record { return f } }
-    let f = read(home, id)
+    let f = read(home, id, neighbour)
     let whole = record is .None || (dir is .Some(d) && record_of(d) is .Some(_))
     if whole && (f is .None || (f is .Some(f) && f.cant == "")) { all.seen.put(file, mark, (record, f.clone())) }
     f
@@ -237,12 +240,13 @@ pub fn agent.Foreigners.list(mut all: agent.Foreigners, env: Map<str, str>, home
     let out: Vec<agent.Foreign> = []
     let there: u64 = 0
     let dir = kept_in(env)
+    let neighbour = agent.neighbour.folder(env, home) ?? ""
     for e in std.sys.Fs.list(dir) ?? [] {
         let id = if text.strip_suffix(e.name, ".jsonl") is .Some(id) { id.to_owned() } else { e.name.clone() }
         if !is_name(id) || rt.exists(agent.session_dir(home, id)) { continue }
         // What has both is one.
         if id != e.name && rt.exists(std.path.join(std.path.join(dir, id), "events.jsonl")) { continue }
-        if all.one(dir, id) is .Some(f) { out.push(f) }
+        if all.one(dir, id, neighbour) is .Some(f) { out.push(f) }
         there += 1
     }
     all.seen.keep(there, { p => rt.exists(p) })
@@ -259,24 +263,25 @@ pub fn agent.list_foreign(env: Map<str, str>, home: str, known: Vec<agent.Sessio
     all.list(env, home, known)
 }
 
-priv fn is_copy_of(s: agent.SessionInfo, id: str) -> bool { s.origin.how == agent.FROM_CLI && s.origin.from == id }
+priv fn is_copy_of(s: agent.SessionInfo, id: str) -> bool { (s.origin.how == agent.FROM_CLI || s.origin.how == agent.FROM_RUST) && s.origin.from == id }
 
 /// Whether `id` is a session of another program and none of cheaphand's.
 pub fn agent.is_foreign(env: Map<str, str>, home: str, id: str) -> bool needs { std.sys.Fs } {
-    is_name(id) && agent.load_session(home, id) is .None && read(kept_in(env), id) is .Some(_)
+    is_name(id) && agent.load_session(home, id) is .None && read(kept_in(env), id, agent.neighbour.folder(env, home) ?? "") is .Some(_)
 }
 
 /// Copies a session of Copilot CLI, and gives the id under which cheaphand has it from then on.
 pub fn agent.copy_foreign(env: Map<str, str>, home: str, id: str) -> str needs { rt.Disk, std.sys.Clock, std.sys.Random } fails { agent.CantCopy } {
     if !is_name(id) { fail .None(id.clone()) }
     let all = kept_in(env)
-    let of = read(all, id) ?? fail .None(id.clone())
+    let neighbour = agent.neighbour.folder(env, home) ?? ""
+    let of = read(all, id, neighbour) ?? fail .None(id.clone())
     let (from, _) = files_of(all, id) ?? fail .None(id.clone())
     let (first, _) = beginning(of.file, false) ?? fail .Broken
     if first.under("data").num("version") > FORMAT { fail .Newer(id.clone()) }
     let new = agent.new_id()
     let to = std.path.join(all, new)
-    let copied = try copy_all(home, of, from, to, new)
+    let copied = try copy_all(home, neighbour, of, from, to, new)
     if copied is .Err(why) {
         // It was made here a moment ago.
         let _ = try std.sys.Fs.remove_tree(to)
@@ -285,12 +290,18 @@ pub fn agent.copy_foreign(env: Map<str, str>, home: str, id: str) -> str needs {
     new
 }
 
-priv fn copy_all(home: str, of: agent.Foreign, from: Option<str>, to: str, new: str) needs { rt.Disk, std.sys.Clock } fails { agent.CantCopy } {
+priv fn copy_all(home: str, neighbour: str, of: agent.Foreign, from: Option<str>, to: str, new: str) needs { rt.Disk, std.sys.Clock } fails { agent.CantCopy } {
     try {
         if from is .Some(from) { copy_dir(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))? } else { std.sys.Fs.create_dir_mode(to, 0o700)? }
         let (model, effort) = copy_events(of.file, to, of.id, new)?
         put_record(from, to, of, new)?
         let now = agent.now_ms()
+        if of.by == agent.neighbour.BY && agent.neighbour.session(neighbour, of.id) is .Some(s) {
+            agent.save_session(home, agent.neighbour.go_on(s, new, now))?
+            let prompt = agent.load_about(neighbour, of.id).prompt
+            if !prompt.is_none() { agent.save_about(home, new, protocol.About { prompt })? }
+            return
+        }
         agent.save_session(home, agent.SessionInfo {
             id: new.clone(), cwd: of.cwd.clone(), title: of.title.clone(), model, effort, used: now, created: now
             origin: agent.Origin { from: of.id.clone(), how: agent.FROM_CLI }

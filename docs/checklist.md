@@ -106,6 +106,7 @@ Each line has three marks:
 | `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | x | x |
 | `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
 | `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
+| `CHEAPHAND_NEIGHBOUR` · ours alone, for the one that is installed: another folder of the Rust app beside it than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
 | `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | x | x |
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | x |

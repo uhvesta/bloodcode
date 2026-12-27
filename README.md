@@ -9,7 +9,20 @@
 - [docs/differences.md](docs/differences.md) says what is different, and why.
 - [docs/performance.md](docs/performance.md) says how long things take here, and how much memory.
 
-There is no release to install: you build it, as below. What this page and the ones beside it say of the program is what this one does.
+What this page and the ones beside it say of the program is what this one does.
+
+## Install
+
+```sh
+brew install uhvesta/tap/bloodcode                  # the terminal, on Linux and macOS 15 or later
+brew install --cask uhvesta/tap/bloodcode-desktop   # the desktop app, for both kinds of Mac
+```
+
+What is installed is called `bloodcode`, and the app Bloodcode, so that it can live beside the Rust app: wherever these pages say `cheaphand`, `~/.cheaphand` or `CHEAPHAND_HOME`, there it is `bloodcode`, `~/.bloodcode` and `BLOODCODE_HOME`. A project's own folder is `.cheaphand` for both.
+
+If the Rust app is there, the first start takes over its settings, your own skills, agents, commands, hooks, profiles and plugins, and what you allowed in your projects. From then on each has its own. The Copilot runtime isn't fetched again. `/resume` lists the sessions of the Rust app too, and going on with one makes a copy. Nothing in `~/.cheaphand` is changed.
+
+Each push to `main` that passes the checks and changes the program becomes [a release](https://github.com/uhvesta/bloodcode/releases), with version numbers of its own, and goes into the tap by itself: [release.yml](.github/workflows/release.yml) says how. After `brew upgrade`, run `bloodcode setup`.
 
 ## What it is
 
@@ -42,7 +55,7 @@ The desktop app is `blood build window --release -o build/cheaphand-desktop`, on
 
 On a Mac with Apple silicon, `scripts/mac-app.sh` builds `dist/CheapHand.app`, with `cheaphand` in it. Move it to your Applications. It is signed ad hoc, which is enough on the Mac that built it; one that you downloaded, for example from a run of the workflow `app`, has to be let in once: `xattr -dr com.apple.quarantine CheapHand.app`.
 
-If you have the Rust app as well, a terminal runs the one that comes first on your PATH. `cheaphand doctor` lists every copy with its version, and which one runs. Both keep what they have in `~/.cheaphand` and read each other's sessions and settings; `CHEAPHAND_HOME` gives one a folder of its own.
+A program that you build is called `cheaphand`, as the Rust app is, so that the two can be compared. `scripts/brand.py` lays out the source under the name of the one that is installed. If you have the Rust app as well, a terminal runs the one that comes first on your PATH. `cheaphand doctor` lists every copy with its version, and which one runs. Both keep what they have in `~/.cheaphand` and read each other's sessions and settings; `CHEAPHAND_HOME` gives one a folder of its own.
 
 ## Run
 

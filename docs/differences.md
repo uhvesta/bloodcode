@@ -15,6 +15,12 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A file that is written whole goes through a name with a random number beside it, where the Rust app counts.
 - The sandbox asks for the user that the program acts as, not for the one that started it. They are the same unless somebody makes the program setuid.
 
+## The one that is installed
+
+- What Homebrew installs is `bloodcode`, with `~/.bloodcode` and variables that begin with `BLOODCODE_`. `scripts/brand.py` changes the names in a copy of the source when a release is built, and says which stay and why: those by which both programs know something, such as a project's folder `.cheaphand`.
+- `agent/neighbour.blood` is only at work there. It takes the Rust app's settings over once, uses its Copilot runtime where that is of the same version, and lists its sessions, which are gone on with in a copy. `BLOODCODE_NEIGHBOUR` names another folder than `~/.cheaphand`, or none with `-`.
+- `.bloodcode` is among the folders with keys, and `bloodcode` among the programs that run anything if they are told to.
+
 ## Profiles, skills, plugins and trust
 
 - Where front matter has a value of the wrong kind and further down a fault in the YAML itself, the Rust app names the first and this one the second. The commoner faults of YAML are named in the same words and places; for rare ones the words are those of Blood's own reader.
