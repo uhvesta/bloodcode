@@ -224,7 +224,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Command | P | T | C |
 |---|---|---|---|
 | `/help` · keys and commands | x | x | x |
-| `/model [NAME [EFFORT] [long]]` · pick or name a model for this session | x | x | x |
+| `/model [NAME [EFFORT] [long]\|refresh]` · pick or name a model for this session; refresh asks which there are now | x | x | ~ |
 | `/effort [LEVEL]` · how hard the model thinks | x | x | x |
 | `/mode [chat\|plan\|autopilot]` · how it works; Shift-Tab goes through them | x | x | x |
 | `/plan [TASK]` · look around and write a plan first | x | x | x |
@@ -250,10 +250,10 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/retry` · go on from where the model failed | x | x | x |
 | `/undo` · put back the files the last turn changed | x | x | x |
 | `/fork` · go on in a copy, from here or an earlier message | x | x | x |
-| `/diff` · what the last turn changed in the files | x | x | x |
+| `/diff [turn]` · all changes in this folder; with turn, only those of the last turn | x | x | ~ |
 | `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · a session about a pull request: open one, get what is new, comment on it | x | x | x |
 | `/pair` · see what the agent writes beside the conversation, as it writes it | x | x | x |
-| `/app [MESSAGE]` · open this session or pull request in the GitHub Copilot app; with a message, a new one there | x | x | x |
+| `/app [copilot] [MESSAGE]` · open this session in the desktop app, or with a message a new one; `/app copilot` is the GitHub Copilot app | x | x | ~ |
 | `/review [WHAT]` · look for bugs in the changes here | x | x | x |
 | `/reviews` · the changes the agent sent you to review; /send-review asks it for one | x | x | x |
 | `/init` · write an AGENTS.md for this project | x | x | x |
@@ -576,6 +576,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.context` · Asks for a `context` event: what fills the context | x | x | x |
 | `session.delete` · Deletes them with all that was said in them, and with the folder that was made for them once nobody else works there. … | x | x | x |
 | `session.diff` · Asks for a `diff` event. With `since` it has what came after the turn too, and with no `turn` then all that the session … | x | x | x |
+| `session.earlier` · A page of what was said before the `before`th thing: `events` and `before` | ~ | x |  |
 | `session.done` · Says that what was due is done. Nothing after it goes on before that | x | x | x |
 | `session.export` · `path`: the Markdown file that was written. A file that is there already is never replaced. With `inline` no file is … | x | x | x |
 | `session.find` · `sessions` in which that was said, at most 50, the last used first: `id`, and `text`, the place in one line | x | x | x |
@@ -702,6 +703,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `wrote` · Files that a command changed, by their paths from `root`. | x | x | x |
 | `shell_output` · What a shell of the user's own wrote, in Base64, up to the byte `at` of all it ever wrote. With `anew` it doesn't go on … | x | x | x |
 | `shell_ended` · The shell is over. | x | x | x |
+| `past` · All that was said in a session before it was opened, as the server gets it. Clients get the last of it, each by itself. | ~ | x |  |
+| `earlier` · To a client that asks for pages: what it has of the past goes, and what follows takes its place, with `before` things before that. | ~ | x |  |
 | `changed` · Files that a turn changed. | x | x | x |
 | `diff` · Those changes as Git writes them | x | x | x |
 | `points` · The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or … | x | x | x |
