@@ -19,6 +19,7 @@ processors. Most of ours wait for a program or a clock, so here packages run sid
 """
 import argparse
 import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -35,18 +36,24 @@ HERE = Path(__file__).resolve().parent.parent
 KEPT = HERE / 'build' / 'passed-tests.json'
 BUILT = HERE / 'build' / 'for-tests'
 # Goes up when what is kept, or what goes into a hash, changes.
-VERSION = 3
+VERSION = 4
 # So many of what a test passed with are kept, so that nothing runs again when a change is taken back.
 KEEP = 8
 BLOOD = shutil.which('blood') or os.path.expanduser('~/.blood/bin/blood')
 TIMES = '--times' in sys.argv
 # These measure what the program takes.
 MEASURES = ('cli.speed.tests.', 'cli.many.tests.')
-# The files whose tests start the program itself, and those whose tests start one of the helpers in
-# testkit/, by how they get them. The others are told of a program that isn't there, so a test that
-# starts one all the same fails, and none is skipped for a change that it depends on.
-PROGRAM, HELPER = 'program', 'helper'
-STARTS = {PROGRAM: re.compile(r'\bcli\.(kit|pty)\.'), HELPER: re.compile(r'\b(program\("|with_sums\(|noting\()')}
+# What a test starts, by how it gets that: the whole program, the one without a window, or a helper in
+# testkit/. It counts if the test says so, or what it calls in its own file. The others are told of a
+# program that isn't there, so a test that starts one all the same fails, and none is skipped for a
+# change that it depends on.
+WHOLE, HEADLESS, HELPER = 'whole', 'headless', 'helper'
+STARTS = {
+    WHOLE: re.compile(r'\bcli\.(pty\.|kit\.(whole|released)\()'),
+    HEADLESS: re.compile(r'\bcli\.kit\.(program|cheaphand|shell)\('),
+    HELPER: re.compile(r'\b(program\("|with_sums\(|noting\()'),
+}
+GIVES = {WHOLE: 'CHEAPHAND_TEST_PROGRAM', HEADLESS: 'CHEAPHAND_TEST_HEADLESS', HELPER: 'CHEAPHAND_TEST_PROGRAMS'}
 NONE = '/this/test/is/not/said/to/start/a/program'
 # No tests need `pictures`, and easel's need clang 19 with scripts/cc.
 WITHOUT = {'easel'}
@@ -56,12 +63,17 @@ GIVEN = re.compile(
     r'|BLOOD_\w+|CHEAPHAND_\w+|SIMILAR_GOLD|UPDATE_\w+|SHOW|FIRST|SLOWER|TURNS|ROUNDS|SESSIONS)$'
 )
 # These stand for programs whose own hash counts, or say only where numbers go.
-COUNTED = ('CHEAPHAND_TEST_PROGRAM', 'CHEAPHAND_TEST_PROGRAMS', 'CHEAPHAND_TEST_NUMBERS', 'SLOWER')
+COUNTED = ('CHEAPHAND_TEST_PROGRAM', 'CHEAPHAND_TEST_HEADLESS', 'CHEAPHAND_TEST_PROGRAMS', 'CHEAPHAND_TEST_NUMBERS', 'SLOWER')
 # What the programs that tests start read of a user.
 READ = ('~/.gitconfig', '~/.config/git/config', '~/.config/git/ignore', '~/.ssh/config', '/etc/gitconfig', '/etc/ssh/ssh_config')
 # One `blood test` runs as many tests at once as there are processors. These packages mostly wait for
 # other programs, so they are split. A test always is in the same part, whose code is compiled already.
-PARTS = {'testkit': 3, 'server': 2, 'cli program': 2}
+PARTS = {'testkit': 3, 'server': 2}
+# Blood compares the code with how it was when a slot was made. The more has changed since, the longer
+# the list takes: 3 s on the first day, 50 s after a day's work. So there are two slots for it, and once
+# it takes this many seconds the other one is made new in the background, for the runs after that.
+SLOW = 12
+SLOT = HERE / 'build' / 'list-slot'
 
 
 def blood(*args, **more):
@@ -107,22 +119,36 @@ def beside_the_code():
 
 
 def told_by_files():
-    """What the file of a test says of it, by what the test is called: the tests of those files that read
-    code as text and a hash of all code, and those of the files that start a program."""
-    known, readers, starts, code = set(), set(), {of: set() for of in STARTS}, []
+    """What the file of a test says of it: which tests there are, which read code as text, a hash of all
+    code, and what each test starts."""
+    known, readers, starts, code = set(), set(), {}, []
     for at in sorted(HERE.glob('*/**/*.blood')):
         text = at.read_text()
         code += [str(at.relative_to(HERE)), text]
         if not at.name.endswith('_tests.blood'):
             continue
         space = re.search(r'^namespace ([\w.#]+)', text, re.M)[1]
-        called = {f'{space}.{n}' for n in re.findall(r'^test "((?:[^"\\]|\\.)+)"', text, re.M)}
-        known |= called
+        # The parts of the file: tests, and what they may call.
+        tests, others = {}, {}
+        for part in re.split(r'^(?=(?:pub |priv )?fn |test ")', text, flags=re.M)[1:]:
+            t = re.match(r'test "((?:[^"\\]|\\.)+)"', part)
+            if t:
+                tests[f'{space}.{t[1]}'] = part
+            else:
+                others.setdefault(re.match(r'(?:pub |priv )?fn (?:\w+\.)?(\w+)', part)[1], []).append(part)
+        direct = {n: {of for of, how in STARTS.items() if any(how.search(p) for p in ps)} for n, ps in others.items()}
+        calls = {n: {w for p in ps for w in re.findall(r'\w+', p.split('\n', 1)[-1] if '\n' in p else p)} & others.keys() for n, ps in others.items()}
+        for name, part in tests.items():
+            has, todo, seen = {of for of, how in STARTS.items() if how.search(part)}, set(re.findall(r'\w+', part)) & others.keys(), set()
+            while todo:
+                n = todo.pop()
+                seen.add(n)
+                has |= direct[n]
+                todo |= calls[n] - seen
+            starts[name] = has
+        known |= tests.keys()
         if re.search(r'\bFs\.\w+\("[^"]*\.blood"|"[^"]*\$[^"]*\.blood"', text):
-            readers |= called
-        for of, how in STARTS.items():
-            if how.search(text):
-                starts[of] |= called
+            readers |= tests.keys()
     return known, readers, hash_of(*code), starts
 
 
@@ -152,41 +178,48 @@ def helpers():
 
 
 def build(which, at, made_of):
-    """Builds it, unless it is there already, and gives its hash."""
+    """Builds it, unless it is there already, and gives its hash. `made_of` says what it is made of now."""
     at.parent.mkdir(parents=True, exist_ok=True)
-    of, now = at.with_name(at.name + '.of'), hash_of(VERSION, *made_of)
+    of, now = at.with_name(at.name + '.of'), hash_of(VERSION, *made_of())
     if not (at.exists() and of.exists() and of.read_text() == now):
         of.unlink(missing_ok=True)
         # In a slot of its own, or each would make the next one start over.
         must('build', '--slot', f'for-{which}', which, '-o', str(at))
-        of.write_text(now)
+        # Otherwise somebody wrote meanwhile, and nobody knows what is in it.
+        if hash_of(VERSION, *made_of()) == now:
+            of.write_text(now)
     return file_hash(at)
 
 
 class Programs:
     """Builds what tests start, once, before any of them runs, and says what came of it."""
 
-    def __init__(self, program_wanted, helpers_wanted, compiler):
-        self.env = variables()
-        given, helped = self.env.get('CHEAPHAND_TEST_PROGRAM'), self.env.get('CHEAPHAND_TEST_PROGRAMS')
-        pool, program, some = concurrent.futures.ThreadPoolExecutor(), None, []
-        if program_wanted:
-            program = pool.submit(file_hash, given) if given else pool.submit(build, 'cli.main', BUILT / 'cheaphand', [compiler, *code_of('cli')])
-            self.env.setdefault('CHEAPHAND_TEST_PROGRAM', str(BUILT / 'cheaphand'))
-        if helpers_wanted and helped:
-            some = [pool.submit(file_hash, p) for p in sorted(Path(helped).iterdir())]
-        elif helpers_wanted:
-            of = [compiler, *code_of('testkit')]
-            some = [pool.submit(build, f'testkit.{n}.main', BUILT / 'helpers' / n, of) for n in helpers()]
-            self.env['CHEAPHAND_TEST_PROGRAMS'] = str(BUILT / 'helpers')
-        self.program = program
-        self.helpers = some
+    def __init__(self, wanted, compiler):
+        self.env, self.made, self.compiler = variables(), {}, compiler
+        self.also(wanted)
+
+    def also(self, wanted):
+        wanted, compiler = wanted - self.made.keys(), self.compiler
+        pool = concurrent.futures.ThreadPoolExecutor()
+        for of, main, name in ((WHOLE, 'cli.main', 'cheaphand'), (HEADLESS, 'cli.headless.main', 'headless/cheaphand')):
+            if of in wanted:
+                given = self.env.get(GIVES[of])
+                self.made[of] = [pool.submit(file_hash, given) if given else pool.submit(build, main, BUILT / name, lambda: [compiler, *code_of('cli')])]
+                self.env.setdefault(GIVES[of], str(BUILT / name))
+        if HELPER in wanted:
+            given = self.env.get(GIVES[HELPER])
+            if given:
+                self.made[HELPER] = [pool.submit(file_hash, p) for p in sorted(Path(given).iterdir())]
+            else:
+                self.made[HELPER] = [pool.submit(build, f'testkit.{n}.main', BUILT / 'helpers' / n, lambda: [compiler, *code_of('testkit')]) for n in helpers()]
+                self.env[GIVES[HELPER]] = str(BUILT / 'helpers')
+
+    def wait(self):
+        for some in self.made.values():
+            concurrent.futures.wait(some)
 
     def of(self, test):
-        return (
-            hash_of(*(h.result() for h in self.helpers)) if test['starts'] & {HELPER} else '',
-            self.program.result() if test['starts'] & {PROGRAM} else '',
-        )
+        return [x for of in sorted(test['starts']) for x in (of, *(p.result() for p in self.made[of]))]
 
 
 def variables():
@@ -271,9 +304,36 @@ class Memory:
         os.replace(f.name, KEPT)
 
 
+def listed(slot, known):
+    return must('test', '--list', '--json', '--all-reaching', '--slot', slot, *(x + '/' for x in known))
+
+
+def list_slot():
+    try:
+        return SLOT.read_text()
+    except OSError:
+        return 'test-list'
+
+
+def renew(known):
+    """Makes the slot that isn't used new, and has the next runs use it."""
+    with open(SLOT.with_name('list-slot.lock'), 'w') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return
+        other = 'test-list-b' if list_slot() == 'test-list' else 'test-list'
+        must('load', '.', '--slot', other)
+        # The first one after it still takes long.
+        listed(other, known)
+        with tempfile.NamedTemporaryFile('w', dir=SLOT.parent, delete=False) as f:
+            f.write(other)
+        os.replace(f.name, SLOT)
+
+
 def lane_of(test):
     if test['name'].startswith(MEASURES):
-        return 'measures'
+        return ' '.join(['measures', *sorted(test['starts'])])
     lane = ' '.join([package_of(test), *sorted(test['starts'])])
     n = PARTS.get(lane, 1)
     return lane if n == 1 else f'{lane} {int(hash_of(test["name"])[:8], 16) % n}'
@@ -294,13 +354,9 @@ def run(lane, tests, env):
         args += ['-k', t['name']]
     # All of a lane start the same.
     env = dict(env)
-    if PROGRAM not in tests[0]['starts']:
-        env['CHEAPHAND_TEST_PROGRAM'] = NONE
-    if HELPER not in tests[0]['starts']:
-        env['CHEAPHAND_TEST_PROGRAMS'] = NONE
+    env.update({name: NONE for of, name in GIVES.items() if of not in tests[0]['starts']})
     r = subprocess.run(args, cwd=HERE, text=True, capture_output=True, env=env)
     try:
-        must('check')
         told = json.loads(r.stdout)
     except ValueError:
         return {t['name']: (False, (r.stdout + r.stderr).strip(), 0) for t in tests}
@@ -326,38 +382,47 @@ def main():
     p.add_argument('--list', action='store_true')
     p.add_argument('--full', action='store_true')
     p.add_argument('--times', action='store_true', help='says when each part is through')
+    p.add_argument('--renew', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--lanes', type=int, default=int(os.environ.get('LANES', 0)) or max(2, os.cpu_count()))
     a = p.parse_args()
     # Beside others a test takes longer, and what measures does so with fewer sessions.
     slower = os.environ.get('SLOWER', '3')
     began = time.monotonic()
     known = packages()
+    if a.renew:
+        return renew(known)
     chosen = [x.strip('/') for x in a.packages] or known
     for x in chosen:
         if x not in known:
             sys.exit(f'No tests in {x}')
 
-    # What is run has to be what was listed.
+    compiler = must('-V')
+    # What is run has to be what was listed, and with programs of the same code, which are built meanwhile.
     while True:
         now = state()
-        must('check')
-        told = json.loads(must('test', '--list', '--json', '--all-reaching', '--slot', 'test-list', *(x + '/' for x in known)))
         found, readers, code, starts = told_by_files()
+        programs = Programs({of for name, has in starts.items() if name.split('.')[0] in chosen for of in has}, compiler)
+        from_ = time.monotonic()
+        told = json.loads(listed(list_slot(), known))
+        slow = time.monotonic() - from_ > SLOW
         if state() == now:
             break
+        programs.wait()
+    if slow and 'CI' not in os.environ:
+        subprocess.Popen(['nice', '-n', '19', sys.executable, __file__, '--renew'], cwd=HERE, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tests = [t for t in told['choices'] if package_of(t) in chosen]
     for t in tests:
         # In doubt it starts and reads whatever there is.
         doubt = t['name'] not in found
-        t['starts'] = {of for of in STARTS if doubt or t['name'] in starts[of]}
+        t['starts'] = set(STARTS) if doubt else starts[t['name']]
         t['reads'] = doubt or t['name'] in readers
     memory = Memory()
     whole = (VERSION, told['compiler_hash'], told['target'], beside_the_code(), around())
-    programs = Programs(any(PROGRAM in t['starts'] for t in tests), any(HELPER in t['starts'] for t in tests), told['compiler_hash'])
+    programs.also({of for t in tests for of in t['starts']})
     keys, todo, bad = {}, [], []
 
     def slower_of(test):
-        return '1' if a.full and lane_of(test) == 'measures' else slower if package_of(test) == 'cli' else ''
+        return '1' if a.full and lane_of(test).startswith('measures') else slower if package_of(test) == 'cli' else ''
 
     def choose(some):
         """Those that are to run, of tests whose programs are there."""
@@ -367,17 +432,19 @@ def main():
         todo.extend(some)
         return some
 
-    measures = [t for t in tests if lane_of(t) == 'measures'] if a.full else []
-    # What starts nothing, what starts helpers, and what starts the program, which takes longest to build.
-    kinds = [[], [], []]
+    measures = [t for t in tests if lane_of(t).startswith('measures')] if a.full else []
+    # What starts nothing goes first, then what starts one that is built sooner.
+    kinds = [[], [], [], []]
     for t in tests:
         if t not in measures:
-            kinds[2 if PROGRAM in t['starts'] else 1 if t['starts'] else 0].append(t)
+            kinds[3 if WHOLE in t['starts'] else 2 if HEADLESS in t['starts'] else 1 if t['starts'] else 0].append(t)
     if a.list:
         choose(tests)
         print(f'{len(todo)} of {len(tests)} tests to run', *sorted(t['name'] for t in todo), sep='\n')
         return 0
     with concurrent.futures.ThreadPoolExecutor(a.lanes) as pool:
+        # Of the code that no test reaches. After it the list would take ten times as long, so that comes first.
+        checked = pool.submit(blood, 'check')
 
         def begin(some):
             # Otherwise all that Blood runs on a machine shares as many places as there are processors, and
@@ -408,9 +475,12 @@ def main():
         take(jobs)
         measures = choose(measures)
         take(begin(measures))
-    print(f'\n{len(todo) - len(bad)} passed, {len(bad)} failed, {len(tests) - len(todo)} unchanged since they passed, in {time.monotonic() - began:.1f} s')
+        if checked.result().returncode:
+            bad.append('blood check')
+            print(f'\nFAILED blood check\n{(checked.result().stdout + checked.result().stderr).strip()}', flush=True)
+    print(f'\n{len(todo) - len(set(bad) & {t["name"] for t in todo})} passed, {len(bad)} failed, {len(tests) - len(todo)} unchanged since they passed, in {time.monotonic() - began:.1f} s')
     for name in sorted(bad):
-        print(f"  blood test '{name}' --engine native")
+        print('  blood check' if name == 'blood check' else f"  blood test '{name}' --engine native")
     return 1 if bad else 0
 
 
