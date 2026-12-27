@@ -1,0 +1,325 @@
+/// A task that somebody has open: a sub-agent, or a command in the background. What it is, how it
+/// goes, and what such a command wrote.
+namespace view
+
+/// How much of the end of its output is read for its own screen, and for the line that says what it
+/// does.
+priv const FOR_SCREEN: u64 = 65_536
+priv const FOR_LINE: u64 = 2048
+/// How long until it is looked at again, in milliseconds.
+priv const LOOK_AGAIN: u64 = 1000
+/// What the output of a call ends with that goes on by itself.
+const IN_BACKGROUND: str = "running in the background as "
+priv const GOES_TO: str = "; its output goes to "
+/// What the files are named that such output goes to.
+priv const LOG: str = "output-"
+
+/// A command in the background, with the end of its output as far as somebody looked at it.
+@derive(Eq, Show)
+struct Out {
+    call: str
+    words: str
+    log: str
+    /// By the clock of the front end, or 0.
+    since: u64 = 0
+    text: str = ""
+    /// There is more before that.
+    more: bool = false
+    gone: bool = false
+    /// How it ended, where that was told, and how long it took.
+    over: bool = false
+    status: str = ""
+    ms: u64 = 0
+    /// When it was asked for last, and whether the answer is on its way. What it wrote before its end
+    /// is asked for once more.
+    asked: u64 = 0
+    waits: bool = false
+    last: bool = false
+    /// It was read as far as its screen shows it.
+    whole: bool = false
+}
+
+/// What stands over the screen of a task.
+@derive(Eq, Show)
+pub struct TaskHead {
+    pub name: str
+    pub is_command: bool
+    /// How it goes, and at what it is.
+    pub says: str
+    /// What it took and what works on it, or how much it wrote.
+    pub facts: str
+    pub works: bool
+    pub asks: bool = false
+}
+
+/// Whether it is a command that goes on by itself, or did.
+pub fn Call.is_apart(c: Call) -> bool { c.tool == "bash" && c.sub.apart }
+
+/// Whether the output of a call says that it goes on by itself.
+fn goes_on_apart(output: str) -> bool { last_line(output).contains(IN_BACKGROUND) }
+
+priv fn last_line(s: str) -> str {
+    let t = text.trim_end(s)
+    let at = t.len()
+    while at > 0 && t.byte(at - 1) != '\n' { at -= 1 }
+    t[at..t.len()]
+}
+
+/// The file that its output goes to. A command can print anything, so it is one only if it has the
+/// name of such a file.
+priv fn Call.log(c: Call) -> Option<str> {
+    if !c.is_apart() { return .None }
+    let rest = text.split_once(last_line(c.output), GOES_TO)?.1
+    let end = (try rest.find(".txt")).ok()? + 4
+    let path = rest[0..end].clone()
+    let name = if text.rsplit_once(path, "/") is .Some((_, n)) { n.to_owned() } else { return .None }
+    if name.starts_with(LOG) || name.contains("-$LOG") { .Some(path) } else { .None }
+}
+
+fn Chat.out_at(c: Chat, call: str) -> Option<u64> { c.outs.find_index({ o => o.call == call }) }
+
+/// The commands in the background are these, of which those in `ended` were some until now.
+fn Chat.mind_outs(mut c: Chat, ended: Vec<protocol.TaskInfo>) {
+    for t in c.tasks.clone() {
+        if t.log == "" || c.out_at(t.call) is .Some(_) { continue }
+        c.outs.push(Out { call: t.call.clone(), words: t.command.clone(), log: t.log.clone(), since: t.ms })
+    }
+    for i in 0..c.outs.len() {
+        if c.outs[i].over || c.tasks.any({ t => t.call == c.outs[i].call }) { continue }
+        c.outs[i].over = true
+        c.outs[i].last = c.outs[i].asked > 0
+        if ended.find_index({ t => t.call == c.outs[i].call }) is .Some(at) {
+            c.outs[i].status = ended[at].status.clone()
+            c.outs[i].ms = ended[at].ms
+        } else if c.outs[i].since > 0 { c.outs[i].ms = c.now.saturating_sub(c.outs[i].since) }
+    }
+    let live: Vec<str> = [t.call.clone() for t in c.tasks if t.log != ""]
+    for i in 0..c.entries.len() {
+        let turned = if c.entries[i].call() is .Some(kb) { let k = kb.view(); k.is_apart() && k.sub.works != live.contains(k.id) } else { false }
+        if !turned { continue }
+        let _ = c.entries[i].change_call({ k => k.sub.works = !k.sub.works })
+        c.entries[i].rev += 1
+    }
+    c.look_at_outs()
+}
+
+/// Asks for what those wrote meanwhile that somebody looks at: all of them while they are listed, and
+/// the one whose screen is open.
+fn Chat.look_at_outs(mut c: Chat) {
+    if c.outs.is_empty() || c.gone || c.cut is .Some(_) { return }
+    let listed = if c.menu is .Some(m) { m.works } else { false }
+    let asks: Vec<Ask> = []
+    for o in mut c.outs {
+        let open = o.call == c.watches
+        if o.waits || !(open || listed && !o.over || o.last) { continue }
+        // What is over is read once, and what isn't open only for its last line.
+        let first = o.asked == 0 || open && !o.whole
+        if !(first || o.last || !o.over && c.now >= o.asked + LOOK_AGAIN) { continue }
+        o.asked = std.num.max(c.now, 1)
+        o.waits = true
+        o.last = false
+        asks.push(.Output { call: o.call.clone(), log: o.log.clone(), size: if open { FOR_SCREEN } else { FOR_LINE } })
+    }
+    for a in asks { c.ask(a.clone()) }
+}
+
+/// What a command in the background wrote. Without an answer it is asked for again later.
+fn Chat.output_is(mut c: Chat, call: str, size: u64, end: Option<protocol.FileEnd>) {
+    let .Some(i) = c.out_at(call) else { return }
+    c.outs[i].waits = false
+    let .Some(e) = end else { return }
+    let whole = size == FOR_SCREEN
+    // It was opened meanwhile, and the end alone would take away what is there.
+    if !whole && c.outs[i].whole && call == c.watches { return }
+    c.outs[i].text = e.text.clone()
+    c.outs[i].more = e.more
+    c.outs[i].gone = e.gone
+    c.outs[i].whole = whole
+    c.mind_work()
+}
+
+/// The connection is another one, over which no answer comes any more.
+fn Chat.outs_wait_no_more(mut c: Chat) { for o in mut c.outs { o.waits = false } }
+
+/// The screen of this command is open, or of none.
+pub fn Chat.watch(mut c: Chat, call: str) {
+    c.watches = call[0..].clone()
+    if call != "" { c.look_at_outs() }
+}
+
+/// Whether the output of the command that `call` began can be shown.
+pub fn Chat.shows_command(c: Chat, call: str) -> bool {
+    if c.out_at(call) is .Some(_) { return true }
+    if c.call_at(call) is .Some(at) && c.entries[at].call() is .Some(kb) { kb.view().log() is .Some(_) } else { false }
+}
+
+/// The same, and has it ready. It may have ended before this window was there.
+pub fn Chat.knows_command(mut c: Chat, call: str) -> bool {
+    if c.out_at(call) is .Some(_) { return true }
+    let .Some(at) = c.call_at(call) else { return false }
+    let .Some(kb) = c.entries[at].call() else { return false }
+    let k = kb.view()
+    let .Some(log) = k.log() else { return false }
+    c.outs.push(Out { call: k.id.clone(), words: k.args.clone(), log, over: true })
+    true
+}
+
+/// Whether that call began a command in the background, and no sub-agent.
+pub fn Chat.is_command(c: Chat, call: str) -> bool {
+    if c.out_at(call) is .Some(_) { return true }
+    if c.call_at(call) is .Some(at) && c.entries[at].call() is .Some(kb) { kb.view().is_apart() } else { false }
+}
+
+/// Opens the screen of the task that the entry `at` started. `false` where it started none.
+pub fn Chat.open_task_of(mut c: Chat, at: u64) -> bool {
+    if at >= c.entries.len() { return false }
+    let .Some(kb) = c.entries[at].call() else { return false }
+    let k = kb.view()
+    let call = k.id.clone()
+    let shows = k.is_agent() || k.is_apart() && c.knows_command(call)
+    if shows { c.effects.push(.Task(call)) }
+    shows
+}
+
+/// The screen of the command that `call` began. It holds nothing but what that wrote.
+pub fn Chat.screen_of_command(c: Chat, session: str, call: str) -> Chat {
+    let chat = Chat.new(c.cwd, c.home, protocol.OpenSession {})
+    chat.of_agent = true
+    chat.of_command = true
+    chat.now = c.now
+    chat.host = c.host.clone()
+    chat.settings = c.settings.clone()
+    chat.session = "$session/$call"
+    chat.ready = true
+    let _ = chat.add(.Printed(""))
+    chat
+}
+
+/// What the screen of a command has to show, and whether that goes on.
+pub fn Chat.output_of(c: Chat, call: str) -> Option<(str, bool)> {
+    let o = c.outs[c.out_at(call)?]
+    let text = if o.gone { "Its output isn't kept any more." }
+        else if !text.is_blank(o.text) { text.trim_end(o.text).to_owned() }
+        else if o.asked == 0 || !o.whole { "" }
+        else if o.over { "It wrote nothing." } else { "It wrote nothing yet." }
+    .Some((text, !o.over))
+}
+
+/// Shows that in the screen of the command.
+pub fn Chat.shows_output(mut c: Chat, now: str, goes_on: bool) {
+    c.busy = goes_on
+    for e in mut c.entries {
+        let same = if e.body is .Printed(t) { t == now } else { true }
+        if same { continue }
+        e.body = .Printed(now[0..].clone())
+        e.rev += 1
+    }
+}
+
+/// The calls of the tasks that can be gone through from `with`, in the order in which they began:
+/// what is at work, and what this turn started. First the sub-agents, each followed by its own.
+pub fn Chat.tasks_here(c: Chat, with: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let turn: u64 = 0
+    for i in 0..c.entries.len() { if c.entries[i].body is .User(_) { turn = i } }
+    for i in 0..c.entries.len() {
+        let .Some(kb) = c.entries[i].call() else { continue }
+        let k = kb.view()
+        if k.is_agent() { add_agents(Worker { id: k.id, task: k.args, state: k.state, since: k.since, sub: k.sub, steps: k.steps }, i > turn, with, mut out) }
+    }
+    for i in 0..c.entries.len() {
+        let .Some(kb) = c.entries[i].call() else { continue }
+        let k = kb.view()
+        if k.is_apart() && (i > turn || k.sub.works || k.id == with) { out.push(k.id.clone()) }
+    }
+    // The window came later than these.
+    for t in c.tasks { if t.log != "" && !out.contains(t.call) { out.push(t.call.clone()) } }
+    if !out.contains(with) { out.push(with[0..].clone()) }
+    out
+}
+
+priv fn add_agents(a: Worker, now: bool, with: str, mut out: Vec<str>) {
+    if now || a.sub.works || a.id == with { out.push(a.id.to_owned()) }
+    for i in 0..a.steps.len() {
+        let s = a.steps[i]
+        if s.is_agent() { add_agents(Worker { id: s.id, task: s.args, state: s.state, since: s.since, sub: s.sub, steps: s.steps }, now, with, mut out) }
+    }
+}
+
+/// The task before that one or after it, among those that can be gone through.
+pub fn Chat.task_beside(c: Chat, call: str, back: bool) -> Option<str> {
+    let all = c.tasks_here(call)
+    let at = all.find_index({ x => x == call })?
+    if all.len() < 2 { return .None }
+    .Some(all[(at + (if back { all.len() - 1 } else { 1 })) % all.len()].clone())
+}
+
+/// What is known of the task that `call` began.
+pub fn Chat.task_head(c: Chat, call: str) -> Option<TaskHead> {
+    if c.out_at(call) is .Some(i) { return .Some(c.head_of_command(c.outs[i])) }
+    for e in c.entries {
+        let .Some(kb) = e.call() else { continue }
+        let k = kb.view()
+        if !k.is_agent() { continue }
+        if k.id == call { return .Some(c.head_of_agent(Worker { id: k.id, task: k.args, state: k.state, since: k.since, sub: k.sub, steps: k.steps }, k.ms, k.output)) }
+        let .Some(s) = Step.find(k.steps, call) else { continue }
+        return .Some(c.head_of_agent(Worker { id: s.id, task: s.args, state: s.state, since: s.since, sub: s.sub, steps: s.steps }, 0, s.output))
+    }
+    .None
+}
+
+/// Whether the user stopped it.
+priv fn by_user(status: str) -> bool { status.contains("stopped by the user") }
+
+priv fn Chat.head_of_agent(c: Chat, a: Worker, ms: u64, output: str) -> TaskHead {
+    let steps = if a.steps.is_empty() { "" } else { steps_of(a.steps) }
+    let took = if ms >= 1000 { " after ${view.brief.so_long(ms / 1000)}" } else { "" }
+    let asks = false
+    let says = ""
+    if a.sub.works {
+        let s = c.now.saturating_sub(a.since) / 1000
+        let does = view.brief.at_what(a.steps, a.state, s)
+        asks = does == view.brief.WAITS
+        says = if asks { "Waits for your answer" } else { joined(["Working${if a.since > 0 && s > 0 { " ${view.brief.so_long(s)}" } else { "" }}", does]) }
+    } else {
+        says = joined([match a.state {
+            .Denied => "Not run"
+            .Failed => if by_user(output) { "Stopped by you$took" } else { "Failed$took" }
+            _ => "Done$took"
+        }, steps])
+    }
+    TaskHead { name: a.sub.title_or(a.task), is_command: false, says, facts: a.sub.facts(c.short_name(a.sub.model), c.shows_cost()), works: a.sub.works, asks }
+}
+
+priv fn Chat.head_of_command(c: Chat, o: Out) -> TaskHead {
+    let s = if o.over { o.ms / 1000 } else if o.since > 0 { c.now.saturating_sub(o.since) / 1000 } else { 0 }
+    let time = if s > 0 { view.brief.so_long(s) } else { "" }
+    let says = if !o.over { if time == "" { "Running in the background" } else { "Running $time in the background" } }
+        else {
+            let after = if time == "" { "" } else { " after $time" }
+            if by_user(o.status) { "Stopped by you$after" } else { joined(["Ended$after", o.status.clone()]) }
+        }
+    let n = text.lines(text.trim_end(o.text).to_owned()).len()
+    let facts = if !o.whole || n == 0 { "" } else if o.more { "its last ${text.plural(n, "line")}" } else { text.plural(n, "line") }
+    TaskHead { name: c.words_of(o), is_command: true, says, facts, works: !o.over }
+}
+
+/// The command in a line, as the conversation says it.
+fn Chat.words_of(c: Chat, o: Out) -> str {
+    let said = o.words.clone()
+    // The call isn't known where the window came later.
+    if c.call_at(o.call) is .Some(at) && c.entries[at].call() is .Some(kb) { said = kb.view().said().to_owned() }
+    text.first_line(plain_command(said), 200)
+}
+
+/// The last that a command wrote, in a line.
+fn last_of(output: str) -> str {
+    let all = text.lines(output)
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        let l = text.trim(clean(all[i].to_owned())).to_owned()
+        if l != "" { return text.first_line(l, 200) }
+    }
+    ""
+}

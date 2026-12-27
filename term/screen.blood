@@ -47,10 +47,10 @@ pub struct Screen {
     tapped: Tap = Tap {}
     /// What the last click folded, from inside it.
     folded: Option<Folded> = .None
-    /// What the user opened since the window was scrolled last, the latest at the end.
-    opened: Vec<Opened> = []
-    /// How far from the end the window was when it was drawn last.
-    priv stood: u64 = 0
+    /// What the user opened, by its key, and on which row its first line was then.
+    priv opened: Vec<(u64, u64)> = []
+    /// The user opened this one, and its diff is still to come.
+    priv awaited: Option<u64> = .None
 
     input: Field = Field {}
     /// The question in view when this was drawn last.
@@ -67,6 +67,8 @@ pub struct Screen {
     begun: bool = false
     /// The last key cut something out of the message.
     just_cut: bool = false
+    /// It is the screen of a task, and there are others to go to.
+    has_others: bool = false
     /// The keyboard is a Mac's, as far as that can be known.
     mac: bool
     /// The last time everything was laid out for another width than before.
@@ -78,19 +80,8 @@ pub struct Screen {
 /// A line of an entry, by the entry's key, and how many lines the entry had.
 @derive(Copy) pub struct Spot { key: u64, line: u64, of: u64 }
 
-/// Something that was opened, for which the window moves so that as much of it shows as can.
-struct Opened {
-    key: u64
-    /// How many entries it is, where one line came apart into several.
-    n: u64
-    /// How many lines it had when the window moved for it.
-    high: u64
-    /// The window may have less room for it once that is drawn.
-    again: bool
-    /// The first line in view before it was opened, and whether the window followed its end.
-    before: Option<Spot>
-    followed: bool
-}
+/// So many rows of what was opened show at least, with its first line. A command has as many before.
+priv const PEEK: u64 = 6
 
 /// Whether the terminal is one of a Mac, also where this runs elsewhere and iTerm says so.
 pub fn on_a_mac(env: Map<str, str>) -> bool {
@@ -296,7 +287,10 @@ pub fn Screen.lay_out(mut s: Screen, width: u64, hold: Option<Spot>) {
         sum += d.lines.len() + d.gap
     }
     s.starts.push(sum)
-    let total = sum.saturating_sub(1)
+    // The empty line at the end isn't needed, unless the half of it belongs to what the user said.
+    let said = false
+    for d in s.drawn { if !d.lines.is_empty() { said = d.lines[d.lines.len() - 1].ground == .Said } }
+    let total = if said { sum } else { sum.saturating_sub(1) }
     s.fresh = s.fresh || s.up > 0 && total > s.total && !s.reflowed && !earlier
     s.width = width
     s.total = total
@@ -319,114 +313,51 @@ pub fn Screen.lay_out(mut s: Screen, width: u64, hold: Option<Spot>) {
 
 priv fn share_line(mut d: Drawn, c: view.Chat, at: u64, n: u64, width: u64) { d.share(c.entries[at], width, n, { => c.shared_line(at, n) }) }
 
-/// Opens an entry, and moves the window so that as much of it shows as can. Or folds one, and
-/// has the window where it was before that was opened, or keeps its first line where it is.
+/// Opens an entry, or folds it. Its first line stays where it is, and only what is below it moves.
+/// Where that line is out of view as it folds, it comes back to the row that it was opened on.
 pub fn Screen.fold(mut s: Screen, entry: u64) {
     if entry >= s.chat.entries.len() || !s.chat.entries[entry].folds() { return }
-    s.mind_scrolled()
     let was_open = s.is_open(entry)
-    // A sub-agent has a conversation of its own to show.
-    if !was_open && s.chat.open_agent(entry) { return }
-    let up = s.up
+    // A task has a screen of its own.
+    if !was_open && s.chat.open_task_of(entry) { return }
     let fresh = s.fresh
-    let total = s.total
     let first = s.first_line_of(entry)
-    let n = s.chat.sharing(entry, s.whole)
+    let top = s.total.saturating_sub(s.up + s.page)
     let key = s.chat.entries[entry].key
-    let new = Opened {
-        key, n, high: 0, again: true,
-        before: s.spot(total.saturating_sub(up + s.page)),
-        followed: up == 0,
-    }
+    let n = s.chat.sharing(entry, s.whole)
+    let row: Option<u64> = if first >= top { .Some(first - top) } else { .None }
     s.chat.fold(entry, s.whole)
     s.selection = .None
     s.lay_out(s.width, .None)
     let moved = s.first_line_of(entry)
-    s.up = (up + s.total + first).saturating_sub(total + moved)
+    if n > 1 || !was_open {
+        s.opened.retain { o => o.0 != key }
+        if row is .Some(r) { s.opened.push((key, r)) }
+    }
+    let row = row ?? if s.opened.find_index({ o => o.0 == key }) is .Some(i) { s.opened[i].1 } else { 0 }
+    if n == 1 && was_open { s.opened.retain { o => o.0 != key } }
+    s.up = s.total.saturating_sub(moved.saturating_sub(std.num.min(row, s.page.saturating_sub(1))) + s.page)
     s.fresh = fresh
-    if n > 1 || !was_open && s.is_open(entry) {
-        s.opened.push(new)
-        s.show_opened()
-        if !s.opened.is_empty() { s.opened[s.opened.len() - 1].again = true }
-        s.stood = s.up
-        return
-    }
-    let last: Option<Opened> = .None
-    if !s.opened.is_empty() && s.opened[s.opened.len() - 1].key == key { last = s.opened.try_pop() }
-    s.opened.retain { o => o.key != key }
-    let restored = false
-    if last is .Some(o) {
-        if o.before is .Some(b) {
-            if s.line_of(b) is .Some(top) {
-                let ends = o.followed && s.total.saturating_sub(s.page) <= moved
-                s.up = if ends { 0 } else { s.total.saturating_sub(top + s.page) }
-                restored = true
-            }
-        }
-    }
-    if !restored && first < s.top {
-        // One that began further up was folded by the line that stood for its first one.
-        s.bring(moved, 0)
-    }
-    s.stood = s.up
+    s.awaited = .None
+    if was_open && n == 1 { return }
+    if s.lacks_diff(entry) { s.awaited = .Some(key) } else { s.peek(entry, n) }
 }
 
-/// What was opened moves nothing any more once the window was scrolled.
-priv fn Screen.mind_scrolled(mut s: Screen) {
-    if s.up != s.stood { s.opened.clear() }
-}
+priv fn Screen.lacks_diff(s: Screen, entry: u64) -> bool { if s.chat.entries[entry].body is .Changed { diff, .. } { diff == "" } else { false } }
 
-/// Scrolls no further than it takes to show the last line of what was opened last, and never
-/// past its first.
-priv fn Screen.show_opened(mut s: Screen) {
-    if s.opened.is_empty() { return }
-    let idx = s.opened.len() - 1
-    let again = std.mem.replace(mut s.opened[idx].again, false)
-    let n = s.opened[idx].n
-    let key = s.opened[idx].key
-    let was = s.opened[idx].high
-    let at = s.chat.entries.find_index({ e => e.key == key }) ?? return
-    let upto = std.num.min(at + n, s.drawn.len())
-    if at >= upto { return }
-    let gap = s.drawn[upto - 1].gap
-    let sum: u64 = 0
-    for i in at..upto { sum += s.drawn[i].lines.len() + s.drawn[i].gap }
-    let high = sum.saturating_sub(gap)
-    if high == was && !again { return }
-    let first = s.first_line_of(at)
-    let end = first + high
+/// What was opened on the last rows of the window would show nothing there, so it comes up as far as
+/// it takes to see how it begins.
+priv fn Screen.peek(mut s: Screen, entry: u64, n: u64) {
+    let first = s.first_line_of(entry)
+    let high: u64 = 0
+    for i in entry..std.num.min(entry + n, s.drawn.len()) { high += s.drawn[i].lines.len() + if i + 1 < entry + n { s.drawn[i].gap } else { 0 } }
+    let end = first + std.num.min(std.num.min(high, PEEK), s.page)
     let top = s.total.saturating_sub(s.up + s.page)
-    if end > top + s.page || first < top {
-        let least = if first < top { first } else { end.saturating_sub(s.page) }
-        s.up = s.total.saturating_sub(std.num.min(least, first) + s.page)
-    }
-    if !s.opened.is_empty() { s.opened[s.opened.len() - 1].high = high }
-}
-
-/// The lines of what was opened that are in view, by the keys.
-priv fn Screen.opened_in_view(s: Screen) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for o in s.opened {
-        if s.drawn.find_index({ d => d.key == o.key }) is .Some(at) {
-            if s.first_line_of(at) >= s.top { out.push(o.key) }
-        }
-    }
-    out
-}
-
-/// The window follows its end only as long as what was opened stays in view.
-priv fn Screen.stay_with(mut s: Screen, keys: [u64]) {
-    let at = s.chat.entries.find_index({ e => keys.any({ k => k == e.key }) }) ?? return
-    let first = s.first_line_of(at)
-    if s.up == 0 && first + s.page < s.total {
-        s.up = s.total - first - s.page
-        s.fresh = true
-    }
+    if end > top + s.page { s.up = s.total.saturating_sub(end) }
 }
 
 /// Goes to the end, and follows it.
 pub fn Screen.go_to_end(mut s: Screen) {
-    s.opened.clear()
     s.up = 0
 }
 
@@ -458,12 +389,12 @@ pub fn Screen.close_opened(mut s: Screen) -> bool {
 pub fn Screen.is_open(s: Screen, entry: u64) -> bool { s.chat.shown(entry, s.whole) == .All }
 
 pub fn Screen.show_all(mut s: Screen) {
-    s.opened.clear()
     s.whole = !s.whole
     s.chat.unfold_all()
 }
 
 pub fn Screen.scroll(mut s: Screen, lines: u64, back: bool) {
+    s.awaited = .None
     if back {
         let first: Option<u64> = .None
         let last: u64 = 0
@@ -590,26 +521,30 @@ pub fn Screen.draw(mut s: Screen, mut buf: Buffer) -> Option<Position> {
     // A question stands between two lines, with its keys over the last. In a low window that
     // one is left out, and they are the last.
     let framed = if panel is .Some(p) { p.framed is .Some(_) } else { false }
-    let over = if framed { 1 } else { edge }
-    let under = if framed { 2 * edge } else { edge }
-    let inside = if panel is .Some(p) { p.lines.len() } else { shown }
+    // Nothing can be said to a command, so its output has the room of the box too.
+    let bare = s.chat.of_command && !has_panel
+    let over = if bare { 0 } else if framed { 1 } else { edge }
+    let under = if bare { 0 } else if framed { 2 * edge } else { edge }
+    let inside = if panel is .Some(p) { p.lines.len() } else if bare { 0 } else { shown }
     let box_rows = inside + over + under
     // What stands over the box to be picked or read takes the place of the line over it, unless
     // that says that there is more to see.
     let covers = !has_panel && s.covers()
-    let head: u64 = if !(covers || framed) || s.up > 0 { 1 } else { 0 }
+    let head: u64 = if !(covers || framed || s.chat.of_agent) || s.up > 0 { 1 } else { 0 }
     // It stands apart from the conversation.
-    let gap = edge * head
+    let gap = if bare { edge } else { edge * head }
     s.creep()
     // Until something else is done, the window stays at what is the first by now.
     s.begins = s.begins && s.up + s.page >= s.total
     let hold: Option<Spot> = if s.begins { .None } else { s.hold() }
     s.page = height - 1 - gap - head - std.num.min(box_rows, height - 2 - gap - head) - above.len()
-    s.mind_scrolled()
-    let opened = s.opened_in_view()
     s.lay_out(width, hold)
-    s.show_opened()
-    s.stay_with(opened)
+    if s.awaited is .Some(key) {
+        match s.chat.entries.find_index({ e => e.key == key }) {
+            .Some(i) => if !s.lacks_diff(i) { s.awaited = .None; s.peek(i, 1) }
+            .None => s.awaited = .None
+        }
+    }
     s.go_there()
     if s.begins {
         s.up = s.total
@@ -617,7 +552,6 @@ pub fn Screen.draw(mut s: Screen, mut buf: Buffer) -> Option<Position> {
     }
     s.up = std.num.min(s.up, s.total.saturating_sub(s.page))
     if s.up == 0 { s.fresh = false }
-    s.stood = s.up
     let end = s.total - s.up
     s.top = end.saturating_sub(s.page)
     s.stretch()
@@ -637,7 +571,6 @@ pub fn Screen.draw(mut s: Screen, mut buf: Buffer) -> Option<Position> {
         if s.up > 0 { s.hits.push(Hit { row: y, from: 0, to: width, what: .Down }) }
         y += 1
     }
-    s.draw_head(mut buf)
     let nth: u64 = 0
     for l in move above {
         s.theme.put(mut buf, y, s.low.draws(.Above, nth, 0, y, l))
@@ -646,13 +579,16 @@ pub fn Screen.draw(mut s: Screen, mut buf: Buffer) -> Option<Position> {
     }
     let side = if panel is .Some(p) { p.side } else { s.mode_look() }
     let sheet = Rect.new(buf.area.x, buf.area.y + y, buf.area.width, height - 1 - y)
-    if framed { s.frame(mut buf, y, height - 1, edge > 0) } else { term.sheet.draw(mut buf, sheet, s.theme, side, edge > 0) }
+    if framed { s.frame(mut buf, y, height - 1, edge > 0) } else if !bare { term.sheet.draw(mut buf, sheet, s.theme, side, edge > 0) }
     y += over
     // The first row under what stands in it.
     let last = height - 1 - under
     let caret: Option<(u64, u64)> = .None
     if panel is .Some(p) {
         caret = s.draw_panel(mut buf, p, sheet, y, last, edge, field)
+    } else if bare {
+        s.chat.shows_question(false)
+        s.theme.put(mut buf, height - 1, s.low.draws(.Foot, 0, 0, height - 1, s.under(width, false)))
     } else {
         s.chat.shows_question(false)
         s.input = Field { row: y, first, ..field }
@@ -800,24 +736,6 @@ priv fn Screen.draw_waiting(s: Screen, mut buf: Buffer, end: u64) {
     if l.width() + 1 < col { s.theme.put_at(mut buf, col, n - s.top, Line.of(said, FAINT)) }
 }
 
-/// The first line of what is open stays at the top while the rest of it is read, so that it can
-/// be closed from anywhere in it.
-priv fn Screen.draw_head(mut s: Screen, mut buf: Buffer) {
-    if s.page <= 2 { return }
-    let i = s.within() ?? return
-    if s.drawn[i].lines.is_empty() { return }
-    let how = if s.chat.user_opened(i) && s.chat.escape_folds() { "Esc closes" } else { "click closes" }
-    let room = s.width.saturating_sub(how.len() + 3)
-    let l = s.drawn[i].lines[0].cut(0, room).1
-    l.add(std.text.repeat(" ", s.width.saturating_sub(l.width() + how.len() + 1)), QUIET)
-    l.add(how, QUIET)
-    l.add(" ", QUIET)
-    l.ground = .Chosen
-    buf.set_style(Rect.new(buf.area.x, buf.area.y, buf.area.width, 1), Style.reset())
-    s.theme.put(mut buf, 0, l)
-    s.hits.push(Hit { row: 0, from: 0, to: s.width, what: .Head(i) })
-}
-
 /// What is in the message box.
 priv fn Screen.draw_box(mut s: Screen, mut buf: Buffer, y: u64, rows: Vec<Line>, first: u64, shown: u64) {
     let hints = s.editor.is_empty() && !s.chat.busy && s.chat.questions.is_empty()
@@ -826,6 +744,7 @@ priv fn Screen.draw_box(mut s: Screen, mut buf: Buffer, y: u64, rows: Vec<Line>,
         let l = Line {}
         // In a chat about something it says what a message there is for.
         if hints { l.add(s.hint, QUIET) }
+        if s.chat.of_agent && s.editor.is_empty() && s.chat.questions.is_empty() { l.add("Message this agent", QUIET) }
         if shell_hint is .Some(h) { l.add(fit(h, s.width.saturating_sub(term.sheet.EDGE + 1)), QUIET) }
         let row = rows[first + i].clone()
         if !s.editor.is_blank() { row = s.low.draws(.Box, first + i, term.sheet.EDGE, y + i, row) }

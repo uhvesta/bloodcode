@@ -56,7 +56,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/delete` | Delete this session for good |
 | `/rename NAME` | Name this session. Alone it gives you the name it has, to change |
 | `/export [FILE]` | Write the conversation to a Markdown file |
-| `/tasks` | What is at work: sub-agents, tool calls, commands in the background and what is scheduled. `x` stops one and leaves the rest, Enter opens it: a sub-agent as a conversation of its own, in which you can talk to it |
+| `/tasks` | What is at work: sub-agents, tool calls, commands in the background and what is scheduled, each with what it does and for how long. `x` stops one and leaves the rest, Enter opens it: a sub-agent as a conversation of its own, in which you can talk to it, and a command with its output as that comes. Left and Right, or Ctrl-[ and Ctrl-] in the desktop app, go to the others, and Esc goes back while it works on |
 | `/every TIME MESSAGE` | Send a message again and again, such as /every 10m |
 | `/after TIME MESSAGE` | Send a message once, later |
 | `/schedules` | Messages that are sent later |

@@ -166,7 +166,7 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
 | `background` · text, by itself `cheaphand`. What is behind the text in the terminal: cheaphand (a dark blue grey, or white), or what your terminal has … | x | x | x |
 | `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | x | x |
-| `details` · text, by itself `folded`. How much shows of what a tool did: folded (one line, and a click opens it), some (also a few lines of the … | x | x | x |
+| `details` · text, by itself `output`. How much shows of what a tool did: output (one line, and under a command the first lines of what it … | x | x | x |
 | `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | x | x |
 | `paste_pill` · number, by itself `10`. How many lines a pasted text may have before it shows as one pill that opens on a click; a hundred characters … | x | x | x |
 | `show_credits` · flag, by itself `true`. Show what the session and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
@@ -282,7 +282,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/delete` · delete this session for good | x | x | x |
 | `/rename NAME` · name this session | x | x | x |
 | `/export [FILE]` · write the conversation to a Markdown file | x | x | x |
-| `/tasks` · what is at work: agents, commands, tool calls; x stops one, Enter opens it | x | x | x |
+| `/tasks` · what is at work, each with its kind, what it does and for how long; x stops one, Enter opens the agent, or the command with its output | x | x | x |
 | `/every TIME MESSAGE` · send a message again and again, such as /every 10m | x | x | x |
 | `/after TIME MESSAGE` · send a message once, later | x | x | x |
 | `/schedules` · messages that are sent later | x | x | x |
@@ -299,7 +299,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/login` · sign in to GitHub Copilot. What it asks the server for is tested and compared, but not the code that GitHub gives | x | ~ | ~ |
 | `/detach` · leave while the model goes on | x | x | x |
 | `/quit` · leave, and end the session unless another window has it open | x | x | x |
-| `/fleet` · ours alone: open the multi-machine fleet dashboard to view, connect, create sessions on, and manage all machines from one interface | x | x |  |
+| `/fleet` · ours alone: all machines in one list, with what runs on each; begins sessions there, connects, adds and takes off | x | x |  |
 | `/ycode [FILE[:LINE]]` · ours alone: open the project or a local/remote file (at optional line) in `ycode` | x | x |  |
 | `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
 
@@ -535,6 +535,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `server.stop` · `stopped`: without `force` it is `false`, and the server stays, while a session is at work | x | x | x |
 | `file.put` · `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in … | x | x | x |
 | `file.read` · `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most | x | x | x |
+| `file.end` · ours alone: the last whole lines of a file, and whether there is more before them. For the output of a command in the background | x | x |  |
 | `file.write` · the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is … | x | x | x |
 | `folder.files` · `files`: the paths in it that Git doesn't ignore, those that it has before new ones, 100,000 at most | x | x | x |
 | `folder.github` · `repo`, as `OWNER/REPO`, and `branch`, the one that is checked out if GitHub has it. Both are empty for a folder that … | x | x | x |
@@ -792,6 +793,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | a message with a paste | x | x | x |
 | a model with how hard it thinks and how much it holds | x | x | x |
 | a paste that is looked at | x | x | x |
+| a message that was just sent | x | x |  |
 | a paste that is opened in the conversation | x | x | x |
 | a permission | x | x | x |
 | a permission, the second answer | x | x | x |

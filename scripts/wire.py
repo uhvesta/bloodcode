@@ -606,7 +606,7 @@ def wrong_requests(s):
 
 
 METHODS = """server.info server.stop file.put folder.github folder.info folder.files settings.get settings.set kinds.get kinds.set kinds.add kinds.remove runtime.install
-folder.worktree folder.trust session.pair file.read file.write shell.open shell.list shell.watch shell.write shell.size shell.got shell.close plugin.list plugin.add
+folder.worktree folder.trust session.pair file.read file.end file.write shell.open shell.list shell.watch shell.write shell.size shell.got shell.close plugin.list plugin.add
 plugin.update plugin.remove plugin.switch skill.list skill.switch intents.get intents.add intents.change intents.run intents.start intents.stop intents.laid intents.undo intents.nothing
 move.look move.room move.pack move.begin move.read move.write move.place move.leave move.settle move.drop move.back move.nothing session.list session.find session.delete
 session.losses session.archive about.change session.look pull.read pull.list pull.look pull.update pull.post review.list code.names review.diff review.read
@@ -648,6 +648,8 @@ def files_and_settings(s):
     c.ask("file.read", cwd=w, path="b")
     c.ask("file.read", cwd=w, path="bytes")
     c.ask("file.read", cwd="", path=w + "/a.txt")
+    c.ask("file.end", cwd=w, path="a.txt", size=5)
+    c.ask("file.end", cwd=w, path="none.txt", size=5)
     stamp = r["result"].get("stamp", "")
     c.ask("file.write", cwd=w, path="a.txt", text="three\n", stamp=stamp)
     c.ask("file.write", cwd=w, path="a.txt", text="four\n", stamp=stamp)

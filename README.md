@@ -124,7 +124,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | | |
 |---|---|
 | Enter, Shift-Enter or Ctrl-J | Send, new line |
-| Esc | Closes what you opened, while nothing runs. The first line of that stays at the top while you scroll in it. A click anywhere in it closes it too. In a list that was opened from another one it goes back to that one. |
+| Esc | Closes what you opened, while nothing runs. A click anywhere in it closes it too. In a list that was opened from another one it goes back to that one. |
 | Esc, Ctrl-C | Close the chat beside the session, or stop the model or a command that you run with `!`. What waits is held, and goes along with your next message; only your own stop holds it. Esc twice with nothing typed: go back to an earlier message; with something typed: empty the box, and Up brings it back |
 | `1`, `2`, `3`, or Up, Down and Enter | Answer a question. No letter does: what you type goes to the model with a no, or as your own answer. Only the word yes or ok by itself is a yes |
 | Tab, Left and Right in a question | Add words to the answer, such as what else to do; for how long it holds |
@@ -155,7 +155,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Ctrl-Z, Ctrl-C twice, Ctrl-D | Put it aside; leave, which ends the session unless another window has it open |
 | `/` | Commands: [all of them](docs/commands.md) |
 
-What the model did takes one line: `Read src/cart.rs`, `Edited src/cart.rs +1 −2`, or the command and how it ended, with the reason when it failed. A click shows the output or the change, and a question always shows the whole command. The setting `details` shows `some` of it, or `all`, from the start.
+What the model did takes one line: `Read src/cart.rs`, `Edited src/cart.rs +1 −2`, or the command and how it ended, with the reason when it failed. Under a command stands what it printed: up to five lines of that whole, and of more the first four and how many there are besides. A click or Enter on it shows all of it right there, and nothing else moves; one on a change shows that. A question always shows the whole command. The setting `details` has it `folded` to the one line, or shows `some` of any other output and change too, or `all`, from the start.
 
 `/detach` leaves while the model goes on, and `cheaphand -c` comes back to it.
 
@@ -175,7 +175,7 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | --- | --- |
 | **In the message box** |  |
 | Enter | Sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over |
-| Esc | Stops the turn, or closes what you opened, or goes back to the list that this one was opened from; twice it goes back to an earlier message. The first line of what is open stays at the top while you scroll in it. A click anywhere in it closes it too, and a drag marks text |
+| Esc | Stops the turn, or closes what you opened, or goes back to the list that this one was opened from; twice it goes back to an earlier message. A click anywhere in what is open closes it too, and a drag marks text |
 | Up, Ctrl-R | Takes back what waits, then earlier messages, one by one; or searches them |
 | Alt-M | Sends what is typed and what waits right now, without waiting for the turn (Option-M on a Mac) |
 | Shift-Tab, Ctrl-Shift-P | Chat, plan or autopilot; what runs without asking |

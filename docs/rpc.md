@@ -51,6 +51,7 @@ A command such as `session.prompt` is answered with `{}` as soon as it is taken.
 |---|---|---|
 | `session.pair` | `session`, `on` | This client gets the events `writing` and `wrote` of the session, or no longer. Nothing is sent or worked out for them while nobody asks |
 | `file.read` | `cwd`, `path` | `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most |
+| `file.end` | `cwd`, `path`, `size` in bytes, 256 KB at most | `text`: its last whole lines, `more` if there is more before them, and `gone` for one that isn't there. For a file that is still written to, such as the `log` of a command in the background |
 | `file.write` | `cwd`, `path`, `text`, `stamp` as it was read, or empty for a new file | the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is `true`, with what it holds now |
 | `shell.open` | `cwd` or `session`, `cols`, `rows` | `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it |
 | `shell.list` | `session` (optional) | `shells`: `id`, `session`, `cwd`, and `runs`, the program in front if it isn't the shell |
@@ -274,7 +275,7 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 | `aside` | `question`, `answer` | |
 | `schedules` | `list` of `id`, `text`, `seconds`, `once`, `due` (milliseconds from now) | |
 | `agent` | `call`, and as far as it is known `title` (a few words on what it is for), `name` (the named agent that it works as), `model` and `used` (a tally, as in `spent`) | More on the sub-agent that this `tool_start` began. It comes again with every request that it makes, and the latest one holds |
-| `tasks` | `list` of `id`, `call` (the `tool_start` that began it), `command`, `status`, `ms`, `log` (the file its output goes to; empty for a sub-agent) | The commands and sub-agents in the background |
+| `tasks` | `list` of `id`, `call` (the `tool_start` that began it), `command`, `status`, `ms`, `log` (the file its output goes to; empty for a sub-agent). `ended`: one that ended just now, with how it did as its `status`, or nothing | The commands and sub-agents in the background |
 | `mcp` | `list` of `name`, `status` (`unused`: it starts when a tool of it is called, `connected`, `failed`, `needs-auth`, `pending`, `disabled`), `error`, `tools`, `off` (the user turned this one off by itself); and `off`, with which all are off | Also comes unasked, when the user turned some on or off elsewhere and the session has them running |
 | `context` | `parts` (each a `name` and `tokens`), `loaded` (the same, for each piece that goes with every request, estimated), `limit`, `compact_at`, `profile` | The profile is the one that the session keeps |
 | `context_edited` | `before`, `after` | The model edited its own context; tokens, estimated |
