@@ -1,0 +1,252 @@
+/// The way to cheaphand's desktop app from another window. The app listens at a socket in the folder
+/// of cheaphand, and takes one thing there: which session to show. It has no word for sending a
+/// message or for changing anything, so whoever finds the socket can do neither.
+namespace client
+
+priv const APP_ID: str = "dev.cheaphand.desktop"
+priv const APP_PROGRAM: str = "cheaphand-desktop"
+/// Where a Mac gets the app from, and any other system.
+priv const FOR_MAC: str = "Get it with: brew install --cask uhvesta/tap/cheaphand-desktop."
+priv const FOR_OTHERS: str = "It is at https://github.com/uhvesta/CheapHand/releases."
+/// How long an app that is there may take to answer, and one that was started until it listens.
+priv const APP_ANSWERS: u64 = 3 * rt.SECOND
+priv const APP_STARTS: u64 = 15 * rt.SECOND
+/// How often a second window looks whether the first one still listens.
+priv const APP_AGAIN: u64 = 5 * rt.SECOND
+/// Nothing that is asked for is longer.
+priv const APP_LONGEST: u64 = 16 << 10
+
+/// The session that the app is to show.
+@derive(serde.Json, Eq, Show, Default)
+pub struct ShowIt {
+    pub session: str = ""
+    /// The folder that it works in, where that is known.
+    pub cwd: str = ""
+    /// The machine that it is on, by the name it was given. Empty for this one.
+    pub machine: str = ""
+}
+
+@derive(serde.Json)
+priv struct AskedOf { @serde.Json(required: true) show: ShowIt }
+
+/// What the app answers.
+@derive(serde.Json, Eq, Show, Default)
+priv struct Shows {
+    ok: bool = false
+    /// Where the app is, on a Mac.
+    app: str = ""
+}
+
+fn desktop_socket(home: str) -> str { std.path.join(home, "desktop.sock") }
+
+/// The first line that comes, or all that came before the end. Nothing where that takes too long, or
+/// `stop` comes first, which `stopped` says.
+priv fn first_line(fd: std.os.Fd, mut slot: std.sync.IoSlot, stop: Option<std.sync.WaitSource>, mut stopped: bool) -> Option<str> needs { rt.World } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let .Ok(comes) = try slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) else { return .None }
+    let until = std.sync.wait_clock_ns() + APP_ANSWERS
+    let sources: Vec<std.sync.WaitSource> = [comes]
+    if stop is .Some(s) { sources.push(s) }
+    let got = std.bytes.Bytes.new()
+    let line: Option<str> = .None
+    loop {
+        let ready = (try rt.wait_any(mut slot, sources, .Some(until))).ok() ?? .None
+        if ready == .Some(1) { stopped = true }
+        if ready != .Some(0) { break }
+        let n = std.sys.Net.recv_upto(fd, mut got, APP_LONGEST - got.len()) catch { std.sys.IoError { kind: .WouldBlock, .. } => continue, _ => break }
+        let whole = std.text.from_utf8_lossy(got.view_of())
+        if text.split_once(whole, "\n") is .Some((one, _)) { line = .Some(one.to_owned()); break }
+        if n == 0 || got.len() >= APP_LONGEST { line = .Some(whole); break }
+    }
+    let _ = try slot.remove(comes)
+    line
+}
+
+/// Asks the app that is open. Nothing where none is.
+fn ask_app(home: str, s: ShowIt) -> Option<str> needs { rt.World } {
+    let fd = (try rt.Sockets.connect(desktop_socket(home))).ok()?
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.send(fd, "${serde.encode(AskedOf { show: s.clone() })}\n")) is .Err(_) { return .None }
+    let slot = std.sync.IoSlot.new()
+    let stopped = false
+    let line = first_line(fd, mut slot, .None, mut stopped)
+    let _ = try std.sync.IoSlot.close(move slot)
+    let says: Shows = serde.decode(line?) catch { _ => return .None }
+    if says.ok { .Some(says.app) } else { .None }
+}
+
+/// Whether a variable is set to something.
+fn has(env: Map<str, str>, key: str) -> bool { env.get_view(key) is .Some(v) && v != "" }
+
+/// Why there is no desktop here that a window could open on, if there is none.
+fn no_desktop(env: Map<str, str>, mac: bool) -> Option<str> {
+    if has(env, "SSH_CONNECTION") || has(env, "SSH_TTY") {
+        return .Some("You are on this computer over ssh, so its desktop app can't come up where you are. In the app on your own computer, /machine adds this one.")
+    }
+    if mac || has(env, "DISPLAY") || has(env, "WAYLAND_DISPLAY") { .None } else { .Some("There is no desktop here that the app could open on.") }
+}
+
+/// The program, beside this one or on the `PATH`.
+priv fn app_program(env: Map<str, str>) -> Option<str> needs { rt.World } {
+    if (try std.sys.Process.self_path()) is .Ok(own) {
+        let real = rt.canonical(own) ?? own.clone()
+        let beside = std.path.join(std.path.parent(real) ?? "/", APP_PROGRAM)
+        if rt.is_file(beside) { return .Some(beside) }
+    }
+    for d in (env.lookup("PATH") ?? "").split(":") {
+        let there = std.path.join(d, APP_PROGRAM)
+        if rt.is_file(there) { return .Some(there) }
+    }
+    .None
+}
+
+/// What the program is started with.
+fn app_args(s: ShowIt, has_folder: bool) -> Vec<str> {
+    if s.machine != "" { return [] }
+    let args: Vec<str> = ["--session", s.session.clone()]
+    if has_folder { args.push(s.cwd.clone()) }
+    args
+}
+
+/// Starts the app with that session. It gets its place on the screen by itself.
+priv fn launch_app(env: Map<str, str>, s: ShowIt) -> bool needs { rt.World } {
+    let args = app_args(s, rt.is_dir(s.cwd))
+    if std.os.macos() {
+        let open: Vec<str> = ["open", "-b", APP_ID.clone()]
+        if env.lookup("CHEAPHAND_HOME") is .Some(home) {
+            open.push("--env")
+            open.push("CHEAPHAND_HOME=$home")
+        }
+        open.push("--args")
+        for a in args { open.push(a.clone()) }
+        if (try rt.Program { args: open }.run()) is .Ok(r) && r.ok { return true }
+    }
+    let .Some(program) = app_program(env) else { return false }
+    let all: Vec<str> = [program]
+    all.append_move(args)
+    // What ends the terminal doesn't end the app.
+    let cmd = std.sys.argv_command(all)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) else { return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child); false }
+    }
+}
+
+/// Shows a session in the desktop app of the folder `home`, which is started where it isn't open.
+/// This may take some seconds. An error says why it can't be and what to do.
+pub fn show_in_desktop(home: str, s: ShowIt) needs { rt.World } fails { protocol.No } {
+    let env = rt.Own.env()
+    let mac = std.os.macos()
+    if no_desktop(env, mac) is .Some(why) { fail protocol.No { why } }
+    let says = ask_app(home, s)
+    if says is .None {
+        if !launch_app(env, s) {
+            fail protocol.No { why: "The desktop app isn't on this computer. ${if mac { FOR_MAC } else { FOR_OTHERS }} /app copilot opens the GitHub Copilot app." }
+        }
+        let until = std.sys.Clock.now() + APP_STARTS
+        while says is .None && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(100))
+            says = ask_app(home, s)
+        }
+    }
+    let .Some(app) = says else {
+        fail protocol.No { why: "The desktop app doesn't answer. If one from before an update is still open, quit it and use /app again." }
+    }
+    // A program on a Mac can't always come to the front by itself.
+    if mac && app != "" { let _ = try rt.Program { args: ["open", "-a", app] }.run() }
+}
+
+/// The bundle that this program is in, on a Mac.
+priv fn bundle() -> str needs { rt.World } {
+    let .Ok(own) = try std.sys.Process.self_path() else { return "" }
+    let at = rt.canonical(own) ?? own.clone()
+    loop {
+        if at.ends_with(".app") { return at }
+        let up = std.path.parent(at) ?? return ""
+        if up == at { return "" }
+        at = up
+    }
+}
+
+/// The thread of an app that listens for what it is to show, until [[Listening.end]].
+pub linear struct Listening { bell: std.sync.InboxSignal, thread: std.sys.Thread<()> }
+
+priv linear struct Listener<M> { home: str, to: std.sync.Sink<M>, slot: std.sync.IoSlot, stop: std.sync.WaitSource }
+
+priv fn Listener.release<M: ?Discard + std.Portable + Hears>(move l: Listener<M>) needs { rt.World } {
+    let Listener { home: _, to, slot, stop: _ } = move l
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sync.Sink.release(move to)
+}
+
+/// Listens for the sessions that other windows want to have shown, which come to `to` as
+/// [[Heard.Show]]. Of several apps on one folder the first one does, and the next once that is gone.
+pub fn listen<M: ?Discard + std.Portable + Hears>(home: str, to: std.sync.Sink<M>) -> Option<Listening> needs { rt.World } {
+    let slot = std.sync.IoSlot.new()
+    let stop = slot.inbox()
+    let ring = slot.inbox_signal(stop)
+    let .Some(bell) = move ring else {
+        let _ = try std.sync.IoSlot.close(move slot)
+        return .None
+    }
+    match std.sys.Thread.spawn(Listener<M> { home: home.clone(), to: to.share(), slot: move slot, stop }, rt.named("desktop"), { move l => listens<M>(move l) }) {
+        .Ok(t) => .Some(Listening { bell: move bell, thread: move t })
+        .Err(e) => {
+            Listener.release(rt.arg_of(move e))
+            std.sync.InboxSignal.release(move bell)
+            .None
+        }
+    }
+}
+
+/// Whoever asks from now on finds no app.
+pub fn Listening.end(move l: Listening) {
+    let Listening { bell, thread } = move l
+    let _ = bell.signal()
+    std.sys.Thread.join(move thread)
+    std.sync.InboxSignal.release(move bell)
+}
+
+priv fn listens<M: ?Discard + std.Portable + Hears>(move l: Listener<M>) needs { rt.World } {
+    let at = desktop_socket(l.home)
+    loop {
+        if (try rt.Sockets.connect(at)) is .Ok(other) {
+            std.sys.Net.close_quiet(move other)
+            let ready = (try rt.wait_any(mut l.slot, [l.stop], .Some(std.sync.wait_clock_ns() + APP_AGAIN))).ok() ?? .Some(0)
+            if ready is .None { continue }
+            break
+        }
+        // It is left there by one that is gone.
+        let _ = try std.sys.Fs.remove(at)
+        let .Ok(all) = try rt.Sockets.listen(at, 0o600) else { break }
+        let _ = try std.sys.Net.set_nonblocking(all, true)
+        serves(mut l, all)
+        std.sys.Net.close_quiet(move all)
+        let _ = try std.sys.Fs.remove(at)
+        break
+    }
+    Listener.release(move l)
+}
+
+/// Answers one after the other until it is told to stop.
+priv fn serves<M: ?Discard + std.Portable + Hears>(mut l: Listener<M>, all: std.os.Fd) needs { rt.World } {
+    let .Ok(comes) = try l.slot.io(all.borrow(), std.sys.Interest.of(.Readable)) else { return }
+    let stopped = false
+    while !stopped {
+        let ready = (try rt.wait_any(mut l.slot, [comes, l.stop], .None)).ok() ?? .None
+        if ready != .Some(0) { break }
+        // One that says nothing keeps nobody waiting for long.
+        if (try rt.Sockets.accept(all)) is .Ok(fd) { answers(mut l, move fd, mut stopped) }
+    }
+    let _ = try l.slot.remove(comes)
+}
+
+priv fn answers<M: ?Discard + std.Portable + Hears>(mut l: Listener<M>, move fd: std.os.Fd, mut stopped: bool) needs { rt.World } {
+    defer std.sys.Net.close_quiet(move fd)
+    let line = first_line(fd, mut l.slot, .Some(l.stop), mut stopped) ?? return
+    let show: Option<ShowIt> = match try serde.decode<AskedOf>(line) { .Ok(a) => if a.show.session == "" { .None } else { .Some(a.show) }, .Err(_) => .None }
+    let says = Shows { ok: show is .Some(_), app: bundle() }
+    if show is .Some(s) { say<M>(l.to, .Show(s)) }
+    let _ = try std.sys.Net.send(fd, "${serde.encode(says)}\n")
+}
