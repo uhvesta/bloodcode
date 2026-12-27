@@ -1,0 +1,264 @@
+# Every push to main that passes the checks and changes what ships goes out as a release of the Blood
+# version, under the name bloodcode: it is built here, installed with Homebrew on Linux beside the
+# Rust app and started, published on GitHub, and put into uhvesta/homebrew-tap. installed.yml then
+# installs it from there. release.toml has the series, and scripts/release-version.sh the rules.
+# Started by hand, it only builds and tries, unless it is told to publish.
+#
+# Where it fails before the job publish, nothing is out, and the next push that passes has this one's
+# changes. Where the job tap fails, the release is out but Homebrew has the one before: run the
+# failed job again, or wait for the next release.
+name: release
+on:
+  workflow_run:
+    workflows: [check]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish it. Otherwise it is only built and tried.
+        type: boolean
+        default: false
+permissions:
+  contents: read
+# One at a time. One that waits gives way to a newer one, and each takes the newest commit that
+# passed, so nothing is lost by that. The run for checks that failed does nothing and stays out of
+# the line: it would take the place of a release that waits.
+concurrency:
+  group: >-
+    ${{ (inputs.publish || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
+    && 'release' || format('release-{0}', github.run_id) }}
+  cancel-in-progress: false
+jobs:
+  version:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.which.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      rust: ${{ steps.version.outputs.rust }}
+      build: ${{ steps.what.outputs.build }}
+      publish: ${{ steps.what.outputs.publish }}
+    steps:
+      - name: Find the newest commit that passed
+        id: which
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.event_name == 'workflow_run' || inputs.publish }}
+          # The run that began this one, which passed. For a moment the list may not know that yet.
+          BY_NUMBER: ${{ github.event.workflow_run.run_number }}
+          BY_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          sha=$GITHUB_SHA
+          if [ "$PUBLISH" = true ]; then
+            read -r sha number < <(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/check.yml/runs?branch=main&event=push&status=success&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.head_sha) \(.run_number)"')
+            if [ -n "$BY_NUMBER" ] && [ "$BY_NUMBER" -gt "$number" ]; then sha=$BY_SHA; fi
+          fi
+          echo "sha=$sha" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.which.outputs.sha }}
+          fetch-depth: 0
+      - id: version
+        run: scripts/release-version.sh
+      - name: Say what is to be done
+        id: what
+        env:
+          PUBLISH: ${{ github.event_name == 'workflow_run' || inputs.publish }}
+          RELEASE: ${{ steps.version.outputs.release }}
+          HAS_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
+        run: |
+          publish=false
+          if [ "$PUBLISH" = true ] && [ "$RELEASE" != true ]; then
+            echo "::notice::There is nothing new to publish."
+          # GitHub lets no job tag a commit whose workflows aren't those of main now. The push that
+          # changed them has a release of its own, with all that is in this one.
+          elif [ "$PUBLISH" = true ] && ! git diff --quiet HEAD origin/main -- .github/workflows; then
+            echo "::notice::The workflows have changed since, so the next release has this one's changes."
+          elif [ "$PUBLISH" = true ]; then
+            if [ "$HAS_KEY" != true ]; then
+              echo "::error::The secret HOMEBREW_TAP_DEPLOY_KEY isn't set in this repository: the private half of a deploy key of uhvesta/homebrew-tap that may write. Nothing is published without it."
+              exit 1
+            fi
+            publish=true
+          fi
+          [ "$PUBLISH" = true ] && build=$publish || build=true
+          printf '%s\n' "publish=$publish" "build=$build" | tee -a "$GITHUB_OUTPUT"
+  # Blood's compiler runs on Linux with x86-64 and on Macs with Apple silicon, and builds for the
+  # other kind of each there.
+  build:
+    needs: version
+    if: needs.version.outputs.build == 'true'
+    strategy:
+      matrix:
+        include:
+          - { system: linux, os: ubuntu-24.04 }
+          - { system: macos, os: macos-15 }
+    name: build ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      # v0.0.23, the version that workspace.blood names.
+      - uses: anomalyco/blood/.github/actions/setup-blood@f3fc22cb0beab5bef698feaf274a7d472deb61af
+      - run: blood pkg fetch
+      - if: matrix.system == 'linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - run: scripts/pack.sh "${{ needs.version.outputs.version }}" ${{ matrix.system }}
+      - name: Start what this machine can
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          file dist/bloodcode-*/bloodcode
+          if [ "$(uname)" = Linux ]; then
+            [ "$(dist/bloodcode-"$VERSION"-linux_x86_64/bloodcode --version)" = "bloodcode $VERSION" ]
+          else
+            [ "$(dist/bloodcode-"$VERSION"-macos_arm64/bloodcode --version)" = "bloodcode $VERSION" ]
+            app=build/bloodcode/dist/Bloodcode.app
+            file "$app"/Contents/MacOS/*
+            [ "$("$app/Contents/MacOS/bloodcode-desktop" --version)" = "bloodcode-desktop $VERSION" ]
+            open "$app"
+            sleep 15
+            pgrep -fl bloodcode-desktop
+            pkill -f bloodcode-desktop
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.system }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+  # As a person would install it, but from the files above. Nothing is published unless this passes.
+  try:
+    needs: [version, build]
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, system: "" }
+          # Homebrew isn't on these.
+          - { os: ubuntu-24.04-arm, system: linux_arm64 }
+    name: try ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: dist-*
+          path: release
+          merge-multiple: true
+      - name: Install it and start it, with nobody signed in
+        run: |
+          export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+          scripts/try-release.sh release "${{ needs.version.outputs.version }}" ${{ matrix.system }}
+  publish:
+    needs: [version, try]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      done: ${{ steps.publish.outputs.done }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: dist-*
+          path: release
+          merge-multiple: true
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.version.outputs.sha }}
+          VERSION: ${{ needs.version.outputs.version }}
+          RUST: ${{ needs.version.outputs.rust }}
+        run: |
+          (cd release && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+          # The four of the program, the app for Macs, and the sums.
+          [ "$(find release -type f | wc -l)" = 6 ]
+          # As above: they may have changed in the meantime.
+          workflows() { gh api "repos/$GITHUB_REPOSITORY/git/trees/$1:.github" --jq '.tree[] | select(.path == "workflows").sha'; }
+          if [ "$(workflows "$SHA")" != "$(workflows main)" ]; then
+            echo "::notice::The workflows have just changed, so the next release has this one's changes."
+            exit 0
+          fi
+          printf '%s\n' \
+            "This is the Blood version of [cheaphand](https://github.com/uhvesta/CheapHand), with version numbers of its own. It matches the Rust app at commit [\`$RUST\`](https://github.com/uhvesta/CheapHand/commit/$RUST)." "" \
+            "It installs beside the Rust app, as \`bloodcode\`, and keeps what it has in \`~/.bloodcode\`:" "" \
+            '```sh' "brew install uhvesta/tap/bloodcode" "brew install --cask uhvesta/tap/bloodcode-desktop" '```' "" \
+            "It takes Linux, or macOS 15 or later." > notes.md
+          gh release create "v$VERSION" release/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "bloodcode $VERSION" --notes-file notes.md --generate-notes
+          echo "done=true" >> "$GITHUB_OUTPUT"
+      - if: steps.publish.outputs.done == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sums
+          path: release/SHA256SUMS
+          overwrite: true
+  tap:
+    needs: [version, publish]
+    if: needs.publish.outputs.done == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/download-artifact@v5
+        with:
+          name: sums
+      # The tap takes pushes from a deploy key, as the releases of cheaphand do it.
+      - name: Update uhvesta/homebrew-tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          ssh=$(mktemp -d)
+          trap 'rm -rf "$ssh"' EXIT
+          (umask 077 && printf '%s\n' "$KEY" > "$ssh/key")
+          # Signed in, as GitHub turns away those who aren't once this machine's address asked often.
+          for wait in 5 15 30 0; do
+            gh api meta --jq '.ssh_keys[] | "github.com " + .' > "$ssh/known_hosts" && break
+            sleep "$wait"
+          done
+          export GIT_SSH_COMMAND="ssh -i $ssh/key -o UserKnownHostsFile=$ssh/known_hosts -o StrictHostKeyChecking=yes"
+          tap=$RUNNER_TEMP/tap
+          git clone --depth 1 git@github.com:uhvesta/homebrew-tap.git "$tap"
+          scripts/tap.py "$VERSION" SHA256SUMS "$tap"
+          cd "$tap"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/bloodcode.rb Casks/bloodcode-desktop.rb README.md
+          git diff --cached --quiet && exit 0
+          git commit -m "bloodcode $VERSION"
+          # Other projects push to the tap as well, and may be first.
+          for wait in 1 5 15 30 0; do
+            git push origin HEAD:main && exit 0
+            sleep "$wait"
+            git pull --rebase origin main
+          done
+          exit 1
+      # installed.yml looks for this.
+      - run: echo "${{ needs.version.outputs.version }}" > version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: published
+          path: version
+          overwrite: true
