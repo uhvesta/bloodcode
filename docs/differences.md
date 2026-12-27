@@ -6,7 +6,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - A struct is only read from an object. serde also takes a list with the fields in their order, which nobody writes.
 - Where a text has more than one fault, the Rust app names the one that comes first in it. Here a fault in the JSON itself is named before one in what it says. A key that stands twice in a struct is a failure there; here the last one counts, as in a map.
-- (From the Rust app) `session.later` with an unknown command in `then` is answered with `There is no method session.later.`, since the names of all commands are in serde's words.
 
 ## Files on the disk
 
@@ -26,7 +25,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - Where front matter has a value of the wrong kind and further down a fault in the YAML itself, the Rust app names the first and this one the second. The commoner faults of YAML are named in the same words and places; for rare ones the words are those of Blood's own reader.
 - A file with a name that isn't UTF-8 is no skill, hook or command. Trust tells of it as the Rust app does.
 - (From the Rust app) The keys of a profile that one takes out on the page of kinds change places in its file: the last one goes where the one that left was.
-- (From the Rust app) Of more than 5000 files with power in a project, those that only a hook, a tool or a server names aren't looked at any more.
 
 ## Other sessions
 
@@ -37,7 +35,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - `testkit/verdicts.blood` and `scripts/verdicts.rs` print what each program makes of the commands in a file, for a comparison line by line.
 - A file or folder whose name isn't UTF-8, or that a link leads to over such a name, counts as one that nobody can tell. A command that would come to it is asked about, and a search leaves it out. The Rust app reads such names as they are.
 - Folders are read in the order of their names, there in the one that the system gives them. Where links lead in a circle, that can change which files are named as left out, though not whether a command is asked about.
-- Braces within braces in one word are followed for 1000 levels, and `!` and `(` in `find` for 500. What goes deeper is asked about. The Rust app runs out of stack on far more of them, and ends.
 
 ## The window in the terminal
 
@@ -63,7 +60,6 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - While something is laid out, taken up or taken away of a move, its folder `moves` is locked, so another program waits too. The Rust app only keeps its own threads apart. Of the folders in a project one is locked after the other, and not all until the end.
 - Folders are gone through by the names in them, and not as the disk happens to list them. That shows where several losses are told in one line.
 - A program whose output is longer than 128 MB counts as one that failed, so there is no review of a change that large. The Rust app takes all of it.
-- (From the Rust app) A large file that came with a move and was laid out in a checkout that was there stays when that move is dropped. It is in none of the copies, so nothing knows of it.
 
 ## The page with a review
 
@@ -116,9 +112,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## A session
 
-- (From the Rust app) A message can be taken back while the runtime says that it can't have it. Where the model reads another one right after that, the message behind it is taken for read. If there is none behind it, the Rust app falls over (`reads` in `core/line.rs`); here the right one is taken.
 - What was said is kept open or pressed as in the Rust app, but whoever looks at it has to open it first.
-- (From the Rust app) A turn that was stopped is taken for over when the runtime says that nothing runs, and what waits begins the next one. Where the runtime says only then that the first was stopped, the Rust app takes that for the end of the second, notes that the model hadn't read the message, and sends it again; a sub-agent that was forced to go on is told of as stopped. Here such a late word ends nothing.
 - (From the Rust app) A copy of a session, by `/rewind` or `/fork`, is told of before its record is written, and a window that opens it at once may hear that there is no such session. Here it is written first.
 - (From the Rust app) A command that `Command.Force` stops may end without a word (`tool_end`) where the turn goes on at the same moment, about one time in three.
 - (From the Rust app) Work on a file that is stopped or put into the background before its turn came is left out and never answered (`work_on_files` in `engine/jobs.rs`).

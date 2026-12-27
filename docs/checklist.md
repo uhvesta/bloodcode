@@ -1,6 +1,6 @@
 # Checklist
 
-Everything that the Rust app has at `95e387d`, one thing on each line, so that nothing is forgotten. It was gathered from the code of that commit (`args.rs`, `commands.rs`, `slash.rs`, `settings.rs`, `keys.rs`, `tree.rs`, `shell.rs`, `desk.rs`, `aside.rs`, `hub.rs`, the types of `protocol`) and from its README and docs.
+Everything that the Rust app has at `f7f10f1`, one thing on each line, so that nothing is forgotten. It was gathered from the code of that commit (`args.rs`, `commands.rs`, `slash.rs`, `settings.rs`, `keys.rs`, `tree.rs`, `shell.rs`, `desk.rs`, `aside.rs`, `hub.rs`, the types of `protocol`) and from its README and docs.
 
 Each line has three marks:
 
@@ -102,6 +102,7 @@ Each line has three marks:
 | `CHEAPHAND_TOKEN` · for `--connect` to a port | x | x | x |
 | `CHEAPHAND_SSH` · another `ssh`, or options for it | x | x | x |
 | `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x | x | x |
+| `CHEAPHAND_CONTEXT` · in the commands of a model that edits its context: the file with it | x | x | x |
 | `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
 | `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | x | x |
 | `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
@@ -114,6 +115,7 @@ Each line has three marks:
 | `VISUAL`, `EDITOR` · for Ctrl-G | x | x | x |
 | `HTTPS_PROXY`, `ALL_PROXY` · for what the runtime and curl fetch; both get them as they are, and Git what the user's says of a proxy | x | x | x |
 | `config.json` · settings | x | x | x |
+| `cache/models.json` · which models each account has, with whose list it is and when it was asked for | x | x |  |
 | `cache.toml` · times for keeping the cache warm; what the Rust app's TOML library says of a broken file is said in its words for 16 common faults, and otherwise in those of ours | x | x | ~ |
 | `token`, `server.sock`, `server.lock` · how the server is reached | x | x | x |
 | `logs/` · `server.log`, `runtime.log` | x | x | x |
@@ -598,7 +600,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.mcp_switch` · Turns a server on or off for good, in every session, or with an empty `name` all of them. The settings `mcp_off` and … | x | x | x |
 | `session.mode` · How it goes about a message | x | x | x |
 | `session.model` · Changes the model. `:long` behind the `id` means its long context | x | x | x |
-| `session.models` · Asks for a `models` event | x | x | x |
+| `session.models` · Asks for a `models` event: once as it is known, twice as it was and as it is, or only what is new | ~ | x | x |
 | `session.open` · `session`, `joined`, and `intent` for one that has an intent | x | x | x |
 | `session.pair` · This client gets the events `writing` and `wrote` of the session, or no longer. Nothing is sent or worked out for them … | x | x | x |
 | `session.permissions` · What runs without asking | x | x | x |
@@ -678,7 +680,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `unsaid` · The model never answered this message, which was taken back just as it went in: the conversation is as if it hadn't … | x | x | x |
 | `due` · All that was said before this slash command of `to` is done, so it does it now, and says so with `Command.Done`. | x | x | x |
 | `title` · `text` | x | x | x |
-| `models` · Those that the account has, or why they can't be had. | x | x | x |
+| `models` · Those that the account has, or why they can't be had. With `more` it is what was known before | x | x | x |
 | `model_changed` · With `waited` it was asked for a while ago. | x | x | x |
 | `mode` · Either has changed | x | x | x |
 | `rules` · The rules in force | x | x | x |
@@ -924,7 +926,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | MCP servers · each in a session of its own, started when it is used, with the session (`runs`), or shared by all in a folder; stopped, called off, turned off, started again when it died | x | x | x |
 | MCP servers on the web · a sign-in, one that ran out, a key that is refused, an address where nobody answers | x | x | x |
 | MCP servers of sub-agents · those of their session, by its rules; only those that an agent's file names | x | x | x |
-| The tools `read`, `edit`, `write` · for smaller models | x | x | ~ |
+| The tools `read`, `edit`, `write` · for every model | x | x | ~ |
 | The tool `progress` · steps, a link, later, done: in a session with an intent | x | x |  |
 | Tools of one's own · a JSON file with a command, `$arg_NAME`, a time limit | x | ~ | ~ |
 | Built-in tools of the runtime · such as `web_fetch`, `grep` | x | ~ | ~ |
@@ -936,7 +938,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Skills after a slash anywhere in a message · each that is named is read | x | x | x |
 | Plugins and skills of Claude Code and Copilot CLI | x | x |  |
 | Marketplaces · `NAME@OWNER/REPO` | x | x |  |
-| Trust · what a project brings waits for it, and what changed is named | x | x | x |
+| Trust · what a project brings waits for it, and what changed is named; a hook's script however the hook names it | x | x | x |
+| Hooks and the user's rules · one that says to ask is heard whatever the rules let run, and one that lets a call run lifts no rule | x | x | x |
+| MCP servers of Copilot CLI · none of them starts, however its files are written | ~ | x |  |
+| The end of a conversation from the runtime's file · before there is a runtime | x | x | x |
 | What only reads · commands, pipes, loops, Git, gh, find, sed, searches | x | x | x |
 | What only changes files of the project | x | x | x |
 | Keys and passwords · places, files, searches that would show them | x | x | x |
@@ -952,7 +957,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What waited when a server ended at work · goes by itself, once | x | x | x |
 | Trying again · after a failure, with the ways that help | x | x | ~ |
 | Compaction · by itself, by hand, with one's words, a part, a draft, pills, checkpoints, putting back | x | x | x |
-| Context that the model edits · the conversation as a file | x | x | x |
+| Context that the model edits · the conversation as a file, written before commands and the tools for files, with a meter after both | x | x | x |
 | Keeping the cache warm · `cache.toml`, times by model, the point where it isn't worth it any more, a command in the background only for a while, copies that a killed server left | x | x | x |
 | Usage and credits · by turn, model, sub-agent, side chat; untold ones | x | x | x |
 | Sessions · new, resume, continue, rename, close, detach, archive, delete with what would be lost | x | ~ |  |
