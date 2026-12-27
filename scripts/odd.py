@@ -124,7 +124,7 @@ case("empty CHEAPHAND_HOME", W + "export CHEAPHAND_HOME=; " + ALL + "find $HOME 
 case("a home without rights to write", W + "mkdir $HOME/.cheaphand; chmod 555 $HOME/.cheaphand; " + ALL)
 case("a home without any rights", W + "mkdir $HOME/.cheaphand; chmod 0 $HOME/.cheaphand; " + ALL)
 case("a HOME without rights to write", W + "chmod 555 $HOME; " + ALL)
-case("a home that is a link to nothing", W + "ln -s /nowhere $HOME/.cheaphand; " + ALL)
+case("a home that is a link to nothing", W + "ln -s $R/nowhere $HOME/.cheaphand; " + ALL)
 case("a home that is a link in a circle", W + "ln -s .cheaphand $HOME/.cheaphand; " + ALL)
 case("a home that is a file", W + "echo > $HOME/.cheaphand; " + ALL)
 for f in [
@@ -151,14 +151,14 @@ for f in [
     case(f"{f} can't be read", W + f"mkdir -p $HOME/.cheaphand; echo x > $HOME/.cheaphand/{f}; chmod 0 $HOME/.cheaphand/{f}; " + ALL)
     case(f"{f} is nonsense", W + f"mkdir -p $HOME/.cheaphand; printf '\\377\\000{{[' > $HOME/.cheaphand/{f}; " + ALL)
     case(f"{f} is empty", W + f"mkdir -p $HOME/.cheaphand; : > $HOME/.cheaphand/{f}; " + ALL)
-    case(f"{f} is a link to nothing", W + f"mkdir -p $HOME/.cheaphand; ln -s /nowhere $HOME/.cheaphand/{f}; " + ALL)
+    case(f"{f} is a link to nothing", W + f"mkdir -p $HOME/.cheaphand; ln -s $R/nowhere $HOME/.cheaphand/{f}; " + ALL)
 # --- where one stands
 case("the folder is gone", W + "mkdir x; cd x; rmdir ../x; " + ALL)
 case("the folder has no rights", W + "mkdir x; cd x; chmod 0 .; " + ALL + "chmod 755 $R/work/x")
 case("the folder is /", W + "cd /; " + ALL)
 case("the folder has a name that is no text", W + "mkdir $'b\\377d'; cd $'b\\377d'; " + ALL)
 case("the folder has a line break in it", W + "mkdir $'a\\nb'; cd $'a\\nb'; " + ALL)
-case("a PWD that lies", W + "export PWD=/nowhere; " + ALL)
+case("a PWD that lies", W + "export PWD=$R/nowhere; " + ALL)
 case("a very deep folder", W + "for i in $(seq 1 30); do mkdir ddddddddddddddddddddddddddddddddddddddddddddddddd; cd ddddddddddddddddddddddddddddddddddddddddddddddddd; done; " + ALL)
 case("a home whose path is too long for a socket", W + "export CHEAPHAND_HOME=$R/$(printf 'x%.0s' $(seq 1 150)); " + ALL + 'timeout 3 $P serve; echo "-- $?"')
 # --- where it writes
@@ -198,7 +198,7 @@ for n in [
     "LANG=",
     "TZ=nonsense",
     "TZ=America/New_York",
-    "TMPDIR=/nowhere",
+    "TMPDIR=$R/nowhere",
     "TMPDIR=",
     "PATH=",
     "COLUMNS=1",
@@ -230,7 +230,7 @@ t("a git repository that is broken", "mkdir .git; echo x > .git/HEAD; $P -p 'do 
 t("a git repository of somebody else", "git init -q .; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("a file that can't be read", "echo x > a; chmod 0 a; git init -q .; $P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("cat a"), say("Done.")])
 t("files with odd names", "touch $'b\\377' $'a\\nb' ' x' -- '-n'; $P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("ls -b"), say("Done.")])
-t("a folder in a circle", "ln -s . loop; ln -s /nowhere no; $P -p 'do it' --yolo; echo \"-- $?\"")
+t("a folder in a circle", "ln -s . loop; ln -s $R/nowhere no; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("a fifo in the project", "mkfifo pipe; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("AGENTS.md is a fifo", "mkfifo AGENTS.md; $P -p 'do it' --yolo --trust; echo \"-- $?\"", limit=40)
 t("AGENTS.md is a folder", "mkdir AGENTS.md; $P -p 'do it' --yolo --trust; echo \"-- $?\"")
@@ -267,7 +267,7 @@ t("a command that closes its output", "$P -p 'do it' --yolo; echo \"-- $?\"", mo
 t("a command that kills its shell", "$P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("kill -9 $$"), say("Done.")])
 t("a command that kills all it can", "$P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("kill -TERM 0; sleep 1; echo x"), say("Done.")])
 t("no bash", "mkdir $R/b; ln -s /usr/bin/env $R/b/env; PATH=$R/b $P -p 'do it' --yolo; echo \"-- $?\"")
-t("a runtime that isn't there", "export CHEAPHAND_RUNTIME=/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
+t("a runtime that isn't there", "export CHEAPHAND_RUNTIME=$R/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("a runtime that isn't one", "export CHEAPHAND_RUNTIME=/bin/true; $P -p 'do it' --yolo; echo \"-- $?\"", limit=60)
 t("a runtime that says nothing", "printf '#!/bin/sh\\nsleep 100' > $R/tmp/r; chmod +x $R/tmp/r; export CHEAPHAND_RUNTIME=$R/tmp/r; timeout 50 $P -p 'do it' --yolo; echo \"-- $?\"")
 t(
@@ -283,7 +283,7 @@ t(
     model=[say("A."), say("A.")],
 )
 t("no HOME", "cp -r $HOME/.cheaphand $R/ch; export CHEAPHAND_HOME=$R/ch; unset HOME; $P -p 'do it' --yolo; echo \"-- $?\"")
-t("a TMPDIR that isn't there", "export TMPDIR=/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
+t("a TMPDIR that isn't there", "export TMPDIR=$R/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("standard output is full", "$P -p 'do it' --yolo > /dev/full; echo \"-- $?\"; $P -p 'do it' --yolo --output stream > /dev/full; echo \"-- $?\"", model=two() + two())
 t("standard output is closed", "$P -p 'do it' --yolo >&-; echo \"-- $?\"")
 

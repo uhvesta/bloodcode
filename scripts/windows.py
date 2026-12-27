@@ -677,7 +677,7 @@ SCENES |= {
  "long lines": [READY, "!head -c 300000 /dev/zero | tr '\\0' x", ENTER, QUIET, TAB, ENTER, QUIET, *[mouse("wheel up", 5, 5)] * 5, QUIET, ESC, ESC, "!seq 1 50000", ENTER, QUIET, TAB, ENTER, QUIET, PGUP, PGUP, QUIET, ESC, ESC, "!printf 'a\\tb\\r\\nc\\rd\\033[31mred\\033[0m\\007\\b\\302\\205\\342\\200\\256x\\n\\377\\376\\n'", ENTER, QUIET, TAB, ENTER, QUIET, ESC, ESC, "!yes '日本語 ' | head -500 | tr -d '\\n'", ENTER, QUIET, TAB, ENTER, QUIET],
  "many lines typed": [READY, "word " * 700, QUIET, UP, UP, HOME, END, ctrl("a"), ctrl("k"), QUIET, ctrl("y"), QUIET, ENTER, QUIET, WAIT, QUIET, UP, QUIET, ctrl("c")],
  "clock": [READY, *DONE, "/status", ENTER, QUIET, "/resume", ENTER, QUIET, ESC, ESC],
- "a deep folder": [READY, "/cd " + "d/" * 60, ENTER, QUIET, "/cd ..", ENTER, QUIET, "/cd /nowhere/x", ENTER, QUIET, "/cd ~", ENTER, QUIET, "/cd \"a b\"", ENTER, QUIET],
+ "a deep folder": [READY, "/cd " + "d/" * 60, ENTER, QUIET, "/cd ..", ENTER, QUIET, "/cd ~/nowhere/x", ENTER, QUIET, "/cd ~", ENTER, QUIET, "/cd \"a b\"", ENTER, QUIET],
  "two windows": [READY, *DONE, told("sessions", "remove", "--older", "0"), QUIET, "more", ENTER, QUIET, WAIT, QUIET, told("sessions", "remove", "x"), sh("$HOME/bin/cheaphand -p other -c < /dev/null"), QUIET, "/go", ENTER, QUIET, ESC, ESC],
 }
 BRINGS = [file("work/AGENTS.md", "Be kind.\n"), file("work/.mcp.json", '{"mcpServers": {"m": {"command": "true"}}}'), file("work/.cheaphand/skills/s/SKILL.md", "---\nname: s\ndescription: Does\n---\nx\n"), sh("rm -f \"$CHEAPHAND_HOME/trust.json\"; git add -A; git -c user.name=a -c user.email=a@a commit -qm x")]

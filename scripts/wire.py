@@ -600,7 +600,7 @@ def wrong_requests(s):
         for j, p in enumerate(PARAMS):
             if m in ("server.stop", "server.info") or m == "code.names" and NO_NAMES or m == "session.open" and j in (0, 2, 5) or m.startswith("pull.list"):
                 continue
-            c.raw(json.dumps({"jsonrpc": "2.0", "id": "%s/%d" % (m, j), "method": m, "params": p}))
+            c.raw(json.dumps({"jsonrpc": "2.0", "id": "%s/%d" % (m, j), "method": m, "params": {k: s.dir + "/nowhere" if v == NOWHERE else v for k, v in p.items()}}))
             c.answer("%s/%d" % (m, j), m)
     c.ask("server.info")
 
@@ -616,8 +616,10 @@ session.rules session.goal session.intent session.resume session.retry session.b
 session.compact session.read_pill session.checkpoints session.uncompact session.context session.rename session.points session.stir session.fork session.plan session.rewind session.diff
 session.add_dir session.mcp session.mcp_login session.mcp_switch session.login session.report session.say session.halt session.within""".split()
 
+# Stands for a folder that isn't there, beside those of the side that is asked.
+NOWHERE = "$NOWHERE"
 PARAMS = [
-    {}, {"session": "3a4088d6-0000-4000-8000-000000000000", "cwd": "/nowhere", "root": "/nowhere", "path": "x", "name": "x", "id": 1, "on": True, "url": "x"},
+    {}, {"session": "3a4088d6-0000-4000-8000-000000000000", "cwd": NOWHERE, "root": NOWHERE, "path": "x", "name": "x", "id": 1, "on": True, "url": "x"},
     {"session": 5, "cwd": 5, "sessions": 5, "change": 5, "name": 5, "data": 5, "url": 5, "take": 5, "room": 5, "parcel": 5, "going": 5, "on": 5},
     {"session": "a", "cwd": "relative", "sessions": ["a", 1], "change": {"do": "nothing"}, "name": "../x", "data": "%%%", "url": "owner/repo", "take": {}, "room": {}, "parcel": {"id": "../x"}, "going": {}, "text": "a", "shell": "a", "key": "nothing", "value": "a", "on": "yes"},
     {"session": "a", "cwd": "/usr/share", "sessions": ["a"], "change": {}, "name": "", "data": "QUJ", "source": "nowhere", "at": -1, "id": "a", "root": "", "path": "", "take": {"session": "a"}, "room": {}, "mode": "nothing", "decision": "nothing"},
@@ -961,7 +963,7 @@ def shells(s):
     until(c, b"$ ")
     c.ask("shell.close", shell=t)
     c.ask("shell.list")
-    c.ask("shell.open", cwd="/nowhere")
+    c.ask("shell.open", cwd=s.dir + "/nowhere")
     # It would be a matter of time how its pieces are cut.
     for x in (c, d):
         x.lines = [l for l in x.lines if '"shell_output"' not in l]
