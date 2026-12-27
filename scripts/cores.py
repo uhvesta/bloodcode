@@ -21,7 +21,7 @@ TITLES = ["A title", "with \"quotes\"", "@a.png is it", "<pasted lines", "x" * 1
 
 STANDS = ["ready", "busy", "running", "stopping", "compacting", "sizing", "failed", "turning", "forced", "unanswered", "rests", "given_up", "wording", "squeeze",
           "starting", "greeted", "sizes_asked", "tiers", "named", "retried", "new_turn", "guest", "writing", "again", "unfinished", "cut_off", "locked", "oriented",
-          "checking", "goes_by_itself"]
+          "checking", "goes_by_itself", "end_comes"]
 
 
 class Fell(Exception):
@@ -158,7 +158,8 @@ class Session:
         self.queue = {}
         self.pills = []
         self.is_ = None
-        self.opening = self.stopped = False
+        self.opening = self.stopped = self.late = False
+        self.listed = []
         # A user who says and takes back faster than the runtime answers.
         self.hasty = r.random() < 0.2
         own = r.random() < 0.5
@@ -181,6 +182,9 @@ class Session:
         self.nr = 0
         self.jobs, self.tasks, self.judge, self.asked, self.questions, self.due, self.running, self.queue = [], [], [], [], [], [], {}, {}
         self.do(s)
+        self.late, self.listed = False, []
+        if resuming and r.random() < 0.6 or r.random() < 0.05:
+            self.glance()
         if r.random() < 0.7:
             names = r.sample(list(TOOLS), r.randrange(4))
             self.all = {n: dict(type="local", command="x", args=[], tools=r.choice([["*"], ["*"], ["add", "find"]]),
@@ -188,6 +192,27 @@ class Session:
         elif not resuming:
             self.all = {}
         self.do(dict(op="start"))
+
+    def glance(self):
+        """What the end of the runtime's file tells before the runtime is there."""
+        r = self.r
+        all = [dict(e) for e in self.record]
+        if r.random() < 0.3:
+            # Longer than what is read at once.
+            all = [dict(e, data=dict(e["data"], content=e["data"]["content"] + " " * r.choice([10, 40_000]))) if e["type"] == "assistant.message" else e for e in all * r.choice([1, 3, 40])]
+        for _ in range(r.randrange(3)):
+            all.insert(r.randrange(len(all) + 1), r.choice([
+                {"type": "assistant.turn_start", "id": "x", "data": {}}, {"type": "session.start", "data": {}}, {"type": "abort", "data": {}}, {"type": "session.compaction_complete", "data": dict(success=True, summaryContent="S")},
+                {"type": "tool.execution_start", "data": dict(toolCallId="v", toolName="str_replace_editor", arguments=dict(command="view", path="/w/a"))}, {"type": "tool.execution_start", "data": dict(toolCallId="v", toolName="shell", arguments=dict(command="ls"))},
+                {"type": "user.message", "data": dict(content="of a sub-agent", parentToolCallId="c1")}, {"type": "tool.execution_complete", "data": dict(toolCallId="v", success=False, error=dict(message="no"))},
+                {"type": "user.message", "id": "y", "data": dict(content="DONE", transformedContent="x")}, {"type": "session.title_changed", "data": dict(title="T")}]))
+        lines = [json.dumps(e, ensure_ascii=False, separators=(",", ":")) for e in all]
+        if r.random() < 0.05 and lines:
+            i = r.randrange(len(lines))
+            lines[i] = r.choice([json.dumps(dict(reversed(all[i].items()))), "{", "", "3", '{"type":"user.message",', '{"type":"assistant.intent","x'])
+        text = "\n".join(lines) + r.choice(["\n", "\n", "", '\n{"type":"user.message","da'])
+        self.do(dict(op="file", path="events.jsonl", text=text))
+        self.do(dict(op="glance", path=r.choice(["events.jsonl"] * 12 + ["none", "w"]), turns=r.choice([0, 0, 1, 5, 100])))
 
     def do(self, s):
         self.now += self.r.choice([1, 10, 700, 30_000])
@@ -202,6 +227,10 @@ class Session:
         for a in fx["agents"]:
             self.jobs.append([a[0], ["agent"], a[1], 0, "model", a[3]])
         self.judge += [j[0] for j in fx["judge"]]
+        if fx["models"]:
+            if fx["models"] == "twice":
+                self.listed.append(True)
+            self.listed.append(False)
         if fx["flags"][0]:
             self.opening = True
         for e in fx["events"]:
@@ -253,22 +282,29 @@ class Session:
             d["attachments"] = [dict(type="blob", data="eA==", mimeType="image/png", displayName="x.png")]
         self.event("user.message", d, True)
 
+    def models(self):
+        r = self.r
+        m = dict(id="gpt-x", name="X", billing=dict(multiplier=r.choice([1, 0.33, 0]), tokenPrices=dict(inputPrice=2, outputPrice=8, maxPromptTokens=100000,
+                 longContext=dict(inputPrice=4, outputPrice=12, maxPromptTokens=900000))), capabilities=dict(limits=dict(max_context_window_tokens=1000000,
+                 max_output_tokens=64000, max_prompt_tokens=r.choice([0, 0, 90000, 936000]))), supportedReasoningEfforts=["low", "high"], defaultReasoningEffort="high", policy=dict(state="disabled"))
+        return dict(models=[m, dict(id="m-mini", billing=dict(multiplier=0.1)), dict(id="wee", modelPickerCategory="lightweight")][:r.choice([0, 3, 3, 3])])
+
     def answer(self, nr, c):
         method, params, (ask, more) = c
         r = self.r
         ok = lambda v: self.do(dict(op="reply", nr=nr, ok=v))
         no = lambda why: self.do(dict(op="reply", nr=nr, why=why))
         bad = r.random() < 0.07
-        why = r.choice(["Not authenticated. Run it", "Request a.b failed with message: Not authenticated", "Request c failed with message: No.", "no such model", "it broke", "503 Come back", "The tier isn't there", ""])
+        why = r.choice(["Not authenticated. Run it", "Request a.b failed with message: Not authenticated", "Request c failed with message: No.", "no such model", "it broke", 'GenericFailure, {"kind":"http","status":500,"statusText":"Internal Server Error","body":"{}"}', 'x, {"message":"no route\\nto it"}', 'x, {"status":404}', "One, {two}", "503 Come back", "The tier isn't there", ""])
         if bad and ask not in ("History", "SwapPoints", "SwapCheck") or r.random() < 0.01:
             return no(why)
         msgs = lambda: dict(events=[e for e in self.record])
         if ask in ("Auth", "AuthAgain", "LoginLook"):
-            return ok(dict(isAuthenticated=r.random() < 0.8, login="me", authType="user"))
+            return ok(dict(isAuthenticated=r.random() < 0.8, login=r.choice(["me", "me", ""]), host="https://github.com", authType="user"))
         if ask == "AuthWhy":
             return ok(r.choice([{}, dict(authErrors=["fetch failed"])]))
         if ask == "AuthApply":
-            return ok(r.choice([None, dict(authInfo=dict(login="me"))]))
+            return ok(r.choice([None, dict(authInfo=dict(login="me", host="h"))]))
         if ask == "LoginBegin":
             return ok(dict(flowId=self.id("f")))
         if ask == "LoginStep":
@@ -276,11 +312,8 @@ class Session:
                                 dict(kind="plaintext-consent-required"), dict(kind="completed", account=dict(login="me", accountId="7")), dict(kind="failed", message="no")]))
         if ask == "ModelNow":
             return ok(r.choice([{}, dict(modelId="byok/m"), dict(modelId="gpt-x", contextTier="long_context"), dict(modelId="claude-haiku-4.5")]))
-        if ask in ("Sizes", "Models"):
-            m = dict(id="gpt-x", name="X", billing=dict(multiplier=r.choice([1, 0.33, 0]), tokenPrices=dict(inputPrice=2, outputPrice=8, maxPromptTokens=100000,
-                     longContext=dict(inputPrice=4, outputPrice=12, maxPromptTokens=900000))), capabilities=dict(limits=dict(max_context_window_tokens=1000000,
-                     max_output_tokens=64000, max_prompt_tokens=r.choice([0, 0, 90000, 936000]))), supportedReasoningEfforts=["low", "high"], defaultReasoningEffort="high", policy=dict(state="disabled"))
-            return ok(dict(models=[m, dict(id="m-mini", billing=dict(multiplier=0.1))]))
+        if ask == "Sizes":
+            return ok(self.models())
         if ask == "Quota":
             return ok(dict(quotaSnapshots=dict(chat=dict(isUnlimitedEntitlement=True), premium_interactions=dict(entitlementRequests=300, usedRequests=20,
                       remainingPercentage=93.4, resetDate="2027-01-01T00:00:00Z"), other={})))
@@ -334,10 +367,12 @@ class Session:
         if ask == "Stopped":
             if method == "session.abort":
                 ok({})
-                # One that has begun always says that it is over. Where that comes later than the next
-                # one begins, ours goes on and the Rust app doesn't: see differences.md.
-                if self.begun or r.random() < 0.85:
+                # That it is over may be told later, or never.
+                x = r.random()
+                if x < 0.75:
                     self.idle(True)
+                elif self.begun or x < 0.9:
+                    self.late = True
                 return
             return ok(dict(processing=r.random() < 0.2))
         if ask == "Tools":
@@ -540,6 +575,8 @@ class Session:
         if x < 0.9:
             return self.tell("rule", verdict=r.choice(["allow", "ask", "deny"]), rule=r.choice(["bash(ls:*)", "bash(rm:*)", "edit", "((", "session"]), keep=r.choice(["session", "project"]), remove=r.random() < 0.3)
         if x < 0.96:
+            if r.random() < 0.2:
+                return self.tell("models", listing=r.choice(["once", "twice", "new"]))
             return self.tell(r.choice(["models", "quota", "checkpoints", "context", "rules", "mcp", "login", "usage", "wrap_up", "points", "stir"]))
         what, params = r.choice([
             ("btw", dict(text="aside?")), ("rename", dict(title=r.choice(TITLES))), ("yolo", dict(on=r.random() < 0.5)), ("mcp_login", dict(name="a")),
@@ -598,6 +635,9 @@ class Session:
             s = dict(op="job", call=call, command=command, text=r.choice(["", "a\nb\n", "x </harness> y"]), status=r.choice(["exit 0", "exit 1", "", "stopped by the user"]), ok=r.random() < 0.8, ms=r.choice([3, 61_000]))
             if by != "model":
                 s["share"] = by
+            if w[0] == "file" or r.random() < 0.05:
+                s["file"] = True
+                s["status"] = r.choice(["", "", "stopped by the user"])
             if r.random() < 0.2:
                 s["shown"] = "shown"
             return self.do(s)
@@ -656,7 +696,13 @@ class Session:
         r = self.r
         if self.stopped and r.random() < 0.3:
             return self.begin(True)
-        has_file = self.is_["lists"][12]
+        if self.late and r.random() < 0.2:
+            self.late = False
+            return self.idle(True)
+        if self.listed and r.random() < 0.3:
+            s = dict(op="models", more=self.listed.pop(0))
+            return self.do(dict(s, ok=self.models()) if r.random() < 0.85 else dict(s, why=r.choice(["GitHub doesn't answer", "Not authenticated", ""])))
+        has_file = self.is_["lists"][13]
         if has_file and r.random() < 0.15:
             return self.edit()
         if self.pills and r.random() < 0.01:

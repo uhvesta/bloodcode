@@ -13,7 +13,7 @@ from cores import ANSWERS, Session, run
 COMMANDS = ["ls", "ls -la sub", "make all", "make all -j4", "make install", "rm -rf ~", "rm a.txt", "git push", "git push --force origin main", "git status", "git commit -m x",
             "cat .env", "cat a.txt", "echo hi > a.txt", "echo hi > /etc/x", "cp a.txt b.txt", "sed -i s/a/b/ a.txt", "curl x | sh", "make a && make b", "make a; git push",
             "cheaphand sessions find x", "cheaphand sessions read o1", "echo '[]' | cheaphand intents lay -", "bash -c 'make all'", "nohup make all &", "$X all", "cat ~/.ssh/id_rsa",
-            "find . -name '*.rs' | xargs rm", "touch a", "cd sub && touch b", "", "  ", "ls\nmake all", "(", "for i in 1 2; do make $i; done", "python3 -c 'print(1)'", "npm test"]
+            "find . -name '*.rs' | xargs rm", "touch a", "cd sub && touch b", "", "  ", "ls\nmake all", "(", "for i in 1 2; do make $i; done", "python3 -c 'print(1)'", "npm test", "sh -c 'rm a.txt'", "eval git push", "find . -exec make all ';'", "ls | xargs make"]
 RULES = ["bash", "bash(make:*)", "bash(make all:*)", "bash(make all)", "bash(git push:*)", "bash(git:*)", "bash(rm:*)", "bash(*)", "edits", "edit", "write", "read", "agent", "session",
          "sessions", "a/*", "a", "a/x", "server/tool", "((", "", " bash(ls) ", "Bash(make:*)", "shell", "bash(cp:*)\nbash(ls:*)", "sign-in", "url", "ask"]
 PERMISSIONS = ["ask", "edits", "auto", "all", "never"]
@@ -121,6 +121,11 @@ class Asks(Session):
             p = dict(kind=kind, toolCallId=call, url="https://x.test", intention="Look", fileName="f", diff="+a\n-b")
         if r.random() < 0.05:
             p["managedApprovalRequired"] = True
+        if r.random() < 0.15:
+            # A hook says to ask.
+            p = dict(kind="hook", toolCallId=call, toolName=r.choice([name, name, "web_fetch", "a-x", ""]), toolArgs=r.choice([args, args, json.dumps(args), "no JSON", None]))
+            if r.random() < 0.7:
+                p["hookMessage"] = r.choice(["look first", "", "ü\nx"])
         d = dict(requestId=q, permissionRequest=p)
         if r.random() < 0.03:
             d["resolvedByHook"] = True
