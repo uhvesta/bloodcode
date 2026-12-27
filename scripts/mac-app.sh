@@ -16,9 +16,16 @@ app=$PWD/dist/CheapHand.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 for kind in $kinds; do
+  # In Blood 0.0.23 every place that may trap says how far off the name of its function is, which the
+  # format of Intel Macs has no words for between two parts of a program. So a trap there says only
+  # what went wrong, and not where.
+  how="--release"
+  [ "$kind" = x64 ] && how="--release --strip-blame"
   mkdir -p "dist/$kind"
-  blood build window --release --target "macos-$kind" -o "$PWD/dist/$kind/cheaphand-desktop"
-  blood build cli.main --release --target "macos-$kind" -o "$PWD/dist/$kind/cheaphand"
+  # shellcheck disable=SC2086 # They are several.
+  blood build window $how --target "macos-$kind" -o "$PWD/dist/$kind/cheaphand-desktop"
+  # shellcheck disable=SC2086
+  blood build cli.main $how --target "macos-$kind" -o "$PWD/dist/$kind/cheaphand"
   codesign --force --sign - "dist/$kind/cheaphand"
 done
 for program in cheaphand cheaphand-desktop; do
