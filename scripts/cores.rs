@@ -23,7 +23,8 @@ fn ask(a: &Ask) -> Value {
         Ask::LoginStep { flow } => json!([flow]),
         Ask::Give { id } | Ask::Append { id } | Ask::Withdraw { id } => json!([id]),
         Ask::Pending(n) | Ask::PillWords(n) => json!([n]),
-        Ask::Stopped(n) => json!([n]),
+        Ask::Stopped(turn, times) => json!([turn, times]),
+        Ask::Models { more } => json!([more]),
         Ask::Model { id, effort, waited } => json!([id, effort, waited]),
         Ask::Tools { show } | Ask::Room { show } => json!([show]),
         Ask::Branch { at, title, rewind, start } => json!([at, title, rewind, start]),
@@ -57,7 +58,9 @@ fn told(fx: &Fx) -> Value {
         "events": fx.events,
         "calls": fx.calls.iter().map(|c| json!([c.method, c.params, ask(&c.ask)])).collect::<Vec<_>>(),
         "flags": [fx.open, fx.anew, fx.kill, fx.leave, fx.repointed],
-        "sizes": fx.sizes.as_ref().map(|s| { let mut all: Vec<_> = s.iter().collect(); all.sort(); json!(all) }),
+        "past": fx.past,
+        "models": fx.models,
+        "account": fx.account,
         "jobs": fx.jobs.iter().map(|j| json!([j.call, work(&j.work), j.command, j.timeout, runner(j.runner), j.background])).collect::<Vec<_>>(),
         "agents": fx.agents.iter().map(|a| json!([a.call, a.task, a.kind, a.background, a.session, a.title, a.model, a.named, a.effort, a.guest])).collect::<Vec<_>>(),
         "served": fx.served.iter().map(|(call, w)| json!([call, w.server, w.tool, w.args.as_ref().map(|a| [a])])).collect::<Vec<_>>(),
@@ -100,12 +103,12 @@ fn stands(c: &Core) -> Value {
     json!({
         "is": [c.ready, c.busy, c.running, c.stopping, c.compacting, c.sizing, c.failed, c.turning, c.forced, c.unanswered, c.rests, c.given_up,
             c.wording, c.squeeze, c.starting, c.greeted, c.sizes_asked, c.tiers, c.named, c.retried, c.new_turn, c.guest, c.writing, c.again, c.unfinished,
-            c.cut_off, c.locked, c.oriented, c.landing.checking, c.goes_by_itself],
+            c.cut_off, c.locked, c.oriented, c.landing.checking, c.goes_by_itself, c.end_comes],
         "tells": [c.is_idle(), c.is_new(), c.is_begun(), c.is_moving(), c.can_go_on(), c.is_unfinished(), c.is_spent(), c.asks(), c.has_tasks(),
             c.goes_on_with_line(), c.goes_alone()],
         "counts": [c.context, c.limit, c.floor, c.pill_no, c.ids, c.calls_made, c.tools_run, c.turn_from, c.sending as u64, c.model_asked as u64,
-            c.said_lines as u64, c.compact_at()],
-        "words": [c.model, c.effort, c.next_effort, c.title, c.hears, c.came, c.first, c.sent, c.last_answer, c.due, c.due_cost, c.own_after, c.part, c.open_goal()],
+            c.said_lines as u64, c.compact_at(), c.turns],
+        "words": [c.model, c.effort, c.next_effort, c.title, c.hears, c.came, c.first, c.sent, c.last_answer, c.walk.due, c.walk.due_cost, c.walk.own_after, c.part, c.open_goal()],
         "maybe": [c.told_intent, c.told_prompt, c.owed_after, c.begins, c.held, c.unsent],
         "mode": [json!(c.mode), json!(c.permissions)],
         "stage": format!("{:?}", c.stage),
@@ -119,7 +122,8 @@ fn stands(c: &Core) -> Value {
         "items": encode(&c.items),
         "said": c.words,
         "lists": [json!(c.open_calls), json!(c.ended), json!(c.parked), json!(c.steered), json!(c.read), json!(c.notices), json!(c.left), json!(c.doomed),
-            json!(c.meant), json!(c.looked.iter().map(|l| &l.0).collect::<Vec<_>>()), json!(c.withheld.len()), json!(c.edited.is_some()), json!(c.written.is_some())],
+            json!(c.weighed),            json!(c.meant), json!(c.looked.iter().map(|l| &l.0).collect::<Vec<_>>()), json!(c.withheld.len()), json!(c.edited.is_some()), json!(c.written.is_some())],
+        "sizes": c.sizes.iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect::<Vec<_>>(),
         "moving": c.moving.as_ref().map(|m| json!([m.all, m.was, m.context, m.back])),
         "put": c.put.is_some(),
         "intent": c.intent,
@@ -248,6 +252,14 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
             };
             c.reply(a, r, now, fx);
         }
+        "models" => {
+            let r = match s.get("ok") {
+                Some(v) => Ok(v.clone()),
+                None => Err(of("why")),
+            };
+            c.reply(Ask::Models { more: s.flag("more") }, r, now, fx);
+        }
+        "glance" => fx.events.extend(c.glance(&c.opts.home.join(s.text("path")), s.num("turns") as usize)),
         "job" => {
             let d = JobDone {
                 text: of("text"),
@@ -255,6 +267,7 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
                 ok: s.flag("ok"),
                 ms: s.num("ms"),
                 shown: s.get("shown").and_then(Value::as_str).map(str::to_owned),
+                file: s.flag("file"),
             };
             let r = match s.get("share") {
                 Some(v) => Runner::User { share: *v == json!(true) },
@@ -267,7 +280,7 @@ fn step(c: &mut Core, asks: &mut Vec<Ask>, s: &Value, fx: &mut Fx) {
             c.task_started(&t, s.text("text"), now, fx);
         }
         "ended" => {
-            let d = JobDone { text: of("text"), status: of("status"), ok: s.flag("ok"), ms: s.num("ms"), shown: None };
+            let d = JobDone { text: of("text"), status: of("status"), ok: s.flag("ok"), ms: s.num("ms"), shown: None, file: false };
             c.task_ended(s.text("id"), &d, now, fx);
         }
         "hear" => c.hear(of("text"), now, fx),

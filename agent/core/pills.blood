@@ -20,19 +20,35 @@ pub struct Want {
 @derive(Eq, Show)
 pub struct Put { label: str, now: Vec<std.json.Value>, from: u64, to: u64, before: u64 }
 
-/// What the file of a pill holds.
+/// What is to go in the place of a pill.
 pub struct Kept {
-    label: str
     before: u64
-    after: u64
     events: Vec<std.json.Value>
-    /// The number of its checkpoint, which older files don't have.
-    n: u64
-    /// Summaries of the runtime's own that were in what it holds.
     lone: Vec<protocol.Checkpoint>
-    /// What its summary took.
-    used: protocol.Tally
 }
+
+/// What the file of a pill says, without what it holds.
+pub struct Head {
+    label: str = ""
+    before: u64 = 0
+    after: u64 = 0
+    /// The number of its checkpoint, which older files don't have.
+    n: u64 = 0
+    /// What its summary took.
+    used: protocol.Tally = protocol.Tally {}
+}
+
+/// The same, with no more of the conversation in it than what users said.
+pub struct Told {
+    head: Head = Head {}
+    messages: Vec<Record> = []
+    /// Summaries of the runtime's own that were in what it holds.
+    lone: Vec<protocol.Checkpoint> = []
+}
+
+/// A record of a message.
+@derive(Eq, Show)
+pub struct Record { id: str, content: str }
 
 /// The file with the conversation that is to go in place when the session is opened.
 pub const START: str = "start.json"
@@ -130,11 +146,13 @@ pub fn pill_in(message: str) -> Option<(str, str)> {
 
 fn content_of(e: std.json.Value) -> str { e.under("data").text("content").to_owned() }
 
-fn is_message(e: std.json.Value) -> bool {
-    if e.text("type") != "user.message" { return false }
-    let whole = agent.core.said(content_of(e))
+fn is_message(e: std.json.Value) -> bool { e.text("type") == "user.message" && theirs_in(content_of(e)) is .Some(_) }
+
+/// What the user said in the record of a message, if they did.
+fn theirs_in(content: str) -> Option<str> {
+    let whole = agent.core.said(content)
     // What another session said isn't the user's.
-    whole != "" && agent.read_from_other(whole) is .None
+    if whole == "" || agent.read_from_other(whole) is .Some(_) { .None } else { .Some(whole) }
 }
 
 pub fn conversation(r: std.json.Value) -> Vec<std.json.Value> {
@@ -359,19 +377,68 @@ pub fn agent.Core.uncompact(mut c: agent.Core, id: str, mut fx: agent.Fx) needs 
     let id = id[0..].clone()
     if id == "" { for p in c.points { if pill_in(p.text) is .Some((last, _)) { id = last } } }
     if id == "" { return fx.note("Nothing is compacted here.") }
-    if c.kept(id) is .None { return fx.note("What this pill holds can't be read any more.") }
+    let file = c.file_of(id)
+    if file is .None || told(file ?? "") is .None { return fx.note("What this pill holds can't be read any more.") }
     c.compacting = true
     fx.call("session.getMessages", c.own_id(), .PillBack { id })
 }
 
-fn agent.Core.kept(c: agent.Core, id: str) -> Option<Kept> needs { rt.Disk } {
+fn agent.Core.file_of(c: agent.Core, id: str) -> Option<str> needs { rt.Disk } {
     if !is_id(id) { return .None }
-    let whole = agent.text_of_file(c.pill_path("$id.json")) ?? return .None
-    let v = serde.parse(whole) catch { _ => return .None }
-    .Some(Kept {
-        label: v.text("label").to_owned(), before: v.num("before"), after: v.num("after"), events: agent.items_of(v.under("events")), n: v.num("n")
-        lone: serde.from_value(v.under("lone")) ?? [], used: serde.from_value(v.under("used")) ?? protocol.Tally {}
-    })
+    agent.text_of_file(c.pill_path("$id.json"))
+}
+
+fn agent.Core.kept(c: agent.Core, id: str) -> Option<Kept> needs { rt.Disk } {
+    let v = serde.parse(c.file_of(id)?) catch { _ => return .None }
+    .Some(Kept { before: v.num("before"), events: list_out_of(mut v, "events"), lone: serde.from_value(v.under("lone")) ?? [] })
+}
+
+/// The list under `key`, which can be long, without a copy of it.
+fn list_out_of(mut v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if serde.take_key(mut v, key) is .Some(list) { move_items(list, mut out) }
+    out
+}
+
+fn move_items(move v: std.json.Value, mut out: Vec<std.json.Value>) {
+    let .List { items } = move v else { return }
+    for i in 0..items.len() { out.push(std.mem.replace(mut items[i], .Null)) }
+}
+
+/// A number under this name, 0 where there is none, and nothing where something else stands.
+fn number_in(n: std.json.DocNode, key: str) -> Option<u64> { if n.get(key) is .Some(x) { x.as_u64() } else { .Some(0) } }
+
+fn head_of(root: std.json.DocNode) -> Option<Head> {
+    let out = Head { before: number_in(root, "before")?, after: number_in(root, "after")?, n: number_in(root, "n")? }
+    if root.get("label") is .Some(l) { out.label = l.as_str()? }
+    if root.get("used") is .Some(u) { out.used = serde.from_value(u.to_value()) catch { _ => return .None } }
+    .Some(out)
+}
+
+fn words_in(n: Option<std.json.DocNode>) -> str { if n is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// What the file of a pill says, or nothing where it isn't one. It can hold thousands of records, and
+/// all of them as values take many times its room. So it is read in place, and only what is asked for
+/// is copied.
+pub fn told(file: str) -> Option<Told> {
+    let doc = std.json.Doc.parse(file) catch { _ => return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let out = Told { head: head_of(root)? }
+    if root.get("lone") is .Some(l) { out.lone = serde.from_value(l.to_value()) catch { _ => return .None } }
+    let events = root.get("events") ?? return .Some(out)
+    if !events.is_array() { return .None }
+    let all = events.elems()
+    while all.next(events) is .Some(e) {
+        if !e.is_object() { return .None }
+        let content: str = ""
+        if e.get("data") is .Some(d) {
+            if !d.is_object() { return .None }
+            content = words_in(d.get("content"))
+        }
+        if words_in(e.get("type")) == "user.message" { out.messages.push(Record { id: words_in(e.get("id")), content }) }
+    }
+    .Some(out)
 }
 
 // ------------------------------------------------------------ checkpoints
@@ -395,10 +462,11 @@ pub fn agent.Core.checkpoints(c: agent.Core) -> Vec<protocol.Checkpoint> needs {
 
 fn agent.Core.checkpoints_in(c: agent.Core, message: str, mut out: Vec<protocol.Checkpoint>) needs { rt.Disk } {
     let .Some((id, whole)) = pill_in(message) else { return }
-    let .Some(kept) = c.kept(id) else { return }
-    for e in kept.events { if holds(e) is .Some(_) { c.checkpoints_in(content_of(e), mut out) } }
-    out.append_cloned(kept.lone)
-    out.push(protocol.Checkpoint { n: kept.n, label: kept.label.clone(), text: whole, before: kept.before })
+    let kept = told(c.file_of(id) ?? return) ?? return
+    // Of those only what stands for a pill has any.
+    for e in kept.messages { c.checkpoints_in(e.content, mut out) }
+    out.append_move(kept.lone)
+    out.push(protocol.Checkpoint { n: kept.head.n, label: kept.head.label.clone(), text: whole, before: kept.head.before })
 }
 
 fn agent.Core.next_checkpoint(c: agent.Core) -> u64 needs { rt.Disk } {
@@ -442,9 +510,21 @@ pub fn agent.Core.put_back(mut c: agent.Core, r: std.json.Value, id: str, now: u
 
 /// Shows what a pill holds.
 pub fn agent.Core.read_pill(c: agent.Core, id: str, mut fx: agent.Fx) needs { rt.Disk } {
-    let .Some(kept) = c.kept(id) else { return fx.note("What this pill holds can't be read any more.") }
-    fx.events.push(.PillRead { id: id.clone(), events: c.events_of(kept.events) })
+    let lost = "What this pill holds can't be read any more."
+    let file = c.file_of(id) ?? return fx.note(lost)
+    let doc = std.json.Doc.parse(file) catch { _ => return fx.note(lost) }
+    let events = doc.root().get("events") ?? return fx.note(lost)
+    if !events.is_array() { return fx.note(lost) }
+    let t = Telling {}
+    let all = events.elems()
+    // One after the other, since all of it as values takes many times the room.
+    while all.next(events) is .Some(e) { c.tell_held(mut t, serde.parse(std.text.from_utf8_slice(e.raw_bytes()) ?? "") ?? .Null) }
+    c.changed_in(t.turn, mut t.then.events)
+    fx.events.push(.PillRead { id: id.clone(), events: t.then.events })
 }
+
+/// How far what a pill holds is told.
+struct Telling { then: agent.Fx = agent.Fx {}, turn: str = "", last: Option<str> = .None }
 
 /// The files that the turn changed, where it did.
 fn agent.Core.changed_in(c: agent.Core, turn: str, mut out: Vec<protocol.Event>) {
@@ -452,39 +532,38 @@ fn agent.Core.changed_in(c: agent.Core, turn: str, mut out: Vec<protocol.Event>)
 }
 
 fn agent.Core.events_of(c: agent.Core, events: Vec<std.json.Value>) -> Vec<protocol.Event> needs { rt.Disk } {
-    let then = agent.Fx {}
-    let turn = ""
-    let last: Option<str> = .None
-    for e in events {
-        if e.text("type") == "user.message" {
-            let id = e.text("id").to_owned()
-            if std.mem.replace(mut last, .Some(id.clone())) is .Some(b) { then.events.append_move(c.own_events(b)) }
-            if c.known_files.contains(id) {
-                then.events.append_move(c.own_events(id))
-                c.changed_in(turn, mut then.events)
-                turn = id
-            }
-        }
-        if c.pill_event(e) is .Some(p) {
-            then.events.push(p)
-            continue
-        }
-        agent.events.show(e.text("type").to_owned(), e.under("data"), mut then)
-        let n = then.events.len()
-        if n > 0 && then.events[n - 1] is .User { text: t } {
-            let whole = c.picked_up(t)
-            then.events[n - 1] = .User { text: whole }
-            agent.events.sent_at(e, mut then)
+    let t = Telling {}
+    for e in events { c.tell_held(mut t, e) }
+    c.changed_in(t.turn, mut t.then.events)
+    t.then.events
+}
+
+fn agent.Core.tell_held(c: agent.Core, mut t: Telling, e: std.json.Value) needs { rt.Disk } {
+    if e.text("type") == "user.message" {
+        let id = e.text("id").to_owned()
+        if std.mem.replace(mut t.last, .Some(id.clone())) is .Some(b) { t.then.events.append_move(c.own_events(b)) }
+        if c.known_files.contains(id) {
+            t.then.events.append_move(c.own_events(id))
+            c.changed_in(t.turn, mut t.then.events)
+            t.turn = id
         }
     }
-    c.changed_in(turn, mut then.events)
-    then.events
+    if c.pill_event(e) is .Some(p) { return t.then.events.push(p) }
+    agent.events.show(e.text("type").to_owned(), e.under("data"), mut t.then)
+    let n = t.then.events.len()
+    if n > 0 && t.then.events[n - 1] is .User { text: said } {
+        let whole = c.picked_up(said)
+        t.then.events[n - 1] = .User { text: whole }
+        agent.events.sent_at(e, mut t.then)
+    }
 }
 
 /// The pill that a message of an earlier conversation is.
 pub fn agent.Core.pill_event(c: agent.Core, e: std.json.Value) -> Option<protocol.Event> needs { rt.Disk } {
     let id = holds(e) ?? return .None
-    let kept = c.kept(id) ?? return .None
+    let file = c.file_of(id)?
+    let doc = std.json.Doc.parse(file) catch { _ => return .None }
+    let kept = if doc.root().is_object() { head_of(doc.root())? } else { return .None }
     let message = content_of(e)
     let (_, whole) = pill_in(message) ?? return .None
     let n = kept.n
@@ -546,10 +625,10 @@ pub fn agent.Core.all_points(c: agent.Core) -> Vec<protocol.Point> needs { rt.Di
 }
 
 fn agent.Core.points_in(c: agent.Core, id: str, mut out: Vec<protocol.Point>) needs { rt.Disk } {
-    let .Some(kept) = c.kept(id) else { return }
-    for e in kept.events {
-        if holds(e) is .Some(inner) { c.points_in(inner, mut out) }
-        else if is_message(e) { out.push(protocol.Point { id: e.text("id").to_owned(), text: agent.core.said(content_of(e)) }) }
+    let kept = told(c.file_of(id) ?? return) ?? return
+    for e in kept.messages {
+        if pill_in(e.content) is .Some((inner, _)) { c.points_in(inner, mut out) }
+        else if theirs_in(e.content) is .Some(whole) { out.push(protocol.Point { id: e.id.clone(), text: whole }) }
     }
 }
 
@@ -574,9 +653,10 @@ fn agent.Core.cut(c: agent.Core, all: Vec<std.json.Value>, at: str) -> Option<Ve
 pub fn agent.Core.begins_with(c: agent.Core) -> Option<agent.swap.Moving> needs { rt.Disk } {
     let whole = agent.text_of_file(c.pill_path(START)) ?? return .None
     let v = serde.parse(whole) catch { _ => return .None }
-    let all = if v.is_array() { agent.items_of(v) } else { agent.items_of(v.under("events")) }
+    let (all, whole): (Vec<std.json.Value>, bool) = ([], v.is_array())
+    if whole { move_items(std.mem.replace(mut v, .Null), mut all) } else { all = list_out_of(mut v, "events") }
     if all.is_empty() { return .None }
-    .Some(agent.swap.Moving { all, was: agent.items_of(v.under("was")) })
+    .Some(agent.swap.Moving { all, was: list_out_of(mut v, "was") })
 }
 
 /// Puts it in place of what the runtime `has`.

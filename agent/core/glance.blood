@@ -1,0 +1,117 @@
+/// The end of a conversation, read from the runtime's records before there is a runtime. It takes as
+/// long for a session of 20,000 turns as for one of ten. What the runtime says of the conversation is
+/// what counts, and whoever shows this compares the two once that is there.
+namespace agent.glance
+
+/// How much of the end is read at first, and at most.
+const LEAST: u64 = 524_288
+const MOST: u64 = 8_388_608
+
+/// The records that tell what was said and done.
+const TOLD: [str; 5] = ["user.message", "assistant.message", "tool.execution_start", "tool.execution_complete", "session.compaction_complete"]
+/// The runtime writes the kind first.
+const BEGIN: str = "{\"type\":\""
+
+/// How far the records are told: the messages whose turn's changes, commands and costs are to be told
+/// next.
+@derive(Eq, Show, Default)
+pub struct Walk {
+    due: str = ""
+    own_after: str = ""
+    due_cost: str = ""
+}
+
+/// Whether the record that is this line is of the kind, or may be.
+fn is_of(line: [u8], kind: str) -> bool {
+    if !line.starts_with(BEGIN) { return true }
+    let from = BEGIN.len()
+    let to = from + kind.len()
+    line.len() > to && line[from..to].starts_with(kind) && line[to] == '"'
+}
+
+/// The records at the end of the file, the oldest first: `turns` messages at least, if there are as
+/// many, and whether these are all.
+fn end_of(path: str, turns: u64) -> Option<(Vec<std.json.Value>, bool)> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd) catch { _ => return .None }
+    let size = LEAST
+    while true {
+        let from = if len > size { len - size } else { 0 }
+        let held = std.bytes.Bytes.new()
+        // What was written meanwhile is left alone.
+        let _ = std.sys.Fs.read_at(fd, from, len - from, mut held) catch { _ => return .None }
+        let whole = from == 0
+        if whole || size >= MOST || messages_in(held.view_of(), whole) > turns { return .Some((records_in(held.view_of(), whole)?, whole)) }
+        size *= 4
+    }
+    .None
+}
+
+/// Where the first whole line begins and the last one ends, which may still be on its way.
+fn lines_at(bytes: [u8], whole: bool) -> (u64, u64) {
+    let begin: u64 = if whole { 0 } else if std.bytes.find_byte_opt(bytes, '\n') is .Some(i) { i + 1 } else { bytes.len }
+    let end: u64 = if std.bytes.rfind_byte(bytes, '\n') is .Some(i) { i + 1 } else { 0 }
+    (begin, std.num.max(begin, end))
+}
+
+fn messages_in(bytes: [u8], whole: bool) -> u64 {
+    let n: u64 = 0
+    let (at, end) = lines_at(bytes, whole)
+    while at < end {
+        let to = std.bytes.find_byte(bytes, at, end, '\n')
+        if to > at && is_of(bytes[at..to], TOLD[0]) { n += 1 }
+        at = to + 1
+    }
+    n
+}
+
+/// Those that tell something, or nothing where one of them can't be read.
+fn records_in(bytes: [u8], whole: bool) -> Option<Vec<std.json.Value>> {
+    let out: Vec<std.json.Value> = []
+    let (at, end) = lines_at(bytes, whole)
+    while at < end {
+        let to = std.bytes.find_byte(bytes, at, end, '\n')
+        let line = bytes[at..to]
+        at = to + 1
+        let told = false
+        for k in TOLD { if is_of(line, k) { told = true; break } }
+        if line.len() == 0 || !told { continue }
+        let words = std.text.from_utf8_slice(line) catch { _ => return .None }
+        out.push(serde.parse(words) catch { _ => return .None })
+    }
+    .Some(out)
+}
+
+fn is_message(e: protocol.Event) -> bool { e is .User | .Told | .Pill }
+
+/// Whether the runtime has something of it, which it tells as `Event.Past`.
+pub fn agent.Core.resumes(c: agent.Core) -> bool { c.resuming }
+
+/// The last of what was said, with `turns` messages of the user's at least, as it is told once the
+/// runtime is there. Nothing where only that knows.
+pub fn agent.Core.glance(c: agent.Core, records: str, turns: u64) -> Vec<protocol.Event> needs { rt.Disk } {
+    // It begins with another conversation than the one that the runtime has.
+    if c.begins_with() is .Some(_) { return [] }
+    let .Some((all, whole)) = end_of(records, turns) else { return [] }
+    // How many there were before is only known from all of them.
+    let from: u64 = 0
+    for i in 0..all.len() { if all[i].text("type") == TOLD[4] { from = i + 1 } }
+    let begun = whole && from == 0
+    let (fx, walk) = (agent.Fx {}, Walk {})
+    let nothing: std.json.Value = .Null
+    for i in from..all.len() {
+        let e = all[i]
+        let kind = e.text("type").to_owned()
+        let data = e.get_view("data") ?? nothing
+        let message = kind == TOLD[0]
+        if data.text("parentToolCallId") != "" || !(begun || message) { continue }
+        if message { let _ = c.tell_message(e, mut walk, mut fx) } else { agent.events.tell_record(kind, data, mut fx) }
+        if !std.mem.replace(mut begun, true) {
+            // What the message before it still has to tell belongs further up.
+            while !fx.events.is_empty() && !is_message(fx.events[0]) { let _ = fx.events.try_remove(0) }
+        }
+    }
+    if c.parts_owed().is_empty() && !fx.events.is_empty() { c.tell_rest(mut walk, mut fx) }
+    fx.events
+}

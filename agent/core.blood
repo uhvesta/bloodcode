@@ -30,13 +30,15 @@ pub enum agent.Ask {
     Pending(u64)
     /// Stops the summary that is being written.
     GiveUp
-    Models
+    /// With `more` it is what was known before, and the new list follows.
+    Models { more: bool }
     Quota
     /// `waited`: it had to wait.
     Model { id: str, effort: str, waited: bool }
     Compact
-    /// Whether a turn still runs, after it was stopped or this was asked so many times before.
-    Stopped(u64)
+    /// Whether the turn of this number still runs, after it was stopped or this was asked so many
+    /// times before.
+    Stopped { turn: u64, times: u64 }
     /// How full the context is, to know it before the next message or to show it. The runtime can
     /// only tell once the session's tools are in place.
     Tools { show: bool }
@@ -154,6 +156,8 @@ pub struct agent.Outgoing { pub method: str, pub params: std.json.Value, pub ask
 @derive(Eq, Show)
 pub struct agent.Fx {
     pub events: Vec<protocol.Event> = []
+    /// How many of these tell what was said before the session was opened, once that is known.
+    pub past: Option<u64> = .None
     /// To be done as if the user gave them now, one after the other.
     pub commands: Vec<protocol.Command> = []
     pub calls: Vec<agent.Outgoing> = []
@@ -161,8 +165,10 @@ pub struct agent.Fx {
     pub open: bool = false
     /// Close it before that, since it is there already with nothing in it.
     pub anew: bool = false
-    /// Which models are small, as Copilot just said.
-    pub sizes: Option<Map<str, bool>> = .None
+    /// Tell which models there are.
+    pub models: Option<protocol.Listing> = .None
+    /// The runtime works for this account, or for nobody.
+    pub account: Option<str> = .None
     pub jobs: Vec<agent.JobSpec> = []
     pub agents: Vec<agent.AgentSpec> = []
     /// Calls of the tools of MCP servers, and what each wants.
@@ -281,6 +287,8 @@ pub struct agent.Core {
     pub servers: agent.Servers = agent.Servers {}
     /// Tool calls that can't work, with the reason, which needed no answer.
     doomed: Vec<(str, str)> = []
+    /// The calls that were judged, each with its command. A hook can let one run without.
+    weighed: Vec<(str, str)> = []
     /// The files of calls that were judged and haven't run yet.
     looked: Vec<(str, agent.filetools.Seen)> = []
     pub title: str = ""
@@ -320,11 +328,10 @@ pub struct agent.Core {
     /// Pictures that messages may name, with their full paths.
     pub images: Map<str, str> = Map.new()
     resuming: bool = false
-    /// The message whose turn's files are to be shown next.
-    due: str = ""
-    /// What the user ran themselves, and the message after which that is to be shown next.
+    /// How far the records are told.
+    walk: agent.glance.Walk = agent.glance.Walk {}
+    /// What the user ran themselves.
     pub own: Vec<agent.OwnCall> = []
-    own_after: str = ""
     old_points: Vec<protocol.Point> = []
     /// The conversation as the model sees it.
     items: agent.Items = agent.Items {}
@@ -388,8 +395,6 @@ pub struct agent.Core {
     owed_after: Option<str> = .None
     /// The prompt that a turn began with, until it is in the conversation.
     begins: Option<str> = .None
-    /// The turn that was stopped was taken for over before the runtime said that it is.
-    idle_due: bool = false
     /// The messages of the turn that are, by their ids. The runtime writes them down a moment later.
     read: Vec<(str, str)> = []
     /// How many the runtime hasn't said it has. A stop that comes before it has one doesn't stop it.
@@ -405,6 +410,11 @@ pub struct agent.Core {
     /// The runtime works on a turn, or was given one. The session is also busy between two of them.
     running: bool = false
     stopping: bool = false
+    /// How many turns there were.
+    turns: u64 = 0
+    /// The last turn was taken for over before the runtime told its end, which may still come once
+    /// the next one is on its way.
+    end_comes: bool = false
     /// The user stopped it, and nothing was said to it since.
     rests: bool = false
     failed: bool = false
@@ -424,8 +434,6 @@ pub struct agent.Core {
     /// What it used, and whether the user's next message begins another turn.
     pub ledger: agent.Ledger = agent.Ledger {}
     new_turn: bool = false
-    /// The message whose turn's cost is to be told next.
-    due_cost: str = ""
     /// The last message came from another session.
     guest: bool = false
     /// The sessions that calls were found to be about when they were asked about.
@@ -751,7 +759,7 @@ pub fn agent.Core.command(mut c: agent.Core, move cmd: protocol.Command, now: u6
             c.after_plan = .None
             c.switch_model(id, effort, mut fx)
         }
-        .Models => c.list_models(mut fx)
+        .Models { listing } => c.list_models(listing, mut fx)
         // The engine answers it, which knows of other sessions too.
         .Usage => {}
         .Quota => if !c.opts.own_provider { fx.call("account.getQuota", serde.none(), .Quota) }
@@ -854,6 +862,7 @@ pub fn agent.Core.place_gone(c: agent.Core, mut fx: agent.Fx) -> bool needs { rt
 pub fn agent.Core.begin(mut c: agent.Core, now: u64, mut fx: agent.Fx) {
     if c.busy { return }
     c.busy = true
+    c.turns += 1
     c.new_turn = true
     c.rests = false
     c.stops_no_more()
@@ -938,7 +947,7 @@ pub fn agent.Core.abort(mut c: agent.Core, mut fx: agent.Fx) needs { rt.Disk } {
 
 /// Stops the turn once the runtime has what it was given.
 pub fn agent.Core.stop_turn(c: agent.Core, mut fx: agent.Fx) {
-    if c.sending == 0 { fx.call("session.abort", c.own_id(), .Stopped(0)) }
+    if c.sending == 0 { fx.call("session.abort", c.own_id(), .Stopped { turn: c.turns, times: 0 }) }
 }
 
 /// The runtime has a prompt.
@@ -948,13 +957,14 @@ pub fn agent.Core.was_sent(mut c: agent.Core, mut fx: agent.Fx) {
 }
 
 /// The runtime says when a turn that was stopped is over, but not where it had yet to begin.
-pub fn agent.Core.is_stopped(mut c: agent.Core, r: std.json.Value, times: u64, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
-    if !c.stopping || !c.running || !(c.stage is .None) { return }
+pub fn agent.Core.is_stopped(mut c: agent.Core, r: std.json.Value, turn: u64, times: u64, now: u64, mut fx: agent.Fx) needs { rt.Disk } {
+    // It may be late word of a turn that is over.
+    if !c.stopping || !c.running || turn != c.turns || !(c.stage is .None) { return }
     if times < MOST_ASKED {
-        fx.call("session.metadata.isProcessing", c.own_id(), .Stopped(times + 1))
+        fx.call("session.metadata.isProcessing", c.own_id(), .Stopped { turn, times: times + 1 })
     } else if r.under("processing") == std.json.Value.Bool(false) {
-        c.idle_due = c.begins is .None
         c.never_began(mut fx)
+        c.end_comes = true
         c.turn_over(true, now, mut fx)
     }
 }
@@ -1042,9 +1052,9 @@ pub fn agent.Core.switch_model(mut c: agent.Core, id: str, effort: str, mut fx: 
     fx.call("session.model.switchTo", c.of(params), .Model { id: id.clone(), effort: effort.clone(), waited: c.does_one() })
 }
 
-pub fn agent.Core.list_models(c: agent.Core, mut fx: agent.Fx) {
+pub fn agent.Core.list_models(c: agent.Core, listing: protocol.Listing, mut fx: agent.Fx) {
     if !c.opts.own_provider {
-        fx.call("models.list", serde.none(), .Models)
+        fx.models = .Some(listing)
     } else if c.opts.models.is_empty() {
         fx.events.push(.Models {
             list: []
@@ -1101,9 +1111,8 @@ pub fn agent.Core.run_tool(mut c: agent.Core, data: std.json.Value, mut fx: agen
     }
     if c.wish(name, args) is .Some(wish) { return fx.served.push((call, wish)) }
     let .Some(doer) = c.tools.doer(name) else { return refuse(mut fx, call, "There is no such tool.") }
-    // Where a hook has let it run, nobody has asked the rules yet.
     let to_other = doer is .Agent && args.text("session") != ""
-    if c.rules.forbids(if to_other { "session" } else { name }, args.text("command").to_owned()) is .Some(why) {
+    if c.holds_back(call, if to_other { "session" } else { name }, args.text("command").to_owned()) is .Some(why) {
         return refuse(mut fx, call, "not run: $why")
     }
     let limit = if args.num("timeout") == 0 { c.opts.bash_timeout } else { std.num.min(args.num("timeout"), 86_400) }
@@ -1112,7 +1121,7 @@ pub fn agent.Core.run_tool(mut c: agent.Core, data: std.json.Value, mut fx: agen
         .Ask => return c.ask_user(call, args.unpacked(), mut fx)
         .Servers(_) | .Served(_) => return
         .Progress => return fx.progress.push((call, args.unpacked()))
-        .File => return c.work_on_file(call, name, args, mut fx)
+        .File => c.work_on_file(call, name, args, mut fx) ?? return
         .Bash => {
             let command = args.text("command").to_owned()
             if text.is_blank(command) { return refuse(mut fx, call, "bash: command is empty; nothing was run") }
@@ -1151,17 +1160,21 @@ fn agent.Core.hand_on(mut c: agent.Core, call: str, args: std.json.Value, mut fx
 }
 
 /// A tool for files, whose file must be as it was when the user let it.
-fn agent.Core.work_on_file(mut c: agent.Core, call: str, tool: str, args: std.json.Value, mut fx: agent.Fx) needs { rt.Disk } {
-    let f = c.file_call(tool, args) catch { why => return c.refused(call, why.text, mut fx) }
+fn agent.Core.work_on_file(mut c: agent.Core, call: str, tool: str, args: std.json.Value, mut fx: agent.Fx) -> Option<agent.JobSpec> needs { rt.Disk } {
+    let f = c.file_call(tool, args) catch { why => {
+        c.refused(call, why.text, mut fx)
+        return .None
+    } }
     if c.looked.find_index({ l => l.0 == call }) is .Some(at) {
         let same = c.looked[at].1 == f.seen()
         let _ = c.looked.try_remove(at)
         if !same {
             let path = agent.filetools.short(f.path(), c.ground.cwd)
-            return c.refused(call, "$path was changed by somebody else while this waited, so nothing was done. Read it again", mut fx)
+            c.refused(call, "$path was changed by somebody else while this waited, so nothing was done. Read it again", mut fx)
+            return .None
         }
     }
-    fx.jobs.push(agent.JobSpec { call: call.clone(), work: .File(f), command: "", timeout: 0, runner: .Model, background: false })
+    .Some(agent.JobSpec { call: call.clone(), work: .File(f), command: "", timeout: 0, runner: .Model, background: false })
 }
 
 /// What a tool for files is asked to do.
@@ -1204,7 +1217,7 @@ pub fn agent.Core.job_done(mut c: agent.Core, call: str, runner: agent.Runner, c
     }
     c.ended.push(call.clone())
     if c.stopping || !c.busy { return }
-    let end = if d.status == "" { "" } else if c.profile is .Some(p) && !p.meter { "[${d.status}]" } else { c.meter(d.status, d.ms, now) }
+    let end = if d.status == "" && d.file && c.profile is .Some(p) && p.meter { c.meter(if d.ok { "done" } else { "failed" }, d.ms, now) } else if d.status == "" { "" } else if c.profile is .Some(p) && !p.meter { "[${d.status}]" } else { c.meter(d.status, d.ms, now) }
     let parts = [body, end, text.trim_start(not_again(d.status)).to_owned()].to_vec()
     parts.retain { p => p != "" }
     c.give_result(call, std.text.join(parts, "\n"), mut fx)
