@@ -35,7 +35,7 @@ blood pkg fetch
 blood build cli.main --release -o build/cheaphand
 cp build/cheaphand ~/.local/bin/      # or anywhere on your PATH
 cheaphand setup     # fetches the Copilot runtime (about 250 MB) into ~/.cheaphand; the first start offers it too
-blood test          # without `easel`, unless clang and a Vulkan driver are there
+scripts/test.py     # the tests that can have changed since they passed, side by side
 ```
 
 The desktop app is `blood build window --release -o build/cheaphand-desktop`, on Linux with `BLOOD_CC=$PWD/scripts/cc`. It takes the `cheaphand` beside it for its server, or the first one on your PATH.
