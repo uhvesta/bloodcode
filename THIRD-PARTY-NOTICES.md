@@ -74,4 +74,4 @@ The page with a review (`review`) is that of [review-base](https://github.com/uh
 
 ## langserve
 
-`names` is built with [langserve](https://github.com/uhvesta/langserve) at commit 854ade31d417111e37770a799a084d75f022c7c8, by the owner of this repository. That repository has no licence file of its own yet.
+`names` is built with [langserve](https://github.com/uhvesta/langserve) at commit e012f19551781403ec33d46b0bdbe0163b0e4495, by the owner of this repository. That repository has no licence file of its own yet.
