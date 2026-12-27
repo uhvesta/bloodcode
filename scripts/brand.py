@@ -56,6 +56,8 @@ STAYS = [
 # What is no name: the file, what is there, and what takes its place.
 SETS = [
     ("agent/neighbour.blood", 'priv const FOLDER: str = ""', 'priv const FOLDER: str = ".cheaphand"'),
+    # No release has the app for Linux.
+    ("client/desktop.blood", '"It is at https://github.com/uhvesta/CheapHand/releases."', '"For this system you build it, as https://github.com/uhvesta/bloodcode says."'),
 ]
 
 # A folder in a project, such as ".cheaphand/hooks", in the program and in what it tells.
