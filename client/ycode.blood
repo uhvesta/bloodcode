@@ -1,0 +1,171 @@
+/// Opens local and remote files or folders in `ycode`, reusing an open `ycode` window over its
+/// door socket when one already holds the project (or its SSH mirror).
+namespace client.ycode
+
+/// The folder holding `ycode` window door sockets (`$XDG_STATE_HOME/ycode` or `~/.local/state/ycode`).
+pub fn client.ycode_door_folder(env: Map<str, str>) -> str {
+    let state = env.lookup("XDG_STATE_HOME") ?? ""
+    if state.starts_with("/") { return std.path.join(state, "ycode") }
+    let home = env.lookup("HOME") ?? ""
+    if home.is_empty() { return "" }
+    std.path.join(std.path.join(std.path.join(home, ".local"), "state"), "ycode")
+}
+
+/// The folder holding `ycode`'s local mirrors of remote SSH projects (`$XDG_CACHE_HOME/ycode/far`
+/// or `~/.cache/ycode/far`).
+pub fn client.ycode_far_folder(env: Map<str, str>) -> str {
+    let cache = env.lookup("XDG_CACHE_HOME") ?? ""
+    if cache.starts_with("/") { return std.path.join(std.path.join(cache, "ycode"), "far") }
+    let home = env.lookup("HOME") ?? ""
+    if home.is_empty() { return "" }
+    std.path.join(std.path.join(std.path.join(home, ".cache"), "ycode"), "far")
+}
+
+/// Where `ycode` mirrors `remote_path` on `host` on this computer.
+pub fn client.ycode_mirror_path(env: Map<str, str>, host: str, remote_path: str) -> str {
+    let far = client.ycode_far_folder(env)
+    if far.is_empty() || host.is_empty() { return "" }
+    let clean = if remote_path.starts_with("/") { remote_path.clone() } else { "/$remote_path" }
+    "$far/$host$clean"
+}
+
+/// Resolves `path` against `root` (or returns `root` when `path` is empty).
+pub fn client.ycode_resolve(root: str, path: str) -> str {
+    let p = text.trim(path).to_owned()
+    if p.is_empty() { return root.clone() }
+    if p.starts_with("/") || p.starts_with("~") || root.is_empty() { return p }
+    std.path.join(root, p)
+}
+
+/// Splits a trailing `:LINE` (or `:LINE:COL`) from a file argument, returning `(path, line)`.
+pub fn client.ycode_spot(raw: str) -> (str, u64) {
+    let p = text.trim(raw).to_owned()
+    let nums: Vec<u64> = []
+    while nums.len() < 2 {
+        let .Ok(at) = try p.rfind(":") else { break }
+        let tail = p[at + 1..p.len()].clone()
+        if tail.is_empty() { break }
+        let .Some(n) = (try std.num.parse_u64(tail)).ok() else { break }
+        nums.push(n)
+        p = p[0..at].clone()
+    }
+    let line: u64 = if nums.len() == 2 { nums[1] } else if nums.len() == 1 { nums[0] } else { 0 }
+    (p, line)
+}
+
+/// Human-readable `ycode` CLI argument for a local or remote target.
+pub fn client.ycode_arg(host: str, root: str, path: str, line: u64) -> str {
+    let full = client.ycode_resolve(root, path)
+    if host.is_empty() {
+        return if line > 0 { "$full:$line" } else { full }
+    }
+    if line > 0 { "$host:$full:$line" } else { "$host:$full" }
+}
+
+/// Exact arguments to pass to `ycode` when spawning a new window.
+/// For remote targets whose local mirror already exists under `~/.cache/ycode/far/HOST`, passes
+/// the mirror path (with optional `:LINE`) so `ycode` opens the file directly with SSH sync active;
+/// otherwise passes `HOST:ROOT` so `ycode` mirrors and opens the remote folder.
+pub fn client.ycode_launch_args(env: Map<str, str>, host: str, root: str, path: str, line: u64, mirror_exists: bool) -> Vec<str> {
+    let full = client.ycode_resolve(root, path)
+    if host.is_empty() {
+        return [if line > 0 { "$full:$line" } else { full }]
+    }
+    if mirror_exists {
+        let mirror = client.ycode_mirror_path(env, host, full)
+        if !mirror.is_empty() { return [if line > 0 { "$mirror:$line" } else { mirror }] }
+    }
+    let dir = if !root.is_empty() { root.clone() } else { std.path.parent(full) ?? full.clone() }
+    ["$host:$dir"]
+}
+
+/// Finds the `ycode` binary via `CHEAPHAND_YCODE`, `PATH`, or `~/.blood/bin/ycode`.
+pub fn client.find_ycode(env: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    if env.lookup("CHEAPHAND_YCODE") is .Some(set) && !set.is_empty() {
+        if (try std.sys.Fs.stat(set)) is .Ok(st) && st.kind is .File { return .Some(set) }
+    }
+    if env.lookup("PATH") is .Some(path) {
+        for dir in path.split(":") {
+            if dir.is_empty() { continue }
+            let at = std.path.join(dir, "ycode")
+            if (try std.sys.Fs.stat(at)) is .Ok(st) && st.kind is .File { return .Some(at) }
+        }
+    }
+    if env.lookup("HOME") is .Some(home) && !home.is_empty() {
+        let at = std.path.join(std.path.join(std.path.join(home, ".blood"), "bin"), "ycode")
+        if (try std.sys.Fs.stat(at)) is .Ok(st) && st.kind is .File { return .Some(at) }
+    }
+    .None
+}
+
+/// Knocks on any open `ycode` window door socket. Returns `true` if a live window accepted `path`.
+pub fn client.knock_ycode(env: Map<str, str>, path: str, line: u64) -> bool needs { std.sys.Fs, rt.Sockets, std.sys.Net, std.sys.Clock } {
+    if path.is_empty() || path.contains("\n") { return false }
+    let folder = client.ycode_door_folder(env)
+    if folder.is_empty() { return false }
+    let .Ok(entries) = try std.sys.Fs.list(folder) else { return false }
+    for e in entries {
+        if !e.name.ends_with(".sock") { continue }
+        let door = std.path.join(folder, e.name)
+        let .Ok(fd) = try rt.Sockets.connect(door) else { continue }
+        let yes = false
+        if (try std.sys.Net.send(fd, "$path\n$line\n0\ngo\n\n")) is .Ok(_) {
+            let answer = std.bytes.Bytes.new()
+            let until = std.sys.Clock.now() + 800 * rt.MILLI
+            while answer.is_empty() && std.sys.Clock.now() < until {
+                if ((try std.sys.Net.readable(fd)).ok() ?? 0) > 0 {
+                    if ((try std.sys.Net.recv_upto(fd, mut answer, 16)).ok() ?? 0) == 0 { break }
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+            }
+            yes = !answer.is_empty() && answer.view_of()[0] == 'y'
+        }
+        std.sys.Net.close_quiet(move fd)
+        if yes { return true }
+    }
+    false
+}
+
+/// Opens a local or remote file/folder in `ycode`.
+/// Returns a short confirmation message on success, or an actionable error with the CLI command.
+pub fn client.open_ycode(host: str, root: str, path: str, line: u64) -> str needs { rt.World } fails { protocol.No } {
+    let env = rt.Own.env()
+    let full = client.ycode_resolve(root, path)
+    if full.is_empty() { fail protocol.No { why: "No file or folder to open in ycode." } }
+    let shown = client.ycode_arg(host, root, path, line)
+    let knock_path = if host.is_empty() { full.clone() } else { client.ycode_mirror_path(env, host, full) }
+    if !knock_path.is_empty() && client.knock_ycode(env, knock_path, line) {
+        return "Opened $shown in ycode."
+    }
+    let mac = std.os.target() is .MacOs
+    if client.has(env, "SSH_CONNECTION") || !mac && !client.has(env, "DISPLAY") && !client.has(env, "WAYLAND_DISPLAY") {
+        let hint = if host.is_empty() { shown.clone() } else {
+            let dir = if !root.is_empty() { root.clone() } else { std.path.parent(full) ?? full.clone() }
+            "$host:$dir"
+        }
+        fail protocol.No { why: "No desktop display here to open ycode. Run locally: ycode $hint" }
+    }
+    let .Some(bin) = client.find_ycode(env) else {
+        fail protocol.No { why: "ycode isn't on PATH (set CHEAPHAND_YCODE or install ycode). Run: ycode $shown" }
+    }
+    let mirror_exists = false
+    if !host.is_empty() {
+        let mirror = client.ycode_mirror_path(env, host, full)
+        if !mirror.is_empty() && (try std.sys.Fs.stat(mirror)) is .Ok(_) { mirror_exists = true }
+    }
+    let argv: Vec<str> = [bin]
+    for a in client.ycode_launch_args(env, host, root, path, line, mirror_exists) { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) else {
+        fail protocol.No { why: "Couldn't start ycode for $shown." }
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
+    }
+    if !host.is_empty() && !mirror_exists && full != root {
+        return "Mirroring $host:${if !root.is_empty() { root } else { full }} in ycode…"
+    }
+    "Opening $shown in ycode."
+}

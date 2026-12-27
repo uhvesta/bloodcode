@@ -1,0 +1,235 @@
+/// What was said in a session, page by page. A page begins with something that was said or done, and
+/// has all that belongs to the calls it begins, also what came of them later. What belongs to a call
+/// further up is left out, and is on the page with that call.
+namespace server
+
+/// Enough for some windows full.
+const PAGE_BYTES: u64 = 49_152
+/// The longest page that a client gets.
+const LONGEST_PAGE: u64 = 4_194_304
+/// How much of what is pressed is one piece, which is opened as a whole.
+const PIECE_BYTES: u64 = 196_608
+
+/// Whether it begins something that shows, so that a page can begin with it.
+fn begins(h: protocol.Happened) -> bool {
+    // A pill that was made in between has to find what it stands for before it.
+    if h.agent is .Some(_) { return false }
+    match h.event {
+        .User { .. } | .Told { .. } | .Answer { .. } | .ToolStart { .. } => true
+        .Pill { place: .None, .. } => true
+        _ => false
+    }
+}
+
+/// The call that it belongs to.
+priv fn call_of(h: protocol.Happened) -> Option<str> {
+    if h.agent is .Some(a) { return .Some(a.clone()) }
+    match h.event {
+        .ToolEnd { id, .. } | .ToolOutput { id, .. } => .Some(id.clone())
+        .Agent { call, .. } | .Child { call, .. } => .Some(call.clone())
+        _ => .None
+    }
+}
+
+/// Which calls begin in what is looked at one after another.
+priv struct Calls { set: Set<str> = Set.new() }
+
+/// Whether it belongs to a call that began here, or to none.
+priv fn Calls.has(mut c: Calls, h: protocol.Happened) -> bool { c.goes_on(h, true) }
+
+/// Whether it belongs to a call that began here. `alone` is the answer for what belongs to none.
+priv fn Calls.goes_on(mut c: Calls, h: protocol.Happened, alone: bool) -> bool {
+    let here = match call_of(h) { .Some(k) => c.set.contains(k), .None => alone }
+    if here && h.event is .ToolStart { id, .. } { let _ = c.set.insert(id.clone()) }
+    here
+}
+
+/// Without what belongs to calls that began before.
+fn alone(move all: Vec<protocol.Happened>) -> Vec<protocol.Happened> {
+    let calls = Calls {}
+    let out: Vec<protocol.Happened> = []
+    for h in move all { if calls.has(h) { out.push(h) } }
+    out
+}
+
+/// About how much of a page it takes.
+fn page_size_of(h: protocol.Happened) -> u64 {
+    let n = match h.event {
+        .ToolEnd { output, .. } => output.len()
+        .ToolStart { args, .. } => args.len()
+        .Answer(t) | .Thinking(t) | .User(t) => t.len()
+        _ => 0
+    }
+    n + std.mem.size_of<protocol.Happened>()
+}
+
+/// A piece of what was said, pressed.
+struct Piece {
+    text: agent.Pressed
+    /// How many of its events begin something.
+    begins: u64
+    /// Its first one does.
+    first: bool
+    /// The calls that something in it belongs to, and that began before it.
+    calls: Vec<str>
+}
+
+priv fn Piece.of(all: [protocol.Happened]) -> Piece {
+    let own = Calls {}
+    let calls: Vec<str> = []
+    let begins_n: u64 = 0
+    let whole = ""
+    for h in all {
+        if !own.has(h) {
+            if call_of(h) is .Some(c) && !calls.contains(c) { calls.push(c) }
+        }
+        if begins(h) { begins_n += 1 }
+        whole.push("${serde.encode(h.to_params())}\n")
+    }
+    let first = !all.is_empty() && begins(all[0])
+    Piece { text: agent.Pressed.of(whole), begins: begins_n, first, calls }
+}
+
+fn Piece.open(p: Piece) -> Vec<protocol.Happened> { happened_in(p.text) }
+
+/// These in pieces.
+fn pieces(all: [protocol.Happened]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from: u64 = 0
+    let much: u64 = 0
+    for i in 0..all.len() {
+        much += page_size_of(all[i])
+        if much >= PIECE_BYTES || i + 1 == all.len() {
+            out.push(Piece.of(all[from..i + 1]))
+            from = i + 1
+            much = 0
+        }
+    }
+    out
+}
+
+/// How much of what was said a client wants.
+@derive(Copy, Eq, Show, Default)
+struct Wants {
+    /// So many bytes, or as many as are usual.
+    size: u64 = 0
+    /// At least so many things.
+    things: u64 = 0
+    /// Messages of the user's, with what came after them.
+    messages: u64 = 0
+}
+
+/// How many things there are that a page could begin with. What comes before the first, such as
+/// notes, counts as one more.
+fn book_len(past: [Piece], log: [protocol.Happened]) -> u64 {
+    let first: Option<bool> = if !past.is_empty() { .Some(past[0].first) } else if !log.is_empty() { .Some(begins(log[0])) } else { .None }
+    let some: u64 = if first == .Some(false) { 1 } else { 0 }
+    let total: u64 = some
+    for p in past { total += p.begins }
+    for h in log { if begins(h) { total += 1 } }
+    total
+}
+
+/// The page that ends before the `end`th thing, and with which one it begins. It begins no later
+/// than with the `first`th.
+fn book_page(past: [Piece], log: [protocol.Happened], end_in: u64, first: u64, wants: Wants) -> (Vec<protocol.Happened>, u64) {
+    let all = book_len(past, log)
+    let end = std.num.min(end_in, all)
+    // Everything that was looked at, with the number of the thing that it goes with, from 1 on.
+    let seen: Vec<(u64, protocol.Happened)> = []
+    let later_pieces: Vec<u64> = []
+    let log_later = false
+    let after = all
+    let from: u64 = 0
+    let log_begins: u64 = 0
+    for h in log { if begins(h) { log_begins += 1 } }
+    // Walk from the tail: first `log`, then `past` in reverse order.
+    let idx: u64 = past.len() + 1
+    while idx > 0 {
+        idx -= 1
+        let is_log = idx == past.len()
+        let count = if is_log { log_begins } else { past[idx].begins }
+        // What goes before the first of a piece goes with the last one before it.
+        let at = after - count
+        after = at
+        if at > end {
+            if is_log { log_later = true } else { later_pieces.push(idx) }
+            continue
+        }
+        let these: Vec<protocol.Happened> = if is_log {
+            let copy: Vec<protocol.Happened> = []
+            for h in log { copy.push(h.clone()) }
+            copy
+        } else { past[idx].open() }
+        let chunk: Vec<(u64, protocol.Happened)> = []
+        let cur = at
+        for h in move these {
+            if begins(h) { cur += 1 }
+            chunk.push((std.num.max(cur, 1), h))
+        }
+        chunk.append_move(std.mem.replace(mut seen, []))
+        seen = chunk
+        if begin_at(seen, end, first, wants) is .Some(n) {
+            from = n
+            break
+        }
+    }
+    let calls = Calls {}
+    let page: Vec<protocol.Happened> = []
+    let rest: Vec<protocol.Happened> = []
+    for (n, h) in move seen {
+        if n <= end {
+            if n > from && calls.has(h) { page.push(h) }
+        } else { rest.push(h) }
+    }
+    // What came of its calls after it.
+    if !calls.set.is_empty() {
+        for h in move rest { if calls.goes_on(h, false) { page.push(h) } }
+        let k = later_pieces.len()
+        while k > 0 {
+            k -= 1
+            let p_idx = later_pieces[k]
+            let relevant = false
+            for c in past[p_idx].calls { if calls.set.contains(c) { relevant = true; break } }
+            if relevant {
+                for h in past[p_idx].open() { if calls.goes_on(h, false) { page.push(h.clone()) } }
+            }
+        }
+        if log_later {
+            for h in log { if calls.goes_on(h, false) { page.push(h.clone()) } }
+        }
+    }
+    (page, from)
+}
+
+/// Before which thing a page begins that ends with the `end`th of these, if what it is to have is
+/// there.
+priv fn begin_at(seen: [(u64, protocol.Happened)], end: u64, first: u64, wants: Wants) -> Option<u64> {
+    let much: u64 = 0
+    let things: u64 = 0
+    let messages: u64 = 0
+    // A pill says how many messages there are before it, and which it stands for is counted from it.
+    let said: u64 = 0
+    let least_said: u64 = 0
+    let i = seen.len()
+    while i > 0 {
+        i -= 1
+        let n = seen[i].0
+        if n > end { continue }
+        let h = seen[i].1
+        much += page_size_of(h)
+        if h.event is .Pill { place: .Some((past, rest)), .. } {
+            let need = if past > 0 { std.u64.MAX } else { said + rest }
+            if need > least_said { least_said = need }
+        }
+        if !begins(h) { continue }
+        // What another session said isn't counted for that.
+        if h.event is .User { .. } | .Pill { .. } { said += 1 }
+        things += 1
+        if h.event is .User { .. } { messages += 1 }
+        let least = std.num.clamp(wants.size, PAGE_BYTES, LONGEST_PAGE)
+        let enough = much >= least && things >= wants.things && messages >= wants.messages
+        if enough && n <= first && said >= least_said { return .Some(n - 1) }
+    }
+    .None
+}

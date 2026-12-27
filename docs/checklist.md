@@ -108,6 +108,7 @@ Each line has three marks:
 | `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
 | `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
 | `CHEAPHAND_NEIGHBOUR` · ours alone, for the one that is installed: another folder of the Rust app beside it than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
+| `CHEAPHAND_YCODE` · ours alone: path to the `ycode` binary (or `ycode` on `PATH`) used for IDE editing and viewing remote files | x | x |  |
 | `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | x | x |
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | x |
@@ -193,6 +194,7 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | x |
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. cheaphand mcp add writes one. | x | x | x |
+| `copilot_list` · flag, by itself `false`. List Copilot CLI sessions alongside CheapHand sessions and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no session | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
 | A project's own `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | x |
@@ -293,6 +295,9 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/login` · sign in to GitHub Copilot. What it asks the server for is tested and compared, but not the code that GitHub gives | x | ~ | ~ |
 | `/detach` · leave while the model goes on | x | x | x |
 | `/quit` · leave, and end the session unless another window has it open | x | x | x |
+| `/fleet` · ours alone: open the multi-machine fleet dashboard to view, connect, create sessions on, and manage all machines from one interface | x | x |  |
+| `/ycode [FILE[:LINE]]` · ours alone: open the project or a local/remote file (at optional line) in `ycode` | x | x |  |
+| `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
 
 ## Slash commands: other names
 
@@ -320,6 +325,8 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/checkpoint` · for `/rewind` | x | x | x |
 | `/cwd` · for `/cd` | x | x | x |
 | `/machines`, `/remote` · for `/machine` | x | x | x |
+| `/hosts` · ours alone: for `/fleet` | x | x |  |
+| `/edit`, `/ide` · ours alone: for `/ycode` | x | x |  |
 | `/share` · for `/export` | x | x | x |
 | `/plugin` · for `/plugins` | x | x | x |
 | `/schedule` · for `/schedules` | x | x | x |
@@ -846,6 +853,8 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | the tree in a small window · the tree | x | x | x |
 | the tree with all its keys · the tree | x | x | x |
 | what is known of an intent · the tree | x | x | x |
+| shell mode · plain `!` shell mode chrome in the terminal | x | x | x |
+| shell mode, kept from the model · plain `!!` shell mode chrome in the terminal | x | x | x |
 | Beside the conversation: what the agent writes · from 110 columns on | x | x | x |
 | Two sessions side by side: a chat beside the session | x | x | x |
 | The status line · mode, permissions, context, credits, model, what is new; `status_command` in its place | x | x | x |

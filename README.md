@@ -2,7 +2,7 @@
 
 [CheapHand](https://github.com/uhvesta/CheapHand), a lean coding agent, written again in [Blood](https://github.com/anomalyco/blood) to see how the two languages compare for the same program.
 
-**This is work in progress.** The program for the terminal runs, with its server and its command line, and so does the desktop app, on Linux and on a Mac. All of it goes by the Rust app at commit `95e387d`.
+**Feature parity with CheapHand `b946428`.** The terminal app, local server, CLI, and desktop app all run on Blood `0.0.25` with `tca-blood-v2` stores, full multi-machine Fleet Management (`/fleet`) in both Desktop and TUI, and native `ycode` integration (`/ycode`, `/files`, and `ycode`-aligned review views with right-edge diff minimap and remote `HOST:PATH` editing).
 
 - [docs/checklist.md](docs/checklist.md) has everything the Rust app has, with what is ported, tested and compared.
 - [docs/parity.md](docs/parity.md) says how the two were held against each other, and what came of it.
@@ -33,7 +33,7 @@ It runs on GitHub's Copilot runtime, with your GitHub Copilot account or a model
 - **The model minds its own context.** The conversation is a file it can edit, and after each command it sees what the context costs.
 - **Smaller models get more help.** A session that starts with a small or cheap model gets tools to read, edit and write files and a few plain rules.
 - **Yours to change.** The prompt, the tools and the models they are for are a [profile](docs/profiles.md), which you change in the settings or in a file. A tool of your own is a file with a command in it.
-- **The rest is there.** Goals, autopilot, plan mode, permission modes and rules, sessions you can resume, rewind and fork, sub-agents, skills, plugins, hooks, MCP, pictures, and a limit of your own for when a conversation is summed up.
+- **The rest is there.** Goals, autopilot, plan mode, permission modes and rules, sessions you can resume, rewind and fork, sub-agents, skills, plugins, hooks, MCP, pictures, multi-machine Fleet management (`/fleet`), `ycode` IDE & remote file viewing (`/ycode`, `/files`), and a limit of your own for when a conversation is summed up.
 
 The agent runs in a small local server. The terminal window talks to it over RPC, and any other front end can do the same: see [docs/rpc.md](docs/rpc.md). [Beside Copilot CLI and Claude Code](docs/beside.md) goes through what those have, and says what is here and what is left out and why.
 
@@ -41,14 +41,14 @@ The agent runs in a small local server. The terminal window talks to it over RPC
 
 ## Build
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.23, on Linux or macOS.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25, on Linux or macOS.
 
 ```sh
 blood pkg fetch
 blood build cli.main --release -o build/cheaphand
 cp build/cheaphand ~/.local/bin/      # or anywhere on your PATH
 cheaphand setup     # fetches the Copilot runtime (about 250 MB) into ~/.cheaphand; the first start offers it too
-scripts/test.py     # the tests that can have changed since they passed, side by side
+scripts/test.py     # incremental tests side by side (--fast for rapid package iteration, --full for release benchmarks)
 ```
 
 The desktop app is `blood build window --release -o build/cheaphand-desktop`, on Linux with `BLOOD_CC=$PWD/scripts/cc`. It takes the `cheaphand` beside it for its server, or the first one on your PATH.

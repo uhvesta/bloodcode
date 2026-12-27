@@ -125,9 +125,29 @@ What differs beyond the spread:
 
 The server is started with `BLOOD_RT_NOCACHE=1`, which has Blood give small blocks straight to the C library. Without it a thread that ended keeps about 30 KB for a small thing that it left, and the server had 18.9 MB after the 12 rounds, and 8.8 with it, in a run of a build shortly before this one. It costs about a quarter more instructions, which are in the table.
 
-Some of what is left is Blood's own (0.0.23), and `testkit/limits.blood` shows it with a few lines each:
+Some of what is left is Blood's own (`0.0.25`), and `testkit/limits.blood` shows it with a few lines each:
 
 - `std.sync.wait_any` with a descriptor and a channel looks once a second, whatever the deadline: 6 times in 5.5 s. `rt.wait_any` stands in for its `Poll` and wakes once.
 - A channel never gives back the room of its longest queue, and has it twice: 20 MB after 10 MB went through at once, until it is released. So large things go through as a `Box`, and many events of one session as one `Vec`.
 - `deflate_level` gives what it made smaller with room for half of what it was made from: 986 bytes in 500,064. We copy it.
 - What is written to a program that `std.sys.spawn_io` started can't be waited for. Where the pipe to a runtime is full, it is tried again every 2 ms.
+
+## Blood `0.0.25`, `tca-blood-v2`, memory layout, and iteration speed
+
+With Blood `0.0.25`, `tca-blood-v2` (`0.2.0`), boxed `view.Body.Call(Box<Call>)` (`view.Entry` shrunk by ~63%, from ~496 B to ~184 B per entry), zero-allocation `Entry.each_text`, and `centrifuge`-guided packing across hot state and layout structs (`view.Chat` -112 B, `agent.Core` -120 B, `desktop.Sight` -80 B, `review.State` -72 B, `server.Live` -48 B, `term.Planner` -40 B, `desktop.Desk` -32 B, `term.Screen` -24 B, `boxes.{Node,St,Span,Line}` -8 to -24 B each):
+
+| Benchmark (`--release` on Linux) | Measured | Peak RSS / Memory |
+|---|---|---|
+| `cheaphand --version` / `--help` / `sessions` | 2.12 / 2.23 / 2.21 ms | — |
+| Idle server (`BLOOD_RT_NOCACHE=1`, 2 threads) | — | **496 KiB** own (`RssAnon`), **9.24 MiB** total (`VmRSS`) |
+| `term.bench_a_frame` (200×60 full redraw) | **0.19 ms** median (p95 0.22 ms) | **2.5 MiB** peak RSS |
+| `term.bench_scroll_a_long_conversation` (2,000 entries) | **0.15 ms** median (p95 0.16 ms) | **6.5 MiB** peak RSS |
+| `term.bench_lay_out_a_long_conversation` (2,000 entries) | **6.77 ms** median | **2.6 MiB** peak RSS |
+| `term.bench_widths` (Unicode / CJK / ZWJ) | **81.3 ns/iter** | **1.4 MiB** peak RSS |
+| Desktop `scenes --speed` (all 40/40 checks pass) | `1.28 ms` key / `0.95 ms` scroll / `1.30 ms` delta (10k entries); `0.18 ms` key (2k sessions); `110.5 ms` 60k-line diff; `55.3 ms` 20k-line review; `0.21 ms` tree key (3k sessions + 500 intents) | — |
+
+### Dev & test iteration times (`scripts/test.py`)
+
+- Helper and CLI test binaries build with `--dev` in dedicated slots (`for-*-dev`) outside `--full`, keeping `--release` artifacts separate for benchmarks.
+- Package-scoped runs (`scripts/test.py view/`) scope both `blood test --list` and `blood check` to the requested packages, and `--fast` skips the separate `blood check` pass for inner-loop edits.
+- Measured warm incremental iteration: `scripts/test.py --times --fast view/` compiles and runs all **229 tests in 5.8 s**; full workspace listing across all 1,920 tests takes **0.2 s**.

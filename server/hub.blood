@@ -78,6 +78,7 @@ linear struct Hub {
     /// How many AI credits may be used after the user's last word, by what they were told of last.
     most_credits: u64
     keep_warm: bool
+    copilot_list: bool
     peers: Peers
     gone: Leavers
     helpers: Helpers
@@ -159,6 +160,7 @@ fn Hub.new(s: Serving, env: Map<str, str>, token: str, inbox: Inbox) -> Hub need
         s: s.clone(), env: env.clone(), shelf: move shelf, names: move names, common: agent.Common.staying(rests * STAYS), rests,
         servers_off: if settings is .Some(c) { .Some(c.servers_off.clone()) } else { .None },
         most_credits: if settings is .Some(c) { c.most_credits } else { 0 }, keep_warm: settings is .Some(c) && c.keep_warm,
+        copilot_list: if settings is .Some(c) { c.copilot_list } else { true },
         peers: Peers.new(), gone: Leavers.new(), helpers: move helpers, live: Vec.new_linear<Live>(), intents: Keeper.load(s.home, env), shells: Shells.new(),
         token: token.clone(), notes: move notes, reports: inbox.reports.sink(),
     }
@@ -378,6 +380,7 @@ fn Hub.take(mut h: Hub, n: Note) needs { rt.World } {
         .Set => {
             h.tell_all(.Settings)
             h.look_at_servers()
+            h.look_at_list()
         }
         .Clear(c) => { let open = h.open_beside([]); h.help(.Clear { c: c.clone(), open }) }
         .Packed { ids, parcel } => h.packed(ids, parcel)
@@ -396,11 +399,12 @@ fn Hub.hear(mut h: Hub, r: agent.Report) needs { rt.World } {
             if happened.event is .Settings {
                 h.tell_all(.Settings)
                 h.look_at_servers()
+                h.look_at_list()
                 return
             }
             h.happened(session, happened)
         }
-        .Past { session, all } => for v in all { h.happened(session, protocol.Happened.of(v.clone())) }
+        .Past { session, all } => h.past_came(session, all.clone())
         .Wants { session, want } => match want {
             .Errand(e) => h.reach(session, e)
             .Gone { session: other } => h.is_let_go(other)
@@ -461,6 +465,7 @@ fn Hub.ended(mut h: Hub, session: str) needs { rt.World } {
     h.all_let_go(session)
     if h.at(session) is .Some(i) {
         if (try h.live.remove(i)) is .Ok(l) {
+            for (peer, id, _, _) in l.asks { h.reply(peer, id, .Err(protocol.RpcError.bad("The session ended before all of it was read."))) }
             let cwd = l.cwd.clone()
             Live.end(move l)
             let same = false
@@ -566,6 +571,12 @@ fn Hub.look_at_servers(mut h: Hub) needs { rt.World } {
     let same = if before is .Some(b) { b == c.servers_off } else { true }
     if same && most == c.most_credits && warm == c.keep_warm { return }
     for i in 0..h.live.len_linear() { h.live[i].word(.Servers) }
+}
+
+/// The user may want their sessions in Copilot CLI's list from now on, or no more.
+fn Hub.look_at_list(mut h: Hub) needs { rt.World } {
+    let c = agent.Config.load(h.env) catch { _ => return }
+    if std.mem.replace(mut h.copilot_list, c.copilot_list) != c.copilot_list { h.help(.Settle) }
 }
 
 /// One that was opened again has all that was said before, and no turn ends that would press it.
@@ -856,11 +867,21 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
                 h.peers.all[i].watching.retain { w => w != session }
                 h.peers.all[i].pairing.retain { w => w != session }
             }
+            if h.at(session) is .Some(i) {
+                h.live[i].wait.retain { p => p != peer }
+                h.live[i].asks.retain { a => a.0 != peer }
+            }
             h.looks(peer, session, false)
         }
         "pair" => if h.peers.at(peer) is .Some(i) {
             h.peers.all[i].pairing.retain { w => w != session }
             if p.flag("on") { h.peers.all[i].pairing.push(session.clone()) }
+        }
+        "earlier" => {
+            let before = if p.get_view("before") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            let size = if p.get_view("size") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+            h.earlier(peer, id, session, before, size)
+            return
         }
         "export" => {
             let l = h.live[i]
@@ -893,12 +914,90 @@ priv fn Hub.bring_back(mut h: Hub, session: str) needs { rt.World } {
     }
 }
 
-/// What is said of a session that was opened, or joined where `past` of it follows.
-priv fn Hub.opened(h: Hub, session: str, past: Option<u64>) -> std.json.Value needs { rt.World } {
-    serde.to_value(protocol.Opened {
-        session: session.clone(), joined: past is .Some(_), past: past ?? 0, turns: h.shelf.about(h.s.home, session).turns, intent: h.intents.all().of(session) is .Some(_),
+/// How much of what was said a client gets that has `turns` of it to read.
+priv fn wants_for(things: u64, turns: u64) -> Wants {
+    let messages = if turns > 0 { turns + 2 } else { 0 }
+    Wants { things, messages }
+}
+
+/// What the server says of a session that is opened, but for what was said in it.
+priv fn Hub.said_of(h: Hub, session: str, joined: bool) -> protocol.Opened needs { rt.World } {
+    protocol.Opened {
+        session: session.clone(), joined, turns: h.shelf.about(h.s.home, session).turns, intent: h.intents.all().of(session) is .Some(_),
         works: if h.at(session) is .Some(i) { h.live[i].works() } else { 0 },
-    })
+    }
+}
+
+/// Has the client see a session that is open already, and tells it what happened there.
+priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: Option<u64>, joined: bool) needs { rt.World } {
+    let said = h.said_of(session, joined)
+    let .Some(i) = h.at(session) else { return }
+    let all: Vec<protocol.Happened> = match last {
+        .None => h.live[i].replay()
+        .Some(least) => {
+            let (page, before) = h.live[i].last(wants_for(least, said.turns))
+            said.glance = h.live[i].has_glance()
+            if said.glance && !h.live[i].wait.contains(peer) { h.live[i].wait.push(peer) }
+            if !(said.glance && page.is_empty()) { said.before = before }
+            page.append_move(h.live[i].states())
+            page
+        }
+    }
+    said.past = all.len()
+    // That is no part of what was said before, and stays where a glance turns out to be wrong.
+    let since: Vec<str> = if said.glance { [protocol.event_line(session, it) for it in h.live[i].since()] } else { [] }
+    h.reply(peer, id, .Ok(serde.to_value(said)))
+    for it in all { h.send(peer, protocol.event_line(session, it)) }
+    for line in since { h.send(peer, line) }
+    h.send_notes(peer, session)
+    h.watch(peer, session)
+}
+
+/// Sends the page of about `size` bytes before the `end`th thing that was said, once that is known.
+priv fn Hub.earlier(mut h: Hub, peer: u64, id: std.json.Value, session: str, end: u64, size: u64) needs { rt.World } {
+    let .Some(i) = h.at(session) else { return }
+    match h.live[i].earlier(end, Wants { size }) {
+        .Some((page, before)) => h.send(peer, protocol.reply_text(id, protocol.Earlier.text(page, before)))
+        .None => h.live[i].asks.push((peer, id.clone(), end, size))
+    }
+}
+
+/// Now it is known what was said in a session before it was opened.
+priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>) needs { rt.World } {
+    let turns = h.shelf.about(h.s.home, session).turns
+    let .Some(i) = h.at(session) else { return }
+    let wait = std.mem.replace(mut h.live[i].wait, [])
+    let all_peers: Vec<u64> = []
+    for p in h.peers.all {
+        if p.watching.contains(session) && !wait.contains(p.id) { all_peers.push(p.id) }
+    }
+    if !all_peers.is_empty() {
+        // They know nothing of pages.
+        for e in events {
+            let line = protocol.event_line(session, protocol.Happened.of(e.clone()))
+            for peer in all_peers { h.send(peer, line) }
+        }
+    }
+    let past: Vec<protocol.Happened> = [protocol.Happened.of(e.clone()) for e in events]
+    let .Some(i) = h.at(session) else { return }
+    let (rest, before) = h.live[i].past_came(move events, wants_for(0, turns))
+    let asks = std.mem.replace(mut h.live[i].asks, [])
+    for peer in wait {
+        if before is .Some(b) { h.send(peer, protocol.event_line(session, protocol.Happened.of(.Earlier { before: b }))) }
+        for it in rest { h.send(peer, protocol.event_line(session, it)) }
+    }
+    for (peer, id, end, size) in asks { h.earlier(peer, id, session, end, size) }
+    let last_end: Option<protocol.Happened> = .None
+    for it in past {
+        if it.event is .ToolEnd { .. } { last_end = .Some(it.clone()) }
+        h.mind_notes(session, it)
+        h.mind_questions(session, it)
+        h.mind_reviews(session, it)
+    }
+    if last_end is .Some(end) {
+        h.write_down(session)
+        h.mind_away(session, end)
+    }
 }
 
 /// Opens a session, or joins the client to one that is open already.
@@ -912,11 +1011,7 @@ fn Hub.open(mut h: Hub, peer: u64, id: std.json.Value, how: protocol.OpenSession
             h.later.push((peer, id.clone(), o))
             return
         }
-        let past = h.live[i].replay()
-        h.reply(peer, id, .Ok(h.opened(o.resume, .Some(past.len()))))
-        for it in past { h.send(peer, protocol.event_line(o.resume, it)) }
-        h.send_notes(peer, o.resume)
-        h.watch(peer, o.resume)
+        h.join(peer, id, o.resume, o.last, true)
         return
     }
     if o.pull != "" && o.resume == "" { h.open_pull(peer, id, o); return }
@@ -960,9 +1055,11 @@ fn Hub.begin_with(mut h: Hub, peer: u64, id: std.json.Value, o: protocol.OpenSes
         }
         let _ = try agent.save_about(h.s.home, session, about)
     }
-    h.reply(peer, id, .Ok(h.opened(session, .None)))
-    h.send_notes(peer, session)
-    h.watch(peer, session)
+    if o.last is .Some(_) { h.join(peer, id, session, o.last, false) } else {
+        h.reply(peer, id, .Ok(serde.to_value(h.said_of(session, false))))
+        h.send_notes(peer, session)
+        h.watch(peer, session)
+    }
     h.announce()
 }
 
@@ -985,15 +1082,18 @@ fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { rt.World } fails
     let known = agent.load_session(h.s.home, how.resume)
     let made = beside is .None && how.maker != "" || (known is .Some(k) && (k.origin.how == agent.HANDED || k.origin.how == "agent"))
     let bounds: Option<agent.Bounds> = if beside is .Some(b) { h.bounds_of(b.0) } else { .None }
-    let s = agent.Start { intent: reports, rests: .Some(h.rests), bounds, ..how }
+    let glance: u64 = if !how.resume.is_empty() { wants_for(0, h.shelf.about(h.s.home, how.resume).turns).messages } else { 0 }
+    let s = agent.Start { intent: reports, glance, rests: .Some(h.rests), bounds, ..how }
     let a = agent.start(s, h.common, h.reports.share()) catch { e => fail protocol.RpcError.failed(e.why.clone()) }
     let session = a.id.clone()
     let held = a.bounds.clone()
+    let end = std.mem.replace(mut a.glance, .None)
     let l = Live.new(session, s.cwd, .Some(move a), s.env)
     l.beside = beside
     l.made = made
     l.reports = reports
     l.bounds = held
+    if end is .Some(g) { l.is_opening(g) }
     h.live.push_linear(move l)
     h.hold_beside(session)
     h.hold_handed(.Some(session.clone()))

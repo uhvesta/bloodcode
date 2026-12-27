@@ -1,7 +1,7 @@
-/// Keeps cheaphand's sessions out of the list of Copilot CLI, which shows every session that its
-/// runtime wrote, whichever program held it. It leaves out those whose first event names a session
-/// that they were detached from, so that is what the first event of cheaphand's gets. The CLI still
-/// opens one by its id.
+/// Keeps internal cheaphand sessions out of the list of Copilot CLI, while showing or hiding the
+/// user's own sessions according to `copilot_list`. Copilot CLI leaves out sessions whose first
+/// event names a parent they were detached from; this adds or removes that mark in place without
+/// shifting any bytes or modifying mtime.
 namespace agent.unlisted
 
 /// More than the first event ever takes.
@@ -13,11 +13,15 @@ priv const NOTHING: [str; 4] = [
 ]
 /// What the user's company settled for the models, which most often is nothing.
 priv const SETTLED: str = ",\"managedModelControls\":{"
+/// Written by Copilot CLI beside a session it noticed was detached.
+pub const NOTED: str = ".detached"
 
 /// The line without the bytes from `from` to `to`.
 priv fn without(line: str, from: u64, to: u64) -> str { "${line[..from]}${line[to..]}" }
 
 priv fn is_nothing(v: std.json.Value) -> bool { v.as_str_view() == .Some("none") || v.as_bool() == .Some(false) || v is .Null }
+
+priv fn mark_of() -> str { "\"${agent.elsewhere.HIDDEN}\":\"${agent.elsewhere.OURS}\"," }
 
 /// Takes away what a company settled, if it settled nothing.
 priv fn unsettled(line: str) -> str {
@@ -31,28 +35,48 @@ priv fn unsettled(line: str) -> str {
     without(line, from, end)
 }
 
+/// Pads `new` with spaces before its closing `}` so it is the same byte length as `line`, and checks
+/// that it still parses as the same session start event.
+priv fn in_place(line: str, new: str) -> Option<str> {
+    if new.len() > line.len() || !new.ends_with("}") { return .None }
+    let padded = "${new[..new.len() - 1]}${" ".repeat(line.len() - new.len())}}"
+    let .Ok(was) = try serde.parse(line) else { return .None }
+    let .Ok(now) = try serde.parse(padded) else { return .None }
+    let (a, b) = (was.under("data"), now.under("data"))
+    for key in ["sessionId", "context", "version"] { if a.under(key) != b.under(key) { return .None } }
+    if was.under("id") == now.under("id") { .Some(padded) } else { .None }
+}
+
 /// The first event with the mark, in as many bytes as before. `None` where it is marked already, or
 /// isn't an event that is known, or has no room.
 pub fn marked(line: str) -> Option<str> {
     if !line.starts_with(BEGINS) { return .None }
     let rest = line[BEGINS.len()..].clone()
     if rest.contains(agent.elsewhere.HIDDEN) { return .None }
-    let mark = "\"${agent.elsewhere.HIDDEN}\":\"${agent.elsewhere.OURS}\","
+    let mark = mark_of()
     // Where there is no room, it stays as it is.
-    if BEGINS.len() + mark.len() > line.len() { return .None }
+    if BEGINS.len() + mark.len() > line.len() || !rest.ends_with("}") { return .None }
     let room = line.len() - BEGINS.len() - mark.len()
-    rest = unsettled(rest)
+    // Reuse blank room left by an earlier `unmarked` before dropping optional fields.
+    let inner = text.trim_end(rest[..rest.len() - 1]).to_owned()
+    rest = "$inner}"
+    if rest.len() > room { rest = unsettled(rest) }
     for nothing in NOTHING {
         if rest.len() <= room { break }
         if (try rest.find(nothing)) is .Ok(at) { rest = without(rest, at, at + nothing.len()) }
     }
-    if rest.len() > room || !rest.ends_with("}") { return .None }
-    let new = "$BEGINS$mark${rest[..rest.len() - 1]}${" ".repeat(room - rest.len())}}"
-    let .Ok(was) = try serde.parse(line) else { return .None }
-    let .Ok(now) = try serde.parse(new) else { return .None }
-    let (a, b) = (was.under("data"), now.under("data"))
-    for key in ["sessionId", "context", "version"] { if a.under(key) != b.under(key) { return .None } }
-    if was.under("id") == now.under("id") { .Some(new) } else { .None }
+    in_place(line, "$BEGINS$mark$rest")
+}
+
+/// The first event with cheaphand's mark removed, in as many bytes as before. `None` where it has
+/// no mark of cheaphand's (including marks left by another program).
+pub fn unmarked(line: str) -> Option<str> {
+    if !line.starts_with(BEGINS) { return .None }
+    let mark = mark_of()
+    if (try line.find(mark)) is .Ok(at) { return in_place(line, without(line, at, at + mark.len())) }
+    let tail = ",${mark[..mark.len() - 1]}"
+    if (try line.find(tail)) is .Ok(at) { return in_place(line, without(line, at, at + tail.len())) }
+    .None
 }
 
 /// The first line of a file without its end, if it has one and is a text.
@@ -65,12 +89,12 @@ priv fn first_line(path: str) -> Option<str> needs { std.sys.Fs } {
     if s.ends_with("\n") { .Some(s[..s.len() - 1].clone()) } else { .None }
 }
 
-/// Marks a session of cheaphand by the file with its events. The runtime may be adding to that file
-/// meanwhile: nothing in it moves. That it can't be marked is no reason to say anything.
-priv fn mark(events: str) needs { std.sys.Fs } {
-    let .Some(line) = first_line(events) else { return }
-    let .Some(new) = marked(line) else { return }
-    try { put(events, new)? } catch { std.sys.IoError { .. } => {} }
+/// Changes the first event in place when `how` gives a replacement. Returns the resulting first line.
+priv fn change(events: str, how: str -> Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(line) = first_line(events) else { return .None }
+    let .Some(new) = how(line) else { return .Some(line) }
+    try { put(events, new)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(new)
 }
 
 priv fn put(events: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -88,20 +112,56 @@ priv fn put(events: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.set_times_fd(fd, .Omit, .At { value: used })?
 }
 
-/// Keeps a session of cheaphand out of the list.
-pub fn agent.keep_out(env: Map<str, str>, session: str) needs { std.sys.Fs } {
-    mark(std.path.join(std.path.join(agent.elsewhere.kept_in(env), session), "events.jsonl"))
+priv fn hide(dir: str) needs { std.sys.Fs } { let _ = change(std.path.join(dir, "events.jsonl"), marked) }
+
+/// Removes cheaphand's mark and any `.detached` note so Copilot CLI lists this session.
+pub fn show(dir: str) needs { std.sys.Fs } {
+    if change(std.path.join(dir, "events.jsonl"), unmarked) is .Some(first) && !first.contains(agent.elsewhere.HIDDEN) {
+        let _ = try std.sys.Fs.remove(std.path.join(dir, NOTED))
+    }
 }
 
-/// Keeps those out that were made before, or by a program that ended too soon.
-pub fn agent.keep_all_out(env: Map<str, str>) needs { std.sys.Fs } {
+priv fn wants(env: Map<str, str>, home: str) -> bool needs { std.sys.Fs } {
+    let e = env.clone()
+    e.insert("CHEAPHAND_HOME", home.clone())
+    if (try agent.Config.load(e)) is .Ok(c) { c.copilot_list } else { true }
+}
+
+priv fn is_users(s: agent.SessionInfo) -> bool { s.origin.how != agent.HANDED && !s.origin.is_beside() }
+
+/// Keeps an internal session of cheaphand out of the list.
+pub fn agent.keep_out(env: Map<str, str>, session: str) needs { std.sys.Fs } {
+    hide(std.path.join(agent.elsewhere.kept_in(env), session))
+}
+
+/// Shows or hides one session in Copilot CLI's list according to its origin and `copilot_list`.
+pub fn agent.settle(env: Map<str, str>, home: str, session: str) needs { std.sys.Fs } {
+    let kept = agent.elsewhere.kept_in(env)
+    if agent.load_session(home, session) is .Some(s) && is_users(s) && wants(env, home) {
+        show(std.path.join(kept, session))
+        if s.origin.how == "rewind" && !s.origin.from.is_empty() { hide(std.path.join(kept, s.origin.from)) }
+    } else { hide(std.path.join(kept, session)) }
+}
+
+/// Updates every cheaphand session in Copilot CLI's folder to match `copilot_list`.
+pub fn agent.settle_all(env: Map<str, str>, home: str) needs { std.sys.Fs } {
+    let known = agent.list_sessions(home)
+    let left = agent.left_for(known)
+    let users: Set<str> = Set.new()
+    for s in known {
+        if left.contains(s.id) || !is_users(s) { continue }
+        if (s.origin.how == agent.FROM_CLI || s.origin.how == agent.FROM_RUST) && s.used <= s.created { continue }
+        let _ = users.insert(s.id.clone())
+    }
+    let show_users = wants(env, home)
     let all = agent.elsewhere.kept_in(env)
     let .Ok(entries) = try std.sys.Fs.list(all) else { return }
+    let ours = Option.Some(agent.elsewhere.OURS)
     for e in entries {
         let dir = std.path.join(all, e.name)
         let .Some(r) = agent.elsewhere.record_of(dir) else { continue }
-        // One that was gone on with in the CLI belongs in its list.
-        let ours = Option.Some(agent.elsewhere.OURS)
-        if r.client_name == ours && (r.last_client_name.is_none() || r.last_client_name == ours) { mark(std.path.join(dir, "events.jsonl")) }
+        if r.client_name != ours || !rt.is_dir(agent.session_dir(home, e.name)) { continue }
+        if show_users && users.contains(e.name) && agent.elsewhere.has_words(std.path.join(dir, "events.jsonl")) { show(dir) }
+        else if r.last_client_name.is_none() || r.last_client_name == ours { hide(dir) }
     }
 }

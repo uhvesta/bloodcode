@@ -177,16 +177,19 @@ def helpers():
     return sorted(named)
 
 
-def build(which, at, made_of):
+def build(which, at, made_of, dev=False):
     """Builds it, unless it is there already, and gives its hash. `made_of` says what it is made of now."""
     at.parent.mkdir(parents=True, exist_ok=True)
-    of, now = at.with_name(at.name + '.of'), hash_of(VERSION, *made_of())
+    mode = 'dev' if dev else 'release'
+    of, now = at.with_name(at.name + '.of'), hash_of(VERSION, mode, *made_of())
     if not (at.exists() and of.exists() and of.read_text() == now):
         of.unlink(missing_ok=True)
         # In a slot of its own, or each would make the next one start over.
-        must('build', '--slot', f'for-{which}', which, '-o', str(at))
+        slot = f'for-{which}-dev' if dev else f'for-{which}'
+        extra = ['--dev'] if dev else []
+        must('build', *extra, '--slot', slot, which, '-o', str(at))
         # Otherwise somebody wrote meanwhile, and nobody knows what is in it.
-        if hash_of(VERSION, *made_of()) == now:
+        if hash_of(VERSION, mode, *made_of()) == now:
             of.write_text(now)
     return file_hash(at)
 
@@ -194,25 +197,26 @@ def build(which, at, made_of):
 class Programs:
     """Builds what tests start, once, before any of them runs, and says what came of it."""
 
-    def __init__(self, wanted, compiler):
-        self.env, self.made, self.compiler = variables(), {}, compiler
+    def __init__(self, wanted, compiler, dev=True):
+        self.env, self.made, self.compiler, self.dev = variables(), {}, compiler, dev
+        self.root = (BUILT / 'dev') if dev else BUILT
         self.also(wanted)
 
     def also(self, wanted):
-        wanted, compiler = wanted - self.made.keys(), self.compiler
+        wanted, compiler, dev, root = wanted - self.made.keys(), self.compiler, self.dev, self.root
         pool = concurrent.futures.ThreadPoolExecutor()
         for of, main, name in ((WHOLE, 'cli.main', 'cheaphand'), (HEADLESS, 'cli.headless.main', 'headless/cheaphand')):
             if of in wanted:
                 given = self.env.get(GIVES[of])
-                self.made[of] = [pool.submit(file_hash, given) if given else pool.submit(build, main, BUILT / name, lambda: [compiler, *code_of('cli')])]
-                self.env.setdefault(GIVES[of], str(BUILT / name))
+                self.made[of] = [pool.submit(file_hash, given) if given else pool.submit(build, main, root / name, lambda: [compiler, *code_of('cli')], dev)]
+                self.env.setdefault(GIVES[of], str(root / name))
         if HELPER in wanted:
             given = self.env.get(GIVES[HELPER])
             if given:
                 self.made[HELPER] = [pool.submit(file_hash, p) for p in sorted(Path(given).iterdir())]
             else:
-                self.made[HELPER] = [pool.submit(build, f'testkit.{n}.main', BUILT / 'helpers' / n, lambda: [compiler, *code_of('testkit')]) for n in helpers()]
-                self.env[GIVES[HELPER]] = str(BUILT / 'helpers')
+                self.made[HELPER] = [pool.submit(build, f'testkit.{n}.main', root / 'helpers' / n, lambda: [compiler, *code_of('testkit')], dev) for n in helpers()]
+                self.env[GIVES[HELPER]] = str(root / 'helpers')
 
     def wait(self):
         for some in self.made.values():
@@ -381,6 +385,7 @@ def main():
     p.add_argument('--all', action='store_true')
     p.add_argument('--list', action='store_true')
     p.add_argument('--full', action='store_true')
+    p.add_argument('--fast', action='store_true', help='skip separate blood check for fast inner-loop iteration')
     p.add_argument('--times', action='store_true', help='says when each part is through')
     p.add_argument('--renew', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--lanes', type=int, default=int(os.environ.get('LANES', 0)) or max(2, os.cpu_count()))
@@ -391,6 +396,7 @@ def main():
     known = packages()
     if a.renew:
         return renew(known)
+    scoped = bool(a.packages)
     chosen = [x.strip('/') for x in a.packages] or known
     for x in chosen:
         if x not in known:
@@ -401,14 +407,14 @@ def main():
     while True:
         now = state()
         found, readers, code, starts = told_by_files()
-        programs = Programs({of for name, has in starts.items() if name.split('.')[0] in chosen for of in has}, compiler)
+        programs = Programs({of for name, has in starts.items() if name.split('.')[0] in chosen for of in has}, compiler, dev=not a.full)
         from_ = time.monotonic()
-        told = json.loads(listed(list_slot(), known))
+        told = json.loads(listed(list_slot(), chosen if scoped else known))
         slow = time.monotonic() - from_ > SLOW
         if state() == now:
             break
         programs.wait()
-    if slow and 'CI' not in os.environ:
+    if slow and not scoped and 'CI' not in os.environ:
         subprocess.Popen(['nice', '-n', '19', sys.executable, __file__, '--renew'], cwd=HERE, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tests = [t for t in told['choices'] if package_of(t) in chosen]
     for t in tests:
@@ -444,7 +450,8 @@ def main():
         return 0
     with concurrent.futures.ThreadPoolExecutor(a.lanes) as pool:
         # Of the code that no test reaches. After it the list would take ten times as long, so that comes first.
-        checked = pool.submit(blood, 'check')
+        check_args = ('check', *(x + '/' for x in chosen)) if scoped else ('check',)
+        checked = None if a.fast else pool.submit(blood, *check_args)
 
         def begin(some):
             # Otherwise all that Blood runs on a machine shares as many places as there are processors, and
@@ -475,7 +482,7 @@ def main():
         take(jobs)
         measures = choose(measures)
         take(begin(measures))
-        if checked.result().returncode:
+        if checked is not None and checked.result().returncode:
             bad.append('blood check')
             print(f'\nFAILED blood check\n{(checked.result().stdout + checked.result().stderr).strip()}', flush=True)
     print(f'\n{len(todo) - len(set(bad) & {t["name"] for t in todo})} passed, {len(bad)} failed, {len(tests) - len(todo)} unchanged since they passed, in {time.monotonic() - began:.1f} s')

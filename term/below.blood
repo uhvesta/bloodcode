@@ -13,6 +13,7 @@ priv const FOR_KEYS: u64 = 30
 pub const term.ACCENT: term.Look = term.Look { ink: .Accent }
 pub const term.WARN: term.Look = term.Look { ink: .Warn }
 pub const term.PILOT: term.Look = term.Look { ink: .Pilot }
+pub const term.SHELL: term.Look = term.Look { ink: .Shell }
 
 priv struct Word { text: str, look: term.Look }
 
@@ -48,17 +49,11 @@ priv fn term.Screen.completes_something(s: term.Screen) -> bool { if s.chat.menu
 /// Whether something stands over the message box to be picked or read.
 pub fn term.Screen.covers(s: term.Screen) -> bool { s.shows_keys || s.completes_something() || s.chat.opened_paste() is .Some(_) }
 
-/// What is written begins with a command, whatever blanks stand before it.
-priv fn begins(s: term.Screen, with: str) -> bool { text.trim_start(s.editor.text()).starts_with(with) }
-
-/// A command of the user's own is being written.
-priv fn term.Screen.runs_yourself(s: term.Screen) -> bool {
-    begins(s, "!") && s.chat.questions.is_empty() && !s.covers() && !s.chat.of_agent
-}
-
-/// The color of how the session works, and first of all of that everything runs.
+/// The color of how the session works, and first of all of that everything runs. A command of
+/// the user's own has another.
 pub fn term.Screen.mode_look(s: term.Screen) -> term.Look {
-    if s.runs_yourself() || s.chat.permissions == .All { return term.WARN }
+    if s.chat.shell() is .Some(_) { return term.SHELL }
+    if s.chat.permissions == .All { return term.WARN }
     match s.chat.mode {
         .Autopilot => term.PILOT
         .Plan => term.ACCENT
@@ -96,26 +91,38 @@ pub fn term.Screen.over(s: term.Screen, width: u64) -> term.Line {
     apart(left, right, width)
 }
 
+priv fn runs_part_in(p: protocol.Permissions, mode: protocol.AgentMode, in_shell: bool) -> Word {
+    let w = runs_part(p, mode)
+    // The color of the mode, whose name isn't there.
+    if in_shell && w.look.ink != .Warn { Word { text: w.text, look: term.QUIET } } else { w }
+}
+
 /// The line under the message box: how the session works and what runs without asking, which
 /// are always there, then what goes on or which keys help, and at the right the model.
 /// With `elsewhere` what was just done is told in another place.
 pub fn term.Screen.under(s: term.Screen, width: u64, elsewhere: bool) -> term.Line {
     let (state, urgent) = s.state(elsewhere)
     let left: Vec<Word> = []
+    let shell = s.chat.shell()
     if !urgent && !s.chat.of_agent {
         let mode = s.chat.mode
-        left.push(turns(mode_part(mode), if s.chat.next.mode is .Some(m) { .Some(mode_part(m)) } else { .None }))
-        left.push(turns(runs_part(s.chat.permissions, mode), if s.chat.next.permissions is .Some(p) { .Some(runs_part(p, mode)) } else { .None }))
+        let in_shell = shell is .Some(_)
+        left.push(if shell is .Some(sh) { Word { text: sh.label(), look: term.SHELL } }
+            else { turns(mode_part(mode), if s.chat.next.mode is .Some(m) { .Some(mode_part(m)) } else { .None }) })
+        left.push(turns(runs_part_in(s.chat.permissions, mode, in_shell), if s.chat.next.permissions is .Some(p) { .Some(runs_part_in(p, mode, in_shell)) } else { .None }))
     }
     if state is .Some(w) { left.push(w.clone()) }
     // What goes on and which key stops it come first: it is news, and the facts are there again.
     let room = width.saturating_sub(MARGIN + 1)
-    let right = s.facts(room.saturating_sub(wide(left) + 2))
+    let helps = s.helps()
+    // So does the way out of a mode.
+    let first: u64 = if shell is .Some(_) && !urgent && !helps.is_empty() { term.width_of(helps[0].0) + term.width_of(helps[0].1) + 4 } else { 0 }
+    let right = s.facts(room.saturating_sub(wide(left) + first + 2))
     let l = apart(left, right, width)
     // The keys take what is left between the two.
     let free = room.saturating_sub(wide(left) + wide(right) + 2)
     let keys = term.Line {}
-    for (key, does) in s.helps() {
+    for (key, does) in helps {
         let key = term.keys.named(key, s.mac)
         if keys.width() + term.width_of(key) + term.width_of(does) + 4 > free { break }
         keys.add(" · ", term.QUIET)
@@ -133,10 +140,7 @@ pub fn term.Screen.under(s: term.Screen, width: u64, elsewhere: bool) -> term.Li
 /// The keys that help right now.
 priv fn term.Screen.helps(s: term.Screen) -> Vec<(str, str)> {
     let empty = s.editor.is_empty()
-    if s.runs_yourself() {
-        return if begins(s, "!!") { [("Enter", "runs it as you, and the model doesn't see it")] }
-            else { [("Enter", "runs it as you"), ("!!", "keeps it from the model")] }
-    }
+    if s.chat.shell() is .Some(_) && !s.covers() { return [("Esc", "leaves shell mode"), ("Enter", "runs it as you")] }
     if s.chat.menu is .Some(_) { return [("Tab", "completes"), ("Esc", "closes")] }
     if s.covers() || s.vim.normal { return [] }
     if s.chat.of_agent { return if empty { [("Esc", "goes back")] } else { [("Enter", "tells it that")] } }
@@ -167,14 +171,19 @@ priv fn term.Screen.state(s: term.Screen, elsewhere: bool) -> (Option<Word>, boo
 
 /// What the session is at, or nothing.
 priv fn term.Screen.goes_on(s: term.Screen) -> str {
+    // There Escape leaves the mode first.
+    let shell = s.chat.shell() is .Some(_)
     if s.chat.busy || s.chat.compacting {
         let what = if s.chat.compacting { "Summarizing" } else { "Working" }
         let took = s.chat.now.saturating_sub(s.chat.since) / 1000 * 1000
         let time = text.duration(took).replace(".0s", "s")
-        let esc = if s.chat.of_agent { "" } else if s.hint != "" { ", Ctrl-C stops" } else { ", Esc stops" }
+        let esc = if s.chat.of_agent || shell { "" } else if s.hint != "" { ", Ctrl-C stops" } else { ", Esc stops" }
         return "$what $time$esc"
     }
-    if s.chat.runs_own() { return "Your command runs, ${if s.hint == "" { "Esc" } else { "Ctrl-C" }} stops it" }
+    if s.chat.runs_own() {
+        let stops = if shell { "" } else if s.hint == "" { ", Esc stops it" } else { ", Ctrl-C stops it" }
+        return "Your command runs$stops"
+    }
     // The turn is over, and they aren't.
     if s.chat.still_at_work() is .Some(works) { return if s.chat.of_agent { works } else { "$works, /tasks" } }
     if s.chat.session != "" && !s.chat.ready && !s.chat.ended { "Starting the Copilot runtime" } else { "" }
@@ -342,7 +351,7 @@ priv fn keys(width: u64, mac: bool) -> Vec<term.Line> {
     let all: Vec<(str, str)> = [
         ("/", "commands")
         ("@", "name a file")
-        ("!", "run a command")
+        ("!", "run a shell command")
         ("Shift-Tab", "chat, plan, autopilot")
         ("Ctrl-P", "what runs unasked")
         ("Alt-P", "pick a model")

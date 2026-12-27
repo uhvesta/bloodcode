@@ -38,7 +38,7 @@ priv const SLACK: f32 = 3.0
 priv const LIFT: f32 = 2.0
 
 pub struct Shell {
-    pub store: tca.Store<Desk, Action, Request>
+    pub store: tca.Store<Desk, Action, Request, Slot>
     pub page: boxes.Page<Act>
     pub sight: Sight
     pub frame: boxes.Frame<Act> = boxes.Frame {}
@@ -87,7 +87,7 @@ pub struct Shell {
 
 /// A window on `desk`, with what wasn't sent the last time.
 pub fn Shell.new(move desk: Desk, move fonts: boxes.Fonts, move drafts: Drafts, mac: bool) -> Shell {
-    let s = Shell { store: tca.Store.new(move desk, reduce), page: boxes.Page.new(move fonts), sight: Sight.new(), began: (0.0, 0.0), first_taken: (boxes.Spot { pick: 0, at: 0 }, boxes.Spot { pick: 0, at: 0 }) }
+    let s = Shell { store: tca.Store.new(move desk), page: boxes.Page.new(move fonts), sight: Sight.new(), began: (0.0, 0.0), first_taken: (boxes.Spot { pick: 0, at: 0 }, boxes.Spot { pick: 0, at: 0 }) }
     s.sight.mac = mac
     s.send(.Start(drafts))
     s
@@ -123,6 +123,20 @@ pub fn Shell.asks(mut s: Shell) -> Option<Request> {
     s.store.next_request(s.store.now_ns)
 }
 
+/// Next keyed step (Cancel or Run) from the store, for callers tracking in-flight cancellation.
+pub fn Shell.next_step(mut s: Shell) -> Option<tca.Step<Request, Slot>> {
+    s.catch_up()
+    if !s.calls.is_empty() {
+        let mine = s.calls[0].clone()
+        let _ = s.calls.try_remove(0)
+        return .Some(.Run { key: .None, request: mine })
+    }
+    s.store.next_step(s.store.now_ns)
+}
+
+/// Marks an in-flight keyed effect complete.
+pub fn Shell.finish(mut s: Shell, slot: Slot) { s.store.finish(slot) }
+
 /// Time went by. Whoever has the clock says so as often as [[Desk.pace]] has it while
 /// [[Desk.moves]].
 pub fn Shell.tick(mut s: Shell) { s.send(.Tick) }
@@ -131,20 +145,20 @@ pub fn Shell.tick(mut s: Shell) { s.send(.Tick) }
 pub fn Shell.send(mut s: Shell, move a: Action) {
     s.stale = true
     // What a server tells may come by the thousand, when a session is opened. The window follows once.
-    if a is .Link(.Happened(_, _)) | .Far(_, .Happened(_, _)) { s.store.send(move a); s.behind = true; return }
+    if a is .Link(.Happened(_, _)) | .Far(_, .Happened(_, _)) { s.store.send(move a, reduce); s.behind = true; return }
     s.catch_up()
     if a is .ForPage(it, answer) { return s.for_page(it, answer) }
     if s.sight.takes_drawer(s.store.state, a) { return }
     s.follow_sent(a)
-    s.store.send(move a)
+    s.store.send(move a, reduce)
     s.keep_step()
     if s.store.state.browses {
-        s.store.send(.Browse(false))
+        s.store.send(.Browse(false), reduce)
         s.wishes.push(.PickFolder)
     }
     if s.store.state.opens is .Some(folder) {
         let f = folder.clone()
-        s.store.send(.OpenFolder(.None))
+        s.store.send(.OpenFolder(.None), reduce)
         s.wishes.push(.Open(f))
     }
 }
@@ -176,14 +190,15 @@ priv fn Shell.follow_sent(mut s: Shell, a: Action) {
     let to: Option<u64> = .None
     if sends && !text.is_blank(s.store.state.in_view().chat.draft()) { to = .Some(id) }
     if a is .DoBeside(.Submit { .. }) && s.store.state.in_view().beside is .Some(b) { to = .Some(b.id) }
-    if to is .Some(own) && s.sight.panes.find_index({ p => p.id == own }) is .Some(i) { s.sight.panes[i].follows = true }
+    if to is .Some(own) && s.sight.panes.find_index({ p => p.id == own }) is .Some(i) { s.sight.panes[i].go_to_end() }
 }
 
 /// The intent of a session with one says what its message box is for.
 priv fn hint_of(d: Desk) -> str {
-    if d.in_view().chat.box_is_for() is .Some(h) { return h.clone() }
-    let .Some(i) = d.intent_in_view() else { return MESSAGE }
-    if i.needs_intent() { "Ask, or say what you're after" } else if i.draft { "Say what to change" } else { "Steer its agent" }
+    let usual = if d.intent_in_view() is .Some(i) {
+        if i.needs_intent() { "Ask, or say what you're after" } else if i.draft { "Say what to change" } else { "Steer its agent" }
+    } else { MESSAGE }
+    box_hint(d.in_view().chat, usual)
 }
 
 /// Puts what the window keeps itself in step with the store.
@@ -194,7 +209,7 @@ fn Shell.keep_step(mut s: Shell) {
     let front = t.id
     if s.sight.filled != (t.id, t.refill) {
         s.sight.filled = (t.id, t.refill)
-        s.sight.fill(.Message, t.chat.draft())
+        s.fill_box(false, t.chat)
         s.page.offsets.insert("message", (0.0, 1.0e9))
     }
     s.sight.hint = hint_of(s.store.state)
@@ -229,7 +244,7 @@ fn Shell.keep_step(mut s: Shell) {
     let c = chat_in(s.store.state, false)
     if c.found is .Some(_) || c.reveal is .Some(_) {
         s.sight.panes[i].show_place(c)
-        s.store.send(.Do(.Revealed))
+        s.store.send(.Do(.Revealed), reduce)
     }
 }
 
@@ -248,7 +263,10 @@ priv fn Shell.put_in(mut s: Shell, beside: bool) {
     if was.0 != now.0 || was.1 == now.1 { return }
     let .Some(x) = put else { return }
     let b: Box = if beside { .Words } else { .Message }
-    s.sight.with_field(b, { mut f => f.set_caret(x.at.from, false); f.set_caret(x.at.to, true); f.put(x.text) })
+    let begins = s.sight.marks_of[if beside { 1 } else { 0 }].len()
+    let from = x.at.from.saturating_sub(begins)
+    let to = x.at.to.saturating_sub(begins)
+    s.sight.with_field(b, { mut f => f.set_caret(from, false); f.set_caret(to, true); f.put(x.text) })
     s.changed(b)
     // A button had the keys.
     s.sight.seat = .Field(b)
@@ -322,7 +340,7 @@ priv fn Shell.mind_beside(mut s: Shell) {
     if s.sight.filled_beside == (b.id, b.refill) { return }
     let new = s.sight.filled_beside.0 != b.id
     s.sight.filled_beside = (b.id, b.refill)
-    s.sight.fill(.Words, b.chat.draft())
+    s.fill_box(true, b.chat)
     s.sight.fill(.Intent, b.intent)
     if new { s.sight.seat = .Field(.Words) }
 }
@@ -452,7 +470,7 @@ priv fn Sight.middle(mut v: Sight, mut p: boxes.Page<Act>, d: Desk, area: boxes.
     let pair = !chats && !d.plan.inbox && d.pair.open && !(alone && !t.chat.questions.is_empty())
     let beside = chats || pair
     let covered = beside && alone
-    let page = !covered && (d.settings is .Some(_) || d.archive is .Some(_) || d.plan.inbox || d.page is .Some(_))
+    let page = !covered && (d.settings is .Some(_) || d.archive is .Some(_) || d.fleet_view || d.plan.inbox || d.page is .Some(_))
     v.hidden = covered || page
     let half = if beside && !covered { std.f32.max(area.w / 2.0, 0.0) } else { area.w }
     if page { v.page_of(mut p, d, .{ w: half, ..area }) } else if !covered { v.talk(mut p, d, .{ w: half, ..area }) }
@@ -466,6 +484,7 @@ priv fn Sight.middle(mut v: Sight, mut p: boxes.Page<Act>, d: Desk, area: boxes.
 priv fn Sight.page_of(mut v: Sight, mut p: boxes.Page<Act>, d: Desk, area: boxes.Area) {
     if d.settings is .Some(_) { return v.settings(mut p, d, area) }
     if d.archive is .Some(_) { return v.archive(mut p, d, area) }
+    if d.fleet_view { return v.fleet(mut p, d, area) }
     if !d.plan.inbox && d.page is .Some(_) { return v.review(mut p, d, area) }
     v.inbox(mut p, d, area)
 }
@@ -505,10 +524,18 @@ priv fn Shell.mind_drawn(mut s: Shell) {
     if !s.sight.hidden {
         let i = s.sight.pane(d.in_view().id)
         let shows = s.sight.panes[i].shows_end()
-        s.sight.panes[i].let_go(shows)
+        if s.sight.panes[i].let_go(shows) { s.stale = true }
+        if s.sight.panes[i].settle() { s.stale = true }
         let near = s.sight.panes[i].is_near_begin() && d.in_view().chat.lacks_earlier()
         if d.at_end != shows { s.send(.AtEnd(shows)) }
         if near { s.send(.Do(.NearsBegin)) }
+    }
+    let beside_id: Option<u64> = if s.store.state.in_view().beside is .Some(b) { .Some(b.id) } else { .None }
+    if beside_id is .Some(bid) {
+        let i = s.sight.pane(bid)
+        let shows = s.sight.panes[i].shows_end()
+        if s.sight.panes[i].let_go(shows) { s.stale = true }
+        if s.sight.panes[i].settle() { s.stale = true }
     }
     s.keep_caret()
 }
@@ -820,7 +847,7 @@ fn Shell.did(mut s: Shell, a: Act) {
         .Open(path) => s.wishes.push(.Open(path.clone()))
         .Fold { pane, key, beside } => {
             let i = s.sight.pane(pane)
-            s.sight.panes[i].hold()
+            s.sight.panes[i].turns(key)
             s.send(if beside { .DoBeside(.Fold(key)) } else { .Do(.Fold(key)) })
         }
         .Closes { pane, key, beside, line } => {
@@ -829,7 +856,7 @@ fn Shell.did(mut s: Shell, a: Act) {
             s.fold_from(pane, key, beside)
             if !line { s.sight.folded = .Some(Folded { pane, key, beside, top }) }
         }
-        .End(id) => { let i = s.sight.pane(id); s.sight.panes[i].follows = true; s.stale = true }
+        .End(id) => { let i = s.sight.pane(id); s.sight.panes[i].go_to_end(); s.stale = true }
         .Seat(seat) => { s.sight.seat = seat.clone(); s.stale = true }
         .Pick(row) => s.pick(row)
         .Browse(root) => { s.sight.browses = .Some(root.clone()); s.keep_step() }

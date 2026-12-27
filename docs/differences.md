@@ -144,3 +144,11 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - `cheaphand serve` that somebody starts by hand on Linux holds more memory than one that a window started, which gets `MALLOC_ARENA_MAX=2` in both apps: each session has a thread here. The tests of many sessions set it.
 - A server that has read a very long conversation keeps more of the room for it: 44 to 60 MB after 3,000 turns, where the Rust app has 24. The test of that has a limit of 75 MB in place of 35.
 - `stopping_is_heard_before_and_after` of the client is about two branches of one `select`. There is none here, and "stopping is heard while something is waited for" is in its place.
+
+## `ycode`, multi-machine Fleet Management, and `tca-blood-v2`
+
+- Instead of an embedded IDE or `uh` integration, bloodcode integrates natively with `ycode` (`client/ycode.blood`): `/ycode [FILE[:LINE]]` and `/files [QUERY]` work across local and remote (`HOST:PATH`) sessions, knock on a running `ycode` door socket (`$XDG_STATE_HOME/ycode/*.sock`) when present, and reuse `~/.cache/ycode/far/HOST` mirrors for remote sessions.
+- Review views in `review/` include `ycode`-aligned diff navigation shortcuts (`y` open in `ycode`, `s` split/unified, `f` hunks/full, `j`/`k` scroll, `n`/`p` next/prev file, `v` viewed), a `Hunks`/`Full` toggle, and a right-edge red/green diff minimap (`change_strip`).
+- Both Desktop (`desktop/shell/fleet.blood`) and TUI (`term/fleet.blood`) provide a 1:1 multi-machine Fleet Management Dashboard (`/fleet`) with live KPI counters, per-machine status/session controls, one-click `~/.ssh/config` host onboarding, and direct `ycode` remote file browsing.
+- `desktop` and `review` use `tca-blood-v2` (0.2.0) with typed `Key`/`Slot` effect management, zero-allocation steady-state reducer stepping, and deterministic `tca.Probe` / `tca.explore` verification.
+- On Blood `0.0.25`, `EPERM` maps directly to `std.sys.IoKind.NotPermitted` (no longer conflated with `IoKind.Denied`).
