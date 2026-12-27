@@ -130,11 +130,10 @@ Some of what is left is Blood's own (`0.0.25`), and `testkit/limits.blood` shows
 - `std.sync.wait_any` with a descriptor and a channel looks once a second, whatever the deadline: 6 times in 5.5 s. `rt.wait_any` stands in for its `Poll` and wakes once.
 - A channel never gives back the room of its longest queue, and has it twice: 20 MB after 10 MB went through at once, until it is released. So large things go through as a `Box`, and many events of one session as one `Vec`.
 - `deflate_level` gives what it made smaller with room for half of what it was made from: 986 bytes in 500,064. We copy it.
-- What is written to a program that `std.sys.spawn_io` started can't be waited for. Where the pipe to a runtime is full, it is tried again every 2 ms.
 
 ## Blood `0.0.25`, `tca-blood-v2`, memory layout, and iteration speed
 
-With Blood `0.0.25`, `tca-blood-v2` (`0.2.0`), boxed `view.Body.Call(Box<Call>)` (`view.Entry` shrunk by ~63%, from ~496 B to ~184 B per entry), zero-allocation `Entry.each_text`, and `centrifuge`-guided packing across hot state and layout structs (`view.Chat` -112 B, `agent.Core` -120 B, `desktop.Sight` -80 B, `review.State` -72 B, `server.Live` -48 B, `term.Planner` -40 B, `desktop.Desk` -32 B, `term.Screen` -24 B, `boxes.{Node,St,Span,Line}` -8 to -24 B each):
+With Blood `0.0.25`, `tca-blood-v2` (`0.2.0`), event-driven `POLLOUT` non-blocking stdin pipe writes to the Copilot runtime (`rt.launch_io` + `rt.Pipes`, eliminating the old 2 ms pipe-full polling retry), boxed `view.Body.Call(Box<Call>)` (`view.Entry` shrunk by ~63%, from ~496 B to ~184 B per entry), boxed `protocol.Event.Permission(Box<PermissionAsk>)` with `@serde.Json(flatten: true)` (`protocol.Event` shrunk from ~160 B to ~136 B with identical wire JSON), deduplicated `Engine.on.env` + shared `Hub.env` across default-env `server.Live` sessions, zero-allocation `Entry.each_text`, and `centrifuge`-guided packing across hot state and layout structs (`view.Chat` -112 B, `agent.Core` -120 B, `desktop.Sight` -80 B, `review.State` -72 B, `server.Live` -48 B, `term.Planner` -40 B, `desktop.Desk` -32 B, `agent.Engine` -32 B + 1 fewer `Map`, `term.Screen` -24 B, `boxes.{Node,St,Span,Line}` -8 to -24 B each):
 
 | Benchmark (`--release` on Linux) | Measured | Peak RSS / Memory |
 |---|---|---|

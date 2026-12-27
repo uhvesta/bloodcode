@@ -16,8 +16,9 @@ pub struct How {
 pub linear struct Link<M> {
     priv common: std.sync.Shared<std.sync.Mutex<State<M>>>
     priv said: std.sync.Channel<Out>
-    priv child: std.sys.IoChild
+    priv pid: i32
     priv from: std.os.Fd
+    priv to: std.os.Fd
 }
 
 /// How long it may take to let go of its sessions, and then to write its files and end.
@@ -27,33 +28,42 @@ const LAST_BREATH: u64 = 1_000_000_000
 /// How often it is looked whether it still lives, where the system doesn't tell that it ended: a
 /// program that it left behind may hold its pipe.
 const LOOK: u64 = 500_000_000
-/// How long to wait before a pipe that was full is tried again.
-const FULL: u64 = 2_000_000
 
 /// Starts a runtime, which has a number so that it can be told from others.
-pub fn start<M: ?Discard + std.Portable + Hears>(how: How, nr: u64) -> (Client<M>, Link<M>) needs { std.sys.Fs, std.sys.Process, rt.Pipes } fails { std.sys.IoError } {
+pub fn start<M: ?Discard + std.Portable + Hears>(how: How, nr: u64) -> (Client<M>, Link<M>) needs { std.sys.Fs, std.sys.Process, rt.Pipes, rt.Groups } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
     let (from, into) = rt.pipe()?
     // It has it by then, and holds it alone.
     defer std.sys.Fs.close_quiet(move into)
     errdefer std.sys.Fs.close_quiet(move from)
-    let cmd = std.sys.command(how.program)
-    for a in how.args { cmd.args.push(a.clone()) }
-    cmd.env = .Some(how.env.clone())
-    let errors: std.sys.Stream = match how.errors { .Some(path) => .File { path: path.clone(), append: true }, .None => .Null }
+    let (in_from, to) = rt.pipe()?
+    defer std.sys.Fs.close_quiet(move in_from)
+    errdefer std.sys.Fs.close_quiet(move to)
+    rt.Pipes.nonblocking(to)?
+    let err_fd: Option<std.os.Fd> = match how.errors {
+        .Some(path) => .Some(std.sys.Fs.open(path, .Append)?)
+        .None => .None
+    }
+    defer { if move err_fd is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
+    let err_raw: i32 = if err_fd is .Some(fd) { fd.borrow().raw_fd() } else { -1 }
+    let argv: Vec<str> = [how.program.clone()]
+    for a in how.args { argv.push(a.clone()) }
     // A Ctrl-C in the terminal is for the front end, so it has a group of its own.
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdout: rt.stream_to(into), stderr: errors, ..std.sys.SpawnOptions.piped() })?
+    let pid = rt.launch_io(argv, how.env.clone(), in_from.borrow().raw_fd(), into.borrow().raw_fd(), err_raw)?
     let said: std.sync.Channel<Out> = std.sync.Channel.new(0)
-    let common = std.sync.Shared.new_mutex(State.new<M>(nr, child.pid(), said.sink()))
+    let common = std.sync.Shared.new_mutex(State.new<M>(nr, pid.to_u32(), said.sink()))
     let client = Client { common: common.share() }
-    (move client, Link { common: move common, said: move said, child: move child, from: move from })
+    (move client, Link { common: move common, said: move said, pid, from: move from, to: move to })
 }
 
 /// Reads and writes until the runtime is gone, which this sees to.
-pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Threads, rt.Groups } {
-    let Link { common, said, child, from } = move l
+pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Threads, std.sys.Clock, rt.Groups, rt.Pipes } {
+    let Link { common, said, pid, from, to } = move l
     defer std.sync.Shared.release_mutex_with(move common) { move s => State.end(move s) }
     defer std.sync.Channel.release(move said)
     defer std.sys.Fs.close_quiet(move from)
+    let to_opt: Option<std.os.Fd> = .Some(move to)
+    defer { if move to_opt is .Some(fd) { std.sys.Fs.close_quiet(move fd) } }
     let slot = std.sync.IoSlot.new()
     defer { let _ = try std.sync.IoSlot.close(move slot) }
     let exit: Option<std.sys.Exit> = said.with_receiver { rx =>
@@ -61,16 +71,19 @@ pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std
         defer { let _ = slot.remove_chan<Out>(move words) }
         let p = Pump { frames: Frames.new(), bytes: std.bytes.Bytes.new() }
         let src = slot.io(from.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return .None }
-        let end = rt.Groups.end_of(child.pid().to_i32())
+        let dst: Option<std.sync.WaitSource> = if to_opt is .Some(fd) { (try slot.io(fd.borrow(), std.sys.Interest.of(.Writable))).ok() } else { .None }
+        let end = rt.Groups.end_of(pid)
         let ends: Option<std.sync.WaitSource> = if end is .Some(fd) { (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))).ok() } else { .None }
-        let exit = p.go(common, mut slot, words, src, ends, from, mut child)
+        let exit = p.go(common, mut slot, words, src, dst, ends, from, mut to_opt, pid)
+        if dst is .Some(w) { let _ = try slot.remove(w) }
         if ends is .Some(e) { let _ = try slot.remove(e) }
         if move end is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
         exit
     }
     over(common, exit)
     let patience: u64 = if common.with_mutex({ mut s => s.dies }) { 0 } else { GOODBYE }
-    end_child(move child, exit is .Some, patience)
+    if move std.mem.replace(mut to_opt, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    end_child(pid, exit is .Some, patience)
 }
 
 /// What a link has in hand.
@@ -88,11 +101,9 @@ priv struct Pump {
 }
 
 /// Until it ended, or can't be talked to any more. Gives how it ended, where it has.
-priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<State<M>>>, mut slot: std.sync.IoSlot, words: std.sync.ChanSource<Out>, src: std.sync.WaitSource, ends: Option<std.sync.WaitSource>, from: std.os.Fd, mut child: std.sys.IoChild) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Threads } {
+priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<State<M>>>, mut slot: std.sync.IoSlot, words: std.sync.ChanSource<Out>, src: std.sync.WaitSource, dst: Option<std.sync.WaitSource>, ends: Option<std.sync.WaitSource>, from: std.os.Fd, mut to: Option<std.os.Fd>, pid: i32) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Threads, std.sys.Clock, rt.Groups, rt.Pipes } {
     let looked = std.sync.wait_clock_ns()
     let ended = false
-    let sources = [src, words.source()].to_vec()
-    if ends is .Some(e) { sources.push(e) }
     loop {
         // All that is to be said by now goes out in one piece.
         loop {
@@ -102,7 +113,7 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
                 .Err(_) => break
             }
         }
-        if !p.flush(mut child) { return last_breath(mut child) }
+        if !p.flush(to) { return wait_within(pid, LAST_BREATH) }
 
         let now = std.sync.wait_clock_ns()
         let dies = false
@@ -115,12 +126,17 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
             s.ends_at
         }
         if dies { return .None }
-        if p.shut && p.until is .Some(_) && !p.closed { p.closed = true; child.close_stdin(); p.until = .Some(now + GOODBYE) }
+        if p.shut && p.until is .Some(_) && !p.closed {
+            p.closed = true
+            if dst is .Some(w) { let _ = try slot.remove(w) }
+            if move std.mem.replace(mut to, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            p.until = .Some(now + GOODBYE)
+        }
         if p.closed && (p.until ?? 0) <= now { return .None }
 
         if ended || p.closed || (ends is .None && now >= looked + LOOK) {
             looked = now
-            if (try child.try_wait()) is .Ok(.Some(exit)) {
+            if rt.Groups.ended(pid) is .Some(exit) {
                 // What it said before that is still there.
                 loop {
                     let ready = (try rt.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + LAST_WORDS))).ok() ?? .None
@@ -132,13 +148,16 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
 
         // It is told of a moment before the system knows how it ended.
         let look: Option<u64> = if ended { .Some(now + rt.MILLI) } else if ends is .Some { .None } else { .Some(looked + if p.closed { CLOSING } else { LOOK }) }
-        let full: Option<u64> = if p.rest.is_empty() { .None } else { .Some(now + FULL) }
         let due: Option<u64> = .None
-        for t in [look, full, ends_at, p.until] { if t is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
-        // What ended stays so.
-        let ready = rt.wait_any(mut slot, sources[..if ended { 2 } else { sources.len() }], due) catch { _ => return last_breath(mut child) }
-        if ready == .Some(2) { ended = true }
-        if ready == .Some(0) && !p.read(common, from) { return last_breath(mut child) }
+        for t in [look, ends_at, p.until] { if t is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
+        // Only poll stdin for writability when buffered bytes are waiting (zero 2ms polling).
+        let sources: Vec<std.sync.WaitSource> = [src, words.source()]
+        let end_idx: u32 = 99
+        if !ended && ends is .Some(e) { end_idx = sources.len().to_u32(); sources.push(e) }
+        if !p.rest.is_empty() && !p.closed && dst is .Some(w) { sources.push(w) }
+        let ready = rt.wait_any(mut slot, sources, due) catch { _ => return wait_within(pid, LAST_BREATH) }
+        if ready == .Some(end_idx) { ended = true }
+        if ready == .Some(0) && !p.read(common, from) { return wait_within(pid, LAST_BREATH) }
     }
 }
 
@@ -148,9 +167,11 @@ const LAST_WORDS: u64 = 50_000_000
 const CLOSING: u64 = 20_000_000
 
 /// Writes what the pipe has room for. Whether there is still somebody at its other end.
-priv fn Pump.flush(mut p: Pump, mut child: std.sys.IoChild) -> bool {
+priv fn Pump.flush(mut p: Pump, to: Option<std.os.Fd>) -> bool needs { rt.Pipes } {
+    if p.at >= p.rest.len() { return true }
+    let .Some(fd) = to else { return false }
     while p.at < p.rest.len() {
-        p.at += child.write_some(p.rest[p.at..]) catch {
+        p.at += rt.Pipes.write_some(fd, p.rest[p.at..]) catch {
             std.sys.IoError { kind: .WouldBlock, .. } => return true
             _ => return false
         }
@@ -205,8 +226,27 @@ priv fn hear<M: ?Discard + std.Portable + Hears>(common: std.sync.Shared<std.syn
     true
 }
 
-/// It said its last word, so it is about to end by itself, which says more.
-priv fn last_breath(mut child: std.sys.IoChild) -> Option<std.sys.Exit> { (try child.wait_within(LAST_BREATH)).ok() ?? .None }
+/// Waits up to `budget_ns` for `pid` to exit, using `Groups.end_of` when available.
+priv fn wait_within(pid: i32, budget_ns: u64) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, rt.Groups } {
+    if rt.Groups.ended(pid) is .Some(e) { return .Some(e) }
+    if budget_ns == 0 { return .None }
+    let deadline = std.sync.wait_clock_ns() + budget_ns
+    if rt.Groups.end_of(pid) is .Some(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        let slot = std.sync.IoSlot.new()
+        defer { let _ = try std.sync.IoSlot.close(move slot) }
+        if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
+            let _: Option<Option<u32>> = try rt.wait_any(mut slot, [src], .Some(deadline))
+            let _ = try slot.remove(src)
+        }
+        if rt.Groups.ended(pid) is .Some(e) { return .Some(e) }
+    }
+    while std.sync.wait_clock_ns() < deadline {
+        if rt.Groups.ended(pid) is .Some(e) { return .Some(e) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    rt.Groups.ended(pid)
+}
 
 /// Tells everybody. What was asked has no answer now.
 priv fn over<M: ?Discard + std.Portable + Hears>(common: std.sync.Shared<std.sync.Mutex<State<M>>>, exit: Option<std.sys.Exit>) {
@@ -220,19 +260,11 @@ priv fn over<M: ?Discard + std.Portable + Hears>(common: std.sync.Shared<std.syn
 }
 
 /// Lets it write its files, then ends it. What it left running goes on.
-priv fn end_child(move child: std.sys.IoChild, gone: bool, patience: u64) needs { std.sys.Process } {
+priv fn end_child(pid: i32, gone: bool, patience: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, rt.Groups } {
     if !gone {
-        child.close_stdin()
-        if ((try child.wait_within(patience)).ok() ?? .None) is .None {
-            let _ = try std.sys.Process.kill(child.pid().to_u64(), 9)
-            let _ = try child.wait_within(GOODBYE)
-        }
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
-        .Err(e) => {
-            let std.sys.IoDetachError { child, error: _ } = move e
-            std.sys.IoChild.abort(move child)
+        if wait_within(pid, patience) is .None {
+            let _ = try std.sys.Process.kill(pid.to_u64(), 9)
+            let _ = wait_within(pid, GOODBYE)
         }
     }
 }

@@ -51,7 +51,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A runtime without `session.sendAndWait` can't be used for the second model: the SDK would send a message and wait for the events instead. The runtime that `cheaphand setup` installs has it.
 - The variables that an MCP server gets from the terminal are in the order of their names. In the Rust app they are in any order.
 - `$/cancelRequest` goes out for a call that isn't waited for any more under the same methods as with the SDK. One that opens a session is given up at once, also where it was only at the settings that come after.
-- The environment of a session is copied wherever it is kept. The Rust app shares one among the sessions of a terminal, which takes less memory and is the same otherwise.
+- In the server, sessions without environment overrides share `Hub.env` via `Live.own_env: Option<Map<str, str>>` (`Hub.env_of_live`), and each `agent.Engine` keeps a single map in `on.env`. Where a session or helper thread needs its own owned copy, it clones the map (the Rust app shares an `Arc<HashMap<..>>`).
 - When a runtime is over, memory that is free goes back to the system at once. The Rust app does that a second later, once for all that end together.
 
 ## Copies of files, checkouts and moves
