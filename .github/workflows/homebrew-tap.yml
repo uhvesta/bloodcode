@@ -1,0 +1,163 @@
+# Updates uhvesta/homebrew-tap whenever a GitHub release of bloodcode is published or edited (CLI,
+# desktop app, or both), or when run by hand for an existing release tag.
+#
+# Automated releases from release.yml use GITHUB_TOKEN and update the tap in release.yml's own tap
+# job (GitHub does not trigger release workflows for releases made with GITHUB_TOKEN). This workflow
+# covers releases published or edited outside release.yml, standalone CLI or desktop app releases,
+# and manual re-syncs.
+name: homebrew-tap
+on:
+  release:
+    types: [released, edited]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to sync to uhvesta/homebrew-tap (defaults to latest release).
+        required: false
+        type: string
+      force:
+        description: Re-sync even if the tap already has this version.
+        required: false
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: homebrew-tap
+  cancel-in-progress: false
+jobs:
+  tap:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Collect release metadata and checksums
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = release ]; then
+            tag=$EVENT_TAG
+          elif [ -n "$INPUT_TAG" ]; then
+            tag=$INPUT_TAG
+          else
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > release.json
+          if [ "$(jq -r .draft release.json)" = true ]; then
+            echo "::notice::Release $tag is a draft; skipping tap update."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT_NAME" = release ] && [ "$(jq -r .prerelease release.json)" = true ]; then
+            echo "::notice::Release $tag is a prerelease; skipping tap update."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(python3 -c '
+          import re, sys
+          m = re.search(r"(?:^|[-/])v?(\d+\.\d+\.\d+)$", sys.argv[1])
+          if not m:
+              sys.exit(f"Could not extract X.Y.Z version from release tag {sys.argv[1]!r}")
+          print(m.group(1))
+          ' "$tag")
+
+          mkdir -p sums-work
+          if jq -e '.assets[] | select(.name == "SHA256SUMS")' release.json >/dev/null; then
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --dir sums-work
+          fi
+
+          python3 - "$tag" "$version" release.json sums-work SHA256SUMS <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          tag, version, release_json, work_dir, out_file = sys.argv[1:6]
+          work = Path(work_dir)
+          release = json.loads(Path(release_json).read_text())
+
+          sums: dict[str, str] = {}
+          sums_asset = work / "SHA256SUMS"
+          if sums_asset.is_file():
+              for line in sums_asset.read_text().splitlines():
+                  digest, _, name = line.partition(" ")
+                  name = name.lstrip(" *")
+                  if name and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+                      sums[name] = digest.lower()
+
+          wanted = {
+              f"bloodcode-{version}-macos_arm64.tar.gz",
+              f"bloodcode-{version}-macos_x86_64.tar.gz",
+              f"bloodcode-{version}-linux_arm64.tar.gz",
+              f"bloodcode-{version}-linux_x86_64.tar.gz",
+              f"bloodcode-desktop-{version}-macos.zip",
+              f"bloodcode-desktop-{version}-macos_both.zip",
+              f"bloodcode-desktop-{version}-macos_arm64.zip",
+          }
+
+          for asset in release.get("assets", []):
+              name = asset.get("name", "")
+              if name not in wanted:
+                  continue
+              digest = asset.get("digest") or ""
+              if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-fA-F]{64}", digest[7:]):
+                  sums[name] = digest[7:].lower()
+                  continue
+              if name in sums:
+                  continue
+              subprocess.run(
+                  [
+                      "gh",
+                      "release",
+                      "download",
+                      tag,
+                      "--repo",
+                      os.environ["GITHUB_REPOSITORY"],
+                      "--pattern",
+                      name,
+                      "--dir",
+                      str(work),
+                      "--clobber",
+                  ],
+                  check=True,
+              )
+              sums[name] = hashlib.sha256((work / name).read_bytes()).hexdigest()
+
+          lines = [f"{digest}  {name}" for name, digest in sorted(sums.items())]
+          Path(out_file).write_text("\n".join(lines) + ("\n" if lines else ""))
+          print("Collected checksums:")
+          print(Path(out_file).read_text() or "(none)")
+          PY
+
+          allow_same=false
+          if [ "$EVENT_ACTION" = edited ] || [ "$INPUT_FORCE" = true ]; then
+            allow_same=true
+          fi
+          printf '%s\n' "skip=false" "tag=$tag" "version=$version" "allow_same=$allow_same" >> "$GITHUB_OUTPUT"
+      - name: Update uhvesta/homebrew-tap
+        if: steps.release.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+          TAG: ${{ steps.release.outputs.tag }}
+          VERSION: ${{ steps.release.outputs.version }}
+          ALLOW_SAME: ${{ steps.release.outputs.allow_same }}
+        run: |
+          args=(--tag "$TAG" --partial --no-downgrade)
+          if [ "$ALLOW_SAME" = true ]; then
+            args+=(--allow-same-version)
+          fi
+          scripts/push-tap.sh "$VERSION" SHA256SUMS "${args[@]}"
