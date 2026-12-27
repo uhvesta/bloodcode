@@ -32,7 +32,7 @@ rust=$(git show "$commit:docs/porting.md" | sed -n 's/^The reference is .* at co
 
 # The paths that don't change what ships. The texts of agent/skills and agent/profiles do, and
 # stand in agent/embedded.blood as well.
-not_shipped='(_tests\.blood$|\.md$|\.txt$|^(docs|testkit|scenes|pictures|\.github)/|^agent/carry/from_rust/|^desktop/scene/|^release\.toml$|^\.gitignore$)'
+not_shipped='(_tests\.blood$|\.md$|\.txt$|^(docs|testkit|scenes|pictures|\.github)/|^agent/carry/from_rust/|^desktop/scene/|^\.gitignore$)'
 # Of the scripts only those that build it do.
 builds='^scripts/(brand\.py|pack\.sh|mac-app\.sh)$'
 
