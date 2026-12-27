@@ -1,0 +1,399 @@
+/// The models that an account has. All sessions share one list, which is kept on disk too, so that it
+/// is there at once. It is asked for anew behind that, by a runtime of its own that is there for only
+/// as long as that takes: one that is at work goes by the first answer it got for as long as it runs,
+/// and a session that rests is left alone.
+///
+/// Nobody waits here for an answer. Whoever wants the list says so with an [[Asker]], and one thread
+/// asks for all that want the same at that time.
+namespace agent.models
+
+/// How old the list gets before it is asked for anew without anybody looking at it, in seconds.
+const OLD: u64 = 60 * 60
+/// One that is no older than this is as good as new to whoever opens it.
+const NEW: u64 = 60
+/// Nor is it asked for more often than this then, where it can't be had.
+priv const AGAIN: u64 = 10 * 60
+/// How long it may take to ask for it.
+priv const LONGEST: u64 = 60 * rt.SECOND
+/// Nobody waits for a list that is asked for because it is time to, so what is just being opened
+/// comes first.
+priv const LATER: u64 = 2 * rt.SECOND
+/// How long whoever kills all waits until they are gone.
+priv const LAST_WORK: u64 = rt.SECOND
+/// The lists of so many accounts are kept.
+priv const MOST: u64 = 4
+
+/// What says which account a runtime works for, and where it asks.
+priv const SAYS_WHO: [str; 11] = [
+    "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GH_HOST", "GH_HOST", "COPILOT_API_URL", "COPILOT_DEBUG_GITHUB_API_URL",
+    "COPILOT_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HOME",
+]
+
+/// A list as the runtime gave it.
+@derive(Eq, Show)
+struct Known {
+    /// Which account's it is: a number for what a session has to sign in with, and what it is called.
+    key: str
+    who: str = ""
+    /// When it was asked for, in seconds since 1970.
+    at: u64
+    /// The runtime's answer to `models.list`, as text.
+    list: str
+}
+
+/// The runtime's answer that such a text holds.
+pub fn answer_of(list: str) -> std.json.Value { serde.parse(list) ?? .Null }
+
+/// Who wants the list, and is told of it once it is there.
+pub linear struct Asker { to: std.sync.Sink<agent.engine.Said>, who: str, what: Wanted }
+
+/// What it is wanted for.
+@derive(Eq, Show)
+pub enum Wanted {
+    /// The core of the session asked.
+    Core(agent.Ask)
+    /// A sub-agent that is to have one of them.
+    Sub(agent.AgentSpec)
+}
+
+pub fn Asker.new(move to: std.sync.Sink<agent.engine.Said>, who: str, move what: Wanted) -> Asker { Asker { to: move to, who: who.clone(), what } }
+
+priv fn Asker.hears(move a: Asker, list: Result<str, str>) {
+    let Asker { to, who, what } = move a
+    agent.engine.say(to, agent.engine.Said.listed(who, what, list))
+    std.sync.Sink.release(move to)
+}
+
+/// One account's, with what goes on about it.
+struct One {
+    known: Option<Known> = .None
+    /// It was had since this program started, and when it was last asked for.
+    had: bool = false
+    tried: u64 = 0
+}
+
+fn One.is_older(o: One, than: u64, now: u64) -> bool { if o.known is .Some(k) { apart(now, k.at) > than } else { true } }
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// A list that is being asked for.
+priv linear struct Asking {
+    nr: u64
+    key: str
+    askers: Vec<Asker>
+    /// Has the thread go on that waits for its time.
+    go: std.sync.Sink<()>
+    client: Option<copilot.Client<copilot.Heard>> = .None
+    /// The answer is here, and the runtime comes to its end.
+    done: bool = false
+}
+
+linear struct All {
+    of: Map<str, One> = Map.new()
+    asking: Vec<Asking>
+    last: u64 = 0
+    /// The program is about to end, so none is asked for any more.
+    over: bool = false
+}
+
+/// The threads that ask. They have a share of all but this, so whoever lets go of it last isn't one
+/// of them, and can wait for them.
+priv linear struct Work { crew: rt.Crew }
+
+/// The lists of all accounts. Shares are the same ones.
+pub linear struct Models { priv all: std.sync.Shared<std.sync.Mutex<All>>, priv work: std.sync.Shared<std.sync.Mutex<Work>> }
+
+pub fn Models.new() -> Models { Models { all: std.sync.Shared.new_mutex(All { asking: Vec.new_linear<Asking>() }), work: std.sync.Shared.new_mutex(Work { crew: rt.Crew.new() }) } }
+
+pub fn Models.share(m: Models) -> Models { Models { all: m.all.share(), work: m.work.share() } }
+
+pub fn Models.release(move m: Models) {
+    let Models { all, work } = move m
+    std.sync.Shared.release_mutex_with(move work) { move w =>
+        let Work { crew } = move w
+        end_all(all, false)
+        rt.Crew.end(move crew)
+    }
+    let_go(move all)
+}
+
+priv fn let_go(move all: std.sync.Shared<std.sync.Mutex<All>>) {
+    std.sync.Shared.release_mutex_with(move all) { move a =>
+        let All { asking, .. } = move a
+        Vec.drain_with(move asking) { move one => Asking.end(move one, .Err(OVER)) }
+    }
+}
+
+priv const OVER: str = "It is over"
+
+/// Asks for none from now on, and has those come to their end that are asked for: soon, or at once.
+priv fn end_all(all: std.sync.Shared<std.sync.Mutex<All>>, at_once: bool) -> u64 {
+    all.with_mutex { mut a =>
+        a.over = true
+        for i in 0..a.asking.len_linear() {
+            a.asking[i].go.close()
+            if a.asking[i].client is .Some(c) { if at_once { c.kill() } else { c.end() } }
+        }
+        a.asking.len_linear()
+    }
+}
+
+/// Lets nobody ask any more, and waits until all that did are through.
+pub fn Models.end(m: Models) {
+    let _ = end_all(m.all, false)
+    let crew = rt.Crew.new()
+    m.work.with_mutex { mut w => std.mem.swap(mut w.crew, mut crew) }
+    rt.Crew.end(move crew)
+}
+
+/// Kills the runtimes that are there for it, for a program that is about to end.
+pub fn Models.kill(m: Models) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + LAST_WORK
+    while end_all(m.all, true) > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+}
+
+priv fn Asking.end(move a: Asking, list: Result<str, str>) {
+    let Asking { askers, go, client, .. } = move a
+    Vec.drain_with(move askers) { move one => Asker.hears(move one, list) }
+    std.sync.Sink.release(move go)
+    if move client is .Some(c) { copilot.Client.release(move c) }
+}
+
+// ── The file ───────────────────────────────────────────────────────────────────────────────
+
+fn file(home: str) -> str { std.path.join(home, "cache/models.json") }
+
+/// What was kept, or nothing if any of it isn't as it should be.
+fn read(home: str) -> Vec<Known> needs { std.sys.Fs } {
+    let .Some(text) = agent.text_of_file(file(home)) else { return [] }
+    let v = serde.parse(text) ?? .Null
+    let out: Vec<Known> = []
+    for one in v.list("lists") { out.push(known_in(one) ?? return []) }
+    out
+}
+
+priv fn known_in(v: std.json.Value) -> Option<Known> {
+    if !v.is_object() { return .None }
+    let who = if v.get_view("who") is .Some(w) { w.as_str()? } else { "" }
+    .Some(Known { key: v.get_view("key")?.as_str()?, who, at: v.get_view("at")?.as_u64()?, list: serde.encode(v.get_view("list")?.to_owned()) })
+}
+
+/// The answer that was kept last, whoever's it is.
+pub fn last_answer(home: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let all = read(home)
+    if all.is_empty() { .None } else { .Some(answer_of(all[0].list)) }
+}
+
+fn write(home: str, key: str, known: Option<Known>) needs { rt.Disk } {
+    let all = read(home)
+    all.retain { k => k.key != key }
+    if known is .Some(k) { all.insert(0, k.clone()) ?? () }
+    all.truncate(MOST)
+    let s = r#"{"lists":["#
+    for i in 0..all.len() {
+        if i > 0 { s.push(",") }
+        s.push("{\"key\":${serde.encode(serde.string(all[i].key))},\"who\":${serde.encode(serde.string(all[i].who))},\"at\":${all[i].at},\"list\":")
+        s.push(all[i].list)
+        s.push("}")
+    }
+    s.push("]}")
+    // Without it they are asked for again.
+    let _ = try rt.make_dirs(std.path.join(home, "cache"), 0o777)
+    let _ = try agent.write_whole(file(home), s)
+}
+
+/// A number for what the runtime of such a session signs in with. Nothing of that can be had from it.
+/// The Rust app has the same one, and with it the same file.
+fn key_of(n: agent.Needs) -> str needs { std.sys.Fs } {
+    let all = ""
+    for name in SAYS_WHO { all.push("${n.env.lookup(name) ?? ""}\n") }
+    all.push("${n.signs_in} ")
+    all.push(if agent.gh_changed(n.env, n.signs_in) is .Some(ns) {
+        let nanos = ((ns % 1_000_000_000) + 1_000_000_000) % 1_000_000_000
+        "Some(SystemTime { tv_sec: ${(ns - nanos) / 1_000_000_000}, tv_nsec: $nanos })"
+    } else { "None" })
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..all.len() { h = (h ^ all.byte(i).to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(h, 16, .Lower)
+    hex.to_str() ?? ""
+}
+
+fn seconds() -> u64 needs { std.sys.Clock } { agent.now_ms() / 1000 }
+
+// ── What is known, and when to ask ─────────────────────────────────────────────────────────
+
+/// Takes out what there is of an account, which is read first where nobody looked for it yet.
+fn All.take(mut a: All, key: str, home: str) -> One needs { std.sys.Fs } {
+    if a.of.remove(key) is .Some(one) { return one }
+    for k in read(home) { if k.key == key { return One { known: .Some(k.clone()) } } }
+    One {}
+}
+
+/// What is known by now, as text for [[answer_of]].
+pub fn Models.known(m: Models, n: agent.Needs) -> Option<str> needs { rt.Disk } {
+    let key = key_of(n)
+    m.all.with_mutex { mut a =>
+        let one = a.take(key, n.home)
+        let list: Option<str> = if one.known is .Some(k) { .Some(k.list.clone()) } else { .None }
+        a.of.insert(key.clone(), one)
+        list
+    }
+}
+
+/// Whether somebody who opens the list should have it asked for anew.
+pub fn Models.may_have_changed(m: Models, n: agent.Needs) -> bool needs { rt.Disk, std.sys.Clock } {
+    let (key, now) = (key_of(n), seconds())
+    m.all.with_mutex { mut a =>
+        let one = a.take(key, n.home)
+        let older = one.is_older(NEW, now)
+        a.of.insert(key.clone(), one)
+        older
+    }
+}
+
+/// Whether it is time to ask for it, though nobody looks at it: it is old, or it is from before this
+/// program started. Who hears so has to do it, since nobody else will.
+pub fn Models.is_due(m: Models, n: agent.Needs) -> bool needs { rt.Disk, std.sys.Clock } {
+    let (key, now) = (key_of(n), seconds())
+    m.all.with_mutex { mut a =>
+        let one = a.take(key, n.home)
+        let due = apart(now, one.tried) >= AGAIN && (!one.had || one.is_older(OLD, now))
+        if due { one.tried = now }
+        a.of.insert(key.clone(), one)
+        due
+    }
+}
+
+/// The runtime of such a session works for this account, or for nobody. The list of another one goes.
+pub fn Models.is_of(m: Models, n: agent.Needs, who: str) needs { rt.Disk } {
+    let key = key_of(n)
+    m.all.with_mutex { mut a =>
+        let one = a.take(key, n.home)
+        if one.known.clone() is .Some(k) {
+            if k.who == "" && who != "" { one.known = .Some(Known { who: who.clone(), ..k }) }
+            else if k.who != who {
+                one = One {}
+                write(n.home, key, .None)
+            }
+        }
+        a.of.insert(key.clone(), one)
+    }
+}
+
+// ── Asking ─────────────────────────────────────────────────────────────────────────────────
+
+priv linear struct Errand { nr: u64, key: str, n: agent.Needs, all: std.sync.Shared<std.sync.Mutex<All>>, go: std.sync.Channel<()>, later: bool }
+
+/// Asks for the list for `asker`, who hears of it. Whoever wants it meanwhile gets the same answer. One
+/// that can't be had again leaves the one that is known.
+pub fn Models.ask(m: Models, n: agent.Needs, move asker: Asker) needs { rt.World } { m.asks(n, .Some(move asker)) }
+
+/// Asks for it because it is time to. Where one is known this takes its time.
+pub fn Models.mind(m: Models, n: agent.Needs) needs { rt.World } { m.asks(n, .None) }
+
+priv fn Models.asks(m: Models, n: agent.Needs, move asker: Option<Asker>) needs { rt.World } {
+    let key = key_of(n)
+    let later = asker is .None && m.known(n) is .Some(_)
+    let ch: std.sync.Channel<()> = std.sync.Channel.new(0)
+    let go = ch.sink()
+    // Nothing if somebody is at it already.
+    let nr = m.all.with_mutex { mut a =>
+        if a.over { return 0 }
+        for i in 0..a.asking.len_linear() {
+            if a.asking[i].key != key || a.asking[i].done { continue }
+            if move std.mem.replace(mut asker, .None) is .Some(one) {
+                a.asking[i].askers.push_linear(move one)
+                a.asking[i].go.close()
+            }
+            return 0
+        }
+        let askers = Vec.new_linear<Asker>()
+        if move std.mem.replace(mut asker, .None) is .Some(one) { askers.push_linear(move one) }
+        a.last += 1
+        a.asking.push_linear(Asking { nr: a.last, key: key.clone(), askers: move askers, go: go.share() })
+        a.last
+    }
+    std.sync.Sink.release(move go)
+    if move asker is .Some(one) { Asker.hears(move one, .Err(OVER)) }
+    if nr == 0 { return std.sync.Channel.release(move ch) }
+    match std.sys.Thread.spawn(Errand { nr, key, n: n.clone(), all: m.all.share(), go: move ch, later }, rt.named("models"), { move e => run(move e) }) {
+        .Ok(t) => {
+            let left: Option<std.sys.Thread<()>> = .Some(move t)
+            m.work.with_mutex { mut w => {
+                w.crew.sweep()
+                if move std.mem.replace(mut left, .None) is .Some(t) { w.crew.keep(move t) }
+            } }
+            if move left is .Some(t) { std.sys.Thread.join(move t) }
+        }
+        .Err(e) => run(rt.arg_of(move e))
+    }
+}
+
+priv fn All.at(a: All, nr: u64) -> Option<u64> {
+    for i in 0..a.asking.len_linear() { if a.asking[i].nr == nr { return .Some(i) } }
+    .None
+}
+
+/// Has a runtime that knows nothing yet ask for the list.
+priv fn run(move e: Errand) needs { rt.World } {
+    let Errand { nr, key, n, all, go, later } = move e
+    // Whoever wants it now closes this.
+    if later { let _ = go.recv_timeout(LATER) }
+    std.sync.Channel.release(move go)
+    let at = seconds()
+    let over = all.with_mutex { mut a =>
+        let one = a.take(key, n.home)
+        one.tried = at
+        a.of.insert(key.clone(), one)
+        a.over
+    }
+    let until = std.sys.Clock.now() + LONGEST
+    if over { told(all, nr, .Err(OVER)) } else {
+        match move (try agent.Runtime.start<copilot.Heard>(n.program, n.env, .None, n.signs_in, 0)) {
+            .Err(why) => told(all, nr, .Err(why.text))
+            .Ok(r) => {
+                all.with_mutex { mut a =>
+                    if a.at(nr) is .Some(i) && move std.mem.replace(mut a.asking[i].client, .Some(r.client.share())) is .Some(old) { copilot.Client.release(move old) }
+                    if a.over { r.client.end() }
+                }
+                let got = try fetch(r.client, until)
+                if got is .Ok((who, list)) {
+                    let k = Known { key: key.clone(), who: who.clone(), at, list: list.clone() }
+                    all.with_mutex { mut a =>
+                        a.of.insert(key.clone(), One { known: .Some(k.clone()), had: true, tried: at })
+                        write(n.home, key, .Some(k))
+                    }
+                    told(all, nr, .Ok(list.clone()))
+                } else if got is .Err(why) { told(all, nr, .Err(why.text)) }
+                agent.Runtime.stop(move r)
+            }
+        }
+    }
+    all.with_mutex { mut a => if a.at(nr) is .Some(i) && move (try a.asking.swap_remove(i)) is .Ok(one) { Asking.end(move one, .Err(OVER)) } }
+    let_go(move all)
+}
+
+/// Tells all that asked. Who asks from now on is for another runtime.
+priv fn told(all: std.sync.Shared<std.sync.Mutex<All>>, nr: u64, list: Result<str, str>) {
+    let askers = Vec.new_linear<Asker>()
+    all.with_mutex { mut a =>
+        if a.at(nr) is .Some(i) {
+            a.asking[i].done = true
+            std.mem.swap(mut a.asking[i].askers, mut askers)
+        }
+    }
+    Vec.drain_with(move askers) { move one => Asker.hears(move one, list) }
+}
+
+/// Whose list it is, and the list.
+priv fn fetch(client: copilot.Client<copilot.Heard>, until: u64) -> (str, str) needs { std.sys.Clock } fails { agent.Why } {
+    let list = client.call("models.list", serde.none(), .Some(until.saturating_sub(std.sys.Clock.now()))) catch { e => fail agent.said(no_list(e)) }
+    let who = try client.call("auth.getStatus", serde.none(), .Some(until.saturating_sub(std.sys.Clock.now())))
+    if who is .Err(e) && e.code == copilot.TIMED_OUT { fail agent.said(no_list(e)) }
+    let there = if list.get_view("models") is .Some(m) { m.is_array() } else { false }
+    if !there { fail agent.said("The runtime gave no list") }
+    (if who is .Ok(s) { agent.account_of(s) } else { "" }, serde.encode(list))
+}
+
+priv fn no_list(e: copilot.Error) -> str { if e.code == copilot.TIMED_OUT { "GitHub doesn't answer" } else { agent.plain(e) } }

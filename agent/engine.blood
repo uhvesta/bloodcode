@@ -82,23 +82,24 @@ pub struct Start {
 @derive(Eq, Show)
 pub struct CantStart { pub why: str }
 
-/// What the sessions of a program have in common: the runtimes that they are on, the MCP servers that
-/// run, and who copies files. Its shares are the same one. Every session holds one until it is over.
-pub linear struct Common { pub runtimes: Runtimes<agent.engine.Said>, pub shared: agent.serving.Shared, pub takers: agent.turns.Takers }
+/// What the sessions of a program have in common: the runtimes that they are on, the models of the
+/// accounts that those work for, the MCP servers that run, and who copies files. Its shares are the same one. Every session holds one until it is over.
+pub linear struct Common { pub runtimes: Runtimes<agent.engine.Said>, pub models: agent.models.Models, pub shared: agent.serving.Shared, pub takers: agent.turns.Takers }
 
 /// Each runtime ends with the last session on it.
 pub fn Common.new() -> Common { Common.staying(0) }
 
 /// Each runtime stays for so many nanoseconds without a session.
-pub fn Common.staying(stays: u64) -> Common { Common { runtimes: Runtimes.staying<agent.engine.Said>(stays), shared: agent.serving.Shared.new(), takers: agent.turns.Takers.new() } }
+pub fn Common.staying(stays: u64) -> Common { Common { runtimes: Runtimes.staying<agent.engine.Said>(stays), models: agent.models.Models.new(), shared: agent.serving.Shared.new(), takers: agent.turns.Takers.new() } }
 
-pub fn Common.share(c: Common) -> Common { Common { runtimes: c.runtimes.share(), shared: c.shared.share(), takers: c.takers.share() } }
+pub fn Common.share(c: Common) -> Common { Common { runtimes: c.runtimes.share(), models: c.models.share(), shared: c.shared.share(), takers: c.takers.share() } }
 
 pub fn Common.release(move c: Common) {
-    let Common { runtimes, shared, takers } = move c
+    let Common { runtimes, models, shared, takers } = move c
     // They have places on the runtimes.
     agent.serving.Shared.release(move shared)
     Runtimes.release(move runtimes)
+    agent.models.Models.release(move models)
     agent.turns.Takers.close(move takers)
 }
 
@@ -107,7 +108,14 @@ pub fn Common.release(move c: Common) {
 pub fn Common.end(move c: Common) needs { std.sys.Clock } {
     c.shared.end()
     c.runtimes.end()
+    c.models.end()
     Common.release(move c)
+}
+
+/// Kills all runtimes, whatever they are at, for a program that is about to end.
+pub fn Common.kill(c: Common) needs { std.sys.Process, std.sys.Clock } {
+    c.models.kill()
+    c.runtimes.kill()
 }
 
 /// What a session tells whoever started it, in the order in which it happened. `session` is its id.
@@ -428,6 +436,8 @@ pub linear enum Said {
     Server { who: str, news: agent.serving.News }
     Served { who: str, call: str, given: agent.serving.Given }
     Serves { who: str, call: str }
+    /// The models that there are, as text.
+    Listed { who: str, what: agent.models.Wanted, list: Result<str, str> }
 }
 
 impl copilot.Hears for Said {
@@ -451,6 +461,7 @@ fn Said.drop(move s: Said) {
         .Server { .. } => {}
         .Served { .. } => {}
         .Serves { .. } => {}
+        .Listed { .. } => {}
     }
 }
 
@@ -480,7 +491,10 @@ fn Said.server(who: str, move news: agent.serving.News) -> Said { .Server { who:
 fn Said.served(who: str, call: str, move given: agent.serving.Given) -> Said { .Served { who: who.clone(), call: call.clone(), given } }
 fn Said.serves(who: str, call: str) -> Said { .Serves { who: who.clone(), call: call.clone() } }
 fn Said.heard(move h: copilot.Heard) -> Said { .Heard(move h) }
-fn Said.replied(who: str, ask: agent.Ask, move result: Result<std.json.Value, str>) -> Said { .Replied { who: who.clone(), call: .Core { ask: ask.clone(), whole: false }, result } }
+fn Said.replied(who: str, ask: agent.Ask, move result: Result<std.json.Value, str>) -> Said { .Replied { who: who.clone(), call: CallFor { ask: ask.clone() }, result } }
+
+/// And from whoever has the models.
+fn Said.listed(who: str, what: agent.models.Wanted, list: Result<str, str>) -> Said { .Listed { who: who.clone(), what: what.clone(), list: list.clone() } }
 
 /// What whoever has the MCP servers hears.
 fn take_in(mut k: agent.serving.Keeper, move m: Said) needs { rt.World } {
@@ -492,8 +506,6 @@ fn take_in(mut k: agent.serving.Keeper, move m: Said) needs { rt.World } {
     }
 }
 
-/// How long a new session waits for Copilot's list of models.
-priv const PATIENCE: u64 = 5 * rt.SECOND
 /// How long a session may take to be closed.
 const SLOW: u64 = 3 * rt.SECOND
 
@@ -549,17 +561,12 @@ fn Meeting.clear<T>(mut m: Meeting<T>, who: str) -> Vec<copilot.Ask> {
     out
 }
 
-/// What a call to the runtime is for.
+/// What the core asked of the runtime. `whole`: it is all that was ever said.
 @derive(Eq, Show)
-pub enum CallFor {
-    /// The core asked for it. `whole`: it is all that was ever said.
-    Core { ask: agent.Ask, whole: bool }
-    /// The models that there are, for a sub-agent that the session asked for on one of them.
-    Models(agent.AgentSpec)
-}
+pub struct CallFor { ask: agent.Ask, whole: bool = false }
 
 /// A call that has no answer yet. `nr` is the runtime that it was made to.
-priv struct Call { nr: u64, id: u64, who: str, what: CallFor, until: Option<u64> }
+priv struct Call { nr: u64, id: u64, who: str, what: CallFor }
 
 /// A session that is open.
 struct Open { who: str, session: copilot.Session }
@@ -635,8 +642,8 @@ linear struct Engine {
     waiting_subs: Vec<(str, agent.AgentSpec)> = []
     /// The sessions that were let go of, some of which are still being closed.
     parting: Vec<str> = []
-    /// The models that there are, once one of them was asked for by name.
-    known_models: Vec<Known> = []
+    /// Sessions that wait for the list of models, and until when.
+    want_sizes: Vec<(str, u64)> = []
     /// What is wanted of other sessions right now.
     errands: Vec<agent.AgentSpec> = []
     count: u64 = 0
@@ -798,7 +805,7 @@ priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// When something of what it has under way takes too long, or is to be told.
 priv fn Engine.overdue(e: Engine) -> Option<u64> {
     let at: Option<u64> = .None
-    for c in e.calls { at = sooner(at, c.until) }
+    for w in e.want_sizes { at = sooner(at, .Some(w.1)) }
     at
 }
 
@@ -844,7 +851,7 @@ priv fn Engine.run(mut e: Engine) needs { rt.World } {
                 let now = std.sys.Clock.now()
                 if passed(pieces, now) { e.tell_pieces() }
                 else if passed(due, now) { e.with_core { mut c, now, mut fx => c.timer(now, mut fx) } }
-                else if passed(over, now) { e.look_at_overdue(now) }
+                else if passed(over, now) { e.go_on_without_sizes(now) }
                 else if passed(late, now) {
                     e.too_late()
                     e.end_subs()
@@ -945,6 +952,7 @@ priv fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
         .Server { who, news } => e.server_news(who, news)
         .Served { who, call, given } => e.was_served(who, call, given)
         .Serves { who, call } => e.still_serves(who, call)
+        .Listed { who, what, list } => e.listed(who, what, list)
         // These are for whoever has the servers.
         .Order(o) => agent.serving.Order.drop(move o)
         .Housed { place, lease } => Said.drop(.Housed { place, lease: move lease })
@@ -1216,10 +1224,6 @@ fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
         e.leave_subs(who)
         e.stop_jobs_of(who)
     }
-    if fx.sizes is .Some(sizes) {
-        agent.save_sizes(e.c.home, sizes)
-        e.core.sizes = sizes.clone()
-    }
     if fx.open { e.open(who, fx.anew) }
     for j in fx.judge { e.have_judged(who, j) }
     for id in fx.kill_tasks {
@@ -1298,6 +1302,12 @@ fn Engine.no_room(mut e: Engine) {
 /// Calls the runtime. The request is on its way before this returns, so calls keep their order. A
 /// session that rests is opened again for it.
 fn Engine.call(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt.World } {
+    match c.method {
+        // It needs no session, so that one can rest on.
+        "models.list" => return e.ask_sizes(who)
+        "session.send" => e.mind_models()
+        _ => {}
+    }
     e.rests.asked += 1
     if c.method == agent.servers.LOGIN_TO { return e.login_to(who, c) }
     if c.method == "session.account.setActive" { e.rests.holds = true }
@@ -1306,23 +1316,14 @@ fn Engine.call(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt.World
 }
 
 fn Engine.call_now(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt.World } {
-    if e.would_lose(who, c) is .Some(why) { return e.post(.Replied { who: who.clone(), call: .Core { ask: c.ask, whole: false }, result: .Err(why) }) }
-    // A session waits for this one, and can do without.
-    let within: Option<u64> = if c.ask is .Sizes { .Some(PATIENCE) } else { .None }
-    e.request(who, c.method, c.params, .Core { ask: c.ask, whole: c.method == "session.getMessages" }, within)
+    if e.would_lose(who, c) is .Some(why) { return e.post(.Replied { who: who.clone(), call: CallFor { ask: c.ask }, result: .Err(why) }) }
+    let (nr, id) = if e.runtime is .Some(l) { (l.client.nr(), l.client.ask(e.port, c.method, c.params)) } else { (0u64, 0u64) }
+    // It is over, which we are about to hear, and what the core asked for goes on elsewhere then.
+    if id != 0 { e.calls.push(Call { nr, id, who: who.clone(), what: CallFor { ask: c.ask, whole: c.method == "session.getMessages" } }) }
 }
 
 /// Puts something behind what it has yet to look at.
 fn Engine.post(e: Engine, move m: Said) { tell(e.mail.sink(), move m) }
-
-/// Asks the runtime, whose answer comes to [[Engine.replied]], at the latest after so long.
-fn Engine.request(mut e: Engine, who: str, method: str, params: std.json.Value, move what: CallFor, within: Option<u64>) needs { rt.World } {
-    let (nr, id) = if e.runtime is .Some(l) { (l.client.nr(), l.client.ask(e.port, method, params)) } else { (0u64, 0u64) }
-    // It is over, which we are about to hear, and what the core asked for goes on elsewhere then.
-    if id == 0 && what is .Core { .. } { return }
-    if id == 0 { return e.post(.Replied { who: who.clone(), call: what, result: .Err("the connection was closed") }) }
-    e.calls.push(Call { nr, id, who: who.clone(), what, until: if within is .Some(ns) { .Some(std.sys.Clock.now() + ns) } else { .None } })
-}
 
 priv fn Engine.answered(mut e: Engine, nr: u64, id: u64, move r: Result<std.json.Value, copilot.Error>) needs { rt.World } {
     if e.calls.find_index({ c => c.nr == nr && c.id == id }) is .Some(i) {
@@ -1344,10 +1345,7 @@ priv fn Engine.answered(mut e: Engine, nr: u64, id: u64, move r: Result<std.json
 
 /// What came of a call.
 priv fn Engine.replied(mut e: Engine, who: str, move what: CallFor, move r: Result<std.json.Value, str>) needs { rt.World } {
-    let (ask, whole) = match what {
-        .Models(spec) => return e.models_came(who, spec, r)
-        .Core { ask, whole } => (ask, whole)
-    }
+    let CallFor { ask, whole } = what
     // What it was asked is lost with the runtime, whose end is about to be dealt with.
     if r is .Err(_) && e.runtime is .Some(l) && l.is_over() { return }
     e.rests.asked = e.rests.asked.saturating_sub(1)
@@ -1358,16 +1356,6 @@ priv fn Engine.replied(mut e: Engine, who: str, move what: CallFor, move r: Resu
     if whole {
         e.heavy = .Some(std.sys.Clock.now() + LIGHTER)
         let _ = std.mem.trim_heap()
-    }
-}
-
-/// Goes through what takes too long.
-priv fn Engine.look_at_overdue(mut e: Engine, now: u64) needs { rt.World } {
-    if e.calls.find_index({ c => passed(c.until, now) }) is .Some(i) {
-        let c = e.calls.remove(i) catch { _ => return }
-        if e.runtime is .Some(l) { l.client.forget(c.id) }
-        e.replied(c.who, c.what, .Err("no answer"))
-        e.end_subs()
     }
 }
 
@@ -1549,7 +1537,7 @@ priv fn Engine.start_again(mut e: Engine, without: Vec<str>) needs { rt.World } 
         .Ok(next) => {
             if e.runtime is .Some(l) { l.client.part(e.port) }
             // What it was asked for is asked for again.
-            for c in e.calls { if c.what is .Core { .. } { e.rests.asked = e.rests.asked.saturating_sub(1) } }
+            for _ in e.calls { e.rests.asked = e.rests.asked.saturating_sub(1) }
             e.calls = []
             e.openings = []
             e.take_place(move next)
