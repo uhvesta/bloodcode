@@ -221,6 +221,7 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
     if s.about != "" { kit.away = .Some(s.cwd.clone()) }
     let root = if s.about != "" { s.cwd.clone() } else { kit.place.root() }
     let c = std.mem.replace(mut kit.settings, .None) ?? user
+    let lent = c.borrow_settings(kit.lent, kit.used)
     let config = c.path()
     let .Some(program) = find_runtime(c, s.env) else {
         let setup = setup_line(s.env, (try std.sys.Process.self_path()).ok())
@@ -277,9 +278,10 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
         for d in kit.bins() { path.push(":$d") }
         s.env.insert("PATH", path)
     }
-    let hook_dirs = kit.hooks(c.home) catch { e => fail cant("The plugins' hooks can't be prepared: ${rt.io_told(e)}.") }
+    let env_of_runtime = s.env.clone()
+    let hook_dirs = kit.hooks(c.home, mut env_of_runtime) catch { e => fail cant("The plugins' hooks can't be prepared: ${rt.io_told(e)}.") }
     for n in c.notes { if !kit.notes.contains(n) { kit.notes.push(n.clone()) } }
-    if !kit.place.trusted && kit.place.has_project_files() {
+    if !kit.place.trusted && kit.place.has_project_files(c.uses) {
         kit.notes.push("This folder's instructions, skills, plugins and servers are not loaded, because it isn't trusted. Use /trust, or start with --trust.")
     }
 
@@ -339,6 +341,9 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
         (.Allow, .User, c.allow.clone()), (.Ask, .User, c.ask.clone()), (.Deny, .User, c.deny.clone()),
         (.Allow, .Project, allow), (.Ask, .Project, ask), (.Deny, .Project, deny),
     ])
+    // One that can't be read was left out.
+    for r in kit.their_rules { let _ = try core.rules.add_from(r.verdict, r.rule, r.keep, r.from) }
+    for (from, missing) in kit.missing { core.rules.lack(from, missing) }
     for (verdict, list) in [(protocol.Verdict.Allow, s.allow.clone()), (.Ask, s.ask.clone()), (.Deny, s.deny.clone())] {
         for rule in list { core.rules.add(verdict, rule, .Session) catch { e => fail cant("The rule ${text.quoted(rule)} can't be read: ${e.text()}.") } }
     }
@@ -351,6 +356,7 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
         let none = Fx {}
         core.bound(most, mut none)
     }
+    core.lent = lent
     core.begin_in(s.mode ?? if fresh { c.mode } else { old.mode })
     core.own = load_own(c.home, s.resume)
     core.was_over = old.unfinished == .Some(false)
@@ -374,10 +380,10 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
     let notes: Vec<str> = if beside { [] } else { kit.notes.clone() }
     // One that was picked would have stopped the start.
     for b in kit.profiles.broken { notes.push("${b.text()}, so it isn't used.") }
-    let on = Needs { program, home: c.home.clone(), env: s.env.clone(), signs_in: provider is .None, whole: !hook_dirs.is_empty() }
+    let on = Needs { program, home: c.home.clone(), env: env_of_runtime, signs_in: provider is .None, whole: !hook_dirs.is_empty() }
     agent.engine.Begun {
         core, on, provider, own_limit: s.most_credits is .Some(_), hook_dirs, origin, created, used, owed: old.owed.clone(), agent: named,
-        files, rests: s.rests, notes, kit, c,
+        files, rests: s.rests, notes, kit, c, env: s.env.clone(),
     }
 }
 
@@ -518,6 +524,8 @@ const SLOW: u64 = 3 * rt.SECOND
 struct Begun {
     core: agent.Core
     on: agent.Needs
+    /// What commands get.
+    env: Map<str, str>
     provider: Option<copilot.NamedProviderConfig>
     own_limit: bool
     hook_dirs: Vec<str>
@@ -590,8 +598,10 @@ struct Opening {
 linear struct Engine {
     core: agent.Core
     c: agent.Config
-    /// What it needs of a runtime (includes its environment).
+    /// What it needs of a runtime, whose environment has what hooks run as well.
     on: agent.Needs
+    /// What everything else gets.
+    env: Map<str, str>
     common: agent.Common
     /// `.None` while the session rests, and by what number that knows us.
     runtime: Option<agent.Lease<Said>> = .None
@@ -604,6 +614,8 @@ linear struct Engine {
     /// How the settings were when it was last looked up which servers are off.
     settings: Option<agent.Stamp> = .None
     hook_dirs: Vec<str>
+    /// The runtime still has what is gone by now, until the session is opened there anew.
+    outdated: bool = false
     kit: agent.Kit
     origin: agent.Origin
     /// When it was begun.
@@ -676,9 +688,9 @@ linear struct Engine {
 }
 
 fn Engine.new(move b: Begun, move common: agent.Common, move mail: rt.Mail<Said>, move out: std.sync.Sink<agent.Report>) -> Engine needs { rt.World } {
-    let Begun { core, on, provider, own_limit, hook_dirs, kit, c, origin, created, used, owed, agent: named, files, rests, notes } = move b
+    let Begun { core, on, env, provider, own_limit, hook_dirs, kit, c, origin, created, used, owed, agent: named, files, rests, notes } = move b
     Engine {
-        core, c, on, common: move common, rests: Rests.after(rests), provider, mcp: kit.mcp.clone(), own_limit, hook_dirs, kit, origin, created, used, owed, agent: named,
+        core, c, on, env, common: move common, rests: Rests.after(rests), provider, mcp: kit.mcp.clone(), own_limit, hook_dirs, kit, origin, created, used, owed, agent: named,
         from: std.sys.Clock.now(), mail: move mail, out: move out, crew: rt.Crew.new(), helpers: rt.Crew.new(), jobs: Vec.new_linear<Running>(), files, notes,
     }
 }
@@ -981,10 +993,11 @@ priv fn Engine.hears(mut e: Engine, move h: copilot.Heard) needs { rt.World } {
 fn Engine.happened(mut e: Engine, who: str, move ev: copilot.SessionEvent) needs { rt.World } {
     let kind = ev.event_type.clone()
     if kind == "session.mcp_server_tools_loaded" && ev.data.text("serverName") == agent.served.RUNTIMES_OWN { e.has_runtimes_own(who) }
+    if kind == "session.mcp_server_status_changed" { e.end_stranger(who, ev.data) }
     if !e.rests.minds(who) { return }
     // Before each request to the model, and each call of a tool.
     if kind == "assistant.turn_start" || kind == "permission.requested" { e.look_at_servers() }
-    if kind == "assistant.turn_start" || kind == "session.idle" { agent.settle(e.on.env, e.c.home, who) }
+    if kind == "assistant.turn_start" || kind == "session.idle" { agent.settle(e.env, e.c.home, who) }
     if e.writing(who, ev) { return }
     let main = who == e.core.session
     if main { e.warmth.heard(kind, ev.id, ev.data, e.provider is .Some(_), e.now(), agent.now_ms()) }
@@ -1133,7 +1146,9 @@ fn Engine.look_at_servers(mut e: Engine) needs { rt.World } {
     e.settings = now
     e.warmth.on = c.keep_warm
     if !e.own_limit { e.core.opts.most_credits = c.most_credits }
-    if c.servers_off != e.core.servers.off { e.servers_are_off(c.servers_off) }
+    e.stop_using(c)
+    let off = e.with_gone(c.servers_off)
+    if off != e.core.servers.off { e.servers_are_off(off) }
 }
 
 /// Finds the pictures that a message names.
@@ -1159,6 +1174,7 @@ fn Engine.images_of(e: Engine, whole: str) -> Vec<(str, str)> needs { rt.World }
 
 /// Does what the core of session `who` wants done.
 fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
+    if who == e.core.session { e.core.let_go(mut fx) } else if e.sub_at(who) is .Some(i) { e.subs[i].core.let_go(mut fx) }
     let mine = who == e.core.session
     let (save, past, idle, stopped, busy, changed) = (false, false, false, false, false, false)
     for v in fx.events {
@@ -1362,7 +1378,7 @@ priv fn Engine.replied(mut e: Engine, who: str, move what: CallFor, move r: Resu
 priv fn Engine.servers_of(e: Engine, core: agent.Core) -> Vec<agent.Served> needs { rt.World } fails { agent.Why } {
     if core.opts.child { return e.servers_below(core.session) }
     let all = core.tools.servers(e.mcp, core.servers.off) catch { why => fail agent.said("The profile ${core.profile_name()} ${why.text}.") }
-    let out = agent.served.served(e.c.home, all, e.on.env)
+    let out = agent.served.served(e.c.home, all, e.env)
     let own = agent.served.runtimes_own(e.c.home)
     if own.is_known() && core.tools.has_all_servers() { out.push(own) }
     out
@@ -1377,7 +1393,7 @@ priv fn Engine.setup_of(e: Engine, core: agent.Core) -> agent.SessionSetup needs
     let off = core.servers.off
     let mcp_off = off.names.clone()
     if off.all { mcp_off.push(agent.served.RUNTIMES_OWN.clone()) }
-    for n in e.servers_of_copilot() { mcp_off.push(n.clone()) }
+    for n in e.c.theirs.servers_of_copilot(e.c.home) { mcp_off.push(n.clone()) }
     // The runtime opens nothing in a folder it can't enter. What was said is there to read all the
     // same, and nothing is sent or run before the folder can be entered.
     let cwd = core.ground.cwd.clone()
@@ -1498,7 +1514,7 @@ priv fn Engine.have_judged(mut e: Engine, who: str, spec: agent.JudgeSpec) needs
     let .Some(client) = move client else { return }
     let model = agent.tier_of(if e.c.judge_model == "" { e.core.model } else { e.c.judge_model }).0
     let j = Judging {
-        client: move client, model, provider: e.provider.clone(), spec: agent.JudgeSpec { said: e.core.words.clone(), ..spec.clone() }, cwd: e.core.ground.cwd.clone(), off: e.servers_of_copilot(), who: who.clone(), to: e.mail.sink(),
+        client: move client, model, provider: e.provider.clone(), spec: agent.JudgeSpec { said: e.core.words.clone(), ..spec.clone() }, cwd: e.core.ground.cwd.clone(), off: e.c.theirs.servers_of_copilot(e.c.home), who: who.clone(), to: e.mail.sink(),
     }
     match std.sys.Thread.spawn(move j, rt.named("judge"), { move j => run_judging(move j) }) {
         .Ok(t) => e.helpers.keep(move t)
@@ -1530,6 +1546,7 @@ fn Engine.ground_of(e: Engine, who: str) -> Option<agent.Ground> {
 priv fn Engine.start_again(mut e: Engine, without: Vec<str>) needs { rt.World } {
     for k in without {
         let _ = e.on.env.remove(k)
+        let _ = e.env.remove(k)
     }
     match try e.common.runtimes.place(e.core.session, e.on) {
         .Ok(next) => {

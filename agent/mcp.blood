@@ -74,40 +74,53 @@ pub fn Runs.of(name: str) -> Option<Runs> {
 pub const OWN_PART: str = "cheaphand"
 
 /// The files a repository keeps servers in, and the key each holds them under.
-priv const PROJECT_FILES: [(str, str); 3] = [(".mcp.json", "mcpServers"), (".github/mcp.json", "mcpServers"), (".vscode/mcp.json", "servers")]
+pub const PROJECT_FILES: [(str, str); 3] = [(".mcp.json", "mcpServers"), (".github/mcp.json", "mcpServers"), (".vscode/mcp.json", "servers")]
 
 /// Every configured server by name as the runtime takes it, an object. A setting in `config.json`
-/// wins over a repository's of the same name, and those of plugins come last. Those that the user
-/// turned off are among them, to be turned on again. `notes` gets a line for each other server that
-/// is left out.
-pub fn mcp_servers(c: Config, env: Map<str, str>, root: str, trusted: bool, plugins: Vec<Plugin>, mut notes: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
-    let found = members_of(c.mcp)
+/// wins over a repository's of the same name, then come those of plugins, and last those of other
+/// programs that are in use. Those that the user turned off are among them, to be turned on again.
+/// `notes` gets a line for each other server that is left out.
+pub fn mcp_servers(
+    c: Config, env: Map<str, str>, root: str, trusted: bool, plugins: Vec<Plugin>, used: Vec<theirs.Used>, mut notes: Vec<str>,
+) -> std.json.Value needs { std.sys.Fs } {
+    let found = members_of(c.mcp).map { s => Found { name: s.0.clone(), def: s.1.clone() } }
     let own = found.len()
     if trusted {
         for (file, key) in PROJECT_FILES {
             let .Some(whole) = read_file(std.path.join(root, file)) else { continue }
             match try serde.parse(whole) {
-                .Ok(v) => found.append_move(v.members(key))
+                .Ok(v) => for (name, def) in v.members(key) {
+                    if file == ".mcp.json" && is_barred(name, used, mut notes) { continue }
+                    found.push(Found { name: name.clone(), def: def.clone(), from: file.clone() })
+                }
                 .Err(e) => notes.push("$file isn't valid JSON (${serde.text(e)}), so its MCP servers are left out.")
             }
         }
     }
-    for p in plugins { found.append_move(members_of(p.mcp)) }
+    for u in used { add_servers(u.project, u.tool.title(), mut found) }
+    add_of_plugins(plugins, "", mut found)
+    for u in used {
+        add_servers(u.user, u.tool.title(), mut found)
+        add_of_plugins(plugins, u.tool.title(), mut found)
+    }
     // The names by which the servers of plugins know the project.
     let env = env.clone()
     if !env.contains("CLAUDE_PROJECT_DIR") { env.insert("CLAUDE_PROJECT_DIR", root.clone()) }
     let out = serde.none()
     for i in 0..found.len() {
-        let (name, v) = found[i].clone()
+        let Found { name, def: v, from, plugin } = found[i].clone()
         // In the user's own settings that is their word on the name.
         if out.get_view(name) is .Some(_) || i >= own && v.flag("disabled") { continue }
         let runs = v.text("runs").to_owned()
         if runs == "" { runs = c.mcp_runs.clone() }
         if Runs.of(runs) is .None { notes.push("The MCP server $name runs ${text.quoted(runs)}, which is none of ${std.text.join(Runs.NAMES.to_vec(), ", ")}, so it starts when it is used.") }
-        match try server_of(v, env) {
+        let filled = env.clone()
+        for u in used { if u.tool.title() == from { for (k, x) in u.user.env.entries() { filled.insert(k.clone(), x.clone()) } } }
+        match try server_of(v, filled) {
             .Ok(s) => {
                 let own = serde.obj([
                     ("runs", serde.string(runs)), ("about", serde.string(v.text("description").to_owned())), ("key", serde.string(agent.served.key_of(name, v))), ("tools", s.under("tools"))
+                    ("from", serde.string(from)), ("plugin", serde.string(plugin))
                 ])
                 serde.put_key(mut s, OWN_PART.clone(), own)
                 serde.put_key(mut out, name, s)
@@ -116,6 +129,50 @@ pub fn mcp_servers(c: Config, env: Map<str, str>, root: str, trusted: bool, plug
         }
     }
     out
+}
+
+/// A server as it is set up somewhere.
+priv struct Found {
+    name: str
+    def: std.json.Value
+    /// Where it is from, if that isn't the user's settings or a plugin of theirs: a file of the project
+    /// or another program.
+    from: str = ""
+    /// The plugin that brings it.
+    plugin: str = ""
+}
+
+priv fn add_servers(s: theirs.Setup, from: str, mut to: Vec<Found>) { for x in s.servers { to.push(Found { name: x.name.clone(), def: x.def.clone(), from: from.clone() }) } }
+
+/// Those of the plugins that are set up in this program.
+priv fn add_of_plugins(plugins: Vec<Plugin>, of: str, mut to: Vec<Found>) {
+    for p in plugins { if p.theirs == of { for (name, def) in members_of(p.mcp) { to.push(Found { name: name.clone(), def: def.clone(), from: of.clone(), plugin: p.name.clone() }) } } }
+}
+
+/// Whether another program that reads this file too wouldn't run it, by the user's word there or their
+/// organization's.
+priv fn is_barred(name: str, used: Vec<theirs.Used>, mut notes: Vec<str>) -> bool {
+    for u in used {
+        for (n, why) in u.user.barred {
+            if n != name { continue }
+            notes.push("The MCP server $name of this project is left out, as ${u.tool.title()} doesn't run it: $why.")
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the server that `of` names is, among `all`, which are as [[mcp_servers]] gives them, the
+/// one that this program has too, in its own setup or in a file of the project that it reads.
+pub fn is_of(all: std.json.Value, of: theirs.Source, tool: theirs.Tool) -> bool {
+    let .Some(s) = all.get_view(of.server) else { return false }
+    let own = s.under(OWN_PART)
+    if of.plugin is .Some(p) && p != own.text("plugin") { return false }
+    match own.text("from") {
+        ".mcp.json" => tool != .Agy
+        ".github/mcp.json" => tool == .Copilot
+        _ => own.text("from") == tool.title()
+    }
 }
 
 priv fn members_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
@@ -136,7 +193,7 @@ priv fn server_of(v: std.json.Value, env: Map<str, str>) -> std.json.Value fails
         for a in v.texts("args") { args.push(expand_env(a, env, mut missing)) }
         let vars = expand_all(v, "env", env, mut missing)
         s = serde.obj([
-            ("type", serde.string("local")), ("command", serde.string(command)), ("args", serde.texts(args)), ("env", vars), ("tools", serde.texts(tools))
+            ("type", serde.string("local")), ("command", serde.string(expand_env(command, env, mut missing))), ("args", serde.texts(args)), ("env", vars), ("tools", serde.texts(tools))
         ])
         let cwd = v.text("cwd").to_owned()
         if cwd != "" { serde.put_key(mut s, "cwd", serde.string(cwd)) }
@@ -160,20 +217,29 @@ priv fn expand_all(v: std.json.Value, key: str, env: Map<str, str>, mut missing:
 /// `s` with each `${NAME}` read from the environment, so that a token need not stand in a file.
 /// `${NAME:-text}` has a default.
 priv fn expand_env(s: str, env: Map<str, str>, mut missing: Vec<str>) -> str {
+    fill_vars(s, { name, fallback, _ => {
+        if env.lookup(name) is .Some(x) { return x }
+        if fallback is .None { missing.push(name.clone()) }
+        if fallback is .Some(f) { f.clone() } else { "" }
+    } })
+}
+
+/// `s` with what `by` says for each `$${NAME}` in it. That is told the name, the default, and all of it
+/// as it is written.
+pub fn fill_vars(s: str, by: (str, Option<str>, str) -> str) -> str {
     let out = ""
     let at: u64 = 0
     while (try s.find_from("$${", at)).ok() is .Some(open) {
         let .Some(end) = (try s.find_from("}", open + 2)).ok() else { break }
         out.push(s[at..open])
-        let inner = s[open + 2..end].clone()
-        let name = inner.clone()
+        let name = s[open + 2..end].clone()
         let fallback: Option<str> = .None
-        if text.split_once(inner, ":-") is .Some((n, f)) { name = n.to_owned(); fallback = .Some(f.to_owned()) }
-        if name.starts_with("env:") { name = name[4..].clone() }
-        match env.lookup(name) {
-            .Some(x) => out.push(x)
-            .None => match fallback { .Some(f) => out.push(f), .None => missing.push(name) }
+        if text.split_once(name, ":-") is .Some((n, f)) {
+            fallback = .Some(f.to_owned())
+            name = n.to_owned()
         }
+        if name.starts_with("env:") { name = name[4..].clone() }
+        out.push(by(name, fallback, s[open..end + 1].clone()))
         at = end + 1
     }
     out.push(s[at..])

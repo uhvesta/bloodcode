@@ -5,38 +5,75 @@
 namespace agent.trust
 
 /// Files and folders of the project that name programs to run.
-pub const agent.trust.RUNNERS: [str; 6] = [
-    ".cheaphand/hooks", ".cheaphand/tools", ".github/hooks", ".github/mcp.json", ".mcp.json", ".vscode/mcp.json",
-]
+priv const RUNNERS: [str; 6] = [".cheaphand/hooks", ".cheaphand/tools", ".github/hooks", ".github/mcp.json", ".mcp.json", ".vscode/mcp.json"]
 
-/// Whether a hook or a server of the project at `root`, or a hook of the user's in `home`, names a file
-/// that `fits`. It needn't be there yet.
-pub fn agent.is_run(home: str, root: str, fits: str -> bool) -> bool needs { std.sys.Fs } {
-    let named: Vec<str> = []
+/// The same for a program whose setup is used here, in its own files.
+///
+/// What Claude Code's hooks run is mostly in one folder, and one script there may run another.
+priv fn powers_of(tool: agent.theirs.Tool) -> Vec<str> {
+    match tool {
+        .Copilot => [".github/copilot/settings.json", ".github/copilot/settings.local.json"]
+        .Claude => [".claude/settings.json", ".claude/settings.local.json", ".claude/hooks"]
+        .Agy => [".agents/mcp_config.json"]
+    }
+}
+
+/// What a command names.
+@derive(Eq, Show)
+pub enum Names {
+    /// A file, or whatever else is there.
+    At(str)
+    /// A folder, or one that something is taken from which can't be told, as in `hooks/*.sh`.
+    Below(str)
+    /// A file with this at the end of its path, in a folder that can't be told.
+    Ends(str)
+    /// What `npm run x` or `make x` goes by.
+    Recipe(str)
+}
+
+/// Whether a hook or a server of the project at `root`, or a hook of the user's in `home`, names `at`
+/// or something in it. It needn't be there yet. Those that sessions have from other programs were
+/// written there for the runtime. With `beside` it may be any file of the same folder.
+pub fn agent.is_run(home: str, root: str, at: str, beside: bool) -> bool needs { std.sys.Fs } {
+    let named: Vec<Names> = []
     for r in RUNNERS { each_named(root, agent.shell.join(root, r), mut named) }
+    for r in powers_of(.Agy) { each_named(root, agent.shell.join(root, r), mut named) }
     each_named(root, agent.shell.join(home, "hooks"), mut named)
-    for p in named { if agent.shell.resolve(p) is .Some(to) && fits(to) { return true } }
+    let cache = agent.shell.join(home, "cache/hooks")
+    for d in agent.names_in(cache) { if d.starts_with(agent.THEIRS) || d.starts_with(agent.PLUGIN) { each_named(root, agent.shell.join(cache, d), mut named) } }
+    let up = agent.shell.parent(at) ?? ""
+    let own = agent.shell.strip(at, root) ?? at.clone()
+    for n in named {
+        let is = match n {
+            .At(p) => agent.shell.resolve(p) is .Some(p) && (agent.shell.starts(p, at) || (beside && agent.shell.same(agent.shell.parent(p) ?? "", up) && agent.shell.is_plain_file(p)))
+            .Below(d) => agent.shell.resolve(d) is .Some(d) && !agent.shell.same(d, root)
+                && (agent.shell.starts(d, at) || (agent.shell.starts(at, d) && (may_run(root, own) || (is_plugin(d) && is_code(at)))))
+            .Ends(end) => ends_with(at, end)
+            // Those are changed all the time, for other things.
+            .Recipe(_) => false
+        }
+        if is { return true }
+    }
     false
 }
 
-/// Tells `out` of every path that a word in the JSON files at `at` may stand for.
-pub fn agent.trust.each_named(root: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let files: Vec<str> = if agent.shell.is_dir(at) {
-        (agent.shell.items(at) ?? []).map { i => i.path.clone() }
-    } else {
-        [at[0..].clone()]
-    }
+/// Whether a path has the parts of `end` as its last.
+priv fn ends_with(path: str, end: str) -> bool { path == end || path.ends_with("/$end") }
+
+/// Tells `out` of all that a word in the JSON files at `at` may stand for.
+fn each_named(root: str, at: str, mut out: Vec<Names>) needs { std.sys.Fs } {
+    let files: Vec<str> = if agent.shell.is_dir(at) { (agent.shell.items(at) ?? []).map { i => i.path.clone() } } else { [at[0..].clone()] }
     for f in files {
         if agent.shell.ending(f) != .Some("json") || !agent.shell.is_plain_file(f) { continue }
         if (try serde.parse(agent.strict(agent.shell.text_of(f)))).ok() is .Some(all) { scripts(root, all, "", mut out) }
     }
 }
 
-priv fn scripts(root: str, v: std.json.Value, cwd: str, mut out: Vec<str>) needs { std.sys.Fs } {
+pub fn scripts(root: str, v: std.json.Value, cwd: str, mut out: Vec<Names>) needs { std.sys.Fs } {
     match v {
         .List { items } => for i in 0..items.len() { scripts(root, items.get(i), cwd, mut out) }
         .Object { values, .. } => {
-            let own = v.text("cwd").to_owned()
+            let own = in_project(v.text("cwd").to_owned())
             if own.is_empty() { own = cwd[0..].clone() }
             for i in 0..values.len() { scripts(root, values.get(i), own, mut out) }
         }
@@ -45,37 +82,19 @@ priv fn scripts(root: str, v: std.json.Value, cwd: str, mut out: Vec<str>) needs
     }
 }
 
-/// Most folders that a command may be in where it names something.
-const MOST_FROM: u64 = 20
-
-/// Tells `out` of every path that a word of the command `line` may stand for, as a shell reads it
-/// that begins in `cwd`, or in the project's folder.
-priv fn named_by(root: str, line: str, cwd: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let whole = in_project(root, line)
+/// Every word that a command may have, as a shell reads it.
+pub fn words_in(line: str) -> Vec<str> {
     // `"$$DIR"/x.sh` is one word, and in `sh -c 'x.sh'` there is one in quotes. So both ways count.
-    let bare = whole.replace("\\\n", "").replace("\"", "").replace("'", "").replace("\\", "")
+    let bare = line.replace("\\\n", "").replace("\"", "").replace("'", "").replace("\\", "")
     let words: Vec<str> = []
-    split_named(whole, mut words)
+    split_named(line, mut words)
     split_named(bare, mut words)
     // A name with a blank in it.
     words.push(bare)
+    whole_words(line, 0, mut words)
     words.sort()
     words.dedup()
-    let begins = if cwd == "" { root[0..].clone() } else { agent.shell.join(root, cwd) }
-    let from: Vec<str> = [root[0..].clone(), begins.clone()]
-    // `cd .claude/hooks && ./x.sh`
-    let dirs: u64 = 0
-    for w in words {
-        let d = agent.shell.join(begins, w)
-        if dirs < MOST_FROM && agent.shell.is_dir(d) {
-            dirs += 1
-            from.push(d)
-        }
-    }
-    // As paths are sorted, by their parts.
-    from.sort_by { a, b => a.replace("/", "\0").cmp(b.replace("/", "\0")) }
-    from.dedup()
-    for f in from { for w in words { out.push(agent.shell.join(f, w)) } }
+    words
 }
 
 priv fn split_named(s: str, mut out: Vec<str>) {
@@ -92,29 +111,206 @@ priv fn split_named(s: str, mut out: Vec<str>) {
     if from is .Some(f) { out.push(s[f..].clone()) }
 }
 
-priv const HERE: str = "$${CLAUDE_PROJECT_DIR"
+/// Adds the words of `line` without their quotes, each with what is filled in there and with its
+/// blanks, and those of a command that is one of them.
+priv fn whole_words(line: str, deep: u64, mut out: Vec<str>) {
+    let all = line.replace("\\\n", "")
+    let words: Vec<str> = []
+    let word = ""
+    // The quote that is open.
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < all.len() {
+        let c = all.byte(i)
+        let to = i + std.text.scalar_len(c)
+        if c == '$' && quote != '\'' && is_open(all, i + 1) {
+            let end = closes(all, i + 1)
+            word.push(all[i..end])
+            i = end
+            continue
+        }
+        if c == '\\' && quote != '\'' {
+            i = to
+            if i >= all.len() { break }
+            to = i + std.text.scalar_len(all.byte(i))
+            word.push(all[i..to])
+        } else if quote != 0 && c == quote { quote = 0 }
+        else if quote == 0 && (c == '"' || c == '\'') { quote = c }
+        else if quote == 0 && (std.text.is_ascii_space(c) || agent.shell.has_byte(";|&()<>=", c)) { if word != "" { words.push(std.mem.replace(mut word, "")) } }
+        else { word.push(all[i..to]) }
+        i = to
+    }
+    if word != "" { words.push(word) }
+    for w in words {
+        if deep < 3 && w != line && agent.shell.has_any(w, " \n\t;\"'") { whole_words(w, deep + 1, mut out) }
+        out.push(w.clone())
+    }
+}
 
-/// The text with the project's folder in place of what stands for it.
-priv fn in_project(root: str, whole: str) -> str {
-    let out = ""
-    let rest = whole[0..].clone()
-    // `$${CLAUDE_PROJECT_DIR:-.}` as well.
-    while text.split_once(rest, HERE) is .Some((before, after)) {
-        out.push(before)
-        let goes = after != "" && agent.shell.has_char("}:-%#?+", after.byte(0).to_u32())
-        let after = after.to_owned()
-        if goes && text.split_once(after, "}") is .Some((_, behind)) {
-            out.push(root)
-            rest = behind.to_owned()
-        } else {
-            out.push(HERE)
-            rest = after
+/// Whether a bracket stands there.
+priv fn is_open(s: str, at: u64) -> bool { at < s.len() && (s.byte(at) == '(' || s.byte(at) == '{') }
+
+/// Where the bracket at `from` ends, just after it.
+priv fn closes(s: str, from: u64) -> u64 {
+    let open: u64 = 0
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c == '(' || c == '{' { open += 1 } else if (c == ')' || c == '}') && open > 0 { open -= 1 }
+        if open == 0 { return i + 1 }
+    }
+    s.len()
+}
+
+/// Where what a `$$` or a `` ` `` begins at `from` ends.
+priv fn filled_to(s: str, from: u64) -> u64 {
+    if s.byte(from) == '`' { return if std.text.find_byte_from(s, from + 1, { b => b == '`' }) is .Some(to) { to + 1 } else { s.len() } }
+    if is_open(s, from + 1) { closes(s, from + 1) } else { std.text.skip_bytes(s, from + 1, { b => std.text.is_ascii_alnum(b) || b == '_' }) }
+}
+
+/// The folder that `word` begins with, and what comes after all in it that only a shell can fill in.
+/// `None` for one that stands there as it is.
+priv fn around_unknown(word: str) -> Option<(str, str)> {
+    let first = std.text.find_byte_from(word, 0, { b => agent.shell.has_byte("$$`*?[", b) })?
+    let end = first
+    let i = first
+    while i < word.len() {
+        let c = word.byte(i)
+        if c == '$' || c == '`' { i = filled_to(word, i) } else {
+            i += 1
+            if !agent.shell.has_byte("*?[", c) { continue }
+        }
+        end = i
+    }
+    let before = word[..first].clone()
+    .Some((if text.rsplit_once(before, "/") is .Some((d, _)) { d.to_owned() } else { "" }, word[end..].clone()))
+}
+
+/// Tells `out` of all that a word of the command `line` may stand for, as a shell reads it that begins
+/// in `cwd`, or in the project's folder.
+priv fn named_by(root: str, line: str, cwd: str, mut out: Vec<Names>) needs { std.sys.Fs } {
+    let words = words_in(in_project(line))
+    // `~/code/project/x.sh`, or however else it says where the project is.
+    if agent.shell.file_name(root) is .Some(name) {
+        let more: Vec<str> = []
+        for w in words { if text.split_once(w, "/$name/") is .Some((_, own)) && own != "" { more.push(own.to_owned()) } }
+        words.append_move(move more)
+    }
+    let dirs_of: Vec<str> = []
+    let ends: Vec<str> = []
+    for w in words {
+        let .Some((dir, end)) = around_unknown(w) else { continue }
+        if dir != "" { dirs_of.push(dir) }
+        if agent.shell.trim_left(end, "/") != "" { ends.push(end) }
+    }
+    words.append_move(move dirs_of)
+    ends.sort()
+    ends.dedup()
+    // `cd .claude && cd hooks && ./x.sh`
+    let from: Vec<str> = [root.clone(), if cwd == "" { root.clone() } else { agent.shell.join(root, cwd) }]
+    let dirs: Vec<str> = []
+    for _ in 0..2 {
+        for f in from.clone() {
+            for w in words {
+                if from.len() >= MOST_FROM { break }
+                let d = agent.shell.join(f, w)
+                if !from.contains(d) && agent.shell.is_dir(d) {
+                    from.push(d.clone())
+                    dirs.push(d)
+                }
+            }
         }
     }
-    out.push(rest)
-    for v in ["$$CLAUDE_PROJECT_DIR", "$${PWD}", "$$PWD", "$$(pwd)", "`pwd`", "$$(git rev-parse --show-toplevel)", "`git rev-parse --show-toplevel`"] { out = out.replace(v, root) }
+    for f in from { for w in words { out.push(.At(agent.shell.join(f, w))) } }
+    if words.any({ w => agent.is_one_of(w, LANGUAGES) }) {
+        // `node tools/x` and `python3 -m tools.x`
+        let short: Vec<str> = []
+        for w in words { if !agent.shell.leaf(w).contains(".") { for e in SCRIPTS { short.push("$w$e") } } }
+        for w in words { if w.contains(".") && !w.contains("/") { for e in [".py", "/__main__.py"] { short.push("${w.replace(".", "/")}$e") } } }
+        short.truncate(800)
+        for f in from { for s in short { out.push(.At(agent.shell.join(f, s))) } }
+    }
+    for (programs, files) in RECIPES { if agent.shell.words_of(programs).any({ p => words.contains(p) }) { for d in from { for f in agent.shell.words_of(files) { out.push(.Recipe(agent.shell.join(d, f))) } } } }
+    for d in dirs {
+        // What `node` and `python3` run of one.
+        for f in ["index.js", "__main__.py"] { out.push(.At(agent.shell.join(d, f))) }
+        out.push(.Below(d.clone()))
+    }
+    for end in ends {
+        let own = agent.shell.trim_left(end, "/").to_owned()
+        let there = false
+        for f in from {
+            let p = agent.shell.join(f, own)
+            if !agent.shell.is_plain_file(p) { continue }
+            there = true
+            out.push(.At(p))
+        }
+        if !there && own.len() < end.len() { out.push(.Ends(own)) }
+    }
+}
+
+/// Programs that find a script by a part of its name, and what they add to it.
+priv const LANGUAGES: [str; 10] = ["bun", "deno", "node", "nodejs", "python", "python3", "ts-node", "tsx", "uv", "uvx"]
+priv const SCRIPTS: [str; 8] = [".js", ".cjs", ".mjs", ".ts", ".tsx", ".py", "/index.ts", "/index.mjs"]
+
+/// Programs that run what a file has under a name, and those files.
+priv const RECIPES: [(str, str); 3] = [("bun npm pnpm yarn", "package.json"), ("gmake make", "GNUmakefile Makefile makefile"), ("just", "Justfile justfile")]
+
+/// Most folders that a command may be in where it names something.
+priv const MOST_FROM: u64 = 40
+
+/// The text with `.` for what stands for the project's folder, whose own name may have blanks.
+priv fn in_project(whole: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < whole.len() {
+        let c = whole.byte(i)
+        if c != '$' && c != '`' {
+            let to = std.text.skip_bytes(whole, i, { b => b != '$' && b != '`' })
+            out.push(whole[i..to])
+            i = to
+            continue
+        }
+        // A `` ` `` that nothing ends is one by itself.
+        let end = if c == '`' && std.text.find_byte_from(whole, i + 1, { b => b == '`' }) is .None { i + 1 } else { filled_to(whole, i) }
+        let what = whole[i..end].clone()
+        let inner = agent.shell.trim_left(what, "$$({`").to_owned()
+        let is = if c == '`' || what.starts_with("$$(") {
+            let asks = agent.shell.trim_right(inner, ")`").to_owned()
+            asks.contains("--show-toplevel") || text.trim(asks) == "pwd"
+        } else { agent.is_one_of(inner[..std.text.skip_bytes(inner, 0, { b => std.text.is_ascii_alnum(b) || b == '_' })].clone(), ["CLAUDE_PROJECT_DIR", "PWD"]) }
+        out.push(if is { "." } else { what })
+        i = end
+    }
     out
 }
+
+/// Whether the file `f` of the project in `top` looks like something to run, where a command names a
+/// folder that it is in. Whoever formats all in `src` runs none of that.
+priv fn may_run(top: str, f: str) -> bool needs { std.sys.Fs } {
+    let end = agent.shell.ending(f) ?? ""
+    if agent.is_one_of(end, ["sh", "bash", "zsh", "ksh", "fish"]) { return true }
+    let dirs = agent.shell.steps(agent.shell.parent(f) ?? "")
+    if dirs.contains("hooks") { return true }
+    if dirs.any({ d => d.starts_with(".") }) && agent.is_one_of(end, ["py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "lua"]) { return true }
+    let at = agent.shell.join(top, f)
+    let .Some(st) = agent.shell.stat_of(at) else { return false }
+    st.kind is .File && st.mode & 0o111 != 0 && begins_a_script(at)
+}
+
+/// Whether it begins with `#!`.
+priv fn begins_a_script(at: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(at, .ReadNonBlock) else { return false }
+    let two = (try std.sys.Fs.read_exact_at(fd, 0, 2)).ok() ?? []
+    std.sys.Fs.close_quiet(move fd)
+    two == [35, 33]
+}
+
+priv fn is_plugin(d: str) -> bool needs { std.sys.Fs } {
+    for f in agent.MANIFESTS { if agent.shell.is_plain_file(agent.shell.join(d, f)) { return true } }
+    false
+}
+
+priv fn is_code(f: str) -> bool { agent.shell.ending(f) is .Some(e) && agent.is_one_of(e, agent.theirs.CODE) }
 
 /// The files that make commands run without a question, or run something themselves.
 const POWERS: [str; 9] = [
@@ -138,28 +334,34 @@ priv struct Powers {
     /// Where what came after too many is, and what the sum of it goes over.
     rest: Option<str> = .None
     more: Vec<u8> = []
+    /// How many of them have power by where they are. The rest are scripts that these name.
+    placed: u64 = 0
 }
 
-priv fn Powers.of(root: str) -> Powers needs { std.sys.Fs } {
+priv fn Powers.of(place: agent.Place, uses: Vec<agent.theirs.Tool>) -> Powers needs { std.sys.Fs } {
+    let root = place.root()
+    let theirs: Vec<str> = []
+    for t in uses { theirs.append_move(powers_of(t)) }
+    // Claude Code has settings in the folder where a session is as well.
+    if uses.contains(.Claude) { for d in place.folders() { if agent.paths.within(d, root) is .Some(own) && own != "" { for p in powers_of(.Claude) { theirs.push(std.path.join(own, p)) } } } }
     let all = Powers {}
-    for p in POWERS {
-        all.gather(root, p, std.path.join(root, p))
-        if all.rest is .Some(name) {
-            all.list.push((name.clone(), hex_of(std.crypto.sha256(all.more))))
-            all.rest = .None
-            all.more.clear()
-        }
-    }
+    for p in POWERS { all.gather_whole(root, p) }
+    for p in theirs { all.gather_whole(root, p) }
+    all.placed = all.list.len()
+    // What Git has of the project, read once and only if something asks.
+    let known = Tracked {}
     let scripts: Vec<str> = []
-    for p in RUNNERS { named_in(root, std.path.join(root, p), mut scripts) }
+    for p in RUNNERS { named_in(root, std.path.join(root, p), mut known, mut scripts) }
+    for p in theirs { named_in(root, std.path.join(root, p), mut known, mut scripts) }
     scripts.retain { s => !all.list.any({ x => x.0 == s }) }
     if !scripts.is_empty() {
-        // What Git doesn't have was made here, like a server that is built, and doesn't come
-        // with a download.
-        let known = agent.shell.tracked(root)
+        known.look(root)
         for s in scripts {
-            if known is .Some(k) && !k.contains(s) { continue }
-            all.gather(root, s, std.path.join(root, s))
+            // What Git doesn't have was made here, like a server that is built, and doesn't come
+            // with a download.
+            if known.list is .Some(k) && !k.contains(s) { continue }
+            let at = std.path.join(root, s)
+            if own_scripts(at) is .Some(runs) { all.add(root, s, at, std.bytes.of_str(runs)) } else { all.gather(root, s, at) }
             // Past the most of them each still goes by its name.
             if std.mem.take(mut all.rest) is .Some(_) {
                 all.list.push((s.clone(), hex_of(std.crypto.sha256(all.more))))
@@ -168,6 +370,14 @@ priv fn Powers.of(root: str) -> Powers needs { std.sys.Fs } {
         }
     }
     all
+}
+
+/// Adds all that is at `power`, where what is too much of it counts as one.
+priv fn Powers.gather_whole(mut all: Powers, root: str, power: str) needs { std.sys.Fs } {
+    all.gather(root, power, std.path.join(root, power))
+    let .Some(name) = std.mem.take(mut all.rest) else { return }
+    all.list.push((name, hex_of(std.crypto.sha256(all.more))))
+    all.more.clear()
 }
 
 /// Adds the files at or below `at`. `power` is where they belong.
@@ -214,25 +424,77 @@ priv fn Powers.add(mut all: Powers, root: str, power: str, at: str, bytes: [u8])
     all.more.push_bytes(sum)
 }
 
+/// What a `package.json` has to run. The rest of it changes with every package.
+priv fn own_scripts(at: str) -> Option<str> needs { std.sys.Fs } {
+    if agent.paths.name_of(at) != "package.json" { return .None }
+    let all = (try serde.parse(agent.read_file(at)?)).ok()?
+    .Some(all.under("scripts").encode())
+}
+
+/// What Git has of a project, or `None` where it has none of it.
+struct Tracked {
+    looked: bool = false
+    list: Option<Vec<str>> = .None
+}
+
+priv fn Tracked.look(mut t: Tracked, root: str) needs { std.sys.Fs } {
+    if t.looked { return }
+    t.looked = true
+    t.list = agent.shell.tracked(root)
+}
+
 /// Adds the files of the project that the JSON files at `at` name, such as the script that a hook
-/// runs. Only names that stand there as they are.
-priv fn named_in(root: str, at: str, mut out: Vec<str>) needs { std.sys.Fs } {
-    let all: Vec<str> = []
+/// runs.
+priv fn named_in(root: str, at: str, mut known: Tracked, mut out: Vec<str>) needs { std.sys.Fs } {
+    let all: Vec<Names> = []
     each_named(root, at, mut all)
-    let .Ok(whole) = try rt.canonical(root) else { return }
-    for p in all {
-        let .Ok(real) = try rt.canonical(p) else { continue }
-        if !rt.is_file(real) { continue }
-        if agent.paths.within(real, whole) is .Some(own) && !out.contains(own) { out.push(own.clone()) }
+    if all.is_empty() { return }
+    let .Ok(top) = try rt.canonical(root) else { return }
+    for n in all {
+        match n {
+            .At(p) | .Recipe(p) => if rt.is_file(p) && within_real(p, top) is .Some(own) && !out.contains(own) { out.push(own) }
+            .Below(d) => {
+                let .Some(d) = within_real(d, top) else { continue }
+                if d == "" { continue }
+                known.look(root)
+                for f in known.list ?? here(top) { if agent.shell.starts(f, d) && !out.contains(f) && may_run(top, f) { out.push(f.clone()) } }
+            }
+            .Ends(end) => {
+                known.look(root)
+                for f in known.list ?? here(top) { if ends_with(f, end) && !out.contains(f) { out.push(f.clone()) } }
+            }
+        }
     }
+}
+
+/// Where in the project something really is.
+priv fn within_real(p: str, top: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(real) = try rt.canonical(p) else { return .None }
+    agent.paths.within(real, top)
+}
+
+/// The files of a project that Git knows nothing of, up to a point.
+priv fn here(top: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dirs: Vec<str> = [""]
+    while (try dirs.pop()) is .Ok(d) {
+        for e in std.sys.Fs.list(std.path.join(top, d)) ?? [] {
+            let own = if d == "" { e.name.clone() } else { std.path.join(d, e.name) }
+            if e.kind is .Dir && e.name != ".git" && e.name != "node_modules" { dirs.push(own) } else if e.kind is .File { out.push(own) }
+        }
+        if out.len() > MOST_FILES { break }
+    }
+    out
 }
 
 priv fn names_of(all: Vec<(str, str)>) -> Vec<str> { all.map { x => x.0.clone() } }
 
 /// The files of a trusted project that the user hasn't seen as they are now. A project from before
 /// this was written down, or below a folder that is trusted, is taken as it is found.
-pub fn changed(home: str, place: agent.Place) -> Vec<str> needs { rt.Disk } {
-    let now = Powers.of(place.root()).list.clone()
+pub fn changed(c: agent.Config, place: agent.Place) -> Vec<str> needs { rt.Disk } {
+    let home = c.home.clone()
+    let all_now = Powers.of(place, c.uses)
+    let now = all_now.list.clone()
     if now.is_empty() { return [] }
     let all: std.json.Value = .Null
     match try agent.read_object(book(home)) {
@@ -250,9 +512,27 @@ pub fn changed(home: str, place: agent.Place) -> Vec<str> needs { rt.Disk } {
         let _ = try note(home, place, now)
         return []
     }
+    let as_seen = true
+    for i in 0..all_now.placed { if !known.texts(now[i].0).contains(now[i].1) { as_seen = false } }
+    if as_seen && known.get_view(READS) is .None {
+        // It was trusted when fewer scripts were found by their names. Nothing says that these are
+        // others than they were then, so they are taken as they are, once. One that came or was
+        // changed since then is told of.
+        let trusted = when(book(home))
+        let new: Vec<(str, str)> = []
+        for i in all_now.placed..now.len() { if known.get_view(now[i].0) is .None && when(std.path.join(place.root(), now[i].0)) <= trusted { new.push(now[i].clone()) } }
+        let _ = try note(home, place, new)
+        now.retain { x => !new.contains(x) }
+    }
     now.retain { x => !known.texts(x.0).contains(x.1) }
     names_of(now)
 }
+
+/// Says in the book, by a name that no file has, that names were read as they are now.
+priv const READS: str = ""
+
+/// When a file was last written, or 0 where there is none.
+priv fn when(at: str) -> i64 needs { std.sys.Fs } { if (try rt.stat(at)) is .Ok(s) { s.modified.ns } else { 0 } }
 
 priv fn note(home: str, place: agent.Place, now: Vec<(str, str)>) needs { rt.Disk } fails { agent.ConfigError } {
     agent.make_home(home)
@@ -268,6 +548,7 @@ priv fn note(home: str, place: agent.Place, now: Vec<(str, str)>) needs { rt.Dis
         while had.len() > MOST_VERSIONS { let _ = (try had.remove(0)) }
         serde.put_key(mut of, file.clone(), serde.texts(had))
     }
+    serde.put_key(mut of, READS.clone(), serde.texts(["2"]))
     serde.put_key(mut all, place.main.clone(), of)
     agent.write_whole(path, all.encode()) catch { e => fail .Write { path, source: e } }
 }
@@ -277,7 +558,7 @@ priv fn note(home: str, place: agent.Place, now: Vec<(str, str)>) needs { rt.Dis
 pub fn agent.Config.trust_project(mut c: agent.Config, cwd: str) needs { rt.Disk } fails { agent.ConfigError } {
     let place = agent.Place.find(c, cwd)
     c.trust(place.root())?
-    note(c.home, place, Powers.of(place.root()).list)?
+    note(c.home, place, Powers.of(place, c.uses).list)?
 }
 
 /// The line about files that changed.

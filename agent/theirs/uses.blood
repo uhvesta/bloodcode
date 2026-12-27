@@ -1,0 +1,317 @@
+/// `/use-config`: what of another program's setup is used in a session, and what the user is shown
+/// before they turn it on.
+namespace agent.theirs
+
+@derive(Eq, Show)
+pub enum UseError {
+    Missing(str)
+    Changed(str)
+    File(agent.ConfigError)
+}
+
+pub fn UseError.text(e: UseError) -> str {
+    match e {
+        .Missing(title) => "There is no $title on this machine that was set up"
+        .Changed(title) => "$title was changed meanwhile, so nothing was turned on. Look at it once more"
+        .File(e) => e.text()
+    }
+}
+
+/// What a session has of one program: the user's own, as far as they have said yes to it, and what
+/// the project brings for it.
+@derive(Show)
+pub struct Used {
+    pub tool: Tool
+    pub user: Setup
+    pub project: Setup
+    /// What waits for a yes, in a few words.
+    priv waits: Vec<str>
+}
+
+/// Its rules, those that hold back first. Those that let run what something holds back there that is
+/// missing here aren't among them. `is_its` says whether a server is one of this program's.
+pub fn Used.rules(u: Used, is_its: Source -> bool) -> Vec<Taken> {
+    let missing = u.missing()
+    let all = u.user.rules.clone()
+    for r in u.project.rules { all.push(r.clone()) }
+    all.retain { r => if r.of is .Some(s) { is_its(s) } else { true } }
+    let out = all.filter { r => r.verdict != .Allow }
+    for r in all { if r.verdict == .Allow && missing.holds(r) is .None { out.push(r.clone()) } }
+    out
+}
+
+/// What holds something back there and is missing here.
+pub fn Used.missing(u: Used) -> Missing {
+    let all = u.user.missing.clone()
+    all.add(u.project.missing)
+    all
+}
+
+/// This plugin of the user's there has no part in the session.
+pub fn Used.lacks(mut u: Used, p: agent.Plugin) { u.user.lacks(u.tool, p, "the plugin ${p.name}, which looks at calls there, isn't used here") }
+
+pub fn Used.hooks(u: Used) -> Vec<Hook> {
+    let out = u.user.hooks.clone()
+    for h in u.project.hooks { out.push(h.clone()) }
+    out
+}
+
+/// What the user should know: what is new there, and isn't used yet.
+pub fn Used.told(u: Used) -> Option<str> {
+    let n = u.waits.len()
+    if n == 0 { return .None }
+    let all = u.waits[n - 1].clone()
+    if n > 1 {
+        let rest = u.waits.clone()
+        rest.truncate(n - 1)
+        all = "${std.text.join(rest, ", ")} and $all"
+    }
+    .Some("${u.tool.title()} has something that you haven't said yes to here: $all. It isn't used before you do: /use-config ${u.tool.name()}")
+}
+
+/// What a session in `place` has of the programs that are in use. `powers` says that the project is
+/// trusted as it is.
+///
+/// `own` are the plugins that cheaphand has itself.
+pub fn borrow(c: agent.Config, place: agent.Place, powers: bool, own: Vec<agent.Plugin>) -> Vec<Used> needs { rt.Disk } {
+    // What the user turned off in the settings themselves is off, and the yes to it with it.
+    for tool in TOOLS { if !c.uses.contains(tool) { forget(c, tool) } }
+    if c.uses.is_empty() { return [] }
+    let others = others_in(c, .Some((place.clone(), powers)))
+    for p in own { for s in names_of(p.mcp) { others.push(named(.Claude, p.name, s)) } }
+    // Claude Code's rules hold the servers of the rest too, so it comes last.
+    let all: Vec<Used> = []
+    for t in c.uses { if t != .Claude { all.push(borrow_one(c, t, place, powers, others)) } }
+    if c.uses.contains(.Claude) {
+        for u in all {
+            others.append_move(u.user.as_claude_names())
+            others.append_move(u.project.as_claude_names())
+        }
+        all.push(borrow_one(c, .Claude, place, powers, others))
+    }
+    let out: Vec<Used> = []
+    for t in c.uses { for u in all { if u.tool == t { out.push(u.clone()) } } }
+    out
+}
+
+priv fn borrow_one(c: agent.Config, tool: Tool, place: agent.Place, powers: bool, others: Vec<Named>) -> Used needs { std.sys.Fs } {
+    let at = place.folders()
+    at.reverse()
+    at.push(place.main.clone())
+    let user = Setup.read(tool, c.theirs, c.home, For { at: at.clone(), root: .Some(place.root()), powers, others: others.clone(), sandbox: c.sandbox })
+    user.servers.retain { s => is_for(s.only, at) }
+    user.rules.retain { r => is_for(r.only, at) }
+    let project = Setup.of_project(tool, Around { place: place.clone(), powers, others: others.clone() }, user)
+    let waits = user.keep(tool, seen(c.home, tool))
+    Used { tool, user, project, waits }
+}
+
+/// The servers that sessions have besides those of `tool`, wherever they are.
+priv fn others_than(c: agent.Config, tool: Tool) -> Vec<Named> needs { std.sys.Fs } {
+    let all = others_in(c, .None)
+    if tool == .Claude { for t in c.uses { if t != tool { all.append_move(Setup.read(t, c.theirs, c.home, For {}).as_claude_names()) } } }
+    all
+}
+
+/// The servers that sessions in `place` have besides, as Claude Code would tell them.
+priv fn others_in(c: agent.Config, place: Option<(agent.Place, bool)>) -> Vec<Named> needs { std.sys.Fs } {
+    let names = names_of(c.mcp)
+    if place is .Some((p, powers)) {
+        for (file, key) in agent.PROJECT_FILES { names.append_move(names_of(((try json_of(p.root(), file, powers)).ok() ?? .Null).under(key))) }
+    }
+    names.map { n => named(.Claude, "", n) }
+}
+
+/// Leaves out what isn't in `seen`, and tells what that is.
+priv fn Setup.keep(mut s: Setup, tool: Tool, seen: Set<str>) -> Vec<str> needs { std.sys.Fs } {
+    let waits: Vec<str> = []
+    let env = s.env.clone()
+    for x in std.mem.take(mut s.servers) {
+        if seen.contains(x.sum(tool, env)) { s.servers.push(x.clone()) } else { waits.push("the server ${x.name} (${text.cut(runs(shown(x.def, env)), 80)})") }
+    }
+    let why = "a hook that looks at calls there waits for your yes here"
+    let missing = Missing {}
+    for h in std.mem.take(mut s.hooks) {
+        if seen.contains(h.sum(tool)) { s.hooks.push(h.clone()); continue }
+        waits.push("a hook (${text.cut(runs(h.run), 80)})")
+        missing.add(unguarded(h.event, h.matcher, why))
+    }
+    for p in mut s.plugins {
+        let .Some(sum) = plugin_sum(tool, p, env) else { continue }
+        if seen.contains(sum) { continue }
+        waits.push("the plugin ${p.name}")
+        // Its words are used in any case.
+        for h in std.mem.take(mut p.hooks) { if guards(h) { missing.add(missing_all(why)) } }
+        p.mcp = serde.none()
+        p.ways = agent.Ways {}
+        p.bin = false
+    }
+    // One that something else holds back isn't used in any case, and isn't agreed to either.
+    let new: u64 = 0
+    for r in std.mem.take(mut s.rules) {
+        if r.verdict != .Allow || seen.contains(rule_sum(tool, r)) { s.rules.push(r.clone()) } else if s.missing.holds(r) is .None { new += 1 }
+    }
+    if new > 0 { waits.push("${text.plural(new, "rule")} on what runs without asking") }
+    s.missing.add(missing)
+    waits
+}
+
+/// The sums of all that needs a yes.
+priv fn Setup.sums(s: Setup, tool: Tool) -> Vec<str> needs { std.sys.Fs } {
+    let out = s.servers.map { x => x.sum(tool, s.env) }
+    for h in s.hooks { out.push(h.sum(tool)) }
+    for p in s.plugins { if plugin_sum(tool, p, s.env) is .Some(sum) { out.push(sum) } }
+    // What the user is shown as left out isn't agreed to.
+    for r in s.rules { if r.verdict == .Allow && s.missing.holds(r) is .None { out.push(rule_sum(tool, r)) } }
+    out
+}
+
+/// Whether a file of hooks has one that can keep a call from running.
+priv fn guards(file: std.json.Value) -> bool { file.members("hooks").any({ x => is_guard(x.0) }) }
+
+priv fn all_of(sums: Vec<str>) -> str {
+    let all = sums.clone()
+    all.sort()
+    sum_of(std.text.join(all, "\n"))
+}
+
+/// The three, each with what is set up in it for all projects and for single ones.
+pub fn look_at_uses(c: agent.Config) -> Vec<protocol.UseEntry> needs { std.sys.Fs } {
+    // The first of a name wins, and those that are on come in the order in which they are asked.
+    let taken = set_of(names_of(c.mcp))
+    let on = c.uses.map { t => entry(c, t, mut taken) }
+    let out: Vec<protocol.UseEntry> = []
+    for t in TOOLS {
+        if on.find({ e => e.name == t.name() }) is .Some(e) { out.push(e) } else {
+            let own = taken.clone()
+            out.push(entry(c, t, mut own))
+        }
+    }
+    out
+}
+
+priv fn entry(c: agent.Config, tool: Tool, mut taken: Set<str>) -> protocol.UseEntry needs { std.sys.Fs } {
+    let on = c.uses.contains(tool)
+    let .Some(at) = c.theirs.found(tool) else { return protocol.UseEntry { name: tool.name(), title: tool.title(), on } }
+    let s = whole(c, tool)
+    let sums = s.sums(tool)
+    let parts = s.parts(c, tool, if on { seen(c.home, tool) } else { Set.new() }, mut taken)
+    protocol.UseEntry { name: tool.name(), title: tool.title(), at: short(at, c.user_home), on, waits: parts.filter({ p => p.new }).len(), parts, seen: all_of(sums) }
+}
+
+/// All that is set up in a program, but for plugins that are off here.
+priv fn whole(c: agent.Config, tool: Tool) -> Setup needs { std.sys.Fs } {
+    let s = Setup.read(tool, c.theirs, c.home, For { others: others_than(c, tool), sandbox: c.sandbox })
+    // What they look at is looked at by nobody.
+    for p in std.mem.take(mut s.plugins) {
+        if !c.plugins_off.contains(p.name) { s.plugins.push(p.clone()); continue }
+        s.left.push(Left { what: "plugin ${p.name}", why: "it is off in /plugins" })
+        s.lacks(tool, p, "the plugin ${p.name}, which looks at calls there, is off here")
+    }
+    s
+}
+
+priv fn clash(mut taken: Set<str>, name: str) -> str { if taken.insert(name.clone()) { "" } else { "; there is one of this name already, which is used in its place" } }
+
+priv fn Setup.parts(s: Setup, c: agent.Config, tool: Tool, seen: Set<str>, mut taken: Set<str>) -> Vec<protocol.UsePart> needs { std.sys.Fs } {
+    let out: Vec<protocol.UsePart> = []
+    let home = c.user_home.clone()
+    for x in s.servers {
+        let only = if x.only is .Some(p) { ", only in ${short(p, home)}" } else { "" }
+        out.push(protocol.UsePart { kind: .Runs, name: x.name.clone(), about: "server$only: ${runs(shown(x.def, s.env))}${clash(mut taken, x.name)}", new: !seen.contains(x.sum(tool, s.env)) })
+    }
+    for h in s.hooks {
+        out.push(protocol.UsePart { kind: .Runs, name: if h.matcher == "" { h.event.clone() } else { "${h.event} ${h.matcher}" }, about: "hook: ${runs(h.run)}", new: !seen.contains(h.sum(tool)) })
+    }
+    for p in s.plugins {
+        let sum = plugin_sum(tool, p, s.env)
+        let about = "plugin: ${p.brings()}"
+        if p.mcp is .Object { keys, values } { for i in 0..keys.len() { about.push("; server ${keys.get(i)}: ${runs(shown(values.get(i), s.env))}${clash(mut taken, keys.get(i))}") } }
+        for h in p.hooks {
+            let all: Vec<str> = []
+            all_runs(h, mut all)
+            about.push("; hook: ${std.text.join(all, "; ")}")
+        }
+        out.push(protocol.UsePart { kind: if sum is .Some(_) { .Runs } else { .Words }, name: p.name.clone(), about, new: if sum is .Some(x) { !seen.contains(x) } else { false } })
+    }
+    for r in s.rules {
+        let allows = r.verdict == .Allow
+        let held: Option<str> = if allows { s.missing.holds(r) } else { .None }
+        let kind: protocol.UseKind = if !allows { .Holds } else if held is .Some(_) { .Left } else { .Allows }
+        let word = match r.verdict { .Allow => if kind == .Left { "allow " } else { "" }, .Ask => "ask ", .Deny => "deny " }
+        let rule = if r.rule == "bash" { "every command" } else { covered(text.plain_rule(r.rule)) }
+        let about = held ?? if r.only is .Some(p) { "only in ${short(p, home)}" } else { "" }
+        out.push(protocol.UsePart { kind, name: "$word$rule", about, new: kind == .Allows && !seen.contains(rule_sum(tool, r)) })
+    }
+    let l = s.lent
+    for (what, model, effort) in [("model", l.model.clone(), l.effort.clone()), ("model for plans", l.plan_model.clone(), l.plan_effort.clone())] {
+        if model == "" { continue }
+        out.push(protocol.UsePart { name: "$what $model${if effort == "" { "" } else { " $effort" }}", about: "for new sessions, where your own settings name none, and Copilot has it" })
+    }
+    if l.mode is .Some(m) { out.push(protocol.UsePart { name: "mode ${m.name()}", about: "how new sessions begin, where your own settings don't say" }) }
+    let words = words_of(c.theirs, tool)
+    for f in words.files { if rt.is_file(f) { out.push(protocol.UsePart { name: short(f, home), about: "instructions" }) } }
+    for f in words.folders { if rt.is_dir(f.at) { out.push(protocol.UsePart { name: short(f.at, home), about: "instructions" }) } }
+    for d in l.skill_dirs { if rt.is_dir(d) { out.push(protocol.UsePart { name: short(d, home), about: "skills" }) } }
+    // What has the same reason stands in one line.
+    let left: Map<str, Vec<str>> = Map.new()
+    for x in s.left {
+        let all = left.lookup(x.why) ?? []
+        if !all.contains(x.what) { all.push(x.what.clone()) }
+        left.insert(x.why.clone(), all)
+    }
+    for (why, all) in left.into_entries() { out.push(protocol.UsePart { kind: .Left, name: covered(std.text.join(all, ", ")), about: why.clone() }) }
+    out
+}
+
+priv const RUN_KEYS: [str; 4] = ["url", "exec", "bash", "command"]
+
+/// What starts with a server or a hook, or the address that it is at, with its keys covered.
+priv fn runs(def: std.json.Value) -> str {
+    let words: Vec<str> = []
+    for k in RUN_KEYS { if def.text(k) != "" { words.push(def.text(k).to_owned()); break } }
+    words.append_move(def.texts("args"))
+    let out = covered(std.text.join(words, " "))
+    if def.text("cwd") != "" { out.push(" in ${def.text("cwd")}") }
+    let vars = names_of(def.under("env"))
+    vars.append_move(names_of(def.under("headers")))
+    if !vars.is_empty() { out.push(" with ${std.text.join(vars, ", ")}") }
+    out
+}
+
+/// The same for all in a file of hooks.
+priv fn all_runs(v: std.json.Value, mut out: Vec<str>) {
+    if RUN_KEYS.to_vec().any({ k => v.get_view(k) is .Some(_) }) { out.push(runs(v)); return }
+    match v {
+        .List { items } => for i in 0..items.len() { all_runs(items.get(i), mut out) }
+        .Object { values, .. } => for i in 0..values.len() { all_runs(values.get(i), mut out) }
+        _ => ()
+    }
+}
+
+/// Uses the setup of `tool` from now on, with all in it that was shown to the user: `shown` is what
+/// [[look_at_uses]] told of that. Without it whatever is there now is taken. Fails if there is none, if
+/// it was changed since, or if it can't be written down.
+pub fn take_use(c: agent.Config, tool: Tool, shown: Option<str>) needs { rt.Disk } fails { UseError } {
+    if c.theirs.found(tool) is .None { fail .Missing(tool.title()) }
+    let sums = whole(c, tool).sums(tool)
+    if shown is .Some(s) && s != all_of(sums) { fail .Changed(tool.title()) }
+    // The other way round a session that begins just now would take it for turned off.
+    change(c, tool, true)?
+    note(c.home, tool, .Some(sums)) catch { e => fail .File(e) }
+}
+
+/// Uses nothing of it any more, and forgets what the user said yes to. Fails if that can't be written
+/// down.
+pub fn drop_use(c: agent.Config, tool: Tool) needs { rt.Disk } fails { UseError } {
+    change(c, tool, false)?
+    note(c.home, tool, .None) catch { e => fail .File(e) }
+}
+
+priv fn change(c: agent.Config, tool: Tool, on: bool) needs { rt.Disk } fails { UseError } {
+    c.change_key("use_config", { now => {
+        let list = agent.texts_of(now)
+        if !on { list.retain { n => tool_of(n) != .Some(tool) } } else if !list.any({ n => tool_of(n) == .Some(tool) }) { list.push(tool.name()) }
+        if list.is_empty() { .Null } else { serde.texts(list) }
+    } }) catch { e => fail .File(e) }
+}

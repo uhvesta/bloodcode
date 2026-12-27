@@ -37,6 +37,8 @@ STAYS = [
     ("agent/shell/places.blood", 'names.contains(".cheaphand")'),
     ("agent/shell/places.blood", 'n != ".cheaphand"'),
     ("agent/shell/edits.blood", '".bashrc", ".cheaphand", ".claude"'),
+    ("agent/rules.blood", '".agents", ".claude", ".cheaphand", ".copilot"'),
+    ("agent/rules.blood", 'eq_ignore_ascii_case(name, "cheaphand") || std.text.eq_ignore_ascii_case(name, "bloodcode")'),
     # A value in config.json, which is taken over from the Rust app.
     ("agent/settings.blood", 'default: "cheaphand", choices: "cheaphand|terminal"'),
     ("view/settings.blood", '[("cheaphand", "CheapHand\'s own")'),

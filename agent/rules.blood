@@ -14,10 +14,26 @@ pub fn RuleError.text(e: RuleError) -> str { "${text.quoted(e.rule)} is no rule;
 /// `edits` lets run what the mode of that name does: changes of the project's files by any tool.
 /// `bash(git push)` is that command alone, `bash(git push:*)` also with anything after it, and
 /// another `*` stands for any text.
-@derive(Eq, Show)
-pub struct RuleText { priv tool: str, priv command: Option<str> }
+@derive(Show)
+pub struct RuleText {
+    priv tool: str
+    priv command: Option<str>
+    /// It is one of another program, which asks about more than its rules say. So it lets run only
+    /// what stays in the project and is told of nothing else to run.
+    priv theirs: bool = false
+    /// It lets something run, and is no other rule by that.
+    priv lets: bool = false
+}
 
-pub fn RuleText.parse(s: str) -> RuleText fails { RuleError } {
+impl Eq for RuleText {
+    fn eq(a: Self, b: Self) -> bool { a.tool == b.tool && a.command == b.command && a.theirs == b.theirs }
+}
+
+pub fn RuleText.parse(s: str) -> RuleText fails { RuleError } { RuleText.read(s, false)? }
+
+/// Reads a rule. One of `theirs`, which is from another program, may be about a server or a tool with
+/// a blank in its name, as those have them.
+pub fn RuleText.read(s: str, theirs: bool) -> RuleText fails { RuleError } {
     let t = text.trim(s).to_owned()
     let tool = t.clone()
     let command: Option<str> = .None
@@ -30,15 +46,17 @@ pub fn RuleText.parse(s: str) -> RuleText fails { RuleError } {
     if std.text.eq_ignore_ascii_case(tool, "bash") || tool == "shell" { tool = "bash" }
     // Looking into one and telling it something go by the same name.
     else if tool == "sessions" { tool = "session" }
-    let good = tool != "" && !text.has_space(tool) && !tool.contains("(") && !tool.contains(")") && !tool.contains(",")
+    let spaced = text.has_space(if theirs && tool.contains("/") { tool.replace(" ", "") } else { tool.clone() })
+    let good = tool != "" && !spaced && !tool.contains("(") && !tool.contains(")") && !tool.contains(",")
     if !good || command.is_some() && tool != "bash" || command == .Some("") { fail RuleError { rule: t } }
-    RuleText { tool, command: command.filter { c => c != "*" && c != ":*" } }
+    RuleText { tool, command: command.filter { c => c != "*" && c != ":*" }, theirs }
 }
 
 pub fn RuleText.text(r: RuleText) -> str { match r.command { .Some(c) => "${r.tool}($c)", .None => r.tool.clone() } }
 
 priv fn RuleText.fits_tool(r: RuleText, tool: str) -> bool {
-    if fits(r.tool, tool) { return true }
+    // Elsewhere a server's tools go by names without other signs in them.
+    if fits(r.tool, tool) || (r.theirs && fits_as_told(r.tool, tool, r.lets)) { return true }
     text.split_once(tool, "/") is .Some((server, _)) && server == r.tool
 }
 
@@ -53,6 +71,22 @@ priv fn RuleText.fits_line(r: RuleText, line: str) -> bool {
 priv fn RuleText.fits_command(r: RuleText, c: shell.Simple, whole: str) -> bool {
     if r.command is .None { return true }
     r.fits_line(c.line()) || r.fits_line(bare(c)) || r.fits_line(text.trim(whole)) || r.fits_line(shell.line_of(shell.bared(c)))
+        || (!r.lets && !c.assigns.is_empty() && r.fits_line(with_assigns(c)))
+}
+
+/// `lets` says that the rule lets something run. Two servers can be told by one name, so that is for
+/// the one that goes by its own.
+priv fn fits_as_told(rule: str, tool: str, lets: bool) -> bool {
+    let .Some((server, its)) = text.split_once(rule, "/") else { return false }
+    let .Some((of, name)) = text.split_once(tool, "/") else { return false }
+    fits(its, theirs.told(name)) && (fits(server, of) || (!lets && fits(server, theirs.told(of))))
+}
+
+/// `A=1 cmd`, for a rule that says so.
+priv fn with_assigns(c: shell.Simple) -> str {
+    let out = ""
+    for a in c.assigns { out.push("${a.name}=${a.value.text} ") }
+    "$out${c.line()}"
 }
 
 /// Whether the command `c` may hold what the rule is about where it can't be seen for sure.
@@ -171,6 +205,9 @@ pub struct Rules {
     priv all: Vec<Held> = []
     /// Those of the session that this is a chat beside, which are no others' to lift.
     priv above: Vec<Held> = []
+    /// What holds something back in other programs whose rules are among these, by their names, and
+    /// can't here.
+    priv missing: Vec<(str, theirs.Missing)> = []
 }
 
 pub fn Rules.new() -> Rules { Rules {} }
@@ -187,10 +224,32 @@ pub struct Call {
 }
 
 /// Adds a rule, unless it is there.
-pub fn Rules.add(mut r: Rules, verdict: protocol.Verdict, rule: str, keep: protocol.Keep) fails { RuleError } {
-    let t = RuleText.parse(rule)?
+pub fn Rules.add(mut r: Rules, verdict: protocol.Verdict, rule: str, keep: protocol.Keep) fails { RuleError } { r.add_from(verdict, rule, keep, "")? }
+
+/// The same for one that is set up in the program `from`.
+pub fn Rules.add_from(mut r: Rules, verdict: protocol.Verdict, rule: str, keep: protocol.Keep, from: str) fails { RuleError } {
+    let t = RuleText.read(rule, from != "")?
+    t.lets = verdict == .Allow
     r.all.retain { h => !(h.is(verdict, t) && h.rule.keep == .Session) }
-    if !r.all.any({ h => h.is(verdict, t) }) { r.all.push(Held { rule: protocol.Rule { verdict, rule: t.text(), keep }, text: t }) }
+    if !r.all.any({ h => h.is(verdict, t) }) { r.all.push(Held { rule: protocol.Rule { verdict, rule: t.text(), keep, from: from.clone() }, text: t }) }
+}
+
+/// Lets nothing run any more for what these programs say. What they forbid stays so.
+pub fn Rules.stop_using(mut r: Rules, titles: Vec<str>) {
+    r.all.retain { h => h.rule.verdict != .Allow || !titles.contains(h.rule.from) }
+    for t in titles { r.lack(t, theirs.missing_all("the setup of $t, which isn't used any more, may have let it do so")) }
+}
+
+/// Something of the program `from` that holds back what `missing` is about can't be held against a
+/// call here.
+pub fn Rules.lack(mut r: Rules, from: str, missing: theirs.Missing) { r.missing.push((from.clone(), missing.clone())) }
+
+/// Why nobody can say that nothing forbids this call, or would have the user asked about it.
+pub fn Rules.unsure(r: Rules, tool: str, detail: str) -> Option<str> {
+    if r.missing.is_empty() { return .None }
+    let script: Option<shell.Script> = if tool == "bash" || tool == "shell" { .Some(shell.parse(detail)) } else { .None }
+    for (_, m) in r.missing { if m.may_hold(tool, script) is .Some(why) { return .Some(why) } }
+    .None
 }
 
 /// Takes a rule away, and says where it was kept.
@@ -199,6 +258,13 @@ pub fn Rules.remove(mut r: Rules, verdict: protocol.Verdict, rule: str) -> Optio
     let .Some(at) = r.all.find_index({ h => h.is(verdict, t) }) else { return .None }
     let .Ok(h) = try r.all.remove(at) else { return .None }
     .Some(h.rule)
+}
+
+/// The program that this one is from, if it isn't one of cheaphand's.
+pub fn Rules.from(r: Rules, verdict: protocol.Verdict, rule: str) -> Option<str> {
+    let .Ok(t) = try RuleText.read(rule, true) else { return .None }
+    for h in r.all { if h.is(verdict, t) { return .Some(h.rule.from.clone()) } }
+    .None
 }
 
 /// All that hold, those from above too.
@@ -226,7 +292,7 @@ pub fn Rules.hold(mut r: Rules, above: Vec<protocol.Rule>) {
     let now: Vec<Held> = []
     for a in above {
         if a.verdict == .Allow { continue }
-        if (try RuleText.parse(a.rule)) is .Ok(t) { now.push(Held { rule: a.clone(), text: t }) }
+        if (try RuleText.read(a.rule, a.from != "")) is .Ok(t) { now.push(Held { rule: a.clone(), text: t }) }
     }
     let was = std.mem.replace(mut r.above, now)
     for old in was { if old.rule.keep != .Session && !r.above.contains(old) { r.all.retain { h => h != old } } }
@@ -266,15 +332,27 @@ pub fn Rules.forbids(r: Rules, tool: str, detail: str) -> Option<str> {
     if tool == "bash" || tool == "shell" { r.denied_script(shell.parse(detail), detail) } else { r.denied_tool(tool) }
 }
 
+/// Whether a rule has the user asked about this.
+pub fn Rules.is_asked_about(r: Rules, tool: str, detail: str) -> bool {
+    if r.of(.Ask).is_empty() { return false }
+    (if tool == "bash" || tool == "shell" { r.held_by(.Ask, shell.parse(detail), detail) } else { r.for_tool(.Ask, tool) }) is .Some(_)
+}
+
 priv fn Rules.denied_tool(r: Rules, tool: str) -> Option<str> {
     let .Some(t) = r.for_tool(.Deny, tool) else { return .None }
     .Some(refused(t))
 }
 
 priv fn Rules.denied_script(r: Rules, s: shell.Script, whole: str) -> Option<str> {
-    for t in r.of_bash(.Deny) { if t.command is .None || s.commands.any({ c => t.fits_command(c, whole) }) { return .Some(refused(t)) } }
+    let .Some(t) = r.held_by(.Deny, s, whole) else { return .None }
+    .Some(refused(t))
+}
+
+/// The rule with this verdict that a command is about.
+priv fn Rules.held_by(r: Rules, v: protocol.Verdict, s: shell.Script, whole: str) -> Option<RuleText> {
+    for t in r.of_bash(v) { if t.command is .None || s.commands.any({ c => t.fits_command(c, whole) }) { return .Some(t.clone()) } }
     // Looking into other sessions goes by the rules for those as well.
-    if shell.looks_elsewhere(whole) { for t in r.of(.Deny) { if t.fits_tool("session") { return .Some(refused(t)) } } }
+    if shell.looks_elsewhere(whole) { for t in r.of(v) { if t.fits_tool("session") { return .Some(t.clone()) } } }
     .None
 }
 
@@ -373,19 +451,24 @@ priv fn runs_what_it_gets(c: shell.Simple) -> bool {
     !bare.is_empty() && shell.runs_anything(bare[0].text)
 }
 
-/// The rules that let commands run.
-priv fn Rules.allowing(r: Rules) -> Vec<RuleText> {
-    let out = r.of(.Allow)
-    out.retain { t => t.fits_tool("bash") }
+/// The rules that let commands run, without those of a program where something may hold this one back
+/// that can't be held against it here.
+priv fn Rules.allowing(r: Rules, s: shell.Script) -> Vec<RuleText> {
+    let held: Vec<str> = []
+    for (from, m) in r.missing { if m.may_hold_what_is_let(s) is .Some(_) { held.push(from.clone()) } }
+    let out: Vec<RuleText> = []
+    let all = r.all.clone()
+    for h in r.above { all.push(h.clone()) }
+    for h in all { if h.rule.verdict == .Allow && h.text.fits_tool("bash") && !held.contains(h.rule.from) { out.push(h.text.clone()) } }
     out
 }
 
 /// Whether rules and what only reads cover every part.
 priv fn Rules.allowed(r: Rules, s: shell.Script, whole: str, ground: Ground, here: shell.Here, mut look: shell.Look) -> bool needs { std.sys.Fs } {
-    let rules = r.allowing()
+    let rules = r.allowing(s)
     // An exact rule is for a command the user has seen, whatever is in it.
     let exact = text.trim(whole).to_owned()
-    for t in rules { if t.command is .None || t.command == .Some(exact.clone()) { return true } }
+    for t in rules { if !t.theirs && (t.command is .None || t.command == .Some(exact.clone())) { return true } }
     let reader = shell.Reader.of(s, here)
     if !reader.understood() { return false }
     let open = !shell.names_secrets(s, whole)
@@ -407,7 +490,7 @@ priv fn Rules.suggest(r: Rules, s: shell.Script, whole: str, ground: Ground, her
     let reader = shell.Reader.of(s, here)
     if !reader.understood() { return exactly(whole) }
     let open = !shell.names_secrets(s, whole)
-    let rules = r.allowing()
+    let rules = r.allowing(s)
     let out: Vec<str> = []
     for c in s.commands {
         if part_allowed(rules, reader, s, c, open, ground, here, mut look) { continue }
@@ -425,7 +508,7 @@ priv fn Rules.suggest(r: Rules, s: shell.Script, whole: str, ground: Ground, her
 /// named anywhere around it.
 priv fn part_allowed(rules: Vec<RuleText>, reader: shell.Reader, script: shell.Script, c: shell.Simple, open: bool, ground: Ground, here: shell.Here, mut look: shell.Look) -> bool needs { std.sys.Fs } {
     let own = open && reader.settled() && reader.variables(c) && reader.words(c, mut look)
-    if !own && !(c.assigns.is_empty() && reader.takes(c, mut look) && rules.any({ r => r.lets(script, c, ground) })) { return false }
+    if !own && !(c.assigns.is_empty() && reader.takes(c, mut look) && rules.any({ r => r.covers(script, c, open, ground) })) { return false }
     if !c.redirects.any({ r => r.writes }) { return true }
     // A rule is about the program, not about where the shell writes what it says.
     let writes = shell.Script { commands: [shell.Simple { redirects: c.redirects.clone() }] }
@@ -433,8 +516,9 @@ priv fn part_allowed(rules: Vec<RuleText>, reader: shell.Reader, script: shell.S
 }
 
 /// Whether an allow rule is about the command `c` of a script.
-priv fn RuleText.lets(r: RuleText, script: shell.Script, c: shell.Simple, ground: Ground) -> bool needs { std.sys.Fs } {
+priv fn RuleText.covers(r: RuleText, script: shell.Script, c: shell.Simple, open: bool, ground: Ground) -> bool needs { std.sys.Fs } {
     if !r.fits_line(c.line()) && !r.fits_line(bare(c)) { return false }
+    if r.theirs && !(open && !leaves(script, c, ground) && within(script, c, ground)) { return false }
     let .Some(command) = r.command else { return true }
     let stem: Option<str> = if text.strip_suffix(command, ":*") is .Some(s) { .Some(s.to_owned()) } else { .None }
     // `bash(a b:*)` is about what the project's own `a b` does.
@@ -447,6 +531,141 @@ priv fn RuleText.lets(r: RuleText, script: shell.Script, c: shell.Simple, ground
     !(placed && goes(script, ground))
 }
 
+/// Options by which a program runs something else, or deletes what it finds.
+priv const RUNS_MORE: [str; 38] = [
+    "--checkpoint-action", "--command", "--compress-program", "--editor", "--eval", "--exec", "--exec-path", "--ext-diff", "--extcmd", "--hostname-bin"
+    "--import", "--info-script", "--loader", "--new-volume-script", "--node-options", "--open-files-in-pager", "--pager", "--pre", "--receive-pack"
+    "--require", "--rsh", "--rsh-command", "--rsync-path", "--script-shell", "--shell", "--textconv", "--to-command", "--upload-pack", "--use-askpass"
+    "--use-compress-program", "-delete", "-exec", "-execdir", "-fls", "-fprint", "-fprintf", "-ok", "-okdir"
+]
+
+/// The same in one letter, which means something else to other programs.
+priv const RUNS_MORE_BY_LETTER: [(str, str); 5] = [("git", "Ox"), ("rsync", "e"), ("tar", "FI"), ("bsdtar", "I"), ("zip", "T")]
+
+/// Whether the words of a command have such an option among them. A long one may be cut short.
+priv fn runs_more(program: str, w: str) -> bool {
+    let name = shell.named(w).to_owned()
+    if name.starts_with("--") {
+        if name == "--" { return false }
+        for r in RUNS_MORE { if r.starts_with(name) { return true } }
+        return program == "split" && "--filter".starts_with(name)
+    }
+    if is_one_of(name, RUNS_MORE) { return true }
+    for (p, letters) in RUNS_MORE_BY_LETTER { if p == program { return w.starts_with("-") && shell.has_any(w, letters) } }
+    false
+}
+
+/// Folders in which a file says what runs, or what may.
+priv const SAYS_WHAT_RUNS: [str; 9] = [".agents", ".claude", ".cheaphand", ".copilot", ".gemini", ".git", ".github", ".husky", ".vscode"]
+
+/// What Git itself runs other commands for, or keeps settings with that name some.
+priv const GIT_RUNS_MORE: [str; 5] = ["bisect", "config", "filter-branch", "hook", "submodule"]
+
+/// Where the project's things are, for a rule of another program.
+struct Yard {
+    /// The folders that the command may be in.
+    places: Vec<str>
+    /// The project's own.
+    roots: Vec<str>
+}
+
+/// Whether what is really at `at` is in the project and isn't kept there: a link in it may lead out of
+/// it, or to what is kept.
+priv fn Yard.has(y: Yard, at: str) -> bool needs { std.sys.Fs } {
+    let .Some(to) = shell.resolve(at) else { return false }
+    for r in y.roots { if shell.strip(to, r) is .Some(own) { if !is_kept(own) { return true } } }
+    false
+}
+
+priv fn is_kept(path: str) -> bool {
+    for n in shell.steps(path) { for s in SAYS_WHAT_RUNS { if std.text.eq_ignore_ascii_case(n, s) { return true } } }
+    false
+}
+
+/// Whether a part of a word names nothing outside of the project.
+priv fn Yard.keeps(y: Yard, part: str) -> bool needs { std.sys.Fs } {
+    // `-I/usr/include` names a folder as well.
+    let p = part.clone()
+    if part.starts_with("-") && (try part.find("/")).ok() is .Some(at) { p = part[at..].clone() }
+    if p == "" || p == "/dev/null" { return true }
+    if p.starts_with("~") || is_kept(p) { return false }
+    y.places.all { d =>
+        let at = shell.join(d, p)
+        !(p.contains("/") || p == ".." || shell.is_there(at)) || y.has(at)
+    }
+}
+
+/// Whether a pattern finds nothing but what is plain to see. That is only known by looking, so it is
+/// done for one folder.
+priv fn Yard.finds(y: Yard, w: shell.Word) -> bool needs { std.sys.Fs } {
+    if !w.glob { return true }
+    let (dir, last) = text.rsplit_once(w.text, "/") ?? (".", w.text)
+    if shell.has_any(dir, "*?[") || last.starts_with(".") { return false }
+    let under = dir.to_owned()
+    y.places.all { d =>
+        let at = shell.join(d, under)
+        !names_in(at).any({ n => shell.is_link(shell.join(at, n)) })
+    }
+}
+
+/// Whether all that the command `c` is told of is plain to see and in the project, and none of it is
+/// something else to run. Other programs ask about the rest, whatever their rules let run.
+priv fn within(s: shell.Script, c: shell.Simple, ground: Ground) -> bool needs { std.sys.Fs } {
+    let .Some(places) = places(s, ground) else { return false }
+    let y = Yard { places, roots: [] }
+    for r in ground.roots { if shell.resolve(r) is .Some(r) { y.roots.push(r) } }
+    if ground.about is .Some(a) && shell.resolve(a) is .Some(r) { y.roots.push(r) }
+    if !y.places.all({ p => y.has(p) }) { return false }
+    for w in c.words {
+        if w.dynamic || w.runs || w.braces || !w.from.is_empty() || w.text.contains("://") || !y.finds(w) { return false }
+        for part in parts_of_word(w.text) { if !y.keeps(part) { return false } }
+        // What cheaphand is told goes for the user's word.
+        let at = shell.join(ground.cwd, w.text)
+        for p in [w.text.clone(), shell.resolve(at) ?? at] { if is_us(shell.file_name(p) ?? "") { return false } }
+    }
+    // What `nohup` and the like are told to run, and what they are themselves.
+    let inner = shell.unwrapped(c.words).to_vec()
+    for all in [c.words.clone(), inner.clone()] {
+        let name = program_of(all)
+        for i in 1..std.num.max(all.len(), 1) { if runs_more(name, all[i].text) { return false } }
+        // `git -c alias.x='!…' x` is any command there is, and settings say what others run.
+        if name == "git" && all.len() > 1 {
+            let sub = all[1].text.clone()
+            if sub.starts_with("-") || is_one_of(sub, GIT_RUNS_MORE) || (sub == "clone" && all.any({ w => w.text.starts_with("-u") })) { return false }
+        }
+    }
+    let name = program_of(inner)
+    // A folder may be made to look like a repository whose settings run something.
+    if name == "git" { for c in s.commands { if shell.moves(c) is .Some(_) { return false } } }
+    if name == "sed" && !shell.sed_is_tame(inner[1..]) { return false }
+    // These reach what is kept in a folder without its name.
+    if is_one_of(name, ["chgrp", "chmod", "chown", "mv", "rm", "rsync", "shred"]) {
+        for i in 1..inner.len() {
+            for d in y.places { for k in SAYS_WHAT_RUNS { if shell.exists(shell.join(shell.join(d, inner[i].text), k)) { return false } } }
+        }
+    }
+    // Where a shell writes to or reads from is asked about by itself.
+    !shell.hands_on(s, c) && c.redirects.all({ r => r.target.text == "/dev/null" || (r.target.text != "" && r.target.text.len() < 3 && shell.is_digits(r.target.text)) })
+}
+
+priv fn is_us(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "cheaphand") || std.text.eq_ignore_ascii_case(name, "bloodcode")
+}
+
+priv fn program_of(words: Vec<shell.Word>) -> str { if words.is_empty() { "" } else { shell.low(shell.leaf(words[0].text)) } }
+
+/// What a word may name, taken apart where options and lists are.
+priv fn parts_of_word(w: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < w.len() {
+        let end = std.text.skip_bytes(w, at, { b => !std.text.is_ascii_space(b) && !shell.has_byte("=,:;'\"`()", b) })
+        out.push(w[at..end].clone())
+        at = end + 1
+    }
+    out
+}
+
 /// Options that take a command to another folder, or to settings from elsewhere.
 priv const LEAD_AWAY: [str; 16] = [
     "-C", "--chdir", "--config", "--cwd", "--dir", "--directory", "--exec-path", "--git-dir", "--init-script", "--manifest-path", "--prefix", "--project"
@@ -455,23 +674,25 @@ priv const LEAD_AWAY: [str; 16] = [
 
 /// Whether the script goes to a folder outside of the project, or to one that nobody can tell:
 /// `cd /elsewhere && npm test`.
-priv fn goes(s: shell.Script, ground: Ground) -> bool needs { std.sys.Fs } {
+priv fn goes(s: shell.Script, ground: Ground) -> bool needs { std.sys.Fs } { places(s, ground) is .None }
+
+/// The folders that the commands of a script may be in, all in the project, or `None`.
+priv fn places(s: shell.Script, ground: Ground) -> Option<Vec<str>> needs { std.sys.Fs } {
     let moves: Vec<Option<str>> = []
     for c in s.commands { if shell.moves(c) is .Some(to) { moves.push(to) } }
-    if moves.is_empty() { return false }
-    for c in s.commands { if c.assigns.any({ a => a.name == "CDPATH" }) || c.words.any({ w => w.text.starts_with("CDPATH=") }) { return true } }
+    if !moves.is_empty() { for c in s.commands { if c.assigns.any({ a => a.name == "CDPATH" }) || c.words.any({ w => w.text.starts_with("CDPATH=") }) { return .None } } }
     // Wherever it may be: one that fails goes nowhere.
     let at: Vec<str> = [ground.cwd.clone()]
     for to in moves {
-        let .Some(to) = to else { return true }
-        if at.len() > MOST_PLACES { return true }
-        for a in at { if !ground.has_from(a, to) { return true } }
+        let .Some(to) = to else { return .None }
+        if at.len() > MOST_PLACES { return .None }
+        for a in at { if !ground.has_from(a, to) { return .None } }
         for i in 0..at.len() {
             let next = shell.join(at[i], to)
             if !at.any({ a => shell.same(a, next) }) { at.push(next) }
         }
     }
-    false
+    .Some(at)
 }
 
 /// Most folders that a script may be in before nobody follows any more.
