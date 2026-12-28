@@ -1,0 +1,96 @@
+/// Publishing a local pull request: it goes to GitHub with those that it stands on, only when its user
+/// says so, and only as they were shown it.
+namespace server.prs
+
+/// Those that go together, the lowest first: this one, and what it stands on that isn't there yet.
+priv fn with_below(known: Vec<protocol.Pull>, name: str) -> Vec<protocol.Pull> {
+    let by = protocol.grouped(known)
+    let out: Vec<protocol.Pull> = []
+    let at = name.clone()
+    while known.find({ p => p.name == at }) is .Some(p) && !out.any({ o => o.name == at }) {
+        if !p.is_local() { break }
+        at = protocol.needs_first(by, p) ?? ""
+        out.push(p)
+    }
+    out.reverse()
+    out
+}
+
+/// What would go to GitHub, word for word, and what it is known by: `mark` is another as soon as
+/// anything of it is.
+fn to_publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str) -> protocol.Publishing needs { rt.World } fails { protocol.RpcError } {
+    let _ = entry_of(env, name)?
+    let out = protocol.Publishing {}
+    for p in with_below(all(shelf, home, env), name) {
+        let k = load(home, p.name)
+        let e = entry_of(env, p.name)?
+        if !e.is_live() { fail protocol.RpcError.failed("${p.number()} is ${e.state}.") }
+        if p.repo == "" { fail protocol.RpcError.failed("Its repository has no \"origin\" on GitHub.") }
+        if e.head == "" || e.patch { fail protocol.RpcError.failed("${p.number()} has nothing committed on a branch yet.") }
+        if e.head == e.base { fail protocol.RpcError.failed("${p.number()} is on the branch that it is to go into.") }
+        let tip = agent.commit_of(k.git, "refs/heads/${e.head}") ?? fail protocol.RpcError.failed("There is no branch ${e.head} any more.")
+        let r = agent.review_range(k.git, agent.range_of(k.git, if k.against != "" { k.against } else { e.base }, e.head), e.head, e.base) catch { w => fail protocol.RpcError.failed("${w.text}.") }
+        let (files, add, del) = agent.count_changes(r.diff)
+        out.repo = p.repo.clone()
+        out.pulls.push(protocol.Goes {
+            name: p.name.clone(), title: e.title.clone(), body: e.body.clone(), head: e.head.clone(), base: (text.strip_prefix(e.base, "origin/") ?? e.base).to_owned(), draft: e.stands() is .Draft,
+            tip, commits: r.commits, files, add, del,
+        })
+    }
+    if out.pulls.is_empty() { fail protocol.RpcError.failed("It is on GitHub already.") }
+    out.mark = "${std.hash.xxh64(std.bytes.of_str(serde.encode(out)), 0)}"
+    out
+}
+
+/// Pushes the branches and opens the pull requests, if they are what was shown under `mark`. Gives what
+/// it is called there.
+fn publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, mark: str) -> protocol.Pull needs { rt.World } fails { protocol.RpcError } {
+    let all = to_publish(shelf, home, env, name)?
+    if mark == "" || all.mark != mark { fail protocol.RpcError.failed("It has changed since you looked at what goes to GitHub. Look at it again.") }
+    let last = protocol.Pull {}
+    for g in all.pulls {
+        let k = load(home, g.name)
+        let _ = server.pulls.git_or(env, k.git, ["push", "https://github.com/${all.repo}.git", "${g.tip}:refs/heads/${g.head}"])?
+        let said = serde.obj([("title", serde.string(g.title)), ("head", serde.string(g.head)), ("base", serde.string(g.base)), ("body", serde.string(g.body)), ("draft", serde.flag(g.draft))])
+        let v = server.pulls.gh_json(env, ["--method", "POST", "repos/${all.repo}/pulls", "--input", "-"], serde.encode(said), "repository ${all.repo}")?
+        let n = v.num("number")
+        if n == 0 { fail protocol.RpcError.failed("GitHub doesn't say which pull request it is. Look there before you publish it again.") }
+        last = became(shelf, home, env, g, "${all.repo}#$n")?
+    }
+    last
+}
+
+/// All that is kept of the local one goes on with that on GitHub.
+priv fn became(shelf: server.Shelf, home: str, env: Map<str, str>, g: protocol.Goes, name: str) -> protocol.Pull needs { rt.World } fails { protocol.RpcError } {
+    let was = load(home, g.name)
+    let e = entry_of(env, g.name)?
+    let now = Now.read(shelf, home)
+    let owner = owner_now(shelf, home, was, now)
+    let ties = ties(shelf, home, now).lookup(g.name) ?? []
+    let seen = protocol.Pull { name: name.clone(), title: g.title.clone(), head: g.head.clone(), base: g.base.clone(), state: if g.draft { .Draft } else { .Open }, add: g.add, del: g.del }
+    change_kept(shelf, home, name, { mut k =>
+        k = Kept { name: name.clone(), owner: owner.clone(), seen: .Some(seen.clone()), threads: threads_of(was, e, owner), follows: .None, stuck: [], ..was.clone() }
+        for t in mut k.threads {
+            t.pull = name.clone()
+            t.shelved = .None
+            for s in mut t.said { s.shelved = false }
+        }
+    })?
+    change_kept(shelf, home, g.name, { mut k => k.became = name.clone(); k.threads = [] })?
+    let (on, _) = protocol.local_of(g.name) ?? ("", 0)
+    // It is over on the shelf, which says where it goes on.
+    let _ = try change_shelf(shelves(env), on, { mut b =>
+        let e = b.find(e.number) ?? return
+        let next: u64 = 1
+        for c in e.comments { next = std.num.max(next, c.id + 1); for r in c.replies { next = std.num.max(next, r.id + 1) } }
+        e.comments.push(Comment { id: next, by: .Some(AGENT.clone()), at: agent.now_ms(), text: "Published as $name" })
+        e.state = "closed"
+        e.range = "${agent.range_of(was.git, e.base, e.head)}"
+        b.put(e)
+    })
+    for t in ties {
+        untie(shelf, home, g.name, t.session)
+        let _ = try tie(shelf, home, env, name, t.session)
+    }
+    seen
+}

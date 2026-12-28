@@ -2,11 +2,11 @@
 name: send-review
 description: Hand the user your change as a pull request on their machine, once code is ready for review.
 ---
-It opens in review-base on the user's machine: the commits of the branch and what isn't committed yet, against the branch that it left. Nothing goes to GitHub, and you don't push or open anything there unless the user asks for that.
+It is a pull request like any other, but on the user's computer alone, where they look at it: the commits of the branch and what isn't committed yet, against the branch that it left. Nothing goes to GitHub, and you don't push or open anything there unless the user asks for that.
 
 In the checkout that you changed:
 
-    bloodcode review --title "TITLE" --body - <<'EOF'
+    bloodcode pr create --title "TITLE" --body - <<'EOF'
     DESCRIPTION
     EOF
 
@@ -42,6 +42,6 @@ If you don't know why, say so. Don't make up a reason.
 Put changes that don't belong to this one under Approach, starting "Also:".
 Stay under 150 words, or 200 with When it fails. If you can't, say whether to split it.
 
-`--base BRANCH` if it isn't to go into the main branch. After more work, `bloodcode review` alone brings the same review up to date. Give a title and a description again once they no longer fit.
+`--base BRANCH` if it isn't to go into the main branch: where it needs a change that is still open, that is the branch of this one. `--draft` if it isn't ready. After more work, commit it, and `bloodcode pr create` alone brings the same one up to date. Give a title and a description again once they no longer fit. If the user wants it on GitHub, the command says so.
 
 Then say in one line that it is there. Don't repeat the change. The user's comments on lines come to you as a message.
