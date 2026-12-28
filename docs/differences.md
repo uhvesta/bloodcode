@@ -51,6 +51,11 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - An intent can be written as Markdown, with a title and headings, and is read like one with lines such as `Done when:`.
 - An agent begins with an intent that was signed off without Run, and has shown something of it before it says that it is done.
 
+## Changes and reviews
+
+- The look of ycode (`review_look`), a review over the window in the terminal, what langserve finds in a change with its settings (`langserve_…`), and the themes for code (`code_dark`, `code_light`) are only here. By themselves changes look as in the Rust app, with langserve's words beside the code.
+- Ask over a comment sends the question to the chat that goes along. In the Rust app a question is only typed, as `@ask`, and answered in the thread, which works here as well.
+
 ## The window in the terminal
 
 - When the program ends by a trap, what the trap says is printed before the window is left, so that some terminals don't keep it. The Rust app leaves the window first.
