@@ -131,6 +131,7 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 | `tests/scene/mod.rs` | `scene/scene.blood` | |
 | `tests/speed.rs` | `scene/speed.blood` | run by `scenes --speed`; the one that needs no clock is a test |
 | | `scene/rest.blood` | keys and boxes that the Rust app has no tests for |
+| | `pages.blood`, `shell/leaf.blood`, `shell/card.blood`, `scene/page.blood` | the page of an intent, which is ours alone: what is done to it, how it stands beside the chat and the tree, the card that offers one, and the days with them. What a passage is and what the card says comes from `view/pages.blood` and `view/passages.blood`, which the terminal goes by too |
 
 ## What is left
 

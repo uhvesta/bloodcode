@@ -66,6 +66,16 @@ bloodcode holds to that: an agent can't lay out anything under an intent whose p
 
 A session that was never opened costs nothing: it has no process and asks no model.
 
+## In the window
+
+- **Make Intent**, at the top right of a chat that has none, does what `/intent` does; so do Cmd-I (Ctrl-I), the menu Chat and the menu of the session. Its agent writes the page, and that stands on a card over the message box with **Start**, **Keep as Draft**, **Edit**, a due day and its place in the tree. Say what to change, or press Cmd-Return in the empty box to start. Closing the card changes nothing, and Make Intent shows it again.
+- Then the page stands beside the chat, and beside the tree in the view of intents. Its state and what there is to do about that, such as **Stop**, stand at the top right.
+- **Click a passage** to write in that one, while the rest stays as it reads. A click elsewhere or Cmd-Return keeps it, and Esc puts back what was there. A box of a checklist is ticked with a click. Cmd-E has all of the page as Markdown.
+- If somebody else changed the same place meanwhile, the page shows theirs, with yours above it: **Use Mine**, **Copy Mine** or **Keep Theirs**.
+- What the agent suggests stands in its place on the page, with **Take It** and **Leave It**, and a line in the chat leads there.
+- **History** (Cmd-Shift-H) has the versions, each with its changes or **As It Was**, and **Bring This Back**.
+- The last step is taken back by Cmd-Z, by Undo in the menu Edit, or for a few seconds by a button over the message box.
+
 ## What becomes of a page
 
 **Every edit is a version:** when it was, whether you, an agent or bloodcode made it, and what changed, word by word. Starting, stopping, finishing and opening again stand in the same list. What the same hand writes within a minute is one version. An earlier one can be brought back as the newest, and nothing in between is lost. The latest 200 are kept, and the first and the one that you started always stay.

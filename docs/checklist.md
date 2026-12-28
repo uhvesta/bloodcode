@@ -550,6 +550,9 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
 | `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
 | `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | x | x | ~ |
+| `Ctrl-I` · ours alone: makes an intent of this chat, and `Ctrl-Enter` in the empty message box starts it | x | x |  |
+| `Ctrl-E`, `Ctrl-Shift-H` · ours alone: writes in the whole page of an intent, and shows its versions | x | x |  |
+| `Enter`, `Ctrl-Enter`, `Esc` in a passage of a page · ours alone: goes on with a list, keeps it, puts it back | x | x |  |
 | `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | x | x | ~ |
 | `Ctrl-W`, `Ctrl-Q` · close the window, and leave | x | x |  |
 | `Ctrl-Shift-R` · all changes of the checkout | x | x |  |
@@ -959,7 +962,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
 | A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
 | Dragging sessions and intents · between two others at any depth, under another, several at once, onto a machine, why not, back with Esc | x | x | ~ |
-| Undo of a move · in the menu Edit with its name, and `Ctrl-Z` where the message box has nothing to take back | x | x |  |
+| Undo of a move and of a step with an intent · in the menu Edit with its name, `Ctrl-Z` where the message box has nothing to take back, and a button over that box for a few seconds | x | x |  |
 | `Sort by Last Used` · in the menu of the list and in View | x | x |  |
 | The menu of a session · open, rename, under it, move to the top, the last few, a machine or any other, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
 | The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | x | x | ~ |
@@ -995,6 +998,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The settings · see above; Left, Right and Enter on a line, a list of models | x | x | ~ |
 | A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over | x | x | ~ |
 | An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history | x | x | ~ |
+| Make Intent · ours alone: the button, the card over the message box, its day and place, edit, keep as draft, start | x | x |  |
+| The page of an intent · ours alone: beside its chat, large, and beside the tree; facts, Markdown, ticking, a passage at a time, all of it, one that somebody else changed too | x | x |  |
+| What an agent suggests · ours alone: in its place on the page, take or leave, the line in the chat | x | x |  |
+| The history of a page · ours alone: the list, what changed, as it was, bring back | x | x |  |
 | An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear | x | x | ~ |
 | The tree of intents and Run · how many at once, paused and why | x | x | ~ |
 | The inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one | x | x | ~ |
