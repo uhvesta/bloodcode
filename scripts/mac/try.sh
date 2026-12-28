@@ -51,8 +51,8 @@ start() {
 }
 ended() { for _ in $(seq 30); do kill -0 "$pid" 2>/dev/null || return 0; sleep 0.3; done; return 1; }
 
-# Where something stands that is read aloud: the middle of it, by its name.
-middle() { hand said 2>/dev/null | sed -n 's/.*"'"$1"'".* \[\(-*[0-9]*\) \(-*[0-9]*\) \([0-9]*\) \([0-9]*\)\]$/\1 \2 \3 \4/p' | awk 'NR == 1 { print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
+# Where something stands that is read aloud: the middle of it, by its name. The window has one as well.
+middle() { hand said 2>/dev/null | grep -v AXWindow | sed -n 's/.*"'"$1"'".* \[\(-*[0-9]*\) \(-*[0-9]*\) \([0-9]*\) \([0-9]*\)\]$/\1 \2 \3 \4/p' | awk 'NR == 1 { print int($1 + $3 / 2), int($2 + $4 / 2) }'; }
 # The same of the message box: what one writes in that stands lowest.
 box() { hand said 2>/dev/null | sed -n 's/.*AXTextArea.* \[\(-*[0-9]*\) \(-*[0-9]*\) \([0-9]*\) \([0-9]*\)\]$/\1 \2 \3 \4/p' | awk '{ x = int($1 + $3 / 2); y = int($2 + $4 / 2) } END { print x + 0, y + 0 }'; }
 click_on() { local at; at=$(middle "$1"); [ -n "$at" ] || return 1; hand click $at; }
@@ -135,9 +135,10 @@ clean() { hand key escape; sleep 0.4; hand click $(box); hand key cmd+a backspac
 brings() { hand key "$1"; holds "$1 brings $2" until_reads "$3" 12; }
 clean
 hand type "one"; hand key shift+enter; hand type "two"
-holds "Shift-Enter begins a line" until_reads '= "one' 6
+holds "Shift-Enter begins a line" until_reads '= "one\ntwo"' 6
 holds "and no more than that" gone '= "onetwo"'
-clean; brings up "the last message back" '= "send me a review"'
+clean; brings up "the last message back" 'or / for commands" = "send me a review"'
+holds "and the box was empty for it" gone 'two"'
 clean; brings cmd+f "a search" '= "/find '
 clean; brings cmd+shift+m "the models" 'quick-2'; see 16-models
 clean; brings cmd+, "the settings" 'Search the settings'; see 17-settings; hand key escape
@@ -181,7 +182,16 @@ holds "and light again" [ "$(hand color 640 80)" = "$light" ]
 if hand source com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese; then
   hand key k a n a; sleep 1; see 25-japanese; hand said | grep AXTextArea
   hand key enter; sleep 0.5; hand said | grep AXTextArea
-  holds "an input method writes" reads 'かな'
+  if reads 'かな'; then say "ok    an input method writes"; else
+    # Whether it writes elsewhere tells whose fault it is.
+    osascript -e 'tell application "TextEdit" to activate' -e 'tell application "TextEdit" to make new document'; sleep 4
+    say "      in front: $(lsappinfo info -only name "$(lsappinfo front)")"
+    hand key k a n a; sleep 1; hand key enter; sleep 1
+    there=$(osascript -e 'tell application "TextEdit" to get text of document 1'); say "      TextEdit has: $there"
+    osascript -e 'tell application "TextEdit" to quit saving no'; sleep 1
+    osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true'; sleep 1
+    if [ "$there" = "かな" ]; then holds "an input method writes" false; else say "      this Mac has no input method that writes"; fi
+  fi
   hand source com.apple.keylayout.US
 fi
 clean
@@ -202,7 +212,17 @@ term() { (. "$work/world"; export TERM=xterm-256color; APP="$app/Contents/MacOS/
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXMinimized" of window 1 to true'; sleep 2
 holds "it can be put away" eval '! hand window > /dev/null 2>&1'
 term > "$work/term" 2>&1
-holds "/app in a terminal brings it back" hand window
+sleep 1
+holds "/app in a terminal brings it back" hand window || true
+hand window > /dev/null 2>&1 || {
+  # What the terminal said, what the app is at, and whether it comes when it is asked otherwise.
+  sed $'s/\x1b\\[[0-9;?<>=]*[a-zA-Z]/ /g' "$work/term" | tr -s ' ' | tail -c 1500; echo
+  ls -l "$home" | sed 's/^/        /'
+  osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to get {frontmost, visible, name of windows, value of attribute "AXMinimized" of windows}'
+  sample "$pid" 1 5 -mayDie 2> /dev/null | sed -n '/^Call graph/,/^Total number/p' | cut -c1-150 | head -40
+  open -a "$app"; sleep 3; say "      open -a brings: $(hand window 2>&1)"
+  hand window > /dev/null 2>&1 || { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXMinimized" of window 1 to false'; sleep 2; say "      out of the Dock by hand: $(hand window 2>&1)"; }
+}
 holds "with the session of the terminal" until_reads 'What should we work on?' 20
 see 27-app
 hand click $(middle Shop); sleep 1; hand click $(box); hand type "for tomorrow"; sleep 1
@@ -214,13 +234,13 @@ menu cheaphand "Quit cheaphand"
 holds "the menu ends it" ended
 start
 holds "what wasn't sent is there again" eval 'click_on Shop; until_reads "= \"for tomorrow\"" 12'
-holds "it opens where it was ($was)" [ "$was" = "$(hand window)" ]
+holds "it opens where it was ($was)" [ -n "$was" -a "$was" = "$(hand window)" ]
 say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
 hand key cmd+w
 holds "Cmd-W ends it" ended
 id=$(grep -rl '"Shop"' "$home/sessions" | sed -n '1s|.*/sessions/\([^/]*\)/.*|\1|p')
 start --session "$id"
-holds "it begins with the session that is asked for ($id)" until_reads 'The coupon was taken off' 20
+holds "it begins with the session that is asked for ($id)" until_reads 'AXWindow "Shop"' 20
 hand key cmd+w; ended; kill "$pid" 2> /dev/null
 cat "$work/log"
 

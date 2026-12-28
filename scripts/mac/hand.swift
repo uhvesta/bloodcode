@@ -221,7 +221,8 @@ case "said":
     for w in windows() {
         _ = all(w, 0) { e, depth in
             let a = area(e).offsetBy(dx: -r.minX, dy: -r.minY)
-            let v = name(e, kAXValueAttribute)
+            // A thing to a line, however many its words have.
+            let v = name(e, kAXValueAttribute).replacingOccurrences(of: "\n", with: "\\n")
             print(String(repeating: "  ", count: depth) + "\(name(e, kAXRoleAttribute)) \"\(label(e))\"\(v.isEmpty ? "" : " = \"\(v)\"") [\(Int(a.minX)) \(Int(a.minY)) \(Int(a.width)) \(Int(a.height))]")
             return false
         }
