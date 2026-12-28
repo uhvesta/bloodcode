@@ -397,6 +397,11 @@ int32_t ch_mac_next(uint32_t *number, float *x, float *y, uint8_t *out, size_t r
     }
 }
 
+// Whether the user wants less to move.
+int32_t ch_mac_is_still(void) {
+    @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0; }
+}
+
 // Whether the system's colors are dark.
 int32_t ch_mac_is_dark(void) {
     @autoreleasepool { return [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqualToString:@"Dark"] ? 1 : 0; }

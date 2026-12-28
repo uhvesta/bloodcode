@@ -54,6 +54,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 ## Changes and reviews
 
 - The look of ycode (`review_look`), a review over the window in the terminal, what langserve finds in a change with its settings (`langserve_…`), and the themes for code (`code_dark`, `code_light`) are only here. By themselves changes look as in the Rust app, with langserve's words beside the code.
+- Going to a change, by the arrows, a key or its row in the list, lights its lines up for a moment. The row of the change that one is at is tinted, and goes along while one scrolls.
 - Ask over a comment sends the question to the chat that goes along. In the Rust app a question is only typed, as `@ask`, and answered in the thread, which works here as well.
 
 ## The window in the terminal

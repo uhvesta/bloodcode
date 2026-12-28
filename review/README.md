@@ -27,6 +27,7 @@ A review has one state and one set of actions, and more than one look: `State.lo
 - makes it by `Piece.new(fonts, name, view, mac)`, gives it the colours of the app by `piece.page.skin = dress.skin()`, and says by `.Settings` whether definitions can be followed,
 - tells it what happens by `piece.hear(..)`, which `easel.Easel.part` sends for the pointer and the keys, and by `piece.send(action)` for all else. A key for which `hear` says `false` is the app's own,
 - does what it asks for: each `piece.asks()` is a `Request`, whose answer is an `Action`, and `piece.wishes` are for the clipboard,
+- tells it the time by `piece.clock(ms)`, often while `piece.glows()`: a change that one went to is lit up for a moment. `piece.sight.still` is for who wants less to move,
 - draws it by `piece.draw(w, h, now)` whenever `piece.stale` says so, and puts `piece.frame` on the window by `easel`,
 - calls `piece.rested()` when `REST` milliseconds have gone by since `piece.hovers` last changed, for the card of a name,
 - has its own keys for `piece.define(peek)`, `piece.send(.GoBack)` and `piece.close_peek()`: F12, Alt+F12, Alt+Left and Escape in Bloodcode.
