@@ -56,7 +56,7 @@ An intent is a page: a title of its own, and any Markdown. Headings, tables, che
 **In the terminal** the page stands beside its chat, and at the right in the view of intents: under its title how it is, the day it is due and its pull requests, then the Markdown as it is meant to look.
 
 - **`e`** opens the whole page in your editor, the one that `VISUAL` or `EDITOR` names, with the title as `# ` in the first line. Without an editor there is a box. If somebody changed the page meanwhile, the newer one shows and yours is kept: `e` opens yours again, for you to bring both together.
-- **`v`** goes from point to point of its checklists, and Space ticks one. So does a click on the box.
+- **`v`** goes into it, from one thing to the next, and Space ticks a point of a checklist. So does a click on the box.
 - What an agent would change shows over the page, what came underlined and what went struck out. **`T`** takes it, **`L`** leaves it.
 - **`h`** or `/intent history` opens the versions. Up and Down go from one to the next with what changed in each, word by word, and Enter brings one back.
 - **`s`** starts a draft. **`u`**, Ctrl-X U or `/intent undo` takes the last step back, whichever it was. What was called Ready before is Start now: `r` and `/intents ready` do the same.
@@ -83,6 +83,7 @@ A chat that was never opened costs nothing: it has no process and asks no model.
 - **Click a passage** to write in that one, while the rest stays as it reads. A click elsewhere or Cmd-Return keeps it, and Esc puts back what was there. A box of a checklist is ticked with a click. Cmd-E has all of the page as Markdown.
 - If somebody else changed the same place meanwhile, the page shows theirs, with yours above it: **Use Mine**, **Copy Mine** or **Keep Theirs**.
 - What the agent suggests stands in its place on the page, with **Take It** and **Leave It**, and a line in the chat leads there.
+- Mark some words with the mouse, and a small bar over them has **Comment**, **Compact**, **Link** and **Ask**. The menu of the right button has the same.
 - **History** (Cmd-Shift-H) has the versions, each with its changes or **As It Was**, and **Bring This Back**.
 - The last step is taken back by Cmd-Z, by Undo in the menu Edit, or for a few seconds by a button over the message box.
 
@@ -103,6 +104,33 @@ An agent that is working hears of what you change at its next step.
 
 **Each step can be taken back.** Out of an intent that was just made from a chat comes the chat as it was: its title, its place, and without the pieces that came with it, of which those with something said in them go to the archive. What was started is stopped, what is done is open again, and a day, a place or a text goes back to the one before.
 
+## Pointers, folds and comments
+
+These are the marks of a knowledge base, and read the same there: they are part of the page's text, so they come along when a page is copied to one or from one.
+
+**A page points to other things.** Type `[[` and some words, and choose a chat, an intent, a pull request on GitHub or on this computer, a file with its line (`pay.rs:12`) or a web address. The page keeps what it is and not how it stands: `[[chat:ID|its name]]`, `[[pr:owner/repo#52|...]]`, `[[file:src/pay.rs:12|...]]`, `[[https://...|...]]`. What you see is its name as it is now, with the sign of how it stands, and a word where something about it matters. A click goes there, and it says more of itself while the pointer rests on it. If a chat was renamed the page has the new name, if it goes on in another one the pointer goes along, and one that isn't there any more says so.
+
+A pointer changes nothing in the tree. An agent gets the pointer alone, and reads what is behind it with its tool `read` when it needs that. It can write them too. In the message box `@` finds the same things, and a chat or a pull request that you drag onto the box is named in your message. The description of a pull request may have them as well: on GitHub each is a link, or its name where there is nothing to link to.
+
+**A text is folded away.** Mark it and press **Compact** (Ctrl-Alt-C). One line stays, whose name is made from its first words until you write a better one. A click opens it in its place, and **Put it back in the text** undoes it at any time, word for word. Folds can stand in folds. The text itself is kept with the files of the chat, for every version that has the line. Agents get the page with its lines alone, and open one with `read`. An agent can only propose one, which waits like any suggestion.
+
+**Words are spoken about.** Mark them and press **Comment** (Ctrl-Alt-M), and write. The box is that of reviews: **Comment** waits until you press **Send Feedback**, which gives the agent all that you wrote in one message, and **Ask** goes to a chat of its own at once. Answers come into the thread. You resolve a thread or open it again, and the agent resolves it once it has done what you asked for. A thread stays with its words when the text around them changes. If they are gone, it stands under the page and says what they were.
+
+All of it goes where the page goes: into its versions, into a fork of the chat or one that goes on for it, to another machine and into the archive.
+
+| | In the window | In the page in the terminal |
+|---|---|---|
+| comment on marked words | Ctrl-Alt-M | `c` |
+| ask about them | Ctrl-Alt-A | `a` |
+| fold them away | Ctrl-Alt-C | `z` |
+| point from there to something | Ctrl-Alt-L, or `[[` while you write | `[`, or `[[` in your editor |
+| the next comment, the one before | Ctrl-Alt-N, Ctrl-Alt-P | `n`, `p` |
+| answer, resolve | in the thread, Ctrl-Alt-R | `r`, `x` |
+| put a fold back | under it | `b` |
+| send the comments | Send Feedback | `S` |
+
+On a Mac Ctrl is Cmd.
+
 ## The tree in the terminal
 
 `/tree` opens it: all your chats, those with an intent with a sign before them. `·` is a draft, `○` queued, `◐` working, `?` needs you and `✓` done. `●` stands before an ordinary chat that is working. What a chat handed off and got back is one line, which Enter unfolds.
@@ -111,6 +139,7 @@ An agent that is working hears of what you change at its next step.
 - Enter opens a chat. One with an intent shows its chat with the intent beside it, and Esc goes back. What an agent handed off shows as a chat too, where you can talk to it, and `x` stops it. Any other chat takes the place of the conversation, and the one before it goes on.
 - The line at the foot has the keys for what is chosen, such as `s` to start, `e` to edit, `o` for its own instructions and `a` for a new one. Each can be clicked, and `?` shows the rest. `x` puts a chat away, and asks first where others stand under it.
 - `p` is Run or Pause, `+` and `-` say how many intents agents work on at the same time, `u` takes back what was laid out last, and Alt or Shift with an arrow moves an intent: up, down, under the one above it, or out from under its own. `u` right after a move takes that back instead.
+- **`v`** goes into the page: Up, Down and Tab go from one thing to the next, a point, a pointer, a fold or a comment, and Enter opens or ticks it. **`v`** again marks words: the arrows or `h` `j` `k` `l` move, and `v` or Space holds the place where they begin. The line at the foot has the keys for what is chosen, and each can be clicked.
 - In the chat of an intent, Ctrl-X O goes to the intent and back. `/intents ready`, `draft`, `start`, `stop`, `done`, `edit`, `instructions` and `archive` do there what the keys do.
 
 ## Agents
@@ -138,4 +167,4 @@ All that waits for you, the latest first, from every chat:
 
 ## Where it is kept
 
-In `~/.bloodcode/intents.json`, and the versions of each page in `versions.json` with the files of its chat, so they go wherever that goes. If that file can't be read, it is kept under another name, the server says so, and nothing is written over it. The items of the todo tree that there was before become chats with intents by themselves, and their file stays as `todo.json.old`. Intents of an earlier version, with lines such as `Done when:`, become pages with headings by themselves. The text as it was is their first version, word for word, and the file as it was stays as `intents.json.before-pages`. `bloodcode intents` prints the tree, and with `--json` all that is known of it. [rpc.md](rpc.md) has what a front end asks for.
+In `~/.bloodcode/intents.json`, and the versions of each page in `versions.json` with the files of its chat, so they go wherever that goes. What was folded away lies in `folds` beside it, one Markdown file each, and the comments in `notes.json`. If that file can't be read, it is kept under another name, the server says so, and nothing is written over it. The items of the todo tree that there was before become chats with intents by themselves, and their file stays as `todo.json.old`. Intents of an earlier version, with lines such as `Done when:`, become pages with headings by themselves. The text as it was is their first version, word for word, and the file as it was stays as `intents.json.before-pages`. `bloodcode intents` prints the tree, and with `--json` all that is known of it. [rpc.md](rpc.md) has what a front end asks for.
