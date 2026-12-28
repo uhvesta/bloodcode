@@ -181,7 +181,7 @@ A key or a click answers a question only once it has been there for a moment, so
 
 ## In the desktop app
 
-What it shows and does is the same as in the terminal, with the sessions as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a session at the right. Under the title stands the folder that the session works in: a click copies its path, opens it or picks another. Rest the pointer on a button that is only a picture, and a note says what it does and which key does the same. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
+What it shows and does is the same as in the terminal, with the sessions as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a session at the right, or [the page of its intent](docs/intents.md#in-the-window). Under the title stands the folder that the session works in: a click copies its path, opens it or picks another. Rest the pointer on a button that is only a picture, and a note says what it does and which key does the same. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
 
 | Keys | What they do |
 | --- | --- |
@@ -205,8 +205,10 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | Ctrl-Alt-Down, Ctrl-Alt-Up | The next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them |
 | Ctrl-Alt-Left | Back to where you were, and there again |
 | Tab | Goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back |
-| Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. Alt with the arrows moves it, and with an intent R is ready and D draft |
-| Ctrl-Z | Takes back the last move in the tree, where the message box has nothing to take back |
+| Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. Alt with the arrows moves it, and with an intent R starts it and D makes it a draft |
+| Ctrl-Z | Takes back the last move in the tree, or the last step with an intent, where the message box has nothing to take back |
+| Ctrl-I | Makes an intent of this chat: its agent writes the page, and Ctrl-Enter in the empty message box starts it |
+| Ctrl-E, Ctrl-Shift-H | Writes in the whole page of the intent, and shows its versions |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the sessions, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
 | Alt-I | The view of intents, and back to the chats: Up and Down go through the tree, Left and Right fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and what else there is to do stands there with its key |

@@ -60,7 +60,7 @@ WITHOUT = {'easel'}
 # The variables that tests are given. They see no others, so a run can't hang on one that nobody knows of.
 GIVEN = re.compile(
     r'^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TERM|COLORTERM|LANG|LC_\w+|TZ|DISPLAY|WAYLAND_DISPLAY|XDG_\w+|SSL_\w+|\w+_PROXY|\w+_proxy|CI|CC|CXX'
-    r'|BLOOD_\w+|BLOODCODE_\w+|SIMILAR_GOLD|UPDATE_\w+|SHOW|FIRST|SLOWER|TURNS|ROUNDS|SESSIONS)$'
+    r'|BLOOD_\w+|BLOODCODE_\w+|UPDATE_\w+|SHOW|FIRST|SLOWER|TURNS|ROUNDS|SESSIONS)$'
 )
 # What a test says that can't do here what it is for, see `untested` in testkit/world.blood.
 UNTESTED = re.compile(r'^Not tested: (.+)$', re.M)

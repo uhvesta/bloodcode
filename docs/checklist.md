@@ -268,8 +268,8 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/mode [chat\|plan\|autopilot]` · how it works; Shift-Tab goes through them | x | x | x |
 | `/plan [TASK]` · look around and write a plan first | x | x | x |
 | `/autopilot [TASK]` · go on until the task is done | x | x | x |
-| `/intent [WORDS\|yes\|due DAY\|add\|out\|pin [TEXT]\|unpin\|clear\|undo]` · makes the chat an intent, sets its day, has it belong to one, or makes it an ordinary chat again; `pin` and what follows it are as in the Rust app | x | x | ~ |
-| `/intents [TITLE\|run\|pause\|N\|undo]` · the view of intents, which agents work through; with a title, a new one | x | x | ~ |
+| `/intent [WORDS\|start\|draft\|due DAY\|history\|undo\|add\|out\|pin [TEXT]\|unpin\|clear]` · makes the chat an intent, or a draft of one, sets its day, shows its versions, takes the last step back, has it belong to one, or makes it an ordinary chat again; `pin` and what follows it are as in the Rust app | x | x | ~ |
+| `/intents [TITLE\|run\|pause\|N\|history\|undo]` · the view of intents, which agents work through; with a title, a new one | x | x | ~ |
 | `/tree` · the tree of all sessions, which `/intents` opens in the Rust app | x | x | ~ |
 | `/inbox` · what waits for you, from every session | x | x | x |
 | `/goal [GOAL\|intent\|resume\|off]` · work until a check finds this met | x | x | x |
@@ -447,6 +447,8 @@ Each does what the one behind it does, and is offered once it is typed.
 | `PgUp`, `PgDn`, `End` · scroll, and go to the bottom | x | x | x |
 | `Ctrl-X G`, `Ctrl-X L` · go to a review or a session, and back to the one before | x | x | x |
 | `Ctrl-X O`, `Ctrl-X S` · go to the side chat and back, and put its last answer into your message; Esc closes it | x | x | x |
+| `Ctrl-X I`, `Ctrl-X U` · ours alone: makes an intent of this chat, on a card with what to press, and takes that back | x | x |  |
+| `Left`, `Right`, `Tab`, `Enter`, `Esc` · ours alone: on that card, from button to button, presses, closes; `Up`, `Down` scroll a long page | x | x |  |
 | `Ctrl-X P`, `Ctrl-X F` · show what the agent writes, and go along with it again after scrolling | x | x | x |
 | `?` · the keys at a glance, while nothing is typed | x | x | x |
 | `Ctrl-Z` · puts bloodcode aside | x | x | x |
@@ -482,11 +484,15 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Esc`, `Ctrl-C` · back, or closes the tree | x | x | x |
 | `/` · finds a session | x | x | x |
 | `a` · a new one; `Tab` under it, `Shift-Tab` beside it | x | x | x |
-| `e` · edits the intent | x | x | x |
+| `e` · edits the intent; ours opens the whole page in the user's editor, and a box only without one | x | x | x |
 | `o` · its own instructions | x | x | x |
 | `t` · its title | x | x | x |
-| `r`, `R` · ready, with all under it; opens a done one again | x | x | x |
+| `r`, `R` · ready, with all under it; opens a done one again. Ours calls that Start, and says so once | x | x | x |
 | `d` · draft | x | x | x |
+| `T`, `L` · ours alone: takes what an agent suggests, or leaves it | x | x |  |
+| `h` · ours alone: the versions of the page; `Up`, `Down`, `Enter` brings one back | x | x |  |
+| `v` · ours alone: goes from point to point, `Space` ticks one, and so does a click | x | x |  |
+| `u` after any step to an intent · ours alone: takes it back | x | x |  |
 | `s` · start now, stop, go on | x | x | x |
 | `x` · archives, or stops a sub-agent | x | x | x |
 | `p` · run or pause | x | x | x |
@@ -521,7 +527,8 @@ Ours alone. The desktop app has the same as buttons and keys.
 | `@` · the chat that goes along; `Ctrl-X S` puts its answer into yours | x | x |  |
 | `p`, `d`, `o` · all pull requests, the code, on GitHub | x | x |  |
 | `/`, `!`, `P`, `?` · find, only what needs you, pause, all keys | x | x |  |
-| Click · on a line, a key at the foot, `Chats` or `Intents` at the top | x | x |  |
+| `s`, `T`, `L`, `h`, `v`, `u` · as in the tree: start, take or leave, versions, tick, take back | x | x |  |
+| Click · on a line, a key at the foot, `Chats` or `Intents` at the top, a point, a version, a button of a suggestion | x | x |  |
 
 ## Keys in the terminal: at a glance and for a machine
 
@@ -555,6 +562,9 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
 | `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
 | `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | x | x | ~ |
+| `Ctrl-I` · ours alone: makes an intent of this chat, and `Ctrl-Enter` in the empty message box starts it | x | x |  |
+| `Ctrl-E`, `Ctrl-Shift-H` · ours alone: writes in the whole page of an intent, and shows its versions | x | x |  |
+| `Enter`, `Ctrl-Enter`, `Esc` in a passage of a page · ours alone: goes on with a list, keeps it, puts it back | x | x |  |
 | `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | x | x | ~ |
 | `Ctrl-W`, `Ctrl-Q` · close the window, and leave | x | x |  |
 | `Ctrl-Shift-R` · all changes of the checkout | x | x |  |
@@ -945,6 +955,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | board sign off · ours alone, the view of intents | x | x |  |
 | board narrow · ours alone, the view of intents | x | x |  |
 | board chats · ours alone, the view of intents | x | x |  |
+| page beside its chat · ours alone, the page of an intent | x | x |  |
+| page in the view of intents · ours alone, the page of an intent | x | x |  |
+| page suggestion · ours alone, the page of an intent | x | x |  |
+| page history · ours alone, the page of an intent | x | x |  |
 | the tree in a small window · the tree | x | x | x |
 | the tree with all its keys · the tree | x | x | x |
 | what is known of an intent · the tree | x | x | x |
@@ -966,7 +980,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
 | A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
 | Dragging sessions and intents · between two others at any depth, under another, several at once, onto a machine, why not, back with Esc | x | x | ~ |
-| Undo of a move · in the menu Edit with its name, and `Ctrl-Z` where the message box has nothing to take back | x | x |  |
+| Undo of a move and of a step with an intent · in the menu Edit with its name, `Ctrl-Z` where the message box has nothing to take back, and a button over that box for a few seconds | x | x |  |
 | `Sort by Last Used` · in the menu of the list and in View | x | x |  |
 | The menu of a session · open, rename, under it, move to the top, the last few, a machine or any other, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
 | The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | x | x | ~ |
@@ -1002,6 +1016,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The settings · see above; Left, Right and Enter on a line, a list of models | x | x | ~ |
 | A chat beside the conversation · side and intent chats, sub-agents one after the other, their model, earlier ones, giving an answer over | x | x | ~ |
 | An intent · title, words, ready, draft, start, stop, steps, attachments, instructions for its agent, history | x | x | ~ |
+| Make Intent · ours alone: the button, the card over the message box, its day and place, edit, keep as draft, start | x | x |  |
+| The page of an intent · ours alone: beside its chat, large, and beside the tree; facts, Markdown, ticking, a passage at a time, all of it, one that somebody else changed too | x | x |  |
+| What an agent suggests · ours alone: in its place on the page, take or leave, the line in the chat | x | x |  |
+| The history of a page · ours alone: the list, what changed, as it was, bring back | x | x |  |
 | An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear | x | x | ~ |
 | The tree of intents and Run · how many at once, paused and why | x | x | ~ |
 | The inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one | x | x | ~ |

@@ -2,8 +2,6 @@
 /// An intent shows beside the chat of its session.
 namespace desktop
 
-/// How long after the last key the words of an intent go to the server, in nanoseconds.
-priv const WRITES: u64 = 400_000_000
 /// How long something has to be there before what is pressed there is meant for it, in
 /// milliseconds.
 const SETTLED: u64 = 700
@@ -40,10 +38,15 @@ pub struct Plan {
     pub reviews: Option<protocol.Waiting> = .None
     /// That review closes once the agent has the comments on it.
     leaves: bool = false
-    /// What its user wrote and the server doesn't have yet.
+    /// What its user wrote and the server doesn't have yet, and what somebody else wrote over.
     mine: Vec<Mine> = []
-    /// The session whose intent is being written, or empty.
-    pub edits: str = ""
+    /// The sessions whose words are on their way.
+    flying: Vec<str> = []
+    pub lost: Vec<Mine> = []
+    /// The page that is open, and what is done with that.
+    pub leaf: Leaf = Leaf {}
+    /// The server asked back whether this is right although the page is empty.
+    pub anyway: Option<view.intents.IntentAsk> = .None
     /// What the intent says doesn't show beside its chat.
     pub shut: bool = false
     /// How many are worked on at once is being changed.
@@ -77,8 +80,9 @@ pub struct Plan {
     wishes: Vec<Wish> = []
 }
 
-/// An intent as it is being written.
-struct Mine { id: str, text: str, sent: bool = false }
+/// A page as its user wrote it over the version `was`.
+@derive(Eq, Show)
+pub struct Mine { pub id: str, pub text: str, was: u64 = 0, sent: bool = false, tried: bool = false }
 
 /// Something done with the intents or the inbox.
 @derive(Eq, Show)
@@ -95,11 +99,11 @@ pub enum Deed {
     Board(OnBoard)
     /// What `/intents` asks for in a session.
     Wish { session: str, wish: view.intents.Wish }
-    /// The intent of a session reads like this now.
-    Write { id: str, text: str }
+    /// Something with the page in view.
+    Page(OnPage)
+    /// What is being written goes to the server now.
     Save
-    /// The words of the one in view are to be written, or it is done with that.
-    Edit(bool)
+    /// An agent begins with it, or goes on.
     Start(str)
     Run(bool)
     /// Shows how many are worked on at once, to change that, or puts it away.
@@ -113,8 +117,8 @@ pub enum Deed {
     Chatting(protocol.Waiting)
     /// What the intent in view asks isn't so, and its chat is to say why.
     Missing
-    /// The agent of the session in view is to write its intent from what was said there.
-    Make
+    /// The agent of the session in view, or of this one, is to write an intent from what was said there.
+    Make(str)
     /// Leaves the inbox.
     Leave
     /// What its user thinks of the review that is open.
@@ -162,18 +166,22 @@ fn Plan.take(mut p: Plan, move all: protocol.Intents) {
 /// Says whether there is such an intent.
 priv fn set_text(mut all: protocol.Intents, id: str, words: str) -> bool {
     let .Some(i) = all.find(id) else { return false }
-    all.intents[i].text = words[0..].clone()
+    let (title, page) = protocol.titled(words)
+    if title != "" { all.intents[i].title = title }
+    all.intents[i].text = page
     true
 }
 
 /// The entry in view stays there, whatever else comes in.
 fn Plan.look(mut p: Plan) { p.entry = p.chosen_key() }
 
-fn Plan.write(mut p: Plan, id: str, words: str) {
-    if !set_text(mut p.all, id, words) { return }
+/// Whether there is such an intent.
+fn Plan.write(mut p: Plan, id: str, words: str, was: u64) -> bool {
+    if !set_text(mut p.all, id, words) { return false }
     p.runs = view.intents.run_line(p.all)
     p.mine.retain({ m => m.id != id })
-    p.mine.push(Mine { id: id[0..].clone(), text: words[0..].clone() })
+    p.mine.push(Mine { id: id[0..].clone(), text: words[0..].clone(), was })
+    true
 }
 
 /// Whether the user is to say if it is done.
@@ -214,6 +222,12 @@ fn Desk.get_intents(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
     call(mut fx, "", method, params, .GotIntents { of: d.gets })
 }
 
+/// Asks for something, which can be taken back from then on where there is a way.
+fn Desk.asks_for(mut d: Desk, move ask: view.intents.IntentAsk, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.keeps_step(ask)
+    ask_intents(mut fx, ask)
+}
+
 fn ask_intents(mut fx: tca.Effect<Action, Request, Slot>, move ask: view.intents.IntentAsk) {
     let (method, params) = ask.request()
     call(mut fx, "", method, params, .DidIntents(ask))
@@ -233,12 +247,17 @@ fn Desk.with_intents(mut d: Desk, move it: Deed, mut fx: tca.Effect<Action, Requ
             let .Some(all) = (try serde.from_value<protocol.Intents>(v)).ok() else { return }
             let was = d.asks_in_view()
             d.take_intents(all.clone())
+            // What waited for the words before it goes now, over what became of those.
+            for m in mut d.plan.mine { if !m.tried && d.plan.all.of(m.id) is .Some(i) { m.was = i.version } }
+            d.saves(false, mut fx)
+            d.refresh_versions(mut fx)
             if was is .Some(_) && d.asks_in_view() != was { d.plan.turned = .Some(d.now) }
         }
         .Ask(ask) => {
             // What was written before it comes before it.
+            d.keeps_words(mut fx)
             d.save_words(mut fx)
-            ask_intents(mut fx, ask)
+            d.asks_for(ask, mut fx)
         }
         .Say(all) => {
             let early = if d.plan.turned is .Some(t) { d.now < t + SETTLED } else { false }
@@ -247,18 +266,13 @@ fn Desk.with_intents(mut d: Desk, move it: Deed, mut fx: tca.Effect<Action, Requ
         .Did { ask, answer } => d.intents_did(ask, answer, mut fx)
         .Board(it) => d.with_board(it, mut fx)
         .Wish { session, wish } => d.wish(session, wish, mut fx)
-        .Write { id, text } => {
-            d.plan.write(id, text)
-            fx.debounce(.IntentWords, WRITES, .Now(.Intents(.Save)))
+        .Page(it) => d.with_leaf(it, mut fx)
+        .Save => { d.keeps_words(mut fx); d.save_words(mut fx) }
+        .Start(session) => {
+            let env = d.opening.env.clone()
+            let draft = if d.plan.of(session) is .Some(i) { i.draft } else { false }
+            d.with_intents(.Ask(if draft { .Change { session, change: .SignOff { under: true } } } else { .Start { session, env } }), mut fx)
         }
-        .Save => d.save_words(mut fx)
-        .Edit(on) => {
-            let id = if d.intent_in_view() is .Some(i) { i.id.clone() } else { "" }
-            d.plan.edits = if on { id } else { "" }
-            d.plan.shut = d.plan.shut && !on
-            d.save_words(mut fx)
-        }
-        .Start(session) => { let env = d.opening.env.clone(); d.with_intents(.Ask(.Start { session, env }), mut fx) }
         .Run(on) => { let env = d.opening.env.clone(); d.with_intents(.Ask(.Run { on, env }), mut fx) }
         .Counts => {
             d.plan.counts = !d.plan.counts
@@ -283,7 +297,12 @@ fn Desk.with_intents(mut d: Desk, move it: Deed, mut fx: tca.Effect<Action, Requ
         .Review(w) => d.open_review(w, mut fx)
         .Chatting(w) => d.to_session(w.session, mut fx)
         .Missing => d.flash("Say what is missing.")
-        .Make => { let i = d.front_at(); d.talks[i].chat.write_intent("") }
+        .Make(session) => {
+            if !session.is_empty() && d.in_view().chat.session != session { d.to_session(session, mut fx) }
+            let i = d.front_at()
+            if !d.talks[i].chat.in_tree && d.talks[i].chat.offered_intent() is .None && !d.talks[i].chat.has_talk() && d.talks[i].chat.ready { return d.flash("Say first what you want. Then the agent writes it down.") }
+            d.talks[i].chat.make_intent()
+        }
         .Leave => {
             d.plan.inbox = false
             d.look()
@@ -308,19 +327,33 @@ fn Desk.wish(mut d: Desk, session: str, move wish: view.intents.Wish, mut fx: tc
         }
         .New(title) => .Add(protocol.NewIntent { title })
         .Undo => .Undo { session: session.clone() }
+        .History | .Back => return d.with_board(.Open, mut fx)
         .AtOnce(n) => .AtOnce(n)
     }
     d.with_intents(.Ask(ask), mut fx)
 }
 
 fn Desk.intents_did(mut d: Desk, move ask: view.intents.IntentAsk, move answer: Result<std.json.Value, str>, mut fx: tca.Effect<Action, Request, Slot>) {
-    if ask is .Change { session, change } && change is .Text { text } {
-        if answer is .Ok(_) { d.plan.mine.retain({ m => !(m.id == session && m.text == text) }) }
+    if ask is .Change { session, change } && change is .Text { text, .. } {
+        let clash = if answer is .Err(why) { why.ends_with(protocol.SINCE) } else { false }
+        if clash {
+            // What is there now shows, and what was written is kept over it.
+            d.plan.lost.retain({ m => m.id != session })
+            for m in d.plan.mine { if m.id == session && m.text == text { d.plan.lost.push(m.clone()) } }
+        }
+        if answer is .Ok(_) || clash { d.plan.mine.retain({ m => !(m.id == session && m.text == text) }) }
         // It stays as it was written, and goes with the next change or to the next server.
         for m in mut d.plan.mine { if m.id == session && m.text == text { m.sent = false } }
+        d.plan.flying.retain({ s => s != session })
+    }
+    if answer is .Err(why) {
+        d.forgets_step(ask)
+        if why == protocol.EMPTY_PAGE { d.plan.anyway = view.pages.anyway(ask) }
     }
     match move answer {
-        .Err(why) => d.flash(why)
+        // The page says these two itself.
+        .Err(why) => if !d.page_says(ask, why) { d.flash(why) }
+        .Ok(v) if ask is .History { .. } | .Version { .. } => return d.versions_came(ask, v, mut fx)
         .Ok(v) => match move ask {
             .Add(n) => if v.get_view("session") is .Some(_) {
                 let id = v.text("session").to_owned()
@@ -336,12 +369,22 @@ fn Desk.intents_did(mut d: Desk, move ask: view.intents.IntentAsk, move answer: 
     d.get_intents(mut fx)
 }
 
-fn Desk.save_words(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
+/// Whether the page in view asks about it, or shows both that were written.
+priv fn Desk.page_says(d: Desk, ask: view.intents.IntentAsk, why: str) -> bool {
+    (why == protocol.EMPTY_PAGE || why.ends_with(protocol.SINCE)) && !d.plan.shut && ask is .Change { session, .. } && session == d.page_id()
+}
+
+/// Sends what its user wrote and the server doesn't have, for each page one after the other.
+fn Desk.save_words(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) { d.saves(true, mut fx) }
+
+priv fn Desk.saves(mut d: Desk, again: bool, mut fx: tca.Effect<Action, Request, Slot>) {
     let out: Vec<view.intents.IntentAsk> = []
     for m in mut d.plan.mine {
-        if m.sent { continue }
+        if m.sent || m.tried && !again || d.plan.flying.contains(m.id) { continue }
         m.sent = true
-        out.push(.Change { session: m.id.clone(), change: .Text { text: m.text.clone() } })
+        m.tried = true
+        d.plan.flying.push(m.id.clone())
+        out.push(.Change { session: m.id.clone(), change: .Text { text: m.text.clone(), was: m.was } })
     }
     for a in move out { ask_intents(mut fx, a) }
 }

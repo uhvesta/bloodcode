@@ -62,6 +62,8 @@ pub enum term.Want {
     YcodeReview(protocol.YcodeReview)
     /// Open a page or a file with what this computer has for it.
     Open(str)
+    /// Open a page in the user's editor, and tell `Planner.wrote_page` what became of it.
+    Write(term.Written)
     /// Say to the user, wherever they look, that something is due.
     Notify(view.Notice)
 }
@@ -152,6 +154,17 @@ pub struct term.Planner {
     sent: Vec<term.To> = []
     env: std.BTreeMap<str, str>
     now: u64 = 0
+    clock: Option<view.Wall> = .None
+    /// The versions of the page in view, while they are open.
+    past: Option<Past> = .None
+    /// The point of it that the keys are on, while they tick.
+    ticks: Option<u64> = .None
+    /// What was written in an editor, until the server has it.
+    mine: Option<term.Written> = .None
+    /// What takes the last step back.
+    way_back: Option<view.pages.Back> = .None
+    /// The one with an empty page that the next key starts all the same.
+    asks_empty: Option<str> = .None
 
     // Packed 1-byte flags and enums.
     view: View = .Shut
@@ -173,6 +186,10 @@ pub struct term.Planner {
     all_keys: bool = false
     /// Ctrl-X was pressed, and the next key says what for.
     begun: bool = false
+    /// The point that the keys are on has to be in view.
+    shows_tick: bool = false
+    /// It was said that this is called something else by now.
+    knows_start: bool = false
     /// The view of intents shows once it is known that there are any.
     begins_there: bool = false
     follow: bool = true
@@ -228,6 +245,12 @@ pub fn term.Planner.wish(mut p: term.Planner, w: view.intents.Wish, by: str) {
             p.add(word, "", "")
         }
         .Undo => p.undo(by)
+        .History => {
+            if p.tree.all.of(by) is .None { return p.say("This chat is no intent. /intent makes it one.") }
+            p.open_intent(by)
+            p.open_past(by)
+        }
+        .Back => if !p.goes_back() { p.say("There is nothing to take back.") }
         .Run(on) => p.turn_run(on)
         .RunWith(n) => {
             p.allow_at_once(n)
@@ -241,7 +264,7 @@ pub fn term.Planner.wish(mut p: term.Planner, w: view.intents.Wish, by: str) {
 /// those.
 priv fn term.Planner.deed(mut p: term.Planner, word: str, by: str) -> bool {
     let key: u32 = match word {
-        "ready" => 'r'
+        "ready" => 's'
         "draft" => 'd'
         "start" => 's'
         "stop" => 's'
@@ -257,7 +280,10 @@ priv fn term.Planner.deed(mut p: term.Planner, word: str, by: str) -> bool {
         return true
     }
     if p.view != .Intent || p.of != by { p.open_intent(by) }
-    if p.does(.Char(key)) { p.act(.Char(key), .None) } else { p.say("There is nothing to $word here now.") }
+    if word == "ready" && p.starts_old() { return true }
+    let works = if p.tree.all.of(by) is .Some(i) { i.stage == .Working } else { false }
+    let wrong = word == "stop" && !works || (word == "start" || word == "ready") && works
+    if !wrong && p.does(.Char(key)) { p.act(.Char(key), .None) } else { p.say("There is nothing to $word here now.") }
     true
 }
 
@@ -290,6 +316,8 @@ fn term.Planner.show(mut p: term.Planner, v: View) {
     p.follow = true
     p.from = 0
     p.fresh = false
+    p.past = .None
+    p.ticks = .None
     if p.is_open() { p.list() }
     p.lay()
     p.mind_board()
@@ -483,6 +511,7 @@ priv fn term.Planner.told(mut p: term.Planner, a: view.intents.IntentAsk, answer
         if std.mem.replace(mut p.stale, false) { p.get() }
     }
     if answer is .Err(why) {
+        if a is .History { .. } { p.past = .None }
         let why = p.refused(a, why)
         p.complain(why)
         // What was shown as done at once wasn't.
@@ -493,6 +522,9 @@ priv fn term.Planner.told(mut p: term.Planner, a: view.intents.IntentAsk, answer
     let .Ok(v) = answer else { return }
     match a {
         .Get => if (try serde.from_value<protocol.Intents>(v)) is .Ok(t) { p.take(t) }
+        .History { session } => if (try serde.from_value<protocol.History>(v)) is .Ok(all) { p.has_past(session, all) }
+        .Version { session, .. } => if (try serde.from_value<protocol.OneVersion>(v)) is .Ok(one) { p.has_version(session, one) }
+        .Change { session, change: .Text { text: now, .. } } => if p.mine is .Some(m) && m.session == session && m.words == now { p.mine = .None }
         .Add(_) => {
             // The tree with the new one in it is on its way, and it can be opened without.
             if p.view == .Board {
@@ -510,7 +542,7 @@ priv fn term.Planner.told(mut p: term.Planner, a: view.intents.IntentAsk, answer
         // The line in the tree shows it.
         .Run { on, .. } => {
             if p.view == .Tree { return }
-            p.say(if on { "Agents take the ready intents now, ${std.num.max(p.tree.all.at_once, 1)} at once." }
+            p.say(if on { "Agents take what is queued now, ${std.num.max(p.tree.all.at_once, 1)} at once." }
                 else { "No agent takes another intent. Those at work finish." })
         }
         .AddChat { session } => {
@@ -540,6 +572,7 @@ priv fn term.Planner.take(mut p: term.Planner, move all: protocol.Intents) {
     if std.mem.replace(mut p.begins_there, false) && p.view == .Shut && view.board.is_used(p.tree.all) { p.open_board("") }
     p.board.settle(p.tree.all)
     p.mind_board()
+    p.mind_past()
     if p.view != .Intent { return }
     let there = if p.tree.all.of(p.of) is .Some(i) { !i.archived } else { false }
     if there { p.fresh = false }
@@ -589,12 +622,11 @@ fn term.Planner.keep_words(mut p: term.Planner, session: str, words: str) {
     p.drafts.insert(session.clone(), if had == "" { words.clone() } else { "$had\n$words" })
 }
 
-/// What was written with it, and for which session, if it is an answer or changes a text.
+/// What was written with it, and for which session, if it is an answer.
 priv fn written_with(a: view.intents.IntentAsk) -> Option<(str, str)> {
     if a is .Reply { session, text, .. } { return .Some((session.clone(), text.clone())) }
     let .Change { session, change } = a else { return .None }
     match change {
-        .Text { text } => .Some((session.clone(), text.clone()))
         .NotYet { text } => .Some((session.clone(), text.clone()))
         _ => .None
     }
@@ -602,6 +634,8 @@ priv fn written_with(a: view.intents.IntentAsk) -> Option<(str, str)> {
 
 /// Keeps what was written for something that isn't done, and gives what to say of it.
 priv fn term.Planner.refused(mut p: term.Planner, a: view.intents.IntentAsk, why: str) -> str {
+    // What was written in a page waits here, while the newer one shows.
+    if a is .Change { session, change: .Text { text: now, .. } } && p.mine is .Some(m) && m.session == session && m.words == now { return "$why Yours is kept: e opens it again, and the newer one shows here." }
     let .Some((session, words)) = written_with(a) else { return why[0..].clone() }
     if text.is_blank(words) { return why[0..].clone() }
     p.keep_words(session, words)
@@ -643,9 +677,10 @@ pub fn term.Planner.wants(mut p: term.Planner, mut both: term.Both) -> Vec<term.
         both.main.chat.sees(false)
     }
     p.away = both.main.away()
+    p.clock = both.main.chat.clock.clone()
     if both.main.chat.clock is .Some(w) { p.board.today = protocol.today_at(w.now, w.ahead) }
     let _ = p.board.tick(p.now)
-    for a in move std.mem.replace(mut p.board.out, []) { p.ask(a) }
+    for a in move std.mem.replace(mut p.board.out, []) { p.steps_back(a); p.ask(a) }
     if !p.talk.is_empty() { p.talk[0].screen.chat.cut = both.main.chat.cut.clone() }
     p.do_effects()
     if !p.talk.is_empty() && p.talk[0].screen.chat.ready {
@@ -801,6 +836,7 @@ fn term.Planner.saying(p: term.Planner) -> Option<str> {
 /// Makes a change that shows at once. The server has the last word.
 fn term.Planner.change(mut p: term.Planner, id: str, move change: protocol.IntentChange) {
     let session = id[0..].clone()
+    p.steps_back(.Change { session: session.clone(), change: change.clone() })
     if (try p.tree.all.change(id, change.clone(), p.now)) is .Err(no) {
         let why = p.refused(.Change { session, change }, no.why)
         return p.say(why)
@@ -968,14 +1004,12 @@ fn term.Planner.after(p: term.Planner, id: str) -> str {
     ""
 }
 
-priv fn term.Planner.ready(mut p: term.Planner, under: bool) {
-    let i = p.chosen_intent() ?? return
-    let id = i.id.clone()
-    let done = i.stage == .Done
-    let says = i.text != ""
-    if done { p.change(id, .Reopen) }
-    else if !says { p.entry = .Some(Entry.new(.Text { id, ready: true }, "")) }
-    else { p.change(id, .Ready { under }) }
+/// Starts a draft by what that was called before, and says once what it is called now. Whether it was one.
+fn term.Planner.starts_old(mut p: term.Planner) -> bool {
+    if !(p.chosen_intent() is .Some(i) && i.draft) { return false }
+    p.start_or_stop(false)
+    if p.asks_empty is .None && !std.mem.replace(mut p.knows_start, true) { p.say("Started, as Ready is called now, with s. u takes it back.") }
+    true
 }
 
 priv fn term.Planner.turn_run(mut p: term.Planner, on: bool) {
@@ -993,12 +1027,6 @@ priv fn term.Planner.allow_at_once(mut p: term.Planner, n: u64) {
 }
 
 priv fn term.Planner.undo(mut p: term.Planner, session: str) { p.ask(.Undo { session: session.clone() }) }
-
-priv fn term.Planner.start_or_stop(mut p: term.Planner) {
-    let i = p.chosen_intent() ?? return
-    let session = i.id.clone()
-    p.ask(if i.stage == .Working { .Stop { session } } else { .Start { session, env: p.env.clone() } })
-}
 
 // ------------------------------------------------------------ keys and the mouse
 
@@ -1031,14 +1059,19 @@ pub fn term.Planner.key(mut p: term.Planner, k: term.KeyEvent) -> term.Act {
         if k.is_char('x') { p.begun = true }
         return .Nothing
     }
+    if p.past is .Some(_) { p.past_key(k.code); return .Nothing }
+    if p.ticks is .Some(_) && p.tick_key(k.code) { return .Nothing }
     if p.acts(k.code) && !p.is_meant() {
         p.says = if p.sure is .Some(_) { said } else { .None }
         if p.says is .None { p.say(TOO_SOON.clone()) }
         return .Nothing
     }
     let sure = std.mem.replace(mut p.sure, .None)
+    let empty = std.mem.replace(mut p.asks_empty, .None)
     if move_way(k) is .Some(way) { p.nudge(way); return .Nothing }
     if k.is_char('u') && p.can_move_back() && p.view is .Tree | .Board { p.move_back(); return .Nothing }
+    if k.is_char('u') && p.may_go_back() { p.moves.clear(); let _ = p.goes_back(); return .Nothing }
+    if p.page_key(k.code, empty) { p.moves.clear(); return .Nothing }
     if p.view == .Board { if p.press_of(k.code) is .Some(_) { p.moves.clear() }; return p.board_key(k, sure) }
     if p.does(k.code) { p.moves.clear() }
     if p.does(k.code) { p.act(k.code, sure) } else { p.look_around(k.code) }
@@ -1055,6 +1088,11 @@ priv fn term.Planner.chat_key(mut p: term.Planner, k: term.KeyEvent) -> term.Act
     if k.code == .Esc && plain && !p.talk[0].screen.close_opened() {
         if p.view == .Board { p.at_chat = false; return .Nothing }
         p.go_back()
+        return .Nothing
+    }
+    if k.is_char('u') && p.talk[0].screen.begun && p.way_back is .Some(_) {
+        p.talk[0].screen.begun = false
+        let _ = p.goes_back()
         return .Nothing
     }
     match p.talk[0].screen.key(k) {
@@ -1094,9 +1132,7 @@ priv fn term.Planner.act_letter(mut p: term.Planner, c: u32, of: Option<str>, su
         'i' => p.open_inbox()
         '/' => p.entry = .Some(Entry.new(.Find, ""))
         'a' => p.begin_adding()
-        'r' => p.ready(false)
-        'R' => p.ready(true)
-        's' => p.start_or_stop()
+        'r' | 's' => p.start_or_stop(false)
         'p' => p.turn_run(!p.tree.all.run)
         '+' | '=' => p.allow_at_once(p.tree.all.at_once + 1)
         '-' => p.allow_at_once(p.tree.all.at_once.saturating_sub(1))
@@ -1107,10 +1143,7 @@ priv fn term.Planner.act_letter(mut p: term.Planner, c: u32, of: Option<str>, su
         _ => {
             let .Some(id) = of else { return }
             match c {
-                'e' => {
-                    let words = if p.tree.all.get(id) is .Some(i) { i.text.clone() } else { "" }
-                    p.entry = .Some(Entry.new(.Text { id: id.clone(), ready: false }, words))
-                }
+                'e' => p.write_page(id)
                 'o' => {
                     let words = if p.own_prompt(id) is .Some(own) { own.text.clone() } else { "" }
                     p.entry = .Some(Entry.new(.Prompt(id.clone()), words))
