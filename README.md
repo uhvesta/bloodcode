@@ -467,7 +467,7 @@ They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself sta
 - `keep_warm` `false` lets the prompt cache go while tools work, and `cache.toml` in the same folder has [its times](#keeping-the-cache-warm).
 - `paste_pill` is how many lines a pasted text may have before it shows as [one pill](#long-pastes).
 - `theme` is `auto`, `dark` or `light`. In the terminal Bloodcode has a background of its own, a dark blue grey or white; `background` `terminal` leaves the one that your terminal has, and `NO_COLOR` leaves out all colors.
-- `editor_mode` `vim` gives the message box Vim's keys, `colorblind` replaces green and red with blue and orange, `text_size` is how large the desktop app shows everything but the page with the changes (Ctrl or Cmd with + and - change it), `review_look` `ycode` shows changes as ycode does, in the desktop app and over all of the terminal, `code_dark` and `code_light` color the code in changes as one of ycode's themes does, such as `Tokyo Night` or `Solarized Light`, or one of your own from `~/.config/ycode/themes`, `show_credits` `false` hides [what the session and each turn took](#what-it-used), and `status_command` shows a line of your own at the bottom.
+- `editor_mode` `vim` gives the message box Vim's keys, `colorblind` replaces green and red with blue and orange, `text_size` is how large the desktop app shows everything but the page with the changes (Ctrl or Cmd with + and - change it), `review_look` `ycode` shows changes as ycode does, in the desktop app and over all of the terminal, `code_dark` and `code_light` color code in changes and chats as one of ycode's themes does, such as `Tokyo Night` or `Solarized Light`, or one of your own from `~/.config/ycode/themes`, `show_credits` `false` hides [what the session and each turn took](#what-it-used), and `status_command` shows a line of your own at the bottom.
 - `profile` and `profile_rules` say which [prompt and tools](docs/profiles.md) a session gets, and `tools` adds tools of the Copilot runtime to all of them by name, such as `web_fetch`.
 - `provider` uses a model provider with your own key in place of GitHub Copilot. Name the `model` too, in `models` of the provider the ones `/model` should offer, and `"vision": false` if they don't take pictures.
 - `BLOODCODE_HOME` moves the folder, and `BLOODCODE_RUNTIME` names another `copilot-runtime`.
@@ -486,11 +486,14 @@ They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself sta
 | `mac` | What a Mac has and Blood's `ui` doesn't: the menu bar, dropped files, names for a screen reader |
 | `desktop`, `review`, `window` | The desktop window, and its page with a change |
 | `names` | Where names in code are defined |
+| `codes`, `dye` | The colors of code: what wants them, and who works them out beside it, which is [ycode](https://github.com/uhvesta/ycode)'s highlighter |
 | `cli` | The `bloodcode` program |
 | `text`, `serde`, `rt` | Texts, JSON, and what threads and files need |
 | `testkit`, `scenes`, `pictures` | A scripted model and a project to test in, and the desktop app's pages as pictures |
 
 `copilot-runtime` is one native program of GitHub's, which holds the model connection, sign-in, sessions and MCP. So it has to be installed, and its version is pinned (2.0.16). When a conversation is summed up in the middle of a turn, or you approved an edit of it by the model, Bloodcode stops the turn, replaces the session's history with the new one and lets the model go on. A provider's private reasoning from before is lost then.
+
+`scripts/colors.sh` builds the grammars that code has its colors from into `build/grammars`, where a program in `build/` finds them. Releases have them beside the program, and without one the code of its language is plain.
 
 Tests that need the runtime take it from `$BLOODCODE_TEST_RUNTIME`. Without it they do nothing, and `scripts/test.py` ends by saying how many it skipped. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
 

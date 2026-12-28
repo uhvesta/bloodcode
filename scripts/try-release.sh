@@ -25,6 +25,9 @@ for file in "$folder"/bloodcode-"$version"-*.tar.gz; do
   for paper in LICENSE THIRD-PARTY-NOTICES.md LICENSES-OF-BLOOD.txt LICENSE-APACHE.txt; do
     grep -q "/$paper\$" "$names" || { echo "$(basename "$file") has no $paper." >&2; exit 1; }
   done
+  # Each grammar that code has its colors from, and its license.
+  [ "$(grep -cE '/grammars/[a-z]+\.(so|dylib)$' "$names")" = 16 ]
+  [ "$(grep -cE '/grammars/licenses/[a-z-]+$' "$names")" = 15 ]
 done
 
 home=$(mktemp -d)
@@ -115,6 +118,7 @@ bloodcode doctor | tee "$home/doctor" || true
 [ "$(grep -c '^  FIX ' "$home/doctor")" = 1 ]
 grep -q 'FIX .*no GitHub sign-in' "$home/doctor"
 grep -q '~/.bloodcode/config.json' "$home/doctor"
+grep -q 'ok .*colors of code: [0-9]* languages' "$home/doctor"
 
 step "Ask it something"
 if bloodcode -p hello > "$home/answer" 2>&1; then

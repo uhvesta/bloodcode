@@ -77,6 +77,8 @@ priv const FRAME: u64 = 16 * rt.MILLI
 /// Of the time, drawing takes at most one part in this many while no key is pressed: a code block
 /// of thousands of lines is laid out anew with each piece of it.
 priv const SHARE: u64 = 5
+/// How often it is looked whether more colors of code are known, while some are worked out.
+priv const PEEP: u64 = 4 * rt.MILLI
 /// How often what moves is drawn while nothing happens.
 priv const TICK: u64 = 120 * rt.MILLI
 
@@ -134,6 +136,7 @@ linear struct App {
     notices: u64 = 0
     titled: str = ""
     leaving: Option<view.Leaving> = .None
+    dyer: dye.Dyer
     /// Why there is nothing to show.
     fails: Option<term.CantShow> = .None
     /// The kind of chat whose prompt is to be written in the user's editor.
@@ -156,7 +159,7 @@ linear struct App {
 }
 
 /// What all of this needs.
-pub bundle term.Needs = { rt.World, std.os.Libc, std.sys.Unix, std.sys.Signals, std.sys.Stdio }
+pub bundle term.Needs = { rt.World, std.os.Libc, std.sys.Unix, std.sys.Signals, std.sys.Stdio, ts.Sys }
 
 /// The background and the color of text that the terminal has, or those that go without asking it.
 /// `own` says that the window has a background of its own, where the terminal can show one.
@@ -231,7 +234,7 @@ fn show(st: term.Start, move link: Option<client.Client>, move own: Option<clien
         window: term.Window.new(0, 0, plain), out: std.bytes.Bytes.with_capacity(64 << 10), said
         from: std.sys.Clock.now(), mail: move mail, fleet: move fleet, on, machines: term.Machines.new(), fleet_view: term.FleetView.new()
         status: term.Status.new(), background, given: theme.backdrop(), env, signals: move signals
-        zone, themes: client.ycode_themes(st.user_home), crew: rt.Crew.new(), launched: term.Launched.new()
+        zone, themes: client.ycode_themes(st.user_home), crew: rt.Crew.new(), launched: term.Launched.new(), dyer: dye.Dyer.new(dye.grammars())
     }
     // Who asks for something in particular gets that.
     a.tree.begins_there = st.resume == "" && st.message == "" && !st.lists && st.opening.pull == "" && last_view(st.home) == "intents"
@@ -265,7 +268,7 @@ priv fn App.end(move a: App) -> Option<term.Left> needs { term.Needs } fails { t
     let App {
         both, on, fails, mail, fleet, signals, crew, launched, tty, keys, watch
         st: _, env: _, tree: _, window: _, out: _, said: _, from: _, told_time: _, zone: _, machines: _, fleet_view: _, there: _, was_there: _, kept: _, wanted: _, asked: _, shows: _, showings: _
-        gathers: _, counts: _, trek: _, notices: _, titled: _, leaving: _, writes: _, status: _, background: _, given: _
+        gathers: _, counts: _, trek: _, notices: _, titled: _, leaving: _, writes: _, dyer: _, status: _, background: _, given: _
     } = move a
     // These are gone by now.
     if move tty is .Some(t) { term.Held.leave(move t) }
@@ -370,8 +373,14 @@ priv fn App.turn(mut a: App) needs { term.Needs } {
         }
         let wake: Option<u64> = if dirty { .Some(drawn + pace) } else if a.next_tick() is .Some(t) { .Some(drawn + t) } else { .None }
         for g in a.gathers { if g.all.here is .Some(_) { wake = .Some(std.num.min(wake ?? g.all.until, g.all.until)) } }
+        // What is being colored is looked at more often than there is a picture.
+        let sooner = std.sys.Clock.now() + PEEP
+        let peeps = a.dyer.is_busy() && sooner < (wake ?? std.u64.MAX)
+        if peeps { wake = .Some(sooner) }
         let next = if early is .Some(_) { std.mem.replace(mut early, .None) } else { a.mail.next(wake) }
+        let colored = a.dyer.is_busy() && a.dyer.work(mut a.window.now.codes)
         a.set_now()
+        if next is .None && peeps && !colored { continue }
         if next is .Some(l) {
             if l is .Tty(.Closed) { return }
             if l is .Signal && a.heed_signals() { return }
@@ -487,7 +496,7 @@ fn App.put_out(mut a: App) needs { std.sys.Stdio } {
     a.out.clear()
 }
 
-fn App.draw(mut a: App) needs { std.sys.Stdio } {
+fn App.draw(mut a: App) needs { std.sys.Stdio, dye.Sys } {
     let folder = a.both.main.chat.folder_name()
     let title = if a.both.main.chat.title == "" { "bloodcode: $folder" } else { "${text.one_line(a.both.main.chat.title)} ($folder)" }
     a.out.clear()
@@ -500,11 +509,22 @@ fn App.draw(mut a: App) needs { std.sys.Stdio } {
     }
     a.both.main.waiting = a.tree.waiting()
     a.both.calls = if a.tree.has_switch() { a.tree.calls() } else { .None }
-    let at = if a.fleet_view.is_open() { a.fleet_view.draw(a.machines, a.on, a.st.cwd, a.st.user_home, a.both.main.chat.has_talk(), mut a.window.now, a.both.main.theme) }
-        else if a.tree.is_open() { a.tree.draw(mut a.window.now, a.both.main.theme) } else { a.both.draw(mut a.window.now) }
-    if a.machines.asks() { at = a.machines.draw(mut a.window.now, a.both.main.theme) }
+    let at = a.lay()
+    // Most code has its colors before anybody sees it without.
+    if a.dyer.work(mut a.window.now.codes) {
+        a.window.now.reset()
+        at = a.lay()
+    }
     a.both.main.theme.fill(mut a.window.now)
     a.window.finish(at, mut a.out)
     a.out.push_str(term.END_FRAME)
     a.put_out()
+}
+
+/// Puts all that shows into the window, and says where the caret is.
+priv fn App.lay(mut a: App) -> Option<term.Position> {
+    let at = if a.fleet_view.is_open() { a.fleet_view.draw(a.machines, a.on, a.st.cwd, a.st.user_home, a.both.main.chat.has_talk(), mut a.window.now, a.both.main.theme) }
+        else if a.tree.is_open() { a.tree.draw(mut a.window.now, a.both.main.theme) } else { a.both.draw(mut a.window.now) }
+    if a.machines.asks() { at = a.machines.draw(mut a.window.now, a.both.main.theme) }
+    at
 }

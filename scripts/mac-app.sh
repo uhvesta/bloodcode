@@ -32,6 +32,10 @@ for program in bloodcode bloodcode-desktop; do
   # shellcheck disable=SC2046 # They are names without spaces.
   lipo -create -output "$app/Contents/MacOS/$program" $(for kind in $kinds; do echo "dist/$kind/$program"; done)
 done
+# One that pack.sh made is taken as it is.
+[ -d build/grammars ] || scripts/colors.sh "$([ "$kinds" = arm64 ] && echo this || echo both)"
+cp -R build/grammars "$app/Contents/Resources/grammars"
+rm -f "$app/Contents/Resources/grammars/made"
 cp -R boxes/fonts "$app/Contents/Resources/fonts"
 cp window/bundle/icon.icns README.md LICENSE THIRD-PARTY-NOTICES.md "$app/Contents/Resources/"
 mv "$app/Contents/Resources/fonts/OFL.txt" "$app/Contents/Resources/LICENSE-OF-FONTS.txt"
