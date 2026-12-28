@@ -238,6 +238,8 @@ holds "it rests ($((is - was)) hundredths of a second in ten)" [ $((is - was)) -
 was=$(hand window)
 full() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXFullScreen" of window 1 to '"$1"; sleep 4; }
 full true; is=$(hand window); see 26-full; full false
+# macOS may have opened the menu of the green button meanwhile, and then the app waits for that.
+hand move 640 400; hand key escape
 holds "it fills the screen ($is) and goes back" [ "$was" != "$is" -a "$was" = "$(hand window)" ]
 
 # A window in a terminal has its session shown here, also out of the Dock.
