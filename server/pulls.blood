@@ -95,11 +95,18 @@ priv fn look_up(env: Map<str, str>, url: str) -> (str, u64, std.json.Value) need
 /// Where a pull request is kept. No name on GitHub has a plus in it, so no two share a file.
 fn kept_pull(home: str, repo: str, n: u64) -> str { std.path.join(home, "pulls/${repo.replace("/", "+")}+$n.json") }
 
+/// For so long, in milliseconds, one is shown as it was read without asking again.
+const FRESH: u64 = 60_000
+
 /// Reads a pull request, from what is kept of it unless `again`.
 fn read(shelf: server.Shelf, home: str, env: Map<str, str>, url: str, again: bool) -> protocol.Pulled needs { rt.World } fails { protocol.RpcError } {
     if !again && protocol.pull_of(url) is .Some((repo, n)) && was_read(home, repo, n) is .Some(p) { return p }
     let (repo, n, v) = look_up(env, url)?
-    let diff = gh(env, ["-H", "Accept: application/vnd.github.v3.diff", "repos/$repo/pulls/$n"], "", "changes for $repo#$n")?
+    // What was said there comes along. Without that it can be read as well.
+    let said = std.sys.Thread.spawn((env.clone(), "$repo#$n"), rt.named("talk"), { move of => server.talk.talk(of.0, of.1) ?? protocol.PullTalk {} })
+    let diff = try gh(env, ["-H", "Accept: application/vnd.github.v3.diff", "repos/$repo/pulls/$n"], "", "changes for $repo#$n")
+    let talk = match said { .Ok(t) => std.sys.Thread.join(move t), .Err(_) => protocol.PullTalk {} }
+    let diff = diff?
     if diff.len() > MOST_DIFF { diff = diff[0..diff.floor_char_boundary(MOST_DIFF)].clone() }
     let title = text.one_line(v.text("title"))
     // Without its commits it can be read as well.
@@ -108,7 +115,7 @@ fn read(shelf: server.Shelf, home: str, env: Map<str, str>, url: str, again: boo
     if listed.is_array() { for i in 0..listed.len() { if listed.at_view(i) is .Some(c) { commits.push(commit(c)) } } }
     let p = protocol.Pulled {
         about: "${state_of(v)} · $title", title, head: text_in(v, "head/sha"), diff, body: v.text("body").to_owned(), by: text_in(v, "user/login"),
-        branch: text_in(v, "head/ref"), base: text_in(v, "base/ref"), commits,
+        branch: text_in(v, "head/ref"), base: text_in(v, "base/ref"), commits, talk, read: agent.now_ms(),
     }
     let kept = kept_pull(home, repo, n)
     if std.path.parent_view(kept) is .Some(dir) { let _ = try rt.make_dirs(dir, 0o700) }
@@ -223,6 +230,15 @@ fn git_failed(why: str) -> protocol.RpcError {
 }
 
 fn git_or(env: Map<str, str>, at: str, args: Vec<str>) -> str needs { rt.World } fails { protocol.RpcError } { git(env, at, args) catch { e => fail git_failed(e.text) } }
+
+/// How many files there are at the last commit of a pull request, and how large they are together.
+fn size_of(env: Map<str, str>, name: str) -> protocol.PullCode needs { rt.World } fails { protocol.RpcError } {
+    let (repo, _, v) = look_up(env, name)?
+    let tree = gh_json(env, ["repos/$repo/git/trees/${text_in(v, "head/sha")}?recursive=1"], "", "such files")?
+    let out = protocol.PullCode {}
+    for f in tree.list("tree") { if f.text("type") == "blob" { out.files += 1; out.bytes += f.num("size") } }
+    out
+}
 
 /// The commit that a pull request began at. It is that of when it was merged, if it was.
 priv fn began(env: Map<str, str>, repo: str, v: std.json.Value) -> str needs { rt.World } {
@@ -471,7 +487,8 @@ priv fn answers(notes: std.sync.Sink<server.Note>, who: u64, id: std.json.Value,
 fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: std.sync.Sink<server.Note>) needs { rt.World } {
     match j {
         .CheckOut { ticket, env, url } => {
-            let got = if protocol.local_of(url) is .Some(_) { try server.prs.check_out(home, env, url) } else { try check_out(home, env, url) }
+            let here = if protocol.pull_of(url) is .Some((repo, n)) { server.prs.code_for(home, env, "$repo#$n") } else { Option<(str, protocol.PullOf)>.None }
+            let got = if protocol.local_of(url) is .Some(_) { try server.prs.check_out(home, env, url) } else { try { here ?? check_out(home, env, url)? } }
             let _ = notes.send(.Pull(.Ready { ticket, got }))
         }
         .Chain { env, of } => {
