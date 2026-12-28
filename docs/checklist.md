@@ -193,6 +193,11 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `agent_depth` · number, by itself `3`. How many levels of agents a session may start, up to 5: 1 keeps those from starting their own. However deep … | x | x | x |
 | `bash_timeout` · number, by itself `120`. Seconds a command may run when the model names no limit. | x | x | x |
 | `output_limit` · number, by itself `30000`. Most bytes of a command's output the model is given. | x | x | x |
+| `output_filter` · ours alone: `off`, `auto` or `agent`, by itself `off`. What the model gets of long output: what failed, how it went and a map of what is where, or less with what all of it would cost. All of it is kept in a file. | x | x |  |
+| `output_inline` · ours alone: number, by itself `12000`. With `output_filter`: output of up to so many bytes is given as it is. | x | x |  |
+| `output_rules` · ours alone: list. With `output_filter`: `COMMAND*: whole` or `COMMAND*: filter`. | x | x |  |
+| `output_reader` · ours alone: text. With `output_filter`: a small model that says what is where in long texts in which nothing else finds its way. | x | x |  |
+| `output_reader_cost` · ours alone: number, by itself `1`. Most AI credits that one such map may cost. | x | x |  |
 | `tools` · list. Tools of the Copilot runtime to offer with every profile, such as web_fetch. | x | x | x |
 | `skill_dirs` · list. Folders that hold skills, besides the skills folder beside this file and the project's own. | x | x | x |
 | `plugins` · list. Paths of plugins, or of folders that hold some, besides those that /plugins has put in. | x | x | x |
@@ -721,6 +726,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `tool_start` · A tool call; for `bash`, `args` is the command. The tool `!` is the user's own command | x | x | x |
 | `tool_output` · A piece of its output | x | x | x |
 | `tool_end` · Its result, whole, in place of the pieces | x | x | x |
+| `given` · ours alone: `id` `text`. What the model got of a long output in place of all of it | x | x |  |
 | `permission` · The turn waits for a `Command.Answer` with this id. `call` is the tool call it is about, `why` says why it is asked … | x | x | x |
 | `settled` · That question is answered, perhaps by another client | x | x | x |
 | `question` · The model asks the user something, or an MCP server does, and the turn waits for a `Command.Reply`. | x | x | x |

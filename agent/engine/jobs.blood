@@ -27,6 +27,8 @@ struct FileJob {
     limit: u64
     /// Where it may write, if that isn't everywhere.
     roots: Option<Vec<str>>
+    /// What it hands on of a long file.
+    ways: agent.large.Ways = agent.large.Ways {}
     /// What the file held when the model last saw or wrote it.
     had: Option<u64> = .None
 }
@@ -51,7 +53,31 @@ priv fn FileJob.go(j: FileJob) -> FileDone needs { rt.World } {
     // What was read stays as it is.
     if j.call.writes() || !ok { whole = agent.filetools.short(whole, j.cwd) }
     let ms = (std.sys.Clock.now() - from) / rt.MILLI
-    FileDone { job: j.job, path, now, done: agent.JobDone { text: whole, ok, ms, shown: .Some(shown), file: true } }
+    let unmapped = ""
+    if ok && j.long() {
+        match j.mapped(path) {
+            .Some(t) => { whole = t.clone(); shown = t }
+            .None => unmapped = path.clone()
+        }
+    }
+    FileDone { job: j.job, path, now, done: agent.JobDone { text: whole, ok, ms, shown: .Some(shown), file: true, unmapped } }
+}
+
+/// Whether the model gets only the start of what it asked to read.
+priv fn FileJob.long(j: FileJob) -> bool needs { std.sys.Fs } {
+    if j.ways.mode == .Off { return false }
+    let .Some(path) = j.call.reads_all() else { return false }
+    !text.is_image(path) && (if (try rt.stat(path)) is .Ok(m) { m.len } else { 0 }) > j.limit
+}
+
+/// Less of the start of a long file, and where its parts are.
+priv fn FileJob.mapped(j: FileJob, path: str) -> Option<str> needs { rt.World } {
+    let program = rt.this_program() catch { _ => return .None }
+    let parts = agent.large.parts_of(program, path)
+    if parts.len() < 2 { return .None }
+    let start = j.call.run(j.ways.room()) catch { _ => return .None }
+    let size: u64 = if (try rt.stat(path)) is .Ok(m) { m.len } else { 0 }
+    .Some("${start.text}\n${agent.large.outline(parts, j.ways.inline / 2)}${j.ways.price_of(size)}")
 }
 
 fn FileJob.run(j: FileJob) -> agent.filetools.Worked needs { rt.Disk } fails { agent.Why } {
@@ -139,6 +165,7 @@ fn Engine.start_job(mut e: Engine, who: str, move spec: agent.JobSpec) needs { r
         command: if spec.runner is .User { .. } && spec.command == DOCTOR { own_program(DOCTOR) } else { spec.command.clone() }
         input, vars, cwd: ground.cwd.clone(), env: e.env.clone(), log: log.clone(), home: e.c.home.clone(),
         timeout: spec.timeout, limit: e.c.output_limit, sandbox, background: spec.background,
+        ways: if spec.runner is .Model { e.ways_of(who) } else { agent.large.Ways {} }
     }
     let orders: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
     let control = orders.sink()
@@ -166,6 +193,13 @@ priv fn Engine.context_of(e: Engine, who: str) -> Option<str> {
     e.subs[i].core.own_context()
 }
 
+/// What this session gets of long output. What a token costs is known of the main session's model, so
+/// also of a sub-agent that has the same.
+fn Engine.ways_of(e: Engine, who: str) -> agent.large.Ways {
+    let model = if who == e.core.session { e.core.model.clone() } else if e.sub_at(who) is .Some(i) { e.subs[i].core.model.clone() } else { "" }
+    agent.large.Ways { price: e.warmth.price(model), ..e.c.outputs.clone() }
+}
+
 /// Puts work on a file behind what there is.
 priv fn Engine.start_file_job(mut e: Engine, who: str, move spec: agent.JobSpec, move call: agent.filetools.FileCall) needs { rt.World } {
     // The sandbox is for commands, and this is none, so its limits are looked at here.
@@ -178,7 +212,7 @@ priv fn Engine.start_file_job(mut e: Engine, who: str, move spec: agent.JobSpec,
     } else { .None }
     e.count += 1
     let job = e.count
-    e.file_jobs.push(FileJob { job, call, cwd: e.core.ground.cwd.clone(), limit: e.c.output_limit, roots })
+    e.file_jobs.push(FileJob { job, call, cwd: e.core.ground.cwd.clone(), limit: e.c.output_limit, roots, ways: e.ways_of(who) })
     e.jobs.push_linear(Running { job, who: who.clone(), spec, from: std.sys.Clock.now(), control: .None })
     e.next_file_job()
 }
@@ -232,11 +266,78 @@ fn Engine.job_news(mut e: Engine, job: u64, move news: agent.JobNews) needs { rt
         }
         .Detached(so_far) => e.go_on(job, so_far)
         .Done(d) => {
+            if d.unmapped != "" && e.has_mapped(i, d) { return }
             let (who, spec, task) = e.take_job(i)
             if task is .Some(id) { e.with(who) { mut c, now, mut fx => c.task_ended(id, d, now, mut fx) } }
             else { e.finish(who, spec, d) }
         }
     }
+}
+
+// ── Maps by a small model ──────────────────────────────────────────────────────────────────
+
+/// A long text that a small model reads before the one that works gets it.
+priv linear struct Mapping {
+    client: copilot.Client<Said>
+    reader: agent.large.Reader
+    text: agent.large.Unread
+    job: u64
+    done: agent.JobDone
+    to: std.sync.Sink<Said>
+}
+
+priv fn run_mapping(move m: Mapping) needs { rt.World } {
+    let Mapping { client, reader, text, job, done, to } = move m
+    let (got, used) = agent.large.read_through(client, reader, text)
+    copilot.Client.release(move client)
+    let map = ""
+    if got is .Some((t, m)) {
+        done.text = t.clone()
+        // Of a file it shows what the model got; of a command all of it, as ever.
+        if done.file { done.shown = .Some(t.clone()) }
+        map = m.clone()
+    }
+    tell(move to, .Mapped { job, done, path: text.path.clone(), map, used })
+}
+
+/// Has the small model read what came of a job, if there is one for it. The job isn't over until then.
+priv fn Engine.has_mapped(mut e: Engine, i: u64, d: agent.JobDone) -> bool needs { rt.World } {
+    if e.c.output_reader == "" { return false }
+    let client = e.client_for_helper()
+    let .Some(client) = move client else { return false }
+    let known: Option<str> = .None
+    let stamp = agent.stamp_of(d.unmapped)
+    if stamp is .Some(now) { for (was, map) in e.maps { if was == now { known = .Some(map.clone()) } } }
+    let model = (text.split_once(e.c.output_reader, " ") ?? (e.c.output_reader[0..], "")).0.to_owned()
+    if known is .None { e.show(e.jobs[i].who.clone(), .ToolOutput { id: e.jobs[i].spec.call.clone(), text: "\n[$model reads all of it and says what is where.]\n" }) }
+    let m = Mapping {
+        client: move client, job: e.jobs[i].job, to: e.mail.sink()
+        reader: agent.large.Reader { model: e.c.output_reader.clone(), credits: e.c.output_reader_cost, provider: e.provider.clone(), cwd: e.core.ground.cwd.clone(), mcp_off: e.c.theirs.servers_of_copilot(e.c.home) }
+        text: agent.large.Unread {
+            path: d.unmapped.clone(), command: if e.jobs[i].spec.work is .File(_) { "the file ${d.unmapped}" } else { e.jobs[i].spec.command.clone() }, known
+            wanted: if e.core.words.is_empty() { "" } else { e.core.words[e.core.words.len() - 1].clone() }
+            ways: e.ways_of(e.jobs[i].who)
+        }
+        done: agent.JobDone { unmapped: "", ..d.clone() }
+    }
+    match std.sys.Thread.spawn(move m, rt.named("reader"), { move m => run_mapping(move m) }) {
+        .Ok(t) => e.helpers.keep(move t)
+        .Err(err) => run_mapping(rt.arg_of(move err))
+    }
+    true
+}
+
+/// How many maps are kept for when a text is read again.
+priv const MOST_MAPS: u64 = 50
+
+fn Engine.mapped(mut e: Engine, job: u64, move done: agent.JobDone, path: str, map: str, used: Vec<(str, protocol.Tally)>) needs { rt.World } {
+    e.with_core { mut c, _, mut fx => for (model, t) in used { c.charge(.Maps, model, t, mut fx) } }
+    if map != "" && agent.stamp_of(path) is .Some(now) {
+        e.maps.retain { m => m.0 != now }
+        if e.maps.len() >= MOST_MAPS { e.maps.drop_front(1) }
+        e.maps.push((now, map.clone()))
+    }
+    e.job_news(job, .Done(done))
 }
 
 fn let_go_of_job(move j: Running) {
