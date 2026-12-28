@@ -14,11 +14,12 @@ Each line has three marks:
 
 ## Command line: options
 
-`bloodcode [OPTIONS] [MESSAGE]...`; without a command it opens the window in the terminal.
+`bloodcode [OPTIONS] [FOLDER]`; without a command it opens the window in the terminal.
 
 | Option | P | T | C |
 |---|---|---|---|
-| `MESSAGE` · the first message | x | x | x |
+| `FOLDER` · work there, the same as with `-C` | x | x | x |
+| `-i`, `--interactive MESSAGE` · the first message | x | x | x |
 | `-p`, `--print MESSAGE` · one task, the answer on standard output; what is piped in goes along, or is the message with `-` | x | x | x |
 | `--output text` · the answer alone | x | x | x |
 | `--output json` · one object at the end: the answer, whether it went well, what it used | x | x | x |
@@ -50,8 +51,8 @@ Each line has three marks:
 | `-C`, `--cd DIR` · work there | x | x | x |
 | `--help`, `-h` · in the words of clap, also for each command | x | x | x |
 | `--version`, `-V` | x | x | x |
-| Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | x | x | x |
-| A message that begins like a command · `bloodcode stop the timer when …` is a message | x | x | x |
+| Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, a folder with `-C`, and so on, with exit code 2 | x | x | x |
+| A plain word that is no folder · says so, names `-i` and `-p`, and sends nothing | x | x | x |
 | What is piped in · read to its end, with a word after 3 seconds of silence | x | x | x |
 | Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x | x | x |
 | The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x | x |

@@ -623,7 +623,7 @@ SCENES |= {
     # Each option that says where, or how it begins.
     "by a host": THERE, "by a host's folder": THERE, "by a host that isn't there": [QUIET, WAIT, QUIET], "by a socket": THERE, "by a socket that isn't there": [QUIET, WAIT, QUIET],
     "by a port": [by_port(True), *THERE], "by a port with a wrong token": [by_port(False), QUIET, WAIT, QUIET],
-    "with a message": [until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, ctrl("d"), QUIET, "bloodcode --resume" + ENTER, QUIET, WAIT, DOWN, ENTER, QUIET, ctrl("d"), QUIET, "bloodcode -c more of it" + ENTER, QUIET, ctrl("d"), QUIET],
+    "with a message": [until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, ctrl("d"), QUIET, "bloodcode --resume" + ENTER, QUIET, WAIT, DOWN, ENTER, QUIET, ctrl("d"), QUIET, "bloodcode -c" + ENTER, QUIET, ctrl("d"), QUIET],
     "with options": [until("Edits run"), QUIET, "/status", ENTER, QUIET, "/permissions", ENTER, QUIET, ESC, ESC, "/profile", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "bloodcode --autopilot --yolo --goal 'the tests pass'" + ENTER, QUIET, "/goal", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET],
     "whether to trust": [QUIET, WAIT, DOWN, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/trust", ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "bloodcode" + ENTER, QUIET, "/status", ENTER, QUIET],
     "whether to trust, yes": [QUIET, WAIT, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/status", ENTER, QUIET],
@@ -632,7 +632,7 @@ SCENES |= {
 }
 ARGS = {
     "by a host": "--host me@box", "by a host's folder": "--host me@box:work", "by a host that isn't there": "--host me@nowhere", "by a socket": '--connect "$HOME/far/.bloodcode/server.sock"', "by a socket that isn't there": "--connect /tmp/none/server.sock",
-    "with a message": "which database", "with options": "--model other --effort high --plan --permissions edits --profile lean --allow 'bash(npm test:*)' --deny 'bash(rm:*)' --add-dir /tmp",
+    "with a message": "-i 'which database'", "with options": "--model other --effort high --plan --permissions edits --profile lean --allow 'bash(npm test:*)' --deny 'bash(rm:*)' --add-dir /tmp",
 }
 TYPED = {"by a port", "by a port with a wrong token"}
 BRINGS = [config(trusted=[]), file("work/AGENTS.md", "Be kind.\n"), file("work/.claude/skills/own/SKILL.md", "---\nname: own\ndescription: Of the project\n---\nDo it.\n")]
@@ -727,7 +727,8 @@ def run(name, demo, rust, ours):
             for d in BEFORE.get(name, []):
                 d.f(t)
             if name not in TYPED:
-                t.start(ARGS.get(name, ""))
+                # To the Rust app plain words are the message.
+                t.start(ARGS.get(name, "").replace("-i ", "" if t is a else "-i "))
         for i, s in enumerate(steps_of):
             if isinstance(s, Do):
                 for t in (a, b):

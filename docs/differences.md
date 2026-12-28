@@ -30,7 +30,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - `/use-config` is only here. It was written for the Rust app (its branch `use-config`), which was never released with it. What it does was ported from there with its tests.
 - A command that a hook lets run, and that may hide something the user has a rule about, is asked about, such as `sh -c "$(cat f)"` with a rule against `rm`. The Rust app refuses it.
-- `bloodcode use` is short for `bloodcode use-config` only where the name of one of the three programs follows, or nothing. Otherwise it begins a message, as in `bloodcode use the other parser`.
+- `bloodcode use` is short for `bloodcode use-config`.
 - The session in which a shared MCP server runs is kept in `cache/servers` of Bloodcode's folder, where the runtime doesn't find the servers of Copilot CLI. It is deleted once the runtime has let go of it, as it would write its record again otherwise.
 
 ## Other sessions
@@ -159,6 +159,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## The command line
 
+- A plain word is a folder, as in `bloodcode .`. In the Rust app plain words are the first message, which `-i` takes here.
 - In a folder whose own path isn't UTF-8 the program says so and does nothing. The Rust app begins there and goes by a path that doesn't exist, so its commands and files fail.
 - An argument that isn't UTF-8 is read with a sign in place of what is wrong in it. The Rust app ends with a panic.
 - `bloodcode --host` ends with code 130 when Ctrl-C comes before its window is there; the Rust app is ended by the signal, which a shell shows as the same.

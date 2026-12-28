@@ -69,16 +69,19 @@ There is nothing to sign in to if this machine already has a GitHub sign-in: a t
 You can also run `gh auth login` in another shell while Bloodcode is open: your next message uses it, with no restart. Only a session that is signed in already keeps its account, so to change to another one with `gh`, quit and start `bloodcode -c`.
 
 ```sh
-bloodcode                             # talk to it
-bloodcode "why does the build fail?"  # with a first message
+bloodcode                             # talk to it, in this folder
+bloodcode ~/oss/shop                  # in another one
+bloodcode -i "why does it fail?"      # with a first message
 bloodcode -c                          # go on with the last session here
 bloodcode --resume                    # pick one from the list of all; with an ID, that one
-bloodcode --plan "move to Postgres"   # look around and write a plan first
+bloodcode --plan -i "use Postgres"    # look around and write a plan first
 bloodcode --goal "all tests pass"     # work until a check finds this met
-bloodcode -w fix-tax "fix the tax"    # on a branch of its own, in a folder beside the repository
+bloodcode -w fix-tax -i "fix the tax" # on a branch of its own, in a folder beside the repository
 bloodcode -p "add a test for parse()" --permissions edits   # one task, with the answer on standard output
 make 2>&1 | bloodcode -p "explain this"   # what is piped in goes along with the message
 ```
+
+A plain word is a folder and never a message, so that `bloodcode .` opens the one you are in. `-i` and `-p` take the message as one word, in quotes.
 
 With `-p`, a pipe or a file on standard input is read to its end, however long that takes, and after 3 seconds of silence it says that it waits. Where standard input stays open and nothing comes, as in a service, a CI job or `ssh` without `-n`, and in a loop that reads its own list from it, give it `< /dev/null`.
 
@@ -295,7 +298,7 @@ This was checked by the bytes that are sent, not in cmux itself.
 
 ```sh
 bloodcode --host me@box            # where the latest session there was, or your home directory
-bloodcode --host me@box:work/shop  # a folder there
+bloodcode --host me@box:work/shop  # a folder there, or --host me@box work/shop
 bloodcode --host me@box -c         # go on with the last session there; -r ID takes any
 ```
 
