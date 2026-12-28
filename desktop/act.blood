@@ -75,6 +75,7 @@ fn Desk.show_wanted(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
             let pull: Option<protocol.Attachment> = if url.is_empty() { .None } else { protocol.Attachment.read(url) }
             if pull is .Some(a) { d.act(.Pull { attachment: a.clone(), again: false }, mut fx) } else { d.act(.AllChanges, mut fx) }
         }
+        .Some(.Pull(pull)) | .Some(.To { pull, .. }) => d.open_pull(d.host_in_view(), pull, mut fx)
         .None => {}
     }
 }
@@ -131,6 +132,9 @@ fn Desk.act(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request, Slo
         .Carry(it) => d.with_carry(it, mut fx)
         .Move(it) => d.with_moves(it, mut fx)
         .Intents(it) => d.with_intents(it, mut fx)
+        .Pulls(it) => d.with_pulls(it, mut fx)
+        .TerminalIn { host, cwd } => d.new_terminal_in(host, cwd, mut fx)
+        .WorkOnPull { host, pull } => d.work_on(host, pull, mut fx)
         .Places { last, names, themes } => {
             d.last_on = last
             d.ssh_names = names
@@ -310,6 +314,10 @@ fn Desk.act(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request, Slo
         }
         .Pull { attachment, again } => {
             let is = protocol.pull_of(attachment.target)
+            if is is .Some((repo, n)) && d.knows_pulls(d.host_in_view()) {
+                if again { return d.with_pulls(.Again, mut fx) }
+                return d.open_pull(d.host_in_view(), "$repo#$n", mut fx)
+            }
             let page = Page.new(.Pull(attachment.id), attachment.name, attachment.about)
             page.url = attachment.target.clone()
             page.head.status = "open"
@@ -418,7 +426,7 @@ fn Desk.act(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request, Slo
             d.with_page({ mut p => if p.of == .Checkout(root.clone()) { p.read_or(answer.clone(), mut said) } })
             for why in said { d.flash(why) }
         }
-        .ClosePage => d.close_page()
+        .ClosePage => if !d.back_from_pull(mut fx) { d.close_page() }
         .Into { session, cwd, of } => {
             d.go(session, cwd, mut fx)
             let now = d.front_at()
@@ -431,12 +439,14 @@ fn Desk.act(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request, Slo
         .WayBack => if d.stood_beside() is .Some(_) { d.out_of_full(mut fx) } else { for a in d.way_back() { d.act(a.clone(), mut fx) } }
         .Pair(it) => d.pair.act(it)
         .Note { ticket, change, send } => {
+            if d.page is .Some(p) && p.of is .Named(_) { return d.with_pulls(.Note { ticket, change, send }, mut fx) }
             let only: Option<u64> = if change is .Reply { id, .. } && send { .Some(id) } else { .None }
             let session = d.talks[i].chat.session.clone()
             call(mut fx, d.host_in_view(), "notes.change", serde.obj([("session", serde.string(session)), ("change", serde.to_value(change))]), .Noted { session, ticket, send: only })
         }
         .SendNotes => {
-            if d.in_view().unsent() == 0 { return }
+            if d.unsent_here() == 0 { return }
+            if d.page is .Some(p) && p.of is .Named(_) { return d.send_pull_notes(mut fx) }
             let session = d.talks[i].chat.session.clone()
             call(mut fx, d.host_in_view(), "notes.send", serde.obj([("session", serde.string(session))]), .NotesSent { session })
         }
@@ -534,15 +544,7 @@ fn Desk.act(mut d: Desk, move a: Action, mut fx: tca.Effect<Action, Request, Slo
             d.talks[i].chat.tell(.Intent { to, text: words })
         }
         .ShowIntent => d.talks[i].intent_open = !d.talks[i].intent_open
-        .OpenPull(url) => {
-            d.palette = .None
-            let id = d.make("", d.host_in_view())
-            let new = d.at(id) ?? 0
-            d.talks[new].wanted_by = d.front
-            fx.run(.SaidBefore { talk: id, cwd: "" })
-            d.talks[new].chat.open_pull(url)
-            d.talks[i].chat.fetching(url)
-        }
+        .OpenPull(url) => d.work_on(d.host_in_view(), url, mut fx)
         .InFolder(cwd) => {
             d.palette = .None
             let host = d.host_in_view()
@@ -667,9 +669,23 @@ fn Desk.answered(mut d: Desk, talk: u64, host: str, move ask: view.Ask, move ans
     if opens { d.list(host, mut fx) }
 }
 
+/// Begins a chat that works on a pull request, by its name or its address, where that is.
+fn Desk.work_on(mut d: Desk, host: str, pull: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.palette = .None
+    let i = d.front_at()
+    let id = d.make("", host)
+    let new = d.at(id) ?? 0
+    d.talks[new].wanted_by = d.front
+    fx.run(.SaidBefore { talk: id, cwd: "" })
+    d.talks[new].chat.open_pull(pull)
+    d.talks[i].chat.fetching(pull)
+}
+
 /// Opens the page of a review that the session in view has.
 fn Desk.show_review(mut d: Desk, a: protocol.Attachment, mut fx: tca.Effect<Action, Request, Slot>) {
     let .Some(r) = a.review else { return }
+    let host = d.host_of(d.session_in_view())
+    if !r.pull.is_empty() && d.knows_pulls(host) { return d.open_pull(host, r.pull, mut fx) }
     let of: PageOf = .Review(a.id)
     let page = Page.new(of.clone(), a.name, "")
     page.root = a.target.clone()
@@ -692,7 +708,7 @@ fn Desk.read_page(d: Desk, of: PageOf, mut fx: tca.Effect<Action, Request, Slot>
 
 /// A review counts as seen once its page is open.
 fn Desk.look_at_review(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
-    let id = if d.page is .Some(p) && p.of is .Review(id) { id } else { return }
+    let id = d.review_here() ?? return
     let session = d.session_in_view()
     let about = d.about(session).to_owned()
     let new = false
