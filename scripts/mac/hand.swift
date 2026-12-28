@@ -10,6 +10,7 @@
 //   build/hand PID hold KEY TIMES                   holds it down until it came so many times more
 //   build/hand PID type TEXT
 //   build/hand PID files X Y FILE..                 carries files there from a window of its own
+//   build/hand PID plain KEY..                      what the keys write in a plain box of the system
 //   build/hand PID said                             the tree that a screen reader reads
 //   build/hand PID press NAME                       presses what has this name, as a screen reader does
 //   build/hand PID window                           where the window is: x y width height
@@ -163,6 +164,26 @@ case "source":
     if r != noErr { stop("It can't be selected: \(r)") }
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 1))
     print(id(TISCopyCurrentKeyboardInputSource().takeRetainedValue()))
+case "plain":
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    let w = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 300, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+    let box = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 120))
+    w.contentView = box
+    w.makeKeyAndOrderFront(nil)
+    w.makeFirstResponder(box)
+    app.activate(ignoringOtherApps: true)
+    let keys = args
+    DispatchQueue.global().async {
+        rest(1500)
+        for k in keys {
+            guard let code = codes[k] else { stop("There is no key \(k).") }
+            for down in [true, false] { CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)!.post(tap: .cghidEventTap); rest(60) }
+        }
+        rest(1000)
+        DispatchQueue.main.async { print(box.string); exit(0) }
+    }
+    app.run()
 case "key":
     for one in args {
         var parts = one.components(separatedBy: "+")
@@ -221,7 +242,8 @@ case "said":
     for w in windows() {
         _ = all(w, 0) { e, depth in
             let a = area(e).offsetBy(dx: -r.minX, dy: -r.minY)
-            let v = name(e, kAXValueAttribute)
+            // A thing to a line, however many its words have.
+            let v = name(e, kAXValueAttribute).replacingOccurrences(of: "\n", with: "\\n")
             print(String(repeating: "  ", count: depth) + "\(name(e, kAXRoleAttribute)) \"\(label(e))\"\(v.isEmpty ? "" : " = \"\(v)\"") [\(Int(a.minX)) \(Int(a.minY)) \(Int(a.width)) \(Int(a.height))]")
             return false
         }

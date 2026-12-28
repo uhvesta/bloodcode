@@ -341,6 +341,9 @@ int32_t ch_mac_dress(void) {
         NSView *page = page_in(w.contentView);
         static dispatch_once_t once;
         dispatch_once(&once, ^{
+            // A letter that is held is written again and again, and doesn't open the list of its accents. Who
+            // wants that list sets it for the app with `defaults`, which counts more than this.
+            [NSUserDefaults.standardUserDefaults registerDefaults:@{@"ApplePressAndHoldEnabled": @NO}];
             Class c = page_class();
             class_replaceMethod(c, @selector(draggingEntered:), (IMP)files_over, "Q@:@");
             class_replaceMethod(c, @selector(draggingUpdated:), (IMP)files_over, "Q@:@");
@@ -352,9 +355,16 @@ int32_t ch_mac_dress(void) {
             class_replaceMethod(c, @selector(accessibilityFocusedUIElement), (IMP)thing_with_keys, "@@:");
             class_replaceMethod(c, @selector(accessibilityHitTest:), (IMP)thing_at, "@@:{CGPoint=dd}");
         });
+        // A click with the right button on the title would offer to show the icons with their names.
+        if (@available(macOS 15.0, *)) w.toolbar.allowsDisplayModeCustomization = NO;
         [page registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
         [NSNotificationCenter.defaultCenter addObserverForName:NSWindowWillEnterFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *note) {
             before_full = ((NSWindow *)note.object).frame;
+        }];
+        // One that its screen had no room for would come back as large as it was asked for once.
+        [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidExitFullScreenNotification object:w queue:nil usingBlock:^(NSNotification *note) {
+            NSWindow *it = note.object;
+            if (!NSIsEmptyRect(before_full) && !NSEqualRects(it.frame, before_full)) [it setFrame:before_full display:YES];
         }];
         [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"AppleInterfaceThemeChangedNotification" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             (void)note;
