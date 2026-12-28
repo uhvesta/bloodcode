@@ -6,8 +6,10 @@ You need neither to start. Two profiles are built in for sessions:
 
 | Profile | For | Tools | Context |
 |---|---|---|---|
-| `full` | every other model | `bash`, `read`, `edit`, `write`, `agent`, `ask` | The model edits it, in the manner of [FreeHand](https://github.com/microsoft/freehand) |
+| `full` | every other model | `bash`, `read`, `edit`, `write`, `agent`, `ask` | Kept for it, with few words |
 | `lean` | small models | `read`, `bash`, `edit`, `write`, `agent` | Kept for it, with a few plain rules, in the manner of [Pi](https://github.com/badlogic/pi-mono) |
+
+A long conversation is summed up, and `/compact` and `/clear` do that when you say so. No model changes its own context without your yes.
 
 Both also get your own tools, and `mcp`, with which they use those of your MCP servers. What a first request takes is in [performance.md](performance.md).
 
@@ -107,12 +109,12 @@ Tools:
 | `model`, `effort` | What a new chat of this kind begins with. |
 | `offered` | Where a kind of your own is there to be picked: `chat`, `review` or `both` (the default). |
 | `without` | What the prompt leaves out after the text: `skills`, `instructions` or both. |
-| `context` | `kept` (the default) leaves the context alone, and a long conversation is summed up. With `edited`, the conversation is written to a file before each command and each use of a tool for files, and what the model makes of it is what it sees next. The prompt has to name the file, as `$BLOODCODE_CONTEXT` or `{context}`. |
+| `context` | `kept` (the default) leaves the context alone, and a long conversation is summed up. With `edited`, the conversation is written to a file before each command and each use of a tool for files, and the model may change that file. **Each change waits for your yes** before the model sees any of it: you are shown what it takes out, changes and adds, with the sizes. That holds in every permission mode and in autopilot, and no rule, setting, hook or project lifts it; "always" isn't among the answers. After a no the context is as it was, and the model goes on. Where nobody is there to ask, the answer is no: with `-p`, in a sub-agent, for a message on a schedule, and with permissions set to `never`. The prompt has to name the file, as `$BLOODCODE_CONTEXT` or `{context}`. |
 | `meter` | Whether the result of each command and each tool for files ends with its time, the size of the context and the number of model calls, and not only with how it ended. It goes with `context: edited` unless you say otherwise. |
 | `mcp_listed` | `true` tells the model every tool of your MCP servers whole, as `SERVER-TOOL`, for one that doesn't manage to look them up with `mcp`. |
 | `description` | One line for `/profile`. |
 
-In the text, `{tools}` becomes a line for each tool, for a model that does better with a list than with the descriptions alone, which it gets anyway. After it come the folder, the skills and the instructions of the project, whatever the profile. In a text of yours `{context}` becomes the path of the file, which is another one in each session. Commands also find it in `$BLOODCODE_CONTEXT`. Bloodcode's own prompts name that variable, so that chats and sub-agents in a folder share what the provider has cached, and yours can do the same.
+In the text, `{tools}` becomes a line for each tool, for a model that does better with a list than with the descriptions alone, which it gets anyway. After it come the folder, the skills and the instructions of the project, whatever the profile. In a text of yours `{context}` becomes the path of the file, which is another one in each session. Commands also find it in `$BLOODCODE_CONTEXT`, which is only set with `context: edited`. A prompt that names the variable is the same in all chats and sub-agents of a folder, which then share what the provider has cached.
 
 The setting `prompt_file` replaces the text of every profile for sessions and leaves their tools as they are.
 

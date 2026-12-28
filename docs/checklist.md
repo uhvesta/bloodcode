@@ -103,7 +103,7 @@ Each line has three marks:
 | `BLOODCODE_TOKEN` · for `--connect` to a port | x | x | x |
 | `BLOODCODE_SSH` · another `ssh`, or options for it | x | x | x |
 | `BLOODCODE_SESSION` · in the commands of a session: which one it is | x | x | x |
-| `BLOODCODE_CONTEXT` · in the commands of a model that edits its context: the file with it | x | x | x |
+| `BLOODCODE_CONTEXT` · in the commands of a model that may ask to edit its context (`context: edited`): the file with it | x | x | x |
 | `BLOODCODE_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
 | `BLOODCODE_HOOK`, `BLOODCODE_HOOKS_ALL` · between a session and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `BLOODCODE_EVENT`, `BLOODCODE_TITLE`, `BLOODCODE_BODY`, `BLOODCODE_CWD`, `BLOODCODE_HOST` · for `notify_command` | x | x | x |

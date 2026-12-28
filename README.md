@@ -34,8 +34,8 @@ Each push to `main` that passes the checks and changes the program becomes [a re
 It runs on GitHub's Copilot runtime, with your GitHub Copilot account or a model provider of your own, and follows [FreeHand](https://github.com/microsoft/freehand) in telling the model little and leaving it to work:
 
 - **Three tools.** `bash`, `agent` to hand a task to a sub-agent, and `ask` to put a question to you, plus one for all the MCP servers you add.
-- **A short prompt.** About 120 words, and nothing in it of what bloodcode could do besides. A first request takes about 600 tokens.
-- **The model minds its own context.** The conversation is a file it can edit, and after each command it sees what the context costs.
+- **A short prompt.** About 50 words, and nothing in it of what bloodcode could do besides. A first request takes about 500 tokens.
+- **Nobody touches the context but you.** A long conversation is summed up by itself, and `/compact` and `/clear` are yours. No model changes what it sees of a conversation without your yes, each time.
 - **Smaller models get more help.** A session that starts with a small or cheap model gets tools to read, edit and write files and a few plain rules.
 - **Yours to change.** The prompt, the tools and the models they are for are a [profile](docs/profiles.md), which you change in the settings or in a file. A tool of your own is a file with a command in it.
 - **The rest is there.** Goals, autopilot, plan mode, permission modes and rules, sessions you can resume, rewind and fork, sub-agents, skills, plugins, hooks, MCP, pictures, multi-machine Fleet management (`/fleet`), `ycode` IDE & remote file viewing (`/ycode`, `/files`), and a limit of your own for when a conversation is summed up.
@@ -486,7 +486,7 @@ They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself sta
 | `text`, `serde`, `rt` | Texts, JSON, and what threads and files need |
 | `testkit`, `scenes`, `pictures` | A scripted model and a project to test in, and the desktop app's pages as pictures |
 
-`copilot-runtime` is one native program of GitHub's, which holds the model connection, sign-in, sessions and MCP. So it has to be installed, and its version is pinned (2.0.16). When the model edits its context, Bloodcode stops the turn, replaces the session's history with the edited one and lets the model go on. A provider's private reasoning and the pictures from before the edit are lost then.
+`copilot-runtime` is one native program of GitHub's, which holds the model connection, sign-in, sessions and MCP. So it has to be installed, and its version is pinned (2.0.16). When a conversation is summed up in the middle of a turn, or you approved an edit of it by the model, Bloodcode stops the turn, replaces the session's history with the new one and lets the model go on. A provider's private reasoning from before is lost then.
 
 Tests that need the runtime take it from `$BLOODCODE_TEST_RUNTIME` and do nothing without it. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
 
