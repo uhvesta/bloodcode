@@ -156,6 +156,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Wheel, PgUp, PgDn, Home, End | Scroll. Above the message stands how many lines are left to the end, and whether new text came there. A click on it goes there, as End does |
 | Ctrl-G | Write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Ctrl-X P, `/pair` | See what the agent writes beside the conversation, letter by letter, in a window that is 110 columns wide or more. A click on a file shows that one, the wheel leaves the agent, and Ctrl-X F goes along with it again. The setting `pair` opens it from the start |
+| Alt-Comma, Alt-Period | With two panes side by side: more room for the right one, or for the left one. The line between them can be dragged too, and two clicks on it put it back |
 | Ctrl-X G, `/go` | Go to a review or another chat, from one list. Ctrl-X L, or `/go -`, goes back to the chat before, and there again |
 | Paste | A text of more than 10 lines or 1,000 characters shows as one pill, `[Pasted 60 lines]`, and the model gets all of it. Tab or a click opens it: there Enter puts it in the message as text, Delete takes it out and Esc closes it. Once it is sent, a click on it in the conversation opens it too. [How long is long](#long-pastes) is a setting |
 | Ctrl-S | Set the message aside for another one, and bring it back |
@@ -218,7 +219,7 @@ What it shows and does is the same as in the terminal, with the chats as a tree 
 | Ctrl +, Ctrl - | Everything larger, or smaller |
 | Ctrl-W, Ctrl-Q | Close the window, and leave |
 | **Beside the conversation** |  |
-| Ctrl-Shift-R | All changes of the checkout |
+| Ctrl-Shift-R | The changes of the chat beside it: those of its open pull request, or else all that it changed. Once more they take the whole window, at the same place, and go back beside it. **All of the Checkout** and the last turn are in the menu at their name |
 | Ctrl-Alt-1, 2, 3 | The page of a change as on GitHub, as in VS Code or as in ycode, at the same place |
 | F12 or Ctrl-click, Alt-F12, Alt-Left | In code: where a name is defined, the same without leaving the line, and back |
 | Ctrl-Shift-Enter | Sends your comments on the changes |

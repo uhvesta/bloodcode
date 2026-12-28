@@ -465,6 +465,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-X I`, `Ctrl-X U` · ours alone: makes an intent of this chat, on a card with what to press, and takes that back | x | x |  |
 | `Left`, `Right`, `Tab`, `Enter`, `Esc` · ours alone: on that card, from button to button, presses, closes; `Up`, `Down` scroll a long page | x | x |  |
 | `Ctrl-X P`, `Ctrl-X F` · show what the agent writes, and go along with it again after scrolling | x | x | x |
+| `Alt-Comma`, `Alt-Period` · with two panes: more room for the right one, or for the left one. The line between them can be dragged too, and two clicks on it put it back | x | x | x |
 | `?` · the keys at a glance, while nothing is typed | x | x | x |
 | `Ctrl-Z` · puts bloodcode aside | x | x | x |
 | `Ctrl-C twice`, `Ctrl-D` · leave | x | x | x |
@@ -607,7 +608,7 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Enter`, `Ctrl-Enter`, `Esc` in a passage of a page · ours alone: goes on with a list, keeps it, puts it back | x | x |  |
 | `Ctrl-Shift-X`, `Ctrl-,` · the archive, and the settings | x | x | ~ |
 | `Ctrl-W`, `Ctrl-Q` · close the window, and leave | x | x |  |
-| `Ctrl-Shift-R` · all changes of the checkout | x | x |  |
+| `Ctrl-Shift-R` · the changes of the chat beside it, and in the whole window | x | x |  |
 | `Ctrl-Shift-Enter` · sends your comments on the changes | x | x |  |
 | `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | x | x | ~ |
 | `Ctrl-Shift-E` · what the agent writes, as it writes it | x | x | ~ |
