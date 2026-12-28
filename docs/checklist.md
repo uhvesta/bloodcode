@@ -990,6 +990,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | tree pulls narrow · ours alone, the tree | x | x |  |
 | page suggestion · ours alone, the page of an intent | x | x |  |
 | page history · ours alone, the page of an intent | x | x |  |
+| page with its marks · ours alone, with what it points to, a fold and a comment | x | x |  |
 | the tree in a small window · the tree | x | x | x |
 | the tree with all its keys · the tree | x | x | x |
 | what is known of an intent · the tree | x | x | x |
