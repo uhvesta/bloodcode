@@ -300,7 +300,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/detach` · leave while the model goes on | x | x | x |
 | `/quit` · leave, and end the session unless another window has it open | x | x | x |
 | `/fleet` · ours alone: all machines in one list, with what runs on each; begins sessions there, connects, adds and takes off | x | x |  |
-| `/ycode [FILE[:LINE]]` · ours alone: open the project or a local/remote file (at optional line) in `ycode` | x | x |  |
+| `/ycode [FILE[:LINE]\|diff]` · ours alone: open the project or a local/remote file (at optional line) in `ycode`, or all changes or the pull request in its review | x | x |  |
 | `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
 
 ## Slash commands: other names

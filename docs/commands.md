@@ -74,7 +74,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/detach` | Leave while the model goes on |
 | `/quit` | Leave, and end the session unless another window has it open |
 | `/fleet` | Open the multi-machine fleet dashboard to view, connect, create sessions on, and manage all machines from one interface |
-| `/ycode [FILE[:LINE]]` | Open the project or a local/remote file (at an optional line) in `ycode` |
+| `/ycode [FILE[:LINE]\|diff]` | Open the project or a local/remote file (at an optional line) in `ycode`. `/ycode diff` opens its review: of the pull request in a session about one, and otherwise of all changes that `/diff` shows. "Open in ycode" over a review does the same there. A checkout is compared as it is now, so ycode's language servers know the code; what isn't checked out goes there as a patch |
 | `/files [QUERY]` | Browse local or remote project files and open the selection in `ycode` |
 
 Skills and the Markdown files of `commands` folders are slash commands too: `/NAME WHAT FOLLOWS`. Skills can be named further on in a message as well (`/tidy the shop and /ship it`): a `/` there offers them, and the model is told of each.

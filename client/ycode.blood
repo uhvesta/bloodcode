@@ -127,6 +127,22 @@ pub fn client.knock_ycode(env: Map<str, str>, path: str, line: u64) -> bool need
     false
 }
 
+/// Whether nothing here can show a window.
+priv fn no_window(env: Map<str, str>) -> bool {
+    client.has(env, "SSH_CONNECTION") || !std.os.macos() && !client.has(env, "DISPLAY") && !client.has(env, "WAYLAND_DISPLAY")
+}
+
+/// Starts a program that goes on without this one. It gets no folder of anybody's to look for files in.
+priv fn start_apart(argv: Vec<str>) -> bool needs { rt.World } {
+    let cmd = std.sys.Command { cwd: "/", ..std.sys.argv_command(argv) }
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) else { return false }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
+    }
+    true
+}
+
 /// Opens a local or remote file/folder in `ycode`.
 /// Returns a short confirmation message on success, or an actionable error with the CLI command.
 pub fn client.open_ycode(host: str, root: str, path: str, line: u64) -> str needs { rt.World } fails { protocol.No } {
@@ -138,8 +154,7 @@ pub fn client.open_ycode(host: str, root: str, path: str, line: u64) -> str need
     if !knock_path.is_empty() && client.knock_ycode(env, knock_path, line) {
         return "Opened $shown in ycode."
     }
-    let mac = std.os.target() is .MacOs
-    if client.has(env, "SSH_CONNECTION") || !mac && !client.has(env, "DISPLAY") && !client.has(env, "WAYLAND_DISPLAY") {
+    if no_window(env) {
         let hint = if host.is_empty() { shown.clone() } else {
             let dir = if !root.is_empty() { root.clone() } else { std.path.parent(full) ?? full.clone() }
             "$host:$dir"
@@ -156,16 +171,87 @@ pub fn client.open_ycode(host: str, root: str, path: str, line: u64) -> str need
     }
     let argv: Vec<str> = [bin]
     for a in client.ycode_launch_args(env, host, root, path, line, mirror_exists) { argv.push(a.clone()) }
-    let cmd = std.sys.argv_command(argv)
-    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) else {
-        fail protocol.No { why: "Couldn't start ycode for $shown." }
-    }
-    match std.sys.IoChild.detach(move child) {
-        .Ok(_) => {}
-        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
-    }
+    if !start_apart(argv) { fail protocol.No { why: "Couldn't start ycode for $shown." } }
     if !host.is_empty() && !mirror_exists && full != root {
         return "Mirroring $host:${if !root.is_empty() { root } else { full }} in ycode…"
     }
     "Opening $shown in ycode."
+}
+
+// ------------------------------------------------------------ the review of ycode
+
+/// What starts `ycode` with `what` in its review: a branch or a commit that `folder` is compared with,
+/// or the file of a patch. `real` is where the program lies. On a Mac the system starts the app, or
+/// its window would come up behind the others.
+fn client.ycode_review_argv(bin: str, real: str, what: str, folder: str, file: str) -> Vec<str> {
+    let args: Vec<str> = ["review", what.clone(), folder.clone()]
+    if !file.is_empty() { args.push("--open"); args.push("$file:1:1") }
+    let argv: Vec<str> = match text.strip_suffix(real, "/Contents/MacOS/ycode") {
+        .Some(app) if app.ends_with(".app") => ["/usr/bin/open", "-n", "-a", app.to_owned(), "--args", "--foreground"]
+        _ => [bin.clone()]
+    }
+    argv.append_move(args)
+    argv
+}
+
+/// The same for a folder on another machine that isn't copied here yet: ycode copies it first, and has
+/// it open in a window of its own then.
+fn client.ycode_after_copy(bin: str, from: str, move argv: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["/bin/sh", "-c", "\"$$1\" \"$$2\" && shift 2 && exec \"$$@\"", "sh", bin.clone(), from.clone()]
+    all.append_move(argv)
+    all
+}
+
+/// A name that a file can have, which ycode shows over the patch.
+fn client.patch_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let kept = std.text.is_alphanumeric(std.text.Char(c)) || (c < 128 && "#-_. ".contains(std.text.from_scalar(c)))
+        out.push(if kept { std.text.from_scalar(c) } else { "-" })
+        if out.len() > 80 { break }
+    }
+    let all = text.trim(out).to_owned()
+    while all.starts_with(".") || all.starts_with("-") { all = all[1..].clone() }
+    if all.is_empty() { "changes.patch" } else { "$all.patch" }
+}
+
+/// Writes the patch where only this user can read it. The system clears that folder by itself.
+priv fn keep_patch(env: Map<str, str>, name: str, patch: str) -> Option<str> needs { rt.World } {
+    let temp = env.lookup("TMPDIR") ?? ""
+    let dir = std.path.join(if temp.starts_with("/") { temp } else { "/tmp" }, "cheaphand-${client.new_word()[0..12]}")
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(_) { return .None }
+    let at = std.path.join(dir, client.patch_name(name))
+    if (try rt.write_into(at, std.bytes.of_str(patch))) is .Err(_) { return .None }
+    .Some(at)
+}
+
+/// Shows a change in the review of `ycode`, in a window of its own, since one that is open can't be
+/// handed a review.
+pub fn client.review_in_ycode(r: protocol.YcodeReview) -> str needs { rt.World } fails { protocol.No } { client.review_with(rt.Own.env(), r)? }
+
+fn client.review_with(env: Map<str, str>, r: protocol.YcodeReview) -> str needs { rt.World } fails { protocol.No } {
+    if r.since.is_empty() && text.is_blank(r.patch) { fail protocol.No { why: "Nothing is changed." } }
+    if no_window(env) {
+        let how = if r.since.is_empty() { "" } else { " Where that is: ycode review ${r.since} ${r.root}" }
+        fail protocol.No { why: "No desktop display here to open ycode.$how" }
+    }
+    let .Some(bin) = client.find_ycode(env) else { fail protocol.No { why: "ycode isn't on PATH. Install it with: brew install --cask uhvesta/tap/ycode, or set CHEAPHAND_YCODE." } }
+    let real = rt.canonical(bin) ?? bin.clone()
+    let here = if r.host.is_empty() { r.root.clone() } else { client.ycode_mirror_path(env, r.host, r.root) }
+    let there = !here.is_empty() && rt.is_dir(here)
+    if !r.since.is_empty() {
+        // One that is gone in this change has nothing to begin with.
+        let file = if r.file.is_empty() { "" } else { std.path.join(here, r.file) }
+        if !rt.is_file(file) { file = "" }
+        let argv = client.ycode_review_argv(bin, real, r.since, here, file)
+        // Of a folder that was only begun to be copied, Git's part comes last.
+        let copied = r.host.is_empty() || rt.exists(std.path.join(here, ".git"))
+        if !copied { argv = client.ycode_after_copy(bin, "${r.host}:${r.root}", argv) }
+        if !start_apart(argv) { fail protocol.No { why: "Couldn't start ycode." } }
+        return if copied { "Opening the changes of ${r.name} in ycode." } else { "ycode copies ${r.host}:${r.root} first, then it opens the changes." }
+    }
+    let .Some(patch) = keep_patch(env, r.name, r.patch) else { fail protocol.No { why: "The change can't be written down for ycode." } }
+    let folder = if there { here } else { std.path.parent(patch) ?? "/" }
+    if !start_apart(client.ycode_review_argv(bin, real, patch, folder, "")) { fail protocol.No { why: "Couldn't start ycode." } }
+    "Opening ${r.name} in ycode, as a patch: it isn't what is checked out."
 }

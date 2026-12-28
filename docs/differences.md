@@ -164,7 +164,7 @@ These are on purpose, and apart from the Rust app:
 
 ## `ycode`, multi-machine Fleet Management, and `tca-blood-v2`
 
-- Instead of an embedded IDE, bloodcode integrates natively with `ycode` (`client/ycode.blood`): `/ycode [FILE[:LINE]]` and `/files [QUERY]` work across local and remote (`HOST:PATH`) sessions, knock on a running `ycode` door socket (`$XDG_STATE_HOME/ycode/*.sock`) when present, and reuse `~/.cache/ycode/far/HOST` mirrors for remote sessions.
+- Instead of an embedded IDE, bloodcode integrates natively with `ycode` (`client/ycode.blood`): `/ycode [FILE[:LINE]]` and `/files [QUERY]` work across local and remote (`HOST:PATH`) sessions, knock on a running `ycode` door socket (`$XDG_STATE_HOME/ycode/*.sock`) when present, and reuse `~/.cache/ycode/far/HOST` mirrors for remote sessions. "Open in ycode" over a review and `/ycode diff` start `ycode review`: with the branch that the checkout is compared with, or with the patch where the change isn't checked out.
 - Review views in `review/` include `ycode`-aligned diff navigation shortcuts (`y` open in `ycode`, `s` split/unified, `f` hunks/full, `j`/`k` scroll, `n`/`p` next/prev file, `v` viewed), a `Hunks`/`Full` toggle, and a strip at the right edge that shows where lines went and came (`change_strip`).
 - `/fleet` lists all machines in both apps (`desktop/shell/fleet.blood`, `term/fleet.blood`): what runs on each, what is wrong with one, a session there, `ycode`, its files, and the machines that `~/.ssh/config` knows besides.
 - `desktop` and `review` use `tca-blood-v2` (0.2.0) with typed `Key`/`Slot` effect management, zero-allocation steady-state reducer stepping, and deterministic `tca.Probe` / `tca.explore` verification.
