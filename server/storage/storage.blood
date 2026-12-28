@@ -1,0 +1,247 @@
+/// What bloodcode has on the disk of this machine: it is measured while nobody works, told as it was
+/// measured last, and taken away where nothing speaks against it at that very moment.
+namespace server.storage
+
+/// After so long it is measured again, in milliseconds.
+const STALE: u64 = agent.keeps.DAY_MS
+/// What is over this goes by itself where its user wants it so.
+priv const LARGE: u64 = 5_000_000_000
+
+/// Measures all of it, one kind after the other. `each` hears of every kind that is done. Whether it
+/// came to its end.
+fn measure(d: server.folder.Desk, room: Room, notes: std.sync.Sink<server.Note>) -> bool needs { rt.World } {
+    room.load(d.home)
+    let before = room.in.with_mutex { mut s =>
+        if s.measures is .Some(_) || s.stops { return Option.None }
+        s.measures = .Some(0)
+        .Some(s.now.things.clone())
+    }
+    let .Some(before) = before else { return false }
+    let search = Search.new(d, before)
+    let now = agent.now_ms()
+    let whole = true
+    for i in 0..protocol.STORE_KINDS.len() {
+        let kind = protocol.STORE_KINDS[i]
+        let found = search.of(room, kind)
+        whole = room.in.with_mutex { mut s =>
+            // What was only half looked through stays as it was.
+            if s.stops { return false }
+            s.now.things.retain { t => t.kind != kind }
+            s.now.things.append_move(found)
+            s.measures = .Some(i + 1)
+            true
+        }
+        if !whole { break }
+        let _ = notes.send(.Stored { says: "" })
+    }
+    room.in.with_mutex { mut s =>
+        s.measures = .None
+        s.wanted = false
+        if whole { s.now.at = now; s.note_day(now) }
+    }
+    if whole { room.save(d.home) }
+    let _ = notes.send(.Stored { says: "" })
+    whole
+}
+
+/// What holds it now, and why.
+priv fn State.holds(s: State, t: Thing) -> (protocol.StoreHold, str) {
+    if t.hold is .None | .Unsaved {
+        let of: Vec<str> = match t.kind { .Builds | .Folders | .Rewinds => [t.path.clone()], _ => [] }
+        if s.in_use(of) is .Some(why) { return (.Fast, why) }
+        if t.kind is .Outputs && s.works(t.session) { return (.Fast, "a chat works there now") }
+        // A runtime reads its hooks where they were written.
+        if t.part == "hooks" && !s.uses.is_empty() { return (.Fast, "a chat is open that may use it") }
+    }
+    (t.hold, t.why.clone())
+}
+
+/// Whether nobody would miss it, by when it was used last.
+priv fn is_ripe(t: Thing, now: u64) -> bool {
+    if t.over { return true }
+    let days = match t.kind.group() { .Aging => agent.keeps.OUTPUT_DAYS / 2, _ => agent.keeps.UNUSED_DAYS }
+    t.used + days * agent.keeps.DAY_MS < now
+}
+
+/// The numbers as they are known by now.
+fn tell(room: Room, home: str) -> protocol.Storage needs { rt.World } {
+    room.load(home)
+    let free = rt.Machine.free(home) ?? 0
+    let stays = agent.keeps.rewind_days(home)
+    room.in.with_mutex { mut s =>
+        let out = protocol.Storage { at: s.now.at, measures: s.measures, free }
+        if s.now.at == 0 && s.now.things.is_empty() { return out }
+        for kind in protocol.STORE_KINDS {
+            let one = protocol.Stored { kind }
+            match kind {
+                .Rewinds => one.days = stays
+                .Outputs => { one.days = agent.keeps.OUTPUT_DAYS; one.most = agent.keeps.OUTPUT_MOST }
+                .Sent => one.days = agent.keeps.RECEIVED_DAYS
+                _ => {}
+            }
+            for t in s.now.things {
+                if t.kind != kind { continue }
+                let hold = s.holds(t).0
+                one.bytes += t.bytes
+                one.count += 1
+                if hold is .None { one.loose += t.bytes }
+                if (if kind is .Chats | .Archived | .Folders | .Local { t.why != "" } else { !(hold is .None) }) { one.held += 1 }
+                if t.part == "agent" { one.agents += 1 }
+                if t.part == "beside" { one.beside += 1 }
+                if t.used > 0 && (one.oldest == 0 || t.used < one.oldest) { one.oldest = t.used }
+            }
+            out.kinds.push(one)
+        }
+        for d in s.past.days {
+            let sum: u64 = 0
+            for b in d.kinds { sum += b }
+            out.days.push(protocol.StoredDay { day: d.day, bytes: sum })
+        }
+        for t in s.past.told {
+            let at = t.at + agent.keeps.TOLD_DAYS * agent.keeps.DAY_MS
+            out.leaving += 1
+            if out.leaves == 0 || at < out.leaves { out.leaves = at }
+        }
+        out
+    }
+}
+
+/// Every thing of these kinds, the largest first.
+fn list(room: Room, home: str, kinds: Vec<protocol.StoreKind>) -> protocol.StoredThings needs { rt.World } {
+    room.load(home)
+    let now = agent.now_ms()
+    room.in.with_mutex { mut s =>
+        let out = protocol.StoredThings { at: s.now.at }
+        for t in s.now.things {
+            if !kinds.contains(t.kind) { continue }
+            let (hold, why) = s.holds(t)
+            out.things.push(protocol.StoredThing {
+                mark: t.mark(), kind: t.kind, name: t.name.clone(), path: t.path.clone(), bytes: t.bytes, used: t.used, part: t.part.clone(),
+                hold, why, ripe: hold is .None && is_ripe(t, now), session: t.session.clone(), pull: t.pull.clone(),
+            })
+        }
+        out.things.sort_by { a, b => b.bytes.cmp(a.bytes) }
+        out
+    }
+}
+
+/// Takes the things with these marks away, those of them that nothing holds. With `alone` its user was
+/// asked about the one that `marks` names, by its name and with what holds it.
+fn clean(d: server.folder.Desk, room: Room, marks: Vec<str>, alone: bool) -> protocol.Cleaned needs { rt.World } fails { protocol.RpcError } {
+    if alone && marks.len() != 1 { fail protocol.RpcError.bad("storage.clean: \"alone\" is for one thing at a time.") }
+    room.load(d.home)
+    let out = protocol.Cleaned {}
+    let search = Search.new(d, [])
+    for mark in marks {
+        let found = room.in.with_mutex { mut s =>
+            let i = s.now.things.find_index({ t => t.mark() == mark }) ?? return Option.None
+            let t = s.now.things[i].clone()
+            let (hold, why) = s.holds(t)
+            .Some((t, hold, why))
+        }
+        let .Some((t, hold, why)) = found else { out.stayed.push(protocol.Stayed { mark: mark.clone(), why: "it is gone already" }); continue }
+        let stays: Option<str> = match hold { .None => .None, .Unsaved => if alone { .None } else { .Some(why.clone()) }, .Fast | .Chat => .Some(if why == "" { "it goes when you delete the chat" } else { why.clone() }) }
+        if stays is .Some(why) { out.stayed.push(protocol.Stayed { mark: mark.clone(), name: t.name.clone(), why }); continue }
+        let freed: u64 = 0
+        let wrong = ""
+        // What changed since it was measured counts, and not what was known then.
+        let fresh = search.look_again(room, t, alone) catch { e => { out.stayed.push(protocol.Stayed { mark: mark.clone(), name: t.name.clone(), why: e.text.clone() }); continue } }
+        let used: Vec<str> = if t.kind is .Builds | .Folders | .Rewinds { [t.path.clone()] } else { [] }
+        let left: Vec<Part> = []
+        for p in fresh {
+            match try remove(d.home, room, t.kind, p, used) {
+                .Ok(n) => freed += n
+                .Err(e) => { wrong = e.text.clone(); left.push(p.clone()) }
+            }
+        }
+        if t.kind is .Folders && left.is_empty() { search.forget_worktrees() }
+        out.freed += freed
+        if wrong == "" { out.gone += 1 } else { out.stayed.push(protocol.Stayed { mark: mark.clone(), name: t.name.clone(), why: wrong }) }
+        room.in.with_mutex { mut s =>
+            let i = s.now.things.find_index({ o => o.mark() == mark }) ?? return ()
+            if left.is_empty() { let _ = try s.now.things.remove(i) } else { s.now.things[i].parts = left; s.now.things[i].bytes = s.now.things[i].bytes.saturating_sub(freed) }
+        }
+    }
+    room.save(d.home)
+    out
+}
+
+/// The parts of a thing that are still there and still what they were taken for, right before they go.
+priv fn Search.look_again(mut s: Search, room: Room, t: Thing, alone: bool) -> Vec<Part> needs { rt.World } fails { agent.Why } {
+    match t.kind {
+        .Builds => {
+            let now = agent.builds_in(t.path)
+            let (why, _) = s.held_by(t.path)
+            if why != "" && !alone { fail agent.said(why) }
+            t.parts.filter({ p => now.contains(p.path) })
+        }
+        .Folders => {
+            let (session, _) = s.last_in(t.path)
+            if session != "" { fail agent.said("a chat works there again") }
+            s.elsewhere = agent.repositories_of(t.path)
+            t.parts.clone()
+        }
+        .Copies => {
+            for k in s.pulls { if t.pull != "" && k.name == t.pull && k.threads.any({ x => x.stands is .Unsent }) && !alone { fail agent.said(s.waits(k)) } }
+            t.parts.clone()
+        }
+        _ => t.parts.clone()
+    }
+}
+
+/// Repositories elsewhere forget the worktrees that they had in a folder that is gone.
+priv fn Search.forget_worktrees(s: Search) needs { rt.World } { for r in s.elsewhere { let _ = agent.spaces.git(r, ["worktree", "prune"]) } }
+
+/// What goes by itself, by the setting `clean_up`: what nobody used for long, or of what comes back the
+/// longest unused, until the rest of it isn't too large.
+fn goes_by_itself(things: Vec<protocol.StoredThing>, how: str) -> Vec<str> {
+    let all = things.filter({ t => t.kind.group() is .Anytime && t.hold is .None })
+    if how == "month" { return [t.mark.clone() for t in all if t.ripe] }
+    if how != "large" { return [] }
+    let sum: u64 = 0
+    for t in all { sum += t.bytes }
+    all.sort_by { a, b => a.used.cmp(b.used) }
+    let out: Vec<str> = []
+    for t in all {
+        if sum <= LARGE { break }
+        out.push(t.mark.clone())
+        sum -= t.bytes
+    }
+    out
+}
+
+/// The archived chats that go by the setting `archived_stay`: those of which nobody used one for a year,
+/// nor anything under it.
+fn leaving(d: server.folder.Desk, now: u64) -> Vec<str> needs { rt.World } {
+    let since = now.saturating_sub(agent.keeps.ARCHIVED_DAYS * agent.keeps.DAY_MS)
+    let all = d.shelf.list(d.home)
+    let out: Vec<str> = []
+    for s in all {
+        if !(s.used > 0 && s.used < since && s.damaged is .None) { continue }
+        let family = agent.with_handed(d.home, [s.id.clone()])
+        if family.all({ f => all.any({ o => o.id == f && o.used > 0 && o.used < since && o.damaged is .None }) && d.shelf.about(d.home, f).standing == .Archived }) { out.push(s.id.clone()) }
+    }
+    out
+}
+
+/// What is done after it was measured, where the settings say so. Nothing goes otherwise.
+fn by_itself(d: server.folder.Desk, room: Room, notes: std.sync.Sink<server.Note>) needs { rt.World } {
+    let c = agent.Config.load(d.env) catch { _ => return }
+    if c.clean_up != "never" {
+        let marks = goes_by_itself(list(room, d.home, [.Builds, .Copies]).things, c.clean_up)
+        if !marks.is_empty() { let _ = try clean(d, room, marks, false) }
+    }
+    let now = agent.now_ms()
+    let old: Vec<str> = if c.archived_stay == "year" { leaving(d, now) } else { [] }
+    let (go, new) = room.in.with_mutex { mut s =>
+        // One that somebody used again, or brought back, stays, and is told of anew.
+        s.past.told.retain { t => old.contains(t.session) }
+        let new: u64 = 0
+        for id in old { if !s.past.told.any({ t => t.session == id }) { s.past.told.push(Told { session: id.clone(), at: now }); new += 1 } }
+        let go = [t.session.clone() for t in s.past.told if t.at + agent.keeps.TOLD_DAYS * agent.keeps.DAY_MS <= now]
+        (go, new)
+    }
+    room.save(d.home)
+    if new > 0 { let _ = notes.send(.Stored { says: "${text.plural(new, "archived chat")} that nobody used for a year ${if new == 1 { "goes" } else { "go" }} in a week. Settings › Storage keeps them." }) }
+    if !go.is_empty() { let _ = notes.send(.Leave(go)) }
+}

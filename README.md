@@ -263,7 +263,7 @@ Without these the Copilot runtime decides, as it does in Copilot CLI.
 
 Your own changes are safe in a rewind: a file that changed outside the model's turns is marked, and stays as it is unless you pick the choice that includes it. If a file changes between the list and your choice, nothing is touched. Changes you make while the model works count as the turn's, because nothing tells them apart.
 
-A rewind doesn't cover files Git ignores, repositories inside the project, files over 10 MB, other folders, or what a command did elsewhere, such as a push or a database. The copies are in a Git repository of Bloodcode's own under `~/.bloodcode/snapshots`, so yours isn't touched. They last one to two months. `"snapshots": false` turns them off. A project with more than 100,000 files or 2 GB that Git doesn't ignore has none: Bloodcode says so once, and tries again after a day.
+A rewind doesn't cover files Git ignores, repositories inside the project, files over 10 MB, other folders, or what a command did elsewhere, such as a push or a database. The copies are in a Git repository of Bloodcode's own under `~/.bloodcode/snapshots`, so yours isn't touched. They last one to two months, or two to four weeks with `"rewind_points": "weeks"`. `"snapshots": false` turns them off. A project with more than 100,000 files or 2 GB that Git doesn't ignore has none: Bloodcode says so once, and tries again after a day.
 
 ## What it used
 
@@ -272,6 +272,16 @@ A rewind doesn't cover files Git ignores, repositories inside the project, files
 Credits are only what Copilot told with each answer. Where it tells nothing, the line says `untold`, a sum with such a part has a `+` behind it, and nothing is guessed. A provider of your own has tokens and no credits.
 
 The numbers stay with the chat. What was used before a rewind stays in them, since it was used, and a fork begins at nothing. The bottom line has the sum of the chat, such as `1.84 credits`, and each turn ends with its own; where Copilot tells no cost they show the tokens in and out instead, and `1.84+ credits` means that some requests had none told. `"show_credits": false` hides both. The desktop app then shows a turn's when you point at its end. `bloodcode -p --output json` has all of it in `spending`.
+
+## What is on the disk
+
+Settings › Storage, `/storage` in the terminal and `bloodcode storage` show what Bloodcode keeps on a machine, by what can be done about it:
+
+- **Can go at any time:** what builds made in the folders of chats, copies of pull requests from GitHub, lists of models. All of it comes back when something needs it. `bloodcode storage clean` takes it away, shows what goes, and asks first.
+- **Goes by itself after a while:** points to rewind to, the whole output of commands (14 days, 1 GB at most), files that you sent from another computer (30 days) and old logs.
+- **Only here:** chats, archived chats, the folders that they work in, local pull requests and intents. They go when you delete them, one by one.
+
+A folder where a chat works now is left alone, and so are the builds in one with changes that aren't committed or pushed, or with a pull request that is open or has comments that you didn't send. The page lists those with the reason. It is measured once a day while no chat works. Nothing new goes by itself until you set `clean_up` or `archived_stay`.
 
 ## Keeping the cache warm
 
@@ -521,6 +531,7 @@ They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself sta
 - `keep_warm` `false` lets the prompt cache go while tools work, and `cache.toml` in the same folder has [its times](#keeping-the-cache-warm).
 - `paste_pill` is how many lines a pasted text may have before it shows as [one pill](#long-pastes).
 - `theme` is `auto`, `dark` or `light`. In the terminal Bloodcode has a background of its own, a dark blue grey or white; `background` `terminal` leaves the one that your terminal has, and `NO_COLOR` leaves out all colors.
+- `clean_up` `month` or `large`, and `archived_stay` `year`, have Bloodcode [make room by itself](#what-is-on-the-disk).
 - `editor_mode` `vim` gives the message box Vim's keys, `colorblind` replaces green and red with blue and orange, `text_size` is how large the desktop app shows everything but the page with the changes (Ctrl or Cmd with + and - change it), `review_look` is `github`, `vscode` or `ycode`, which is how changes show, in the desktop app and with `ycode` over all of the terminal, `code_dark` and `code_light` color code in changes and chats as one of ycode's themes does, such as `Tokyo Night` or `Solarized Light`, or one of your own from `~/.config/ycode/themes`, `show_credits` `false` hides [what the chat and each turn took](#what-it-used), and `status_command` shows a line of your own at the bottom.
 - `profile` and `profile_rules` say which [prompt and tools](docs/profiles.md) a chat gets, and `tools` adds tools of the Copilot runtime to all of them by name, such as `web_fetch`.
 - `provider` uses a model provider with your own key in place of GitHub Copilot. Name the `model` too, in `models` of the provider the ones `/model` should offer, and `"vision": false` if they don't take pictures.

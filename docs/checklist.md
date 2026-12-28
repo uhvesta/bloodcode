@@ -228,6 +228,9 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. bloodcode mcp add writes one. | x | x | x |
 | `new_prs` · ours alone. Text, by itself `here`. Where agents open pull requests: here, github, or ask. | x | x |  |
+| `clean_up` · ours alone: never, or what comes back when it is needed goes by itself after 30 days or over 5 GB | x | x |  |
+| `rewind_points` · ours alone: how long points to rewind to stay | x | x |  |
+| `archived_stay` · ours alone: whether archived chats go after a year, with a word a week before | x | x |  |
 | `copilot_list` · flag, by itself `false`. List Copilot CLI chats alongside Bloodcode chats and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no chat | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
@@ -250,6 +253,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Skills, plugins and servers | x | x | ~ |
 | This computer | x | x | ~ |
 | In the terminal | x | x | ~ |
+| Storage · ours alone: `clean_up`, `rewind_points` and `archived_stay`, with the page of what is on the disk | x | x |  |
 | Views · ours alone: `intents`, on the first page | x | x |  |
 | Intents · ours alone: `check_intents` | x | x |  |
 | Kinds of chats · the list of kinds: main, small, side, intent, ask and one's own | x | x | ~ |
@@ -680,6 +684,9 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.place` · ours alone: puts sessions under another or beside one, in the order they are given in, and gives `undo` | x | x |  |
 | `session.unplace` · ours alone: takes back that move | x | x |  |
 | `session.unsort` · ours alone: forgets every order by hand | x | x |  |
+| `storage.get` · ours alone: what bloodcode has on the disk by kind, how it grew, and with `again` measured anew | x | x |  |
+| `storage.things` · ours alone: every thing of some kinds, with its size, when it was used, and what holds it | x | x |  |
+| `storage.clean` · ours alone: takes things away by their marks, and says what stayed and why | x | x |  |
 | `session.background` · Moves the command of this tool call into the background | x | x | x |
 | `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | x | x | x |
 | `session.checkpoints` · Asks for a `checkpoints` event: the summary of each compaction | x | x | x |
@@ -845,6 +852,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | x | x |
 | `pulls` · ours alone: something about pull requests is different | x | x |  |
 | `reminds` · ours alone: an intent that waits for its user is due tomorrow, or was already | x | x |  |
+| `storage` · ours alone: what is on the disk was measured again, or some of it is gone | x | x |  |
 | `settings` · A setting was changed, here or in another window. It comes to the same people. | x | x | x |
 
 ## The server: what a change can be

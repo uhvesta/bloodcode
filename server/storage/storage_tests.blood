@@ -1,0 +1,374 @@
+/// What cleaning up takes, and above all what it doesn't: with real folders, files and repositories.
+namespace server.storage.tests
+
+/// A home with a server's shelf, but no server.
+linear struct Place { dir: std.r#test.TempDir, home: str, env: Map<str, str>, desk: server.folder.Desk, room: server.storage.Room, notes: rt.Mail<server.Note>, sink: std.sync.Sink<server.Note> }
+
+priv fn Place.new() -> Place needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    let top = rt.canonical(dir.path()) ?? ""
+    let home = std.path.join(top, "home")
+    rt.make_dirs(home, 0o700) ?? ()
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", top.clone()), ("BLOODCODE_HOME", home.clone()), ("PATH", rt.Own.env().lookup("PATH") ?? "")] { env.insert(k.clone(), v.clone()) }
+    let shelf = server.Shelf.new()
+    let names = server.Names.new()
+    let desk = server.folder.Desk.new(home, env, shelf, names)
+    server.Shelf.release(move shelf)
+    server.Names.release(move names)
+    let notes = rt.Mail.new<server.Note>()
+    let sink = notes.sink()
+    Place { dir: move dir, home, env, desk: move desk, room: server.storage.Room.new(), notes: move notes, sink: move sink }
+}
+
+priv fn Place.end(move p: Place) needs { rt.World } {
+    let Place { dir, desk, room, notes, sink, .. } = move p
+    server.storage.Room.release(move room)
+    server.folder.Desk.release(move desk)
+    std.sync.Sink.release(move sink)
+    let _ = rt.Mail.close(move notes)
+    dir.close_quiet()
+}
+
+priv fn Place.at(p: Place, name: str) -> str { std.path.join(p.home, name) }
+
+/// A file with all folders on the way to it.
+priv fn put(at: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    rt.make_dirs(std.path.parent(at) ?? "/", 0o777)?
+    rt.write_into(at, words)?
+}
+
+priv fn git(at: str, args: Vec<str>) needs { rt.World } fails { std.sys.IoError } {
+    let all: Vec<str> = ["git", "-C", at.clone(), "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"]
+    all.append_cloned(args)
+    let r = rt.Program { args: all }.run()?
+    if !r.ok { fail std.sys.IoError { kind: .Invalid, path: "git ${std.text.join(args, " ")}: ${r.err}" } }
+}
+
+/// A folder of a chat with a checkout in which all is pushed, and two things that a build made long ago.
+priv fn Place.space(p: Place, name: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let from = std.path.join(std.path.parent(p.home) ?? "", "origin-$name")
+    let at = p.at("spaces/$name/shop")
+    rt.make_dirs(from, 0o777)?
+    git(from, ["init", "-q", "--bare"])?
+    rt.make_dirs(at, 0o777)?
+    git(at, ["init", "-q"])?
+    put(std.path.join(at, ".gitignore"), "node_modules/\ntarget/\n.env\n")?
+    put(std.path.join(at, "a.txt"), "a\n")?
+    put(std.path.join(at, "docs/build/kept.txt"), "this is no build\n")?
+    git(at, ["add", "."])?
+    git(at, ["commit", "-qm", "one"])?
+    git(at, ["remote", "add", "origin", from])?
+    git(at, ["push", "-q", "-u", "origin", "main"])?
+    put(std.path.join(at, "node_modules/x/index.js"), "x".repeat(20_000))?
+    put(std.path.join(at, "target/out.bin"), "y".repeat(50_000))?
+    put(std.path.join(at, ".env"), "KEY=1\n")?
+    old(std.path.join(at, "node_modules"), 40)?
+    old(std.path.join(at, "target"), 40)?
+    p.at("spaces/$name")
+}
+
+/// Has all there be so many days old.
+priv fn old(at: str, days: u64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if rt.is_dir(at) && !rt.is_link(at) { for e in std.sys.Fs.list(at)? { old(std.path.join(at, e.name), days)? } }
+    let t = std.sys.FileTime.At { value: std.time.Timestamp { ns: std.sys.Clock.wall().ns - days.to_i64() * 86_400_000_000_000 } }
+    std.sys.Fs.set_times_nofollow(at, t, t)?
+}
+
+priv fn Place.chat(p: Place, title: str, cwd: str, days: u64) -> str needs { rt.World } fails { std.sys.IoError } {
+    let id = agent.write_session(p.home, title, cwd, "")?
+    agent.edit_session(p.home, id, { mut s => s.used = agent.now_ms() - days * agent.keeps.DAY_MS })?
+    id
+}
+
+priv fn Place.measure(p: Place) needs { rt.World } {
+    p.room.in.with_mutex { mut s => s.wanted = true }
+    assert server.storage.measure(p.desk, p.room, p.sink)
+}
+
+priv fn Place.things(p: Place, kind: protocol.StoreKind) -> Vec<protocol.StoredThing> needs { rt.World } { server.storage.list(p.room, p.home, [kind]).things }
+
+priv fn Place.clean(p: Place, marks: Vec<str>, alone: bool) -> protocol.Cleaned needs { rt.World } fails { protocol.RpcError } { server.storage.clean(p.desk, p.room, marks, alone)? }
+
+/// What a part is taken away with, by hand.
+priv fn Place.takes(p: Place, kind: protocol.StoreKind, at: str) -> str needs { rt.World } {
+    let st = std.sys.Fs.stat(at) catch { _ => return "not there" }
+    match try server.storage.remove(p.home, p.room, kind, server.storage.Part { path: at.clone(), dev: st.dev, inode: st.inode }, []) { .Ok(_) => "", .Err(e) => e.text.clone() }
+}
+
+test "builds go and the work around them stays" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let space = p.space("quiet-otter")?
+        let _ = p.chat("Refund", std.path.join(space, "shop"), 40)?
+        // What a link in a build leads to is somebody else's.
+        let outside = std.path.join(std.path.parent(p.home)?, "mine")
+        put(std.path.join(outside, "work.txt"), "work")?
+        std.sys.Fs.symlink(outside, std.path.join(space, "shop/node_modules/linked"))?
+        old(std.path.join(space, "shop/node_modules"), 40)?
+        p.measure()
+        let all = p.things(.Builds)
+        assert all.len() == 1 && all[0].name == "quiet-otter" && all[0].hold is .None && all[0].ripe && all[0].part == "node_modules, target" && all[0].bytes > 70_000 && all[0].bytes < 120_000
+        let c = p.clean([all[0].mark.clone()], false)?
+        assert c.gone == 1 && c.freed == all[0].bytes && c.stayed.is_empty()
+        for gone in ["shop/node_modules", "shop/target"] { assert !rt.exists(std.path.join(space, gone)) }
+        for there in ["shop/a.txt", "shop/.env", "shop/docs/build/kept.txt", "shop/.git/HEAD"] { assert rt.exists(std.path.join(space, there)) }
+        assert std.sys.Fs.read_text(std.path.join(outside, "work.txt"))? == "work"
+        assert std.sys.Fs.list(p.at("going"))?.is_empty()
+        assert p.things(.Builds).is_empty()
+        // It is gone, and nothing else goes for it.
+        assert p.clean([all[0].mark.clone()], false)?.stayed[0].why == "it is gone already"
+    }
+}
+
+test "builds stay where work is nowhere else, unless their user says so for them alone" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let (a, b, c, d) = (p.space("changed")?, p.space("ahead")?, p.space("stashed")?, p.space("fine")?)
+        put(std.path.join(a, "shop/a.txt"), "b\n")?
+        put(std.path.join(b, "shop/b.txt"), "b\n")?
+        git(std.path.join(b, "shop"), ["add", "."])?
+        git(std.path.join(b, "shop"), ["commit", "-qm", "two"])?
+        put(std.path.join(c, "shop/a.txt"), "c\n")?
+        git(std.path.join(c, "shop"), ["stash", "-q"])?
+        p.measure()
+        let all = p.things(.Builds)
+        let of = [(t.name.clone(), t.why.clone()) for t in all]
+        of.sort()
+        assert of == [("ahead", "1 commit isn't pushed"), ("changed", "1 file isn't committed"), ("fine", ""), ("stashed", "it has 1 stash")]
+        let r = p.clean([t.mark.clone() for t in all], false)?
+        assert r.gone == 1 && r.stayed.len() == 3 && r.stayed.any({ s => s.name == "ahead" && s.why == "1 commit isn't pushed" })
+        assert rt.exists(std.path.join(a, "shop/target")) && rt.exists(std.path.join(b, "shop/target")) && rt.exists(std.path.join(c, "shop/target")) && !rt.exists(std.path.join(d, "shop/target"))
+        // For several at once nobody can say so.
+        let left = p.things(.Builds)
+        assert (try p.clean([t.mark.clone() for t in left], true)) is .Err(_)
+        let one = left[left.find_index({ t => t.name == "ahead" }) ?? 9].clone()
+        assert p.clean([one.mark.clone()], true)?.gone == 1
+        assert !rt.exists(std.path.join(b, "shop/target")) && rt.exists(std.path.join(b, "shop/b.txt"))
+    }
+}
+
+test "what changed since it was measured counts" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let (a, b, c) = (p.space("one")?, p.space("two")?, p.space("three")?)
+        p.measure()
+        let marks = [t.mark.clone() for t in p.things(.Builds)]
+        // Somebody began to write, the next one is another folder by now, and in the last a build runs.
+        put(std.path.join(a, "shop/new.txt"), "new")?
+        std.sys.Fs.rename(std.path.join(b, "shop/target"), std.path.join(b, "shop/before"))?
+        rt.make_dirs(std.path.join(b, "shop/target"), 0o777)?
+        put(std.path.join(b, "shop/target/mine.txt"), "mine")?
+        old(std.path.join(b, "shop/target"), 40)?
+        rt.write_into(std.path.join(b, "shop/.gitignore"), "node_modules/\ntarget/\n.env\nbefore/\n")?
+        git(std.path.join(b, "shop"), ["commit", "-qam", "ignored"])?
+        git(std.path.join(b, "shop"), ["push", "-q"])?
+        put(std.path.join(c, "shop/target/part.o"), "part")?
+        let r = p.clean(marks, false)?
+        assert r.gone == 0
+        let of = [(s.name.clone(), s.why.clone()) for s in r.stayed]
+        of.sort()
+        assert of == [("one", "1 file isn't committed"), ("three", "something was written there a moment ago"), ("two", "it is another one than before")]
+        assert rt.exists(std.path.join(a, "shop/target/out.bin")) && rt.exists(std.path.join(b, "shop/target/mine.txt")) && rt.exists(std.path.join(c, "shop/target/part.o"))
+        assert !rt.exists(std.path.join(c, "shop/node_modules"))
+    }
+}
+
+test "nothing goes from a folder in which somebody works" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let space = p.space("busy")?
+        let id = p.chat("Refund", std.path.join(space, "shop"), 1)?
+        put(std.path.join(agent.session_dir(p.home, id), "output-1-1.txt"), "long")?
+        p.measure()
+        let (build, output) = (p.things(.Builds)[0].mark.clone(), p.things(.Outputs)[0].mark.clone())
+        for (works, shell, why) in [(true, false, "a chat works there now"), (false, true, "a terminal is open there")] {
+            p.room.used_by([server.storage.Use { folder: std.path.join(space, "shop"), session: id.clone(), works, shell }])
+            let t = p.things(.Builds)[0].clone()
+            assert t.hold is .Fast && t.why == why && !t.ripe
+            // Also where they were asked about it alone.
+            for alone in [false, true] { let r = p.clean([build.clone()], alone)?; assert r.gone == 0 && r.stayed[0].why == why }
+        }
+        p.room.used_by([server.storage.Use { folder: std.path.join(space, "shop"), session: id.clone(), works: true }])
+        assert p.clean([output.clone()], false)?.stayed[0].why == "a chat works there now"
+        // It is looked again at the very moment.
+        let used: Vec<str> = [space.clone()]
+        let st = std.sys.Fs.stat(std.path.join(space, "shop/target"))?
+        assert (try server.storage.remove(p.home, p.room, .Builds, server.storage.Part { path: std.path.join(space, "shop/target"), dev: st.dev, inode: st.inode }, used)) is .Err(e) && e.text == "a chat works there now"
+        // A chat that is only open is none that works.
+        p.room.used_by([server.storage.Use { folder: std.path.join(space, "shop"), session: id.clone() }])
+        assert p.clean([build, output], false)?.gone == 2
+    }
+}
+
+test "only what lies where its kind does can go, and no link leads elsewhere" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let space = p.space("one")?
+        let outside = std.path.join(std.path.parent(p.home)?, "mine")
+        put(std.path.join(outside, "target/work.txt"), "work")?
+        put(p.at("config.json"), "{}")?
+        put(p.at("pulls/acme+shop+1.json"), "{}")?
+        old(std.path.join(outside, "target"), 40)?
+        for (kind, at) in [
+            (protocol.StoreKind.Builds, std.path.join(outside, "target")), (.Builds, "${p.home}/spaces/../../mine/target"), (.Copies, std.path.join(outside, "target")),
+        ] { let said = p.takes(kind, at); assert said == "it isn't in Bloodcode's folder" || said == "nothing of its kind lies there" }
+        for (kind, at) in [
+            (protocol.StoreKind.Builds, std.path.join(space, "shop")), (.Builds, std.path.join(space, "shop/.git")), (.Builds, p.at("pulls")), (.Copies, p.at("config.json")), (.Copies, p.at("pulls")),
+            (.Rewinds, p.at("pulls/acme+shop+1.json")), (.Chats, p.at("spaces")), (.Rest, p.at("config.json")), (.Runtime, p.at("spaces")), (.Folders, std.path.join(space, "shop")), (.Folders, p.home.clone()),
+        ] { let said = p.takes(kind, at); assert said == "nothing of its kind lies there" || said == "it isn't in Bloodcode's folder" }
+        // A link in the place of what was a build, and one on the way to it.
+        std.sys.Fs.symlink(std.path.join(outside, "target"), std.path.join(space, "shop/dist"))?
+        assert p.takes(.Builds, std.path.join(space, "shop/dist")) == "a link leads there"
+        std.sys.Fs.symlink(outside, p.at("spaces/linked"))?
+        assert p.takes(.Builds, p.at("spaces/linked/target")) == "a link leads there"
+        p.measure()
+        assert p.things(.Builds).len() == 1 && p.things(.Builds)[0].part == "node_modules, target"
+        assert rt.exists(std.path.join(outside, "target/work.txt")) && rt.exists(p.at("config.json"))
+    }
+}
+
+test "outputs and points to rewind to stay while something has them" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let id = p.chat("Refund", "/w", 1)?
+        let dir = agent.session_dir(p.home, id)
+        for n in ["output-1-1.txt", "output-2-1.txt"] { put(std.path.join(dir, n), "long")? }
+        let project = std.path.join(std.path.parent(p.home)?, "shop")
+        put(std.path.join(project, "a.txt"), "a")?
+        {
+            let s = agent.snapshot.Shadow.open(p.home, project) catch { e => fail std.sys.IoError { kind: .Invalid, path: e.text() } }
+            agent.snapshot.Shadow.close(move s)
+        }
+        p.measure()
+        assert p.things(.Rewinds)[0].name == "shop" && p.things(.Outputs)[0].name == "Refund"
+        let marks: Vec<str> = [p.things(.Rewinds)[0].mark.clone(), p.things(.Outputs)[0].mark.clone()]
+        {
+            // As the engine has the first while it copies files, and a command what it writes to.
+            let of = std.path.join(p.at("snapshots"), agent.snapshot.shadow_name(project))
+            let (a, b) = (rt.open_mode(std.path.join(of, "bloodcode.lock"), .Append, 0o600)?, rt.open_mode(std.path.join(dir, "output-1-1.txt"), .Append, 0o600)?)
+            defer std.sys.Fs.close_quiet(move a)
+            defer std.sys.Fs.close_quiet(move b)
+            std.sys.Fs.lock(a, .Exclusive)?
+            std.sys.Fs.lock(b, .Exclusive)?
+            let r = p.clean(marks, false)?
+            assert r.gone == 0 && r.stayed[0].why == "a chat is using it" && r.stayed[1].why == "a command still writes to it"
+            assert rt.exists(std.path.join(dir, "output-1-1.txt")) && !rt.exists(std.path.join(dir, "output-2-1.txt"))
+        }
+        assert p.clean(marks, false)?.gone == 2
+        assert rt.exists(std.path.join(dir, "session.json")) && rt.exists(std.path.join(project, "a.txt"))
+        assert p.things(.Rewinds).is_empty()
+    }
+}
+
+test "what a crash left half gone goes at the next start, and nothing that it leads to" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let outside = std.path.join(std.path.parent(p.home)?, "mine")
+        put(std.path.join(outside, "work.txt"), "work")?
+        // It was moved aside in one step, and half of it was deleted when the program ended.
+        put(p.at("going/1/half/of/it.txt"), "half")?
+        std.sys.Fs.symlink(outside, p.at("going/1/linked"))?
+        server.storage.finish(p.home)
+        assert std.sys.Fs.list(p.at("going"))?.is_empty()
+        // Where the folder itself is a link, nobody follows it.
+        std.sys.Fs.remove(p.at("going")) catch { _ => std.sys.Fs.remove_tree(p.at("going"))? }
+        std.sys.Fs.symlink(outside, p.at("going"))?
+        server.storage.finish(p.home)
+        let _ = p.space("one")?
+        p.measure()
+        let r = p.clean([p.things(.Builds)[0].mark.clone()], false)?
+        assert r.gone == 0 && r.stayed[0].why.contains("is a link")
+        assert std.sys.Fs.read_text(std.path.join(outside, "work.txt"))? == "work" && rt.exists(p.at("spaces/one/shop/target/out.bin"))
+    }
+}
+
+test "chats are measured with what Copilot keeps of them, and go nowhere from here" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let space = p.space("one")?
+        let id = p.chat("Refund", std.path.join(space, "shop"), 1)?
+        let old = p.chat("Before", "/w", 90)?
+        agent.save_about(p.home, old, protocol.About { standing: .Archived })?
+        put(std.path.join(std.path.parent(p.home)?, ".copilot/session-state/$id/events.jsonl"), "e".repeat(100_000))?
+        p.measure()
+        let (chat, archived, folder) = (p.things(.Chats)[0].clone(), p.things(.Archived)[0].clone(), p.things(.Folders)[0].clone())
+        assert chat.name == "Refund" && chat.bytes > 100_000 && chat.bytes < 130_000 && chat.session == id && archived.name == "Before"
+        // What builds made is a line of its own.
+        assert folder.name == "one" && folder.session == id && folder.bytes < 300_000
+        for mark in [chat.mark, archived.mark, folder.mark] { for alone in [false, true] { assert p.clean([mark.clone()], alone)?.gone == 0 } }
+        let all = server.storage.tell(p.room, p.home)
+        assert all.at > 0 && all.days.len() == 1 && all.kinds.len() == protocol.STORE_KINDS.len()
+        assert all.days[0].bytes == all.kinds.fold(0u64, { n, k => n + k.bytes })
+        // The next one that asks has the same at once, from the disk.
+        let next = server.storage.Room.new()
+        defer server.storage.Room.release(move next)
+        assert server.storage.tell(next, p.home).kinds == all.kinds
+    }
+}
+
+test "a folder that no chat works in goes when its user says so" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let space = p.space("lonely")?
+        p.measure()
+        let t = p.things(.Folders)[0].clone()
+        assert t.hold is .Unsaved && t.why == "no chat works there any more"
+        assert p.clean([t.mark.clone()], false)?.gone == 0
+        // One that begins there meanwhile keeps it.
+        let id = p.chat("Again", std.path.join(space, "shop"), 0)?
+        assert p.clean([t.mark.clone()], true)?.stayed[0].why == "a chat works there again"
+        agent.forget_session(p.home, id)?
+        assert p.clean([t.mark.clone()], true)?.gone == 1 && !rt.exists(space)
+    }
+}
+
+test "nothing goes by itself until its user wants that" {
+    provide { rt.Real } {
+        let p = Place.new()?
+        defer Place.end(move p)
+        let (a, b) = (p.space("long-ago")?, p.space("lately")?)
+        let _ = p.chat("A", std.path.join(a, "shop"), 40)?
+        let _ = p.chat("B", std.path.join(b, "shop"), 2)?
+        let old = p.chat("Old", "/w", 400)?
+        let kept = p.chat("Kept", "/w", 400)?
+        agent.save_about(p.home, old, protocol.About { standing: .Archived })?
+        p.measure()
+        server.storage.by_itself(p.desk, p.room, p.sink)
+        assert rt.exists(std.path.join(a, "shop/target")) && server.storage.tell(p.room, p.home).leaving == 0
+        put(p.at("config.json"), r#"{"clean_up": "month", "archived_stay": "year"}"#)?
+        server.storage.by_itself(p.desk, p.room, p.sink)
+        assert !rt.exists(std.path.join(a, "shop/target")) && rt.exists(std.path.join(b, "shop/target"))
+        // Its user is told first, and a week later it goes.
+        let said = 0u64
+        while p.notes.ready() is .Some(n) { match n { .Stored { says } => if says.contains("1 archived chat that nobody used for a year goes in a week") { said += 1 }, .Leave(_) => said += 9, _ => {} } }
+        assert said == 1 && server.storage.tell(p.room, p.home).leaving == 1
+        p.room.in.with_mutex { mut s => s.past.told[0].at -= 8 * agent.keeps.DAY_MS }
+        server.storage.by_itself(p.desk, p.room, p.sink)
+        let gone: Vec<str> = []
+        while p.notes.ready() is .Some(n) { if n is .Leave(ids) { gone = ids.clone() } }
+        assert gone == [old.clone()] && !gone.contains(kept)
+        // One that was brought back meanwhile stays.
+        agent.save_about(p.home, old, protocol.About {})?
+        server.storage.by_itself(p.desk, p.room, p.sink)
+        assert server.storage.tell(p.room, p.home).leaving == 0
+    }
+}
+
+test "over a size the longest unused go first" {
+    let all: Vec<protocol.StoredThing> = []
+    for (mark, gb, used) in [("new", 4u64, 30u64), ("old", 2, 10), ("older", 1, 5), ("held", 9, 1)] {
+        all.push(protocol.StoredThing { mark: mark.clone(), kind: .Builds, bytes: gb * 1_000_000_000, used, hold: if mark == "held" { .Unsaved } else { .None } })
+    }
+    assert server.storage.goes_by_itself(all, "large") == ["older", "old"]
+    assert server.storage.goes_by_itself(all, "never").is_empty()
+}

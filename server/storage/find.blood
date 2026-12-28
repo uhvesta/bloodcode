@@ -1,0 +1,281 @@
+/// What there is of each kind. This is the one table of them: the page, the terminal, the command and
+/// what goes by itself all read what stands here.
+namespace server.storage
+
+@derive(serde.Json, Eq, Show)
+struct Thing {
+    @serde.Json(required: true) kind: protocol.StoreKind
+    name: str = ""
+    /// What it is all in, to look at, and by which it is known.
+    path: str = ""
+    /// What of it goes.
+    parts: Vec<Part> = []
+    bytes: u64 = 0
+    used: u64 = 0
+    part: str = ""
+    session: str = ""
+    pull: str = ""
+    /// What held it when it was measured.
+    @serde.Json(default: true) hold: protocol.StoreHold = .None
+    why: str = ""
+    /// It is over, whenever it was used last.
+    over: bool = false
+    /// By this a chat is known not to have changed.
+    stamp: str = ""
+}
+
+/// What the server knows it by, which tells nothing of where it is.
+fn Thing.mark(t: Thing) -> str { std.text.fmt_hex_u64(std.hash.fnv1a("${t.kind.key()} ${t.path}"), 16) }
+
+/// What it is looked for with.
+struct Search {
+    home: str
+    env: Map<str, str>
+    chats: Vec<(agent.SessionInfo, protocol.About)> = []
+    pulls: Vec<server.prs.Kept> = []
+    /// Local pull requests that are open.
+    open: Set<str> = Set.new()
+    /// What builds made in each folder.
+    builds: Map<str, Vec<Part>> = Map.new()
+    before: Map<str, Thing> = Map.new()
+    /// The repositories elsewhere with a worktree in a folder that goes.
+    elsewhere: Vec<str> = []
+}
+
+fn Search.new(d: server.folder.Desk, before: Vec<Thing>) -> Search needs { rt.World } {
+    let home = rt.canonical(d.home) ?? d.home.clone()
+    let s = Search { home, env: d.env.clone() }
+    let all = d.shelf.list(d.home)
+    for b in d.shelf.beside(d.home) { if !all.any({ o => o.id == b.id }) { all.push(b.clone()) } }
+    for one in all { s.chats.push((one.clone(), d.shelf.about(d.home, one.id))) }
+    s.pulls = server.prs.all_kept(d.home)
+    for p in server.prs.all(d.shelf, d.home, d.env) { if p.is_open() { let _ = s.open.insert(p.name.clone()) } }
+    for t in before { if t.stamp != "" { s.before.insert(t.path.clone(), t.clone()) } }
+    s
+}
+
+/// What of a pull request waits for its user, in words, or nothing.
+fn Search.waits(s: Search, k: server.prs.Kept) -> str {
+    let n: u64 = 0
+    for t in k.threads { if t.stands is .Unsent { n += 1 } }
+    if n > 0 { return "${text.plural(n, "comment")} ${if n == 1 { "wasn't" } else { "weren't" }} sent" }
+    if s.open.contains(k.name) { "${protocol.Pull { name: k.name.clone() }.number()} is open" } else { "" }
+}
+
+/// Why the work in a folder keeps what builds made there, too: whoever goes on with it wants those.
+priv fn Search.unsaved(s: Search, space: str) -> str needs { rt.World } {
+    let (all, _) = agent.unsaved(space)
+    let said: Vec<str> = []
+    let (files, commits, stashes, unread) = (0u64, 0u64, 0u64, false)
+    for u in all { files += u.files ?? 0; commits += u.commits; stashes += u.stashes; if u.files is .None { unread = true } }
+    if unread { said.push("Git can't read it") }
+    if files > 0 { said.push("${text.plural(files, "file")} ${are(files)} committed") }
+    if commits > 0 { said.push("${text.plural(commits, "commit")} ${are(commits)} pushed") }
+    if stashes > 0 { said.push("it has ${text.plural(stashes, "stash")}") }
+    std.text.join(said, ", ")
+}
+
+priv fn are(n: u64) -> str { if n == 1 { "isn't" } else { "aren't" } }
+
+/// The chat that used something in a folder last.
+fn Search.last_in(s: Search, folder: str) -> (str, u64) {
+    let (id, at) = ("", 0u64)
+    for (c, _) in s.chats { if rt.is_in(c.cwd, folder) && c.used >= at { id = c.id.clone(); at = c.used } }
+    (id, at)
+}
+
+fn Search.held_by(s: Search, space: str) -> (str, str) needs { rt.World } {
+    for k in s.pulls {
+        let here = k.root != "" && rt.is_in(k.root, space) || s.chats.any({ c => c.0.id == k.owner && rt.is_in(c.0.cwd, space) })
+        if !here { continue }
+        let why = s.waits(k)
+        if why != "" { return (why, k.name.clone()) }
+    }
+    (s.unsaved(space), "")
+}
+
+/// Something in bloodcode's folder.
+priv fn Search.at(s: Search, name: str) -> str { std.path.join(s.home, name) }
+
+fn sizes(room: Room, path: str) -> Sum needs { std.sys.Fs, std.sys.Clock } { let s = Sum {}; s.add(room, path, Set.new()); s }
+
+priv fn names_in(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { let all = std.sys.Fs.list(dir) ?? []; all.sort_by { a, b => a.name.cmp(b.name) }; all }
+
+/// A thing that is one file or folder.
+priv fn single(room: Room, kind: protocol.StoreKind, path: str, name: str, part: str) -> Option<Thing> needs { std.sys.Fs, std.sys.Clock } {
+    let sum = sizes(room, path)
+    let p = part_at(path, sum.bytes)?
+    .Some(Thing { kind, name: name.clone(), path: path.clone(), bytes: sum.bytes, used: sum.newest, part: part.clone(), parts: [p] })
+}
+
+/// All of a kind as it is now.
+fn Search.of(mut s: Search, room: Room, kind: protocol.StoreKind) -> Vec<Thing> needs { rt.World } {
+    let out: Vec<Thing> = []
+    let home = s.home.clone()
+    match kind {
+        .Builds => for e in names_in(s.at("spaces")) {
+            if !(e.kind is .Dir) { continue }
+            let space = std.path.join(s.at("spaces"), e.name)
+            let made = Thing { kind, name: e.name.clone(), path: space.clone() }
+            let names: Vec<str> = []
+            for b in agent.builds_in(space) {
+                let sum = sizes(room, b)
+                if part_at(b, sum.bytes) is .Some(p) { made.parts.push(p); made.bytes += sum.bytes }
+                if !names.contains(text.leaf(b).to_owned()) { names.push(text.leaf(b).to_owned()) }
+            }
+            if made.parts.is_empty() { continue }
+            s.builds.insert(space.clone(), made.parts.clone())
+            made.part = std.text.join(names, ", ")
+            let (session, used) = s.last_in(space)
+            made.session = session
+            made.used = used
+            let (why, pull) = s.held_by(space)
+            made.pull = pull
+            if why != "" { made.why = why; made.hold = .Unsaved }
+            out.push(made)
+        }
+        .Copies => {
+            for e in names_in(s.at("pulls")) {
+                let at = std.path.join(s.at("pulls"), e.name)
+                let .Some(t) = single(room, kind, at, e.name, "pulls") else { continue }
+                if (try serde.decode<protocol.Pulled>(agent.text_of_file(at) ?? "")) is .Ok(p) {
+                    t.over = p.about.starts_with("Merged") || p.about.starts_with("Closed")
+                    if !t.over { t.part = "open" }
+                }
+                t.pull = pull_in(e.name)
+                if t.pull != "" { t.name = t.pull.clone() }
+                for k in s.pulls { if k.name == t.pull && k.threads.any({ x => x.stands is .Unsent }) { t.hold = .Unsaved; t.why = s.waits(k) } }
+                out.push(t)
+            }
+            if single(room, kind, s.at("cache/models.json"), "Lists of models", "lists") is .Some(t) { t.over = true; out.push(t) }
+            for e in names_in(s.at("cache/hooks")) { if single(room, kind, std.path.join(s.at("cache/hooks"), e.name), e.name, "hooks") is .Some(t) { t.over = true; out.push(t) } }
+            for e in names_in(s.at("runtime")) { if e.name.starts_with(".part-") { if single(room, kind, std.path.join(s.at("runtime"), e.name), "A download of the Copilot runtime that broke off", "broken") is .Some(t) { out.push(t) } } }
+        }
+        .Mirrors => {
+            let far = far_folder(s.env)
+            for host in names_in(far) { if single(room, kind, std.path.join(far, host.name), host.name, "") is .Some(t) { t.parts = []; t.hold = .Fast; t.why = "it belongs to ycode"; out.push(t) } }
+        }
+        .Rewinds => for e in names_in(s.at("snapshots")) {
+            let place = std.path.join(s.at("snapshots"), e.name)
+            let t = Thing { kind, name: e.name.clone(), path: place.clone() }
+            let root = ""
+            for d in names_in(place) {
+                if !(d.kind is .Dir) || !agent.snapshot.is_period(d.name) { continue }
+                let at = std.path.join(place, d.name)
+                let sum = sizes(room, at)
+                if part_at(at, sum.bytes) is .Some(p) { t.parts.push(p) }
+                t.bytes += sum.bytes
+                t.used = std.num.max(t.used, sum.newest)
+                root = text.trim(agent.text_of_file(std.path.join(at, "ready")) ?? "").to_owned()
+            }
+            if t.parts.is_empty() { continue }
+            if root != "" { t.name = text.leaf(root).to_owned(); t.path = root.clone(); t.over = !rt.exists(root); t.session = s.last_in(root).0 }
+            out.push(t)
+        }
+        .Outputs => for (c, _) in s.chats {
+            let dir = agent.session_dir(home, c.id)
+            let t = Thing { kind, name: called(c), path: dir.clone(), session: c.id.clone() }
+            for e in names_in(dir) {
+                if !e.name.starts_with("output-") { continue }
+                let sum = sizes(room, std.path.join(dir, e.name))
+                let .Some(p) = part_at(std.path.join(dir, e.name), sum.bytes) else { continue }
+                t.parts.push(p)
+                t.bytes += sum.bytes
+                t.used = std.num.max(t.used, sum.newest)
+            }
+            if !t.parts.is_empty() { out.push(t) }
+        }
+        .Sent => {
+            for e in names_in(s.at("received")) { if single(room, kind, std.path.join(s.at("received"), e.name), e.name, "received") is .Some(t) { out.push(t) } }
+            for e in names_in(s.at("logs")) { if single(room, kind, std.path.join(s.at("logs"), e.name), e.name, "logs") is .Some(t) { if !e.name.ends_with(".old") { t.hold = .Fast; t.why = "it is still written to" }; out.push(t) } }
+            for e in names_in(s.at("moves")) { if single(room, kind, std.path.join(s.at("moves"), e.name), "A chat on its way to another machine", "moves") is .Some(t) { t.parts = []; t.hold = .Fast; t.why = "it goes by itself after ${text.plural(agent.keeps.MOVE_DAYS, "day")}"; out.push(t) } }
+        }
+        .Chats | .Archived => {
+            let all = agent.elsewhere.kept_in(s.env)
+            for (c, a) in s.chats {
+                if (a.standing == .Archived) != (kind == .Archived) { continue }
+                let (own, said) = (agent.session_dir(home, c.id), std.path.join(all, c.id))
+                let stamp = "${c.used} ${changed(own)} ${changed(said)} ${changed(std.path.join(said, "events.jsonl"))}"
+                let bytes: u64 = 0
+                if s.before.lookup(own) is .Some(b) && b.stamp == stamp { bytes = b.bytes } else {
+                    // The whole output of commands is a line of its own.
+                    let out: Set<str> = Set.new()
+                    for e in names_in(own) { if e.name.starts_with("output-") { let _ = out.insert(std.path.join(own, e.name)) } }
+                    let sum = Sum {}
+                    sum.add(room, own, out)
+                    let more = sizes(room, said)
+                    bytes = sum.bytes + more.bytes
+                }
+                let how = if c.origin.how == agent.HANDED { "agent" } else if c.origin.is_beside() { "beside" } else { "" }
+                out.push(Thing { kind, name: called(c), path: own, bytes, used: c.used, session: c.id.clone(), part: how, hold: .Chat, stamp })
+            }
+        }
+        .Folders => {
+            for e in names_in(s.at("spaces")) {
+                if !(e.kind is .Dir) { continue }
+                let space = std.path.join(s.at("spaces"), e.name)
+                let without: Set<str> = Set.new()
+                for p in s.builds.lookup(space) ?? [] { let _ = without.insert(p.path.clone()) }
+                let sum = Sum {}
+                sum.add(room, space, without)
+                let (session, used) = s.last_in(space)
+                let t = Thing { kind, name: e.name.clone(), path: space.clone(), bytes: sum.bytes, used: if used > 0 { used } else { sum.newest }, session: session.clone(), hold: .Chat, why: s.held_by(space).0 }
+                if session == "" {
+                    if part_at(space, sum.bytes) is .Some(p) { t.parts.push(p) }
+                    t.hold = .Unsaved
+                    t.why = if t.why == "" { "no chat works there any more" } else { "${t.why}, and no chat works there any more" }
+                }
+                out.push(t)
+            }
+            // Branches beside the user's projects, in which chats work. They are the user's to delete.
+            let seen: Set<str> = Set.new()
+            for (c, _) in s.chats {
+                let .Some(top) = agent.worktree.top_of(c.cwd) else { continue }
+                if !(std.path.parent(top) ?? "").ends_with(".worktrees") || agent.main_repository(top) == top || !seen.insert(top.clone()) { continue }
+                let (session, used) = s.last_in(top)
+                let why = s.held_by(top).0
+                out.push(Thing { kind, name: text.leaf(top).to_owned(), path: top.clone(), bytes: sizes(room, top).bytes, used, session, part: "beside", hold: .Fast, why: if why == "" { "it is beside your project" } else { why } })
+            }
+        }
+        .Local => {
+            for k in s.pulls {
+                if protocol.local_of(k.name) is .None && k.threads.is_empty() { continue }
+                let t = Thing { kind, name: protocol.Pull { name: k.name.clone() }.number(), path: server.prs.path_of(home, k.name), pull: k.name.clone(), session: k.owner.clone(), used: k.sent, hold: .Chat, why: s.waits(k) }
+                for at in [server.prs.path_of(home, k.name), server.prs.copy_of(home, k.name)] { t.bytes += sizes(room, at).bytes }
+                out.push(t)
+            }
+            let shelves = server.prs.shelves(s.env)
+            if single(room, kind, shelves, "What ycode keeps of them", "shelves") is .Some(t) && t.bytes > 4096 { t.parts = []; t.hold = .Fast; t.why = "ycode shows the same ones"; out.push(t) }
+            let i = Thing { kind, name: "Intents", path: s.at("intents.json"), part: "intents", hold: .Chat }
+            for e in names_in(home) { if e.name.starts_with("intents.json") { let sum = sizes(room, s.at(e.name)); i.bytes += sum.bytes; i.used = std.num.max(i.used, sum.newest) } }
+            if i.bytes > 0 { out.push(i) }
+        }
+        .Runtime => if single(room, kind, s.at("runtime/node_modules"), "The Copilot runtime", "") is .Some(t) { t.parts = []; t.hold = .Fast; t.why = "every chat needs it"; out.push(t) }
+        .Rest => for e in names_in(home) {
+            if ["spaces", "pulls", "snapshots", "sessions", "received", "logs", "moves", "runtime", "going", "storage.json", "storage-days.json"].any({ n => n == e.name }) || e.name.starts_with("intents.json") { continue }
+            let sum = Sum {}
+            let without: Set<str> = Set.new()
+            for n in ["cache/models.json", "cache/hooks", "prs"] { let _ = without.insert(s.at(n)) }
+            sum.add(room, s.at(e.name), without)
+            if sum.bytes > 0 { out.push(Thing { kind, name: e.name.clone(), path: s.at(e.name), bytes: sum.bytes, used: sum.newest, hold: .Fast, why: "Bloodcode works with it" }) }
+        }
+    }
+    out
+}
+
+/// The pull request whose copy is called that, as [[server.pulls.kept_pull]] names it.
+priv fn pull_in(file: str) -> str {
+    let i: u64 = file.rfind("+") ?? return ""
+    let (repo, n) = (file[0..i].clone(), file[i + 1..].clone())
+    "${repo.replace("+", "/")}#${n.replace(".json", "")}"
+}
+
+priv fn called(c: agent.SessionInfo) -> str { if c.called() == "" { "New chat" } else { c.called() } }
+
+priv fn changed(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(st) { "${st.modified.ns}+${st.len}" } else { "" } }
+
+/// Where ycode keeps its copies of projects on other machines.
+priv fn far_folder(env: Map<str, str>) -> str {
+    let set = env.lookup("XDG_CACHE_HOME") ?? ""
+    "${if set.starts_with("/") { set } else { "${env.lookup("HOME") ?? ""}/.cache" }}/ycode/far"
+}
