@@ -41,7 +41,7 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 |---|---|---|
 | Resume, continue, name, search | Yes | `/resume`, `-c`, `-r`, `/rename`; every folder in one table, this one first, by source, sorted, searched by name and by what was said. Sessions of Copilot CLI are in it and go on in a copy. The agent finds what was said in all of them |
 | A fresh start | Yes | `/clear` or `/new`: the same folder, model and mode; the session before stays |
-| Fork, rewind, undo, diff | Yes | The conversation, the files or both, and a rewind can be taken back |
+| Fork, rewind, undo, diff | Yes | The conversation, the files or both. A rewind can be taken back, and `/unrewind` goes to any place that was rewound from |
 | Delete, clean up | Yes | `bloodcode sessions remove ID`, `--older DAYS` |
 | Export | Yes | `/export` to Markdown. A page, a gist or a link is for you to make from it |
 | Worktrees | Yes | `-w BRANCH`, with `.worktreeinclude` |

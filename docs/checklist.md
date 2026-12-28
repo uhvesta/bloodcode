@@ -273,6 +273,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/machine [USER@BOX]` · sessions on other computers, over ssh | x | x | x |
 | `/move [MACHINE\|stop]` · move this session to another machine, with its conversation and its code | x | x | x |
 | `/rewind` · go back to an earlier message, with or without the files | x | x | x |
+| `/unrewind` · go back to where you were before a rewind; lists all that you rewound from. Only here | x | x | |
 | `/retry` · go on from where the model failed | x | x | x |
 | `/undo` · put back the files the last turn changed | x | x | x |
 | `/fork` · go on in a copy, from here or an earlier message | x | x | x |
@@ -660,6 +661,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.permissions` · What runs without asking | x | x | x |
 | `session.plan` · Asks for a `plan` event: what going back would do to the files. `at` is a message, or `back` for the last rewind | x | x | x |
 | `session.points` · Asks for a `points` event: the messages to go back to | x | x | x |
+| `session.places` · Asks for a `places` event: the conversations that were left with a rewind. Only here | x | x | |
 | `session.prompt` · Sends a message. While the model works, it reaches the model at its next step, or with `queue` once the turn is over. … | x | x | x |
 | `session.quota` · Asks for a `quota` event: what the account has used | x | x | x |
 | `session.read_pill` · What a pill holds, answered by `pill_read` | x | x | x |
@@ -764,6 +766,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `changed` · Files that a turn changed. | x | x | x |
 | `diff` · Those changes as Git writes them | x | x | x |
 | `points` · The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or … | x | x | x |
+| `places` · The conversations that were left with a rewind, or for another one of them, the last one at the end. Only here | x | x | |
 | `plan` · What a rewind would do to the files. `left` can't be put back; `why` says why there is nothing. | x | x | x |
 | `moved` · The conversation goes on in the session `to`. `how` is `fork`, `rewind` or `back`, and `text` the message a rewind went … | x | x | x |
 | `device` · Sign in by entering `code` at `url`. Without a code, opening `url` is enough. | x | x | x |

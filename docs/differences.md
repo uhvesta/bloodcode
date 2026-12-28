@@ -51,6 +51,10 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - An intent can be written as Markdown, with a title and headings, and is read like one with lines such as `Done when:`.
 - An agent begins with an intent that was signed off without Run, and has shown something of it before it says that it is done.
 
+## Going back
+
+- `/unrewind` is only here, and so are the numbers and times in the lists of `/rewind` and `/fork`. `turns.json` has three more fields for it (`left`, `steps`, `came`) and one for a copy (`began`), which the Rust app leaves out when it writes the file.
+
 ## Changes and reviews
 
 - The look of ycode (`review_look`), a review over the window in the terminal, what langserve finds in a change with its settings (`langserve_…`), and the themes for code (`code_dark`, `code_light`) are only here. By themselves changes look as in the Rust app, with langserve's words beside the code.

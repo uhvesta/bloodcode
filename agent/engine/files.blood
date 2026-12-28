@@ -18,6 +18,8 @@ enum FileWork {
     Plan { at: str }
     Restore { at: str, talk: bool, to: str, seen: str, paths: Vec<str> }
     Diff { turn: str, since: bool }
+    /// Which files of the conversations that were left can be brought back.
+    Places
     /// What a command of session `who` changed, for somebody who looks on.
     Seen { who: str }
 }
@@ -47,6 +49,8 @@ struct Files {
     /// A copy of the conversation that waits for those of the files, or it would go without the
     /// last turn's: up to which message, and whether it is for a rewind.
     branch: Option<(str, bool)> = .None
+    /// The conversation that is to go on once the last turn's files are copied.
+    goes: Option<str> = .None
     /// Turns whose copy takes too long after that time for commands to wait.
     late: Vec<(u64, u64)> = []
 }
@@ -98,6 +102,11 @@ priv fn Files.task(f: Files, w: FileWork) -> Option<agent.turns.Task> {
         .Plan { at } => {
             let turns = f.turns.taken_back(at)
             if turns.is_empty() { .None } else { .Some(.Plan { turns }) }
+        }
+        .Places => {
+            let trees: Set<str> = Set.new()
+            for l in f.turns.left { for s in f.turns.steps_since(l.session) ?? [] { let _ = trees.insert(s.before.tree.clone()); let _ = trees.insert(s.after.tree.clone()) } }
+            if trees.is_empty() { .None } else { .Some(.Look { trees: trees.items_view().to_vec() }) }
         }
         .Restore { to, seen, paths, .. } => .Some(.Restore { to: to.clone(), seen: seen.clone(), paths: paths.clone() })
         .Diff { turn, since } if since => {
@@ -223,7 +232,9 @@ fn Engine.let_go(mut e: Engine) needs { rt.World } {
     if e.files.holds() { return }
     let held = std.mem.replace(mut e.held, [])
     for (who, spec) in move held { e.start_job(who, spec) }
-    if !e.files.unsettled() && std.mem.replace(mut e.files.branch, .None) is .Some(b) { e.branch(b.0, b.1) }
+    if e.files.unsettled() { return }
+    if std.mem.replace(mut e.files.branch, .None) is .Some(b) { e.branch(b.0, b.1) }
+    if std.mem.replace(mut e.files.goes, .None) is .Some(to) { e.go_over(to, .None) }
 }
 
 /// Copying the files takes too long for commands to wait.
@@ -286,6 +297,7 @@ priv fn Engine.use_copy(mut e: Engine, move w: FileWork, move o: agent.turns.Out
             e.tell(.Plan { at: at.clone(), files, left, why: "" })
         }
         .Diffed(t) => if w is .Diff { turn, since } { e.tell(.Diff { turn: turn.clone(), since, text: t }) }
+        .Lacks(lost) => e.tell_places(lost, "")
         .Restored { files, count, failed } => if w is .Restore { at, talk, .. } {
             e.files.planned = .None
             e.note("$count file${if count == 1 { " was" } else { "s were" }} put back.")
@@ -304,8 +316,12 @@ priv fn Engine.not_copied(mut e: Engine, w: FileWork, why: str) needs { rt.World
         .Warm | .Before { .. } | .After { .. } | .Seen { .. } => {}
         .Plan { at } => {
             e.files.planned = .None
-            e.tell(.Plan { at: at.clone(), files: [], left: [], why: why.clone() })
+            // Where nothing was done to the files since then, nothing is missing.
+            let same = e.files.turns.steps_since(at) is .Some(s) && s.is_empty()
+            let why = if same { "" } else if e.files.off == "" && e.files.turns.left_at(at) is .Some(_) && e.files.turns.steps_since(at) is .None { NOT_KEPT } else { why.clone() }
+            e.tell(.Plan { at: at.clone(), files: [], left: [], why })
         }
+        .Places => e.tell_places([], why)
         .Diff { turn, since } => e.tell(.Diff { turn: turn.clone(), since, text: "The changes can't be shown: $why." })
         .Restore { .. } => {
             e.files.planned = .None
@@ -327,22 +343,115 @@ priv fn Engine.no_copies(mut e: Engine, why: str, lasts: bool) needs { rt.World 
     if !known { e.note("/undo and /rewind can't put files back in this project: $why. Files that Git ignores don't count.") }
 }
 
+/// Why the files of a conversation can't be brought back that was left before this was kept.
+priv const NOT_KEPT: str = "nobody wrote down what happened to them since then"
+/// How much of a message a list needs, in letters.
+priv const MOST_TOLD: u64 = 4000
+
+/// Makes sure that all that rewinds left are in the list, also from before there was one, and none
+/// that is gone.
+priv fn Engine.know_left(mut e: Engine) needs { rt.World } {
+    let home = e.core.opts.home.clone()
+    let was = e.files.turns.left.clone()
+    let left = was.clone()
+    left.retain { l => agent.load_session(home, l.session) is .Some(_) }
+    for k in agent.kin_of(home, e.core.session) {
+        let id = k.info.id.clone()
+        let i = left.find_index { l => l.session == id }
+        // It is as it was when it was left.
+        if i is .Some(i) && left[i].at > 0 && k.info.used <= left[i].at { continue }
+        let theirs = agent.turns.Turns.load(home, id).0
+        let ids: Vec<str> = []
+        for t in theirs.turns { if t.event != "" { ids.push(t.event.clone()) } }
+        let own = true
+        if k.info.origin.rewound() is .Some(from) {
+            own = theirs.has_own()
+            if own && theirs.began == 0 {
+                // One from before that was kept.
+                let above = agent.turns.Turns.load(home, from).0
+                own = above.turns.is_empty() || above.lacks(ids) > 0
+            }
+        }
+        let events = std.path.join(std.path.join(agent.elsewhere.kept_in(e.env), id), "events.jsonl")
+        let l = agent.turns.Left {
+            session: id, at: k.at, count: if own { std.num.max(e.files.turns.lacks(ids), 1) } else { 0 }
+            text: if own { text.first_chars(agent.elsewhere.last_words(events), MOST_TOLD).to_owned() } else { "" }
+        }
+        // Whoever left it wrote down what was done to the files since, unless it went on by itself.
+        if i is .Some(i) { left[i] = agent.turns.Left { step: left[i].step, bare: left[i].bare || left[i].at > 0, ..l } } else { left.push(agent.turns.Left { bare: true, ..l }) }
+    }
+    left.sort_by { a, b => a.at.cmp(b.at) }
+    if left == was { return }
+    e.files.turns.left = left
+    e.save_turns()
+}
+
+/// Tells which conversations were left. The copies of files in `lost` are gone, and `why` says why
+/// there are none at all, if so.
+priv fn Engine.tell_places(mut e: Engine, lost: Vec<str>, why: str) needs { rt.World } {
+    let now = agent.now_ms()
+    let list: Vec<protocol.Place> = []
+    for l in e.files.turns.left {
+        // All that was said there is in another one.
+        if l.count == 0 { continue }
+        let steps = e.files.turns.steps_since(l.session)
+        let lacks = if steps is .Some(s) {
+            if s.is_empty() { "" } else if why != "" { why.clone() }
+            else if s.any({ f => lost.contains(f.before.tree) || lost.contains(f.after.tree) }) { "the copies from then are gone" } else { "" }
+        } else { NOT_KEPT }
+        list.push(protocol.Place { session: l.session.clone(), text: e.core.picked_up(l.text), ago: now.saturating_sub(l.at), messages: l.count, why: lacks })
+    }
+    e.tell(.Places { list })
+}
+
+/// What there is to say of this conversation once it is left. `lacks` says how many of these
+/// messages the other one hasn't.
+priv fn Engine.as_left(e: Engine, lacks: Vec<str> -> u64) -> agent.turns.Left needs { rt.World } {
+    let all = e.core.all_points()
+    let own = !all.is_empty() && (e.origin.rewound() is .None || e.files.turns.has_own())
+    agent.turns.Left {
+        session: e.core.session.clone(), at: agent.now_ms(), bare: !own
+        text: if own { text.first_chars(all[all.len() - 1].text, MOST_TOLD).to_owned() } else { "" }
+        count: if own { std.num.max(lacks([p.id.clone() for p in all]), 1) } else { 0 }
+    }
+}
+
 /// Leaves this session for one that ends before the message `at`, or for the one that was left at
-/// the last rewind. `files` is what was done to the files on the way.
+/// the last rewind, or for another one that was left. `files` is what was done to the files on the way.
 priv fn Engine.go_back(mut e: Engine, at: str, move files: Option<agent.snapshot.TurnFiles>) needs { rt.World } {
-    if at != agent.turns.BACK {
+    if at != agent.turns.BACK && e.files.turns.left_at(at) is .None {
         e.files.done = files
         return e.branch(at, true)
     }
-    let to = if e.files.turns.back is .Some(b) { b.session.clone() } else { "" }
+    let to = if at != agent.turns.BACK { at.clone() } else if e.files.turns.back is .Some(b) { b.session.clone() } else { "" }
     if to == "" { return }
+    e.go_over(to, files)
+}
+
+/// Has the conversation `to`, which was left, go on in place of this one.
+priv fn Engine.go_over(mut e: Engine, to: str, move files: Option<agent.snapshot.TurnFiles>) needs { rt.World } {
+    if e.files.unsettled() {
+        e.files.goes = .Some(to.clone())
+        return
+    }
+    let home = e.core.opts.home.clone()
     // Both were one until then, and what this one used since then stays used.
-    e.core.ledger.save(e.core.opts.home, to)
-    e.origin.undone = true
-    e.save()
+    e.core.ledger.save(home, to)
     // Unless somebody went on there all the same.
-    if agent.load_session(e.core.opts.home, to) is .Some(was) && was.used <= e.created { e.hand_over(to) }
-    e.tell(.Moved { to, how: agent.turns.BACK, text: "" })
+    let then = if e.files.turns.left_at(to) is .Some(i) && !e.files.turns.left[i].bare { e.files.turns.left[i].at } else { 0 }
+    if agent.load_session(home, to) is .Some(was) && (was.origin.undone || was.used <= std.num.max(then, e.created)) { e.hand_over(to) }
+    e.save()
+    agent.goes_over(home, e.core.session, to)
+    let theirs = agent.turns.Turns.load(home, to).0
+    let me = e.as_left({ ids => theirs.lacks(ids) })
+    let (left, steps) = e.files.turns.leave(me, to, files)
+    theirs.left = left
+    theirs.steps = steps
+    theirs.came = theirs.turns.len()
+    theirs.save(home, to)
+    // The CLI's list has the one that goes on, once something is said there.
+    agent.keep_out(e.env, e.core.session)
+    e.tell(.Moved { to: to.clone(), how: agent.turns.BACK, text: me.text.clone() })
 }
 
 /// Asks the runtime for a copy of the conversation up to the message `at`, or all of it.
@@ -418,16 +527,30 @@ fn Engine.branched(mut e: Engine, move b: agent.Branched) needs { rt.World } {
     let own: Vec<agent.OwnCall> = []
     for o in e.core.own { if b.at == "" || o.after == "" || turns.any({ t => t.event == o.after }) { own.push(o.clone()) } }
     if !own.is_empty() { agent.save_own(home, b.id, own) }
-    let back: Option<agent.turns.Back> = if b.rewind { .Some(agent.turns.Back { session: e.core.session.clone(), files: std.mem.replace(mut e.files.done, .None) }) } else { .None }
-    (agent.turns.Turns { turns, back }).save(home, b.id)
+    let new = agent.turns.Turns { turns, came: turns.len(), began: turns.len() }
+    if b.rewind {
+        let done = std.mem.replace(mut e.files.done, .None)
+        let me = e.as_left({ ids => ids.len() - (ids.find_index({ i => i == b.at }) ?? ids.len()) })
+        let (left, steps) = e.files.turns.leave(me, b.id, done)
+        new.left = left
+        new.steps = steps
+        new.back = .Some(agent.turns.Back { session: e.core.session.clone(), files: done })
+    }
+    new.save(home, b.id)
 }
 
 /// The commands that look at or change where the session stands.
 fn Engine.travel(mut e: Engine, move c: protocol.Command) needs { rt.World } {
     if c is .Points {
         let list = e.core.all_points()
+        let now = agent.now_ms()
+        for p in mut list { if p.at > 0 { p.ago = .Some(now.saturating_sub(p.at)) } }
         for i in 0..list.len() { list[i].files = if e.files.turns.find(list[i].id) is .Some(at) { e.files.turns.turns[at].files.clone() } else { [] } }
         return e.tell(.Points { list, back: e.files.turns.back_kind(), why: if e.files.off != "" { e.files.off.clone() } else { e.files.missed.clone() } })
+    }
+    if c is .Places {
+        e.know_left()
+        return e.begin_copy(.Places)
     }
     if c is .Diff { turn, since } { return e.begin_copy(.Diff { turn: turn.clone(), since }) }
     // A copy takes nothing away from the one that it is made of, which goes on.
@@ -438,7 +561,7 @@ fn Engine.travel(mut e: Engine, move c: protocol.Command) needs { rt.World } {
     if !e.core.ready { return e.note("The session isn't open yet. Try again in a moment.") }
     let known = match c {
         .Fork { at } => at == "" || e.core.has_point(at)
-        .Plan { at } | .Rewind { at, .. } => at == agent.turns.BACK && e.files.turns.back is .Some(_) || e.core.has_point(at)
+        .Plan { at } | .Rewind { at, .. } => at == agent.turns.BACK && e.files.turns.back is .Some(_) || e.files.turns.left_at(at) is .Some(_) || e.core.has_point(at)
         _ => true
     }
     if !known { return e.error("There is no such message to go back to.") }

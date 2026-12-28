@@ -221,10 +221,11 @@ Commands all take `session`:
 | `session.context` | | Asks for a `context` event: what fills the context |
 | `session.rename` | `title` | |
 | `session.points` | | Asks for a `points` event: the messages to go back to |
+| `session.places` | | Asks for a `places` event: the conversations that were left with a rewind, to go back to |
 | `session.stir` | | The user is about to say something. A session that let go of its runtime gets it back now, so the message doesn't wait for that |
 | `session.fork` | `at` (optional) | Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy |
-| `session.plan` | `at` | Asks for a `plan` event: what going back would do to the files. `at` is a message, or `back` for the last rewind |
-| `session.rewind` | `at`, `talk`, `files`, `mine` | Goes back to before the message `at`. With `files`, the files become what the last plan for `at` said, but not those marked `mine` unless `mine` is true. With `talk`, the conversation goes on in a copy that a `moved` event names |
+| `session.plan` | `at` | Asks for a `plan` event: what going back would do to the files. `at` is a message, `back` for the last rewind, or the `session` of a place |
+| `session.rewind` | `at`, `talk`, `files`, `mine` | Goes back to before the message `at`, or to a place that was left. With `files`, the files become what the last plan for `at` said, but not those marked `mine` unless `mine` is true. With `talk`, the conversation goes on in a copy that a `moved` event names |
 | `session.diff` | `turn`, `since` | Asks for a `diff` event. With `since` it has what came after the turn too, and with no `turn` then all that the session changed |
 | `session.add_dir` | `path` | Another folder that belongs to the work |
 | `session.mcp` | | Asks for an `mcp` event: the MCP servers and how they are |
@@ -267,9 +268,10 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 | `reminds` | `session`, `title`, `due` | An intent waits for its user and is due tomorrow, or was already. The same clients get it, once for each day that it is given |
 | `intents` | | Something in the tree of intents or the inbox is different. It belongs to no session, and only clients that asked for it with `intents.get` get it |
 | `notes` | `threads` | The comments on lines of the changes, all of them, whenever one is different, and when a session that has some is opened |
-| `points` | `list` of `id`, `text`, `files`; `back` | The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or nothing |
+| `points` | `list` of `id`, `text`, `files`, `ago`; `back` | The user's messages, oldest first. `ago` is how many milliseconds ago each was sent, where that is known. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or nothing |
+| `places` | `list` of `session`, `text`, `ago`, `messages`, `why` | The conversations that were left with a rewind, or for another one of them, the last one at the end: the last message there, how many milliseconds ago it was left, and how many messages it has that the one it was left for hadn't. `why` says why the files from then can't come back, if they can't |
 | `plan` | `at`, `files`, `left`, `why` | What would happen to the files; `mine` marks one that also changed outside the turns. `left` can't be put back. `why` says why there are no copies |
-| `moved` | `to`, `how` (`fork`, `rewind`, `back`), `text` | The copy is the session `to`, for the front end that asked to open with `resume`. The old one stays as it is. `text` is the message a rewind went back to |
+| `moved` | `to`, `how` (`fork`, `rewind`, `back`), `text` | The copy is the session `to`, for the front end that asked to open with `resume`. The old one stays as it is. `text` is the message a rewind went back to, and with `back` the last one of what was left for it, if anything was said there |
 | `model_changed` | `id`, `effort`, `waited` | With `waited` it was asked for a while ago |
 | `mode` | `mode`, `permissions` | Either has changed |
 | `rules` | `list` of `verdict`, `rule`, `keep`, and `from` for one that is another program's | The rules in force |
