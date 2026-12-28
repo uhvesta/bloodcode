@@ -47,6 +47,11 @@ func mouse(_ t: CGEventType, _ p: CGPoint, _ b: CGMouseButton = .left, _ count: 
     e.post(tap: .cghidEventTap)
     rest(30)
 }
+/// A picture of all of the screen while something is on its way, where one is asked for.
+func shot() {
+    guard let f = ProcessInfo.processInfo.environment["SHOT"] else { return }
+    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); p.arguments = ["-x", f]; try? p.run(); p.waitUntilExit()
+}
 func walk(_ from: CGPoint, _ to: CGPoint, _ t: CGEventType) {
     for i in 1...20 { let k = CGFloat(i) / 20; mouse(t, CGPoint(x: from.x + (to.x - from.x) * k, y: from.y + (to.y - from.y) * k)) }
 }
@@ -121,7 +126,9 @@ case "double":
 case "other": let p = place(0); mouse(.mouseMoved, p); mouse(.rightMouseDown, p, .right); mouse(.rightMouseUp, p, .right)
 case "drag":
     let a = place(0), b = place(2)
-    mouse(.mouseMoved, a); mouse(.leftMouseDown, a); walk(a, b, .leftMouseDragged); mouse(.leftMouseUp, b)
+    mouse(.mouseMoved, a); mouse(.leftMouseDown, a); walk(a, b, .leftMouseDragged)
+    if ProcessInfo.processInfo.environment["SHOT"] != nil { rest(400); shot() }
+    mouse(.leftMouseUp, b)
 case "wheel":
     mouse(.mouseMoved, place(0))
     CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 1, wheel1: Int32(number(2)), wheel2: 0, wheel3: 0)!.post(tap: .cghidEventTap)
@@ -225,10 +232,7 @@ case "files":
         rest(500)
         mouse(.mouseMoved, from); mouse(.leftMouseDown, from); rest(100)
         walk(from, to, .leftMouseDragged); rest(400)
-        // A picture of it on its way.
-        if let f = ProcessInfo.processInfo.environment["SHOT"] {
-            let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); p.arguments = ["-x", f]; try? p.run(); p.waitUntilExit()
-        }
+        shot()
         mouse(.leftMouseDragged, to); mouse(.leftMouseUp, to)
         for _ in 0..<40 { rest(100); if v.over { exit(0) } }
         stop("The drag never came to an end.")

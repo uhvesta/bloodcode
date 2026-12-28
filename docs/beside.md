@@ -11,22 +11,22 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Plan mode | Yes | `/plan`, `--plan`: what may change something is asked about; the plan is carried out in chat or autopilot, or changed by words. `plan_model` plans with another model |
 | Steering, queueing, interrupting | Yes | A message reaches the model at its next step, Ctrl-Q keeps it for the end, Esc stops |
 | Questions with choices | Yes | The `ask` tool, for one or several at once, with one answer or a few to pick; `questions: false` takes it away. MCP servers ask with a form of their own (elicitation), whose fields can be words, numbers, yes or no and choices. To decline and to cancel are two answers |
-| Side question | Yes | `/btw`, and `/side` for a chat that is kept beside the session. It gets the end of the conversation and the path of the whole of it. Another model for one or, with `side_model`, for all; `/clear` and `/compact` by itself; the earlier ones are kept and found again |
-| Intent | Yes | `@intent`: found out in a chat beside the session, made a spec by a skill when the user says so, then pinned: said once, put back word for word after a summary, given to sub-agents |
+| Side question | Yes | `/btw`, and `/side` for a chat that is kept beside the chat. It gets the end of the conversation and the path of the whole of it. Another model for one or, with `side_model`, for all; `/clear` and `/compact` by itself; the earlier ones are kept and found again |
+| Intent | Yes | `@intent`: found out in a side chat, made a spec by a skill when the user says so, then pinned: said once, put back word for word after a summary, given to sub-agents |
 | Outcomes that agents work towards | Yes | [Intents](intents.md): a chat becomes one, agents work through the tree of them, another one tries what was made without seeing the code, and what needs you stands in a view of its own. Off with one setting |
-| Questions on anything | Yes | `@ask WHY` in the message box opens [one chat](commands.md#ask) that goes along with you, from session to session and into reviews. `@ask WHY` in a comment on a line, in a review of the desktop app or the terminal, or in review-base: another chat with its own model answers in the thread. Prompt, tools and model of each kind of chat, for each model, in the settings, and [kinds of your own](profiles.md#other-kinds-of-chats) |
+| Questions on anything | Yes | `@ask WHY` in the message box opens [one chat](commands.md#ask) that goes along with you, from chat to chat and into reviews. `@ask WHY` in a comment on a line, in a review of the desktop app or the terminal, or in review-base: another chat with its own model answers in the thread. Prompt, tools and model of each kind of chat, for each model, in the settings, and [kinds of your own](profiles.md#other-kinds-of-chats) |
 | Loops and later messages | Yes | `/every`, `/after`, `/schedules`. A model that paces its own loop is `/goal` |
 | Review, init | Yes | `/review`, `/init` are messages like any other. More of them are skills to add |
 | Handing a change over for review | Yes | A pull request on your machine, in [review-base](https://github.com/uhvesta/knowledge-base) where it is installed, always with the same sections. Your comments there go to the agent, and it answers in the thread |
 | Task list tool, thinking keywords, prompt suggestions, recaps | No | Each costs tokens in every request or a model call that nobody asked for. A plan or a file does it when it is needed |
-| Fleet, dynamic workflows, agent teams, side agents | No | The model starts up to six sub-agents at once by itself, and those start their own; each is a session in the tree that you can go on with, and other sessions stay independent |
+| Fleet, dynamic workflows, agent teams, side agents | No | The model starts up to six sub-agents at once by itself, and those start their own; each is a chat in the tree that you can go on with, and other chats stay independent |
 
 ## What runs without asking
 
 | | Here | How, or why not |
 |---|---|---|
 | Modes: ask, accept edits, judge, everything, never ask | Yes | `ask`, `edits`, `auto`, `all`, `never`; Ctrl-P, `/permissions`, `--permissions`, `--yolo` |
-| Allow, ask and deny rules | Yes | For a session, a project or everywhere, in the settings, on the command line and from the question itself. They come first in every mode |
+| Allow, ask and deny rules | Yes | For a chat, a project or everywhere, in the settings, on the command line and from the question itself. They come first in every mode |
 | Read-only commands without a question | Yes | A command line is parsed and compared with a list of commands and options that only read; anything else is asked about |
 | Folders outside the project, `/add-dir` | Yes | Writing there is asked about |
 | Answer with a reason, edit the rule | Yes | Words refuse and say why |
@@ -35,18 +35,18 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Rules for single web addresses, masks for secrets, a proxy | No | The sandbox takes the network away whole; more needs a proxy of its own |
 | An organization's managed settings | Partly | The runtime applies GitHub's, and bloodcode obeys when they forbid running without asking |
 
-## Sessions
+## Chats
 
 | | Here | How, or why not |
 |---|---|---|
-| Resume, continue, name, search | Yes | `/resume`, `-c`, `-r`, `/rename`; every folder in one table, this one first, by source, sorted, searched by name and by what was said. Sessions of Copilot CLI are in it and go on in a copy. The agent finds what was said in all of them |
-| A fresh start | Yes | `/clear` or `/new`: the same folder, model and mode; the session before stays |
+| Resume, continue, name, search | Yes | `/resume`, `-c`, `-r`, `/rename`; every folder in one table, this one first, by source, sorted, searched by name and by what was said. Chats of Copilot CLI are in it and go on in a copy. The agent finds what was said in all of them |
+| A fresh start | Yes | `/clear` or `/new`: the same folder, model and mode; the chat before stays |
 | Fork, rewind, undo, diff | Yes | The conversation, the files or both. A rewind can be taken back, and `/unrewind` goes to any place that was rewound from |
 | Delete, clean up | Yes | `bloodcode sessions remove ID`, `--older DAYS` |
 | Export | Yes | `/export` to Markdown. A page, a gist or a link is for you to make from it |
 | Worktrees | Yes | `-w BRANCH`, with `.worktreeinclude` |
-| Several sessions, detached ones | Yes | Each window has its own, `/detach` leaves one at work, and any front end can join it |
-| Cloud sessions, delegating to GitHub, steering from a phone, sync | No | Services of their own. `gh` does what a pull request needs |
+| Several chats, detached ones | Yes | Each window has its own, `/detach` leaves one working, and any front end can join it |
+| Cloud chats, delegating to GitHub, steering from a phone, sync | No | Services of their own. `gh` does what a pull request needs |
 
 ## Context
 
@@ -67,7 +67,7 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Long context | Yes | `NAME:long`, for models that have it |
 | A provider of your own | Yes | `provider`: what speaks like OpenAI, Azure or Anthropic, through the runtime |
 | Models for planning, judging and sub-agents | Yes | `plan_model`, `judge_model`, `model` of a named agent, or name one when you ask for a sub-agent |
-| Credits and quota | Yes | The session's in the bottom line and each turn's at its end, which `show_credits` turns off; `/usage`, by turn, model, sub-agent and side chat; `most_credits` limits what each message, goal or Run may use |
+| Credits and quota | Yes | The chat's in the bottom line and each turn's at its end, which `show_credits` turns off; `/usage`, by turn, model, sub-agent and side chat; `most_credits` limits what each message, goal or Run may use |
 | Keeping the prompt cache during long tools | Yes | `keep_warm`, with the times by model in [cache.toml](../README.md#keeping-the-cache-warm) |
 | Changing the model when one is overloaded, second opinions, fused models | No | The runtime tries again. `/model` is a word away |
 
@@ -78,9 +78,9 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Skills | Yes | The usual folders of both, the shared `.agents/skills`, and the plugins that are on in either; the model gets one line for each. `/skills` adds and switches them |
 | Slash commands of your own | Yes | Markdown files with `$ARGUMENTS` and `$1` |
 | Sub-agents that start their own | Yes | Three levels, or up to 5 with `agent_depth`; they share the six places |
-| Named agents | Yes | As sub-agents, or for the whole session with `--agent` or `/agents NAME` |
+| Named agents | Yes | As sub-agents, or for the whole chat with `--agent` or `/agents NAME` |
 | Hooks | Yes | Run by the Copilot runtime, in its format and in Claude Code's |
-| MCP servers | Yes | Local and over HTTP, sign-in, on and off, which holds in every session. They start on first use, or are shared between sessions, or start with each (`mcp_runs`); `bloodcode mcp import` copies yours from the other two |
+| MCP servers | Yes | Local and over HTTP, sign-in, on and off, which holds in every chat. They start on first use, or are shared between chats, or start with each (`mcp_runs`); `bloodcode mcp import` copies yours from the other two |
 | Plugins and marketplaces | Yes | `/plugins` and `bloodcode plugin`: add, `NAME@MARKETPLACE`, update, on, off, remove. [What of them isn't used](#plugins-of-the-other-two) |
 | Instructions | Yes | `AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`, lines of `@FILE`, and rules for some files, of which the model gets the pattern and the path |
 | The setup of another program | Yes | `/use-config copilot`, `claude` or `agy`: servers, plugins, hooks, rules and instructions, live, after a look at all of it. [What is used of each](#the-setup-of-the-other-three) |
@@ -106,9 +106,9 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | | Here | How, or why not |
 |---|---|---|
 | One task from a script | Yes | `-p`, `--output json` or `stream`, exit codes |
-| Sessions on another machine | Yes | `bloodcode --host me@box`: the window here, the session there, over `ssh`; a cut wire loses nothing |
-| Several machines at once | Yes | `/machine me@box`: their sessions in one list with those here |
-| Moving a session to another machine | Yes | `/move box`: the conversation and the code as it stands, over `ssh`, with nothing pushed anywhere. Off until you turn it on |
+| Chats on another machine | Yes | `bloodcode --host me@box`: the window here, the chat there, over `ssh`; a cut wire loses nothing |
+| Several machines at once | Yes | `/machine me@box`: their chats in one list with those here |
+| Moving a chat to another machine | Yes | `/move box`: the conversation and the code as it stands, over `ssh`, with nothing pushed anywhere. Off until you turn it on |
 | A server for other front ends | Yes | [docs/rpc.md](rpc.md) |
 | Agent Client Protocol, SDKs in other languages, editor plugins | No | The server is a few JSON lines over a socket |
 | Output that fits a JSON schema | No | Ask for JSON in the message and check it in the script |
@@ -143,7 +143,7 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Hooks | `~/.copilot/hooks`, `settings.json`, and `.github/copilot/settings.json` of a trusted project | `~/.claude/settings.json`, and `.claude/settings.json` and `settings.local.json` of a trusted project and of the folder in it where you are | No: they are told of a call in other words |
 | Rules | What you let it run for good, by project (`permissions-config.json`) | `permissions` in the same files and in those of your organization. `deny` and `ask` of a project count untrusted, too. What a project lets run is taken from the folder where you are | `permissions` in `~/.gemini/antigravity-cli/settings.json` |
 | Instructions | `copilot-instructions.md`, `instructions/` | `CLAUDE.md`, `rules/` | `GEMINI.md`, `AGENTS.md` and `rules/`, yours and the project's |
-| For new sessions, where your settings here say nothing | Model, effort, context, model for plans, mode | Model by its full name, effort, plan mode | Plan mode |
+| For new chats, where your settings here say nothing | Model, effort, context, model for plans, mode | Model by its full name, effort, plan mode | Plan mode |
 | Skills and agents | Folders it names more, and none that is off there | As without it | `skills/` and `agents/`, yours and the project's |
 
 What isn't used, and `/use-config NAME` names it with the reason:

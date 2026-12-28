@@ -32,7 +32,7 @@ window ──hear(boxes.Heard)──► Shell ──Action──► Desk ──R
 
 A click on a box gives an `Act`, a value that was put there when the box was drawn: `p.on_click(v.does(.Fold(key)))`. Most are `.Send(Action)`. The others are what Rust does in a closure on the view alone: put the keys somewhere, open a page in the browser, go to the end of a conversation. `Shell.did` is the one place that carries them out.
 
-`v.does(it)` is `Shell::does` of Rust: the same thing is done to the session in view, or to the conversation beside it when that is being drawn.
+`v.does(it)` is `Shell::does` of Rust: the same thing is done to the chat in view, or to the conversation beside it when that is being drawn.
 
 ### Where the keys are
 
@@ -131,6 +131,7 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 | `tests/scene/mod.rs` | `scene/scene.blood` | |
 | `tests/speed.rs` | `scene/speed.blood` | run by `scenes --speed`; the one that needs no clock is a test |
 | | `scene/rest.blood` | keys and boxes that the Rust app has no tests for |
+| | `pulls.blood`, `shell/pulls.blood`, `shell/pullbar.blood`, `shell/sheet.blood`, `scene/prs.blood` | pull requests without a chat, which is ours alone: those that each machine knows, the page of one and what is done with it; its line in every list; the bar over a page of changes; what is asked before one lands or is published. The words come from `view/pulls.blood` |
 | | `pages.blood`, `shell/leaf.blood`, `shell/card.blood`, `scene/page.blood` | the page of an intent, which is ours alone: what is done to it, how it stands beside the chat and the tree, the card that offers one, and the days with them. What a passage is and what the card says comes from `view/pages.blood` and `view/passages.blood`, which the terminal goes by too |
 
 ## What is left
