@@ -1,0 +1,169 @@
+/// Chats and the intents they belong to: a chat becomes one, or stands beside its work, and the pull
+/// requests and days of those.
+namespace server
+
+/// How long the pull requests of intents aren't looked at again, unless somebody asks.
+priv const CHAINS_AGAIN: u64 = 300 * rt.SECOND
+priv const CHAINS_SOON: u64 = 15 * rt.SECOND
+
+/// What the agent hears that lands what its user agreed to.
+priv const LAND: str = "The user has looked at it and agrees. Land these pull requests now, in this order, each once the one before it is in:"
+priv const LANDS: str = "Use gh pr merge NUMBER --repo OWNER/REPO with the way of merging that the repository uses. Where one goes into the branch of the one before it, bring it up to date with the main branch first. If that takes more than an update, or a check fails, stop and ask the user. Once all of them are in and what they are for is there for whoever uses it, say so with the tool progress, with \"use\" for how to use it where it is now."
+
+/// What day it is here.
+fn today() -> i64 needs { std.sys.Clock } { let now = agent.now_ms(); protocol.today_at(now, rt.Zone.at(now).ahead) }
+
+/// Whether there are intents at all may be different now.
+fn Hub.look_at_intents(mut h: Hub) needs { rt.World } {
+    let c = agent.Config.load(h.env) catch { _ => return }
+    h.check_intents = c.check_intents
+    if h.intents.off == !c.intents { return }
+    let at_work = [i.id.clone() for i in h.intents.all().intents if i.at_work()]
+    h.intents.switch_off(!c.intents)
+    for id in at_work { h.halt(id) }
+    h.drop_checks()
+    h.announce()
+}
+
+/// Makes an ordinary session one with an intent, which its user signs off with that: the same chat,
+/// with all that was said in it.
+fn Hub.make_intent(mut h: Hub, session: str, given: protocol.NewIntent) needs { rt.World } fails { protocol.RpcError } {
+    let known = agent.load_session(h.s.home, session) ?? fail protocol.RpcError.failed("Say something in this chat first.")
+    if known.origin.is_beside() { fail protocol.RpcError.failed("This is a chat beside a session. Make the intent of that session, or of a chat of its own.") }
+    if !h.above(session).is_empty() { fail protocol.RpcError.failed("It works for another session now. Wait until it is done.") }
+    let o = protocol.Offer.read(given.text)
+    let title = if given.title != "" { given.title.clone() } else if o.title != "" { o.title.clone() } else { known.title.clone() }
+    let due = given.due.clone()
+    if due == "" { due = protocol.read_day(o.due, today()) ?? "" }
+    if protocol.done_points(o.text).is_empty() { fail protocol.RpcError.failed("It doesn't say yet what done means.") }
+    let now = agent.now_ms()
+    let parent = if given.parent == "" { server.keeper.parent_of(h.s.home, session) } else if given.parent == "-" { "" } else { given.parent.clone() }
+    if parent != "" && h.intents.all().of(parent) is .None && given.parent == "" { parent = "" }
+    if given.parent != "" { h.move_session(session, parent)? }
+    h.intents.hold(parent)
+    let n = protocol.NewIntent { title: title.clone(), text: o.text.clone(), parent, before: given.before.clone(), due, open: "" }
+    h.intents.change<()>({ mut t => try t.make(session, n.clone(), now) }) catch { e => fail protocol.RpcError.failed(e.why) }
+    h.rename(session, title)
+    for (name, done) in o.pieces {
+        let id = write_new(h.s.home, name, session) catch { e => fail protocol.RpcError.failed(e.why) }
+        let one = protocol.NewIntent { title: name.clone(), text: "Done when: $done", parent: session.clone() }
+        let added = try h.intents.change<()>({ mut t => try t.add(id, one.clone(), now) })
+        h.or_drop([id], added) catch { e => fail protocol.RpcError.failed(e.why) }
+    }
+    h.intents.change<()>({ mut t => try t.change(session, .SignOff { under: true }, now) }) catch { e => fail protocol.RpcError.failed(e.why) }
+    h.write_intent(session)
+    let _ = try std.sys.Fs.remove(agent.home_path(h.s.home, session))
+    if h.at(session) is .Some(i) {
+        h.live[i].reports = true
+        h.tell(session, .Aims)
+    }
+    h.look_at_chains(true)
+    h.announce()
+}
+
+/// The session is an ordinary one again.
+fn Hub.takes_out(mut h: Hub, session: str) needs { rt.World } {
+    let _ = try std.sys.Fs.remove(agent.aim_path(h.s.home, session))
+    h.tell(session, .Heard { text: "The user took the intent of this session out again, so it is an ordinary chat." })
+}
+
+/// Writes down for a chat which intent it belongs to, and where the others of that are. Its agent
+/// hears it with the next message, where it is different.
+fn Hub.write_home(h: Hub, session: str) needs { rt.World } {
+    let at = agent.home_path(h.s.home, session)
+    let .Some(i) = h.intents.all().home_of(session) else {
+        if rt.exists(at) { let _ = try std.sys.Fs.remove(at) }
+        return
+    }
+    if i.id == session { return }
+    let out = "This chat belongs to an intent of the user's, \"${i.title}\", whose work goes on in another chat with an agent of its own. Here they talk about it: change files only if they ask for that. If what you settle here changes the intent, say in a line what you would change there, and leave that to them.\n\nThe intent:\n${if i.text != "" { i.text.clone() } else { i.open.clone() }}"
+    let others: Vec<str> = []
+    if rt.exists(agent.conversation_path(h.s.home, i.id)) { others.push("- the work: ${agent.conversation_path(h.s.home, i.id)}") }
+    let chats = i.chats.clone()
+    for c in chats {
+        if c == session { continue }
+        let said = agent.conversation_path(h.s.home, c)
+        if rt.exists(said) { others.push("- ${h.title_of(c)}: $said") }
+    }
+    if !others.is_empty() { out.push("\n\nWhat was said in its other chats is in these files:\n${std.text.join(others, "\n")}") }
+    // Without it the agent only knows less.
+    let _ = try rt.make_dirs(agent.session_dir(h.s.home, session), 0o700)
+    let _ = try agent.write_whole(at, out)
+}
+
+/// Has the agent of an intent land its pull requests, which its user just agreed to.
+fn Hub.land(mut h: Hub, id: str) needs { rt.World } fails { protocol.RpcError } {
+    let names = protocol.landing(h.intents.all().all_pulls(), id)
+    h.take_up(id, "$LAND\n${std.text.join(["- $n" for n in names], "\n")}\n\n$LANDS")?
+    let .Some(at) = h.at(id) else { return }
+    for n in names {
+        let .Some((repo, number)) = protocol.pull_of(n) else { continue }
+        // This is what they agreed to, so it isn't asked about once more. What the user forbids or
+        // always asks about goes before it.
+        for rule in ["bash(gh pr merge $number --repo $repo:*)", "bash(gh pr merge $number -R $repo:*)"] { h.live[at].give(0, .Rule { verdict: .Allow, rule: rule.clone(), keep: .Session, remove: false }) }
+    }
+}
+
+/// Which pull requests go with each intent: those that are attached to one of its chats.
+priv fn Hub.pulls_of_intents(h: Hub) -> Vec<(str, Vec<protocol.Pull>)> needs { rt.World } {
+    let out: Vec<(str, Vec<protocol.Pull>)> = []
+    for i in h.intents.all().intents {
+        if i.plain || i.archived { continue }
+        let own: Vec<protocol.Pull> = []
+        let sessions: Vec<str> = [i.id.clone()]
+        for s in i.chats { sessions.push(s.clone()) }
+        for s in sessions {
+            for a in h.shelf.about(h.s.home, s).attachments {
+                if !(a.kind is .Pull) { continue }
+                let .Some((repo, n)) = protocol.pull_of(a.target) else { continue }
+                let name = "$repo#$n"
+                if own.any({ p => p.name == name }) { continue }
+                own.push(i.pulls.find({ p => p.name == name }) ?? protocol.Pull { name })
+            }
+        }
+        if !own.is_empty() || !i.pulls.is_empty() { out.push((i.id.clone(), own)) }
+    }
+    out
+}
+
+/// Looks how the pull requests of intents are: when somebody wants to see them, and now and then.
+fn Hub.look_at_chains(mut h: Hub, asked: bool) needs { rt.World } {
+    if h.intents.off { return }
+    let now = std.sys.Clock.now()
+    let all = h.pulls_of_intents()
+    let known = true
+    for (id, pulls) in all { if !(h.intents.all().of(id) is .Some(i) && i.pulls.len() == pulls.len()) || pulls.any({ p => p.title == "" }) { known = false } }
+    if now < h.chains_at + (if asked { CHAINS_SOON } else { CHAINS_AGAIN }) && h.chains_at != 0 && known { return }
+    if all.is_empty() { return }
+    h.chains_at = now
+    // They show at once, by what is known of them.
+    h.chained(all)
+    // What has landed stays so.
+    let open: Vec<(str, Vec<protocol.Pull>)> = []
+    for (id, pulls) in all { if pulls.any({ p => p.is_open() }) { open.push((id.clone(), pulls.clone())) } }
+    if !open.is_empty() { h.help(.Pull(.Chain { env: h.env.clone(), of: open })) }
+}
+
+/// Takes in how they are.
+fn Hub.chained(mut h: Hub, all: Vec<(str, Vec<protocol.Pull>)>) needs { rt.World } {
+    let differs = false
+    for (id, pulls) in all { if h.intents.all().of(id) is .Some(i) && i.pulls != pulls { differs = true } }
+    if !differs { return }
+    let _ = try h.intents.change<()>({ mut t =>
+        for (id, pulls) in all { if t.find(id) is .Some(at) { t.intents[at].pulls = pulls.clone() } }
+        .Ok(())
+    })
+}
+
+/// Tells the user once of what waits for them and is due tomorrow, or was already.
+fn Hub.mind_due(mut h: Hub) needs { rt.World } {
+    if h.intents.off || !h.peers.any({ p => p.intents }) { return }
+    let day = today()
+    for id in h.intents.all().needs() {
+        let due = h.intents.all().due_of(id)
+        let .Some(on) = protocol.day_of(due) else { continue }
+        if on > day + 1 { continue }
+        let title = if h.intents.all().of(id) is .Some(i) { i.title.clone() } else { continue }
+        if h.intents.tells_due(id, due) { h.send_to(protocol.event_line("", protocol.Happened.of(.Reminds { session: id.clone(), title, due: due.clone() })), { p => p.intents }) }
+    }
+}

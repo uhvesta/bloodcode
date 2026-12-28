@@ -26,6 +26,8 @@ After each step say in a line where things stand and what comes next. Then stop 
 
 Only when they tell you to go on by yourself, for one level or for all, go through these steps without stopping, and add "by_yourself": true to the pieces that they said it for. What only they can decide stays open even then: give it as `open`, and guess nothing.
 
+A piece says what somebody will notice, like the goal, and not a step of the work: "The order says refunded", and not "Add a column". Give `"due": "2027-01-16"` only for a day that the user named, and `"after": "TITLE"` for one that can only begin once another one beside it is done.
+
 If you learn something in one that changes the goal or another one, say so and what you would change there. Change it once they agree. That holds for all that they had to do with: give it again with "agreed": true then. What isn't named in a call stays as it is, and you take nothing out; name what isn't needed any more, and leave it to them.
 
 ## Instructions for one agent alone

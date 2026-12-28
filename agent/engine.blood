@@ -259,7 +259,7 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
     if !is_known && (s.profile != "" || beside) {
         let name = first_of_all([s.profile.clone(), s.side.clone()])
         let p = kit.profiles.get(name) catch { e => fail cant(e.text) }
-        if beside && s.about == "" && !p.offered.in_chats() { fail cant("@$name answers comments on a change. Begin one there with it.") }
+        if beside && s.about == "" && !s.brief && !p.offered.in_chats() { fail cant("@$name answers comments on a change. Begin one there with it.") }
         led = .Some(p.to_owned())
     }
     let (led_model, led_effort) = if led is .Some(p) { (p.model.clone(), p.effort.clone()) } else { ("", "") }
@@ -300,10 +300,12 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
         own_profile = .Some(p.to_owned())
     }
     let opts = CoreOptions {
-        home: c.home.clone(), profiles, kind: kind_of_chat, free_effort: fresh && s.effort == "", prompts: Prompts.gather(c, kit, Facts.now()), role: agent.prompt.of_kind(kind),
+        home: c.home.clone(), profiles, kind: kind_of_chat, free_effort: fresh && s.effort == "", prompts: Prompts.gather(c, kit, Facts.now()),
+        role: "${agent.prompt.of_kind(kind)}${if c.intents && s.side == "" && !s.unattended && s.agent == "" && !s.intent { agent.prompt.OFFER } else { "" }}",
         bash_timeout: c.bash_timeout, compact: c.compact, compact_rules: c.compact_rules.clone(), compact_keep: c.compact_keep.clone(),
         autopilot_turns: s.most_turns ?? c.autopilot_turns, goal_turns: s.most_turns ?? c.goal_turns, most_credits: s.most_credits ?? c.most_credits, plan_model: c.plan_model.clone(),
         builtins: c.tools.clone(), agents: c.agents, sessions: s.sessions, questions: c.questions && !s.unattended, intent: s.intent, unattended: s.unattended, child: false, guest: false,
+        offers: c.intents && s.side == "" && !s.unattended && s.agent == "",
         own_provider: provider is .Some(_), vision: !(c.provider.get_view("vision") is .Some(v) && v.as_bool() == .Some(false)), models: c.provider.texts("models"),
         shared_tokens: shared_tokens(s.env), copilot_token: (s.env.lookup(COPILOT_TOKEN) ?? "") != "",
     }
@@ -332,7 +334,7 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
     let main: SessionInfo = if beside { load_session(c.home, s.maker) ?? SessionInfo {} } else { SessionInfo {} }
     if beside {
         core.ground.roots.push(session_dir(c.home, id))
-        core.beside = .Some(Beside { main: s.maker.clone(), title: main.title.clone(), intent: s.side == "intent", brief: s.brief })
+        core.beside = .Some(Beside { main: s.maker.clone(), title: main.title.clone(), intent: s.side == "intent", brief: s.brief, alone: s.side == agent.CHECK })
     } else if is_known { core.recall_intent() }
     core.permissions = s.permissions ?? old.permissions ?? c.permissions
     if s.at_most is .Some(most) && looser(core.permissions, most) { core.permissions = most }
@@ -657,6 +659,11 @@ linear struct Engine {
     want_sizes: Vec<(str, u64)> = []
     /// What is wanted of other sessions right now.
     errands: Vec<agent.AgentSpec> = []
+    /// What the agent calls parts of its intent, by the call, while a second model looks at them.
+    parts: Vec<(str, std.json.Value)> = []
+    /// It has a tool more once it is opened again, and what it was told meanwhile.
+    renews: bool = false
+    after_renew: Vec<protocol.Command> = []
     count: u64 = 0
     files: Files
     /// The model's commands, which wait until the files are copied.
@@ -856,7 +863,10 @@ priv fn Engine.run(mut e: Engine) needs { rt.World } {
         let got = e.mail.next(sooner(first, quiet))
         let rested = false
         match move got {
-            .Some(m) => e.take(move m)
+            .Some(m) => {
+                e.take(move m)
+                if e.renews { e.renew() }
+            }
             .None => {
                 let now = std.sys.Clock.now()
                 if passed(pieces, now) { e.tell_pieces() }
@@ -953,7 +963,7 @@ fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
         .Replied { who, call, result } => e.replied(who, call, result)
         .Judged { who, id, verdict, used } => {
             e.with_core { mut c, _, mut fx => for (model, t) in used { c.charge(.Checks, model, t, mut fx) } }
-            e.with(who) { mut c, _, mut fx => c.judged(id, verdict.clone(), mut fx) }
+            if !e.judged_part(id, verdict) { e.with(who) { mut c, _, mut fx => c.judged(id, verdict.clone(), mut fx) } }
         }
         .Warmed(w) => e.warmed(w)
         .News { job, news } => e.job_news(job, news)
@@ -1028,7 +1038,7 @@ priv fn Engine.also_named(e: Engine, said: str, but: str) -> str needs { rt.Worl
     if agent.also_named(named) is .Some(t) { "\n\n$t" } else { "" }
 }
 
-priv fn Engine.command(mut e: Engine, move c: protocol.Command) needs { rt.World } {
+fn Engine.command(mut e: Engine, move c: protocol.Command) needs { rt.World } {
     e.does(c)
     e.end_subs()
 }
@@ -1067,6 +1077,7 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
         .Within { agent: call, command } => e.within_sub(call, command)
         .Points | .Fork { .. } | .Plan { .. } | .Rewind { .. } | .Diff { .. } => e.travel(c)
         .Prompt { text: said, queue } => {
+            if e.renews && e.renews_soon() { return e.after_renew.push(c.clone()) }
             e.know_images(said)
             e.look_at_servers()
             let with = e.also_named(said, "")
@@ -1081,12 +1092,12 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
 priv fn Engine.run_named(mut e: Engine, name: str, args: str) needs { rt.World } {
     e.look_at_servers()
     let whole: Option<str> = .None
-    if name == agent.INTENT && (e.core.beside is .Some(_) || e.core.opts.intent) {
+    if name == agent.INTENT && (e.core.beside is .Some(_) || e.core.opts.intent || e.core.opts.offers) {
         // One that is switched off is started by nobody but its user, as here.
         let body = ""
         for s in e.kit.skills_off { if s.name == agent.INTENT { body = s.body(); break } }
         for s in e.kit.skills { if s.name == agent.INTENT { body = s.body(); break } }
-        whole = .Some(agent.intent_skill(body, args, e.core.opts.intent))
+        whole = .Some(agent.intent_skill(body, args, if e.core.opts.intent { .Draft } else if e.core.beside is .Some(_) { .Beside } else { .Offer }, agent.intent.template(e.core.opts.home, e.core.ground)))
     } else if e.own_skill(name, args) is .Some(t) { whole = .Some("$t${e.also_named(args, name)}") }
     else { for p in e.kit.prompts { if p.name == name { whole = .Some("${p.fill(args)}${e.also_named(args, "")}"); break } } }
     let .Some(whole) = whole else { return e.error("There is no command /$name.") }
@@ -1509,7 +1520,7 @@ priv fn run_judging(move j: Judging) needs { rt.World } {
     tell(move to, .Judged { who, id: spec.id.clone(), verdict, used })
 }
 
-priv fn Engine.have_judged(mut e: Engine, who: str, spec: agent.JudgeSpec) needs { rt.World } {
+fn Engine.have_judged(mut e: Engine, who: str, spec: agent.JudgeSpec) needs { rt.World } {
     let client = e.client_for_helper()
     let .Some(client) = move client else { return }
     let model = agent.tier_of(if e.c.judge_model == "" { e.core.model } else { e.c.judge_model }).0

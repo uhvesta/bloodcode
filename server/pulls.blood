@@ -329,6 +329,35 @@ fn pull_for(shelf: server.Shelf, home: str, session: str) -> Option<protocol.Pul
     .None
 }
 
+/// A pull request as it stands in a chain: where it goes, how much it changes and how its checks are.
+priv fn chained(env: Map<str, str>, was: protocol.Pull) -> protocol.Pull needs { rt.World } {
+    let .Some((repo, n)) = protocol.pull_of(was.name) else { return was.clone() }
+    let v = gh_json(env, ["repos/$repo/pulls/$n"], "", "pull request ${was.name}") catch { _ => return was.clone() }
+    let state: protocol.PullState = match state_of(v) { "Merged" => .Merged, "Closed" => .Closed, "Draft" => .Draft, _ => .Open }
+    let now = protocol.Pull {
+        name: was.name.clone(), title: text.one_line(v.text("title")), head: text_in(v, "head/ref"), base: text_in(v, "base/ref"), state, add: v.num("additions"), del: v.num("deletions"),
+    }
+    if !now.is_open() { return now }
+    // A branch of somebody else's copy has a name that others may have too.
+    if text_in(v, "head/repo/full_name") != text_in(v, "base/repo/full_name") { now.head = "${text_in(v, "head/label")}" }
+    let sha = text_in(v, "head/sha")
+    let c = gh_json(env, ["repos/$repo/commits/$sha/check-runs?per_page=100"], "", "checks") ?? std.json.Value.Null
+    now.checks = checks_in(c)
+    now
+}
+
+/// What the checks of a commit come to.
+fn checks_in(v: std.json.Value) -> protocol.Checks {
+    let (any, runs) = (false, false)
+    for c in v.list("check_runs") {
+        any = true
+        if c.text("status") != "completed" { runs = true; continue }
+        let how = c.text("conclusion")
+        if how != "success" && how != "neutral" && how != "skipped" { return .Fail }
+    }
+    if !any { .None } else if runs { .Running } else { .Pass }
+}
+
 /// How a session is about a pull request from its beginning.
 fn attached(p: protocol.PullOf) -> protocol.AboutChange { .Attach { target: p.url() } }
 
@@ -342,6 +371,8 @@ priv const LOOK_AGAIN: u64 = 300 * rt.SECOND
 enum server.Pull {
     /// It is checked out, and the session can begin.
     Ready { ticket: u64, got: Result<(str, protocol.PullOf), protocol.RpcError> }
+    /// Those of intents, as they are on GitHub now.
+    Chained(Vec<(str, Vec<protocol.Pull>)>)
     /// It was looked at, or brought up to date, of which the agent hears.
     Seen { session: str, pull: protocol.PullOf, hears: str }
 }
@@ -363,6 +394,8 @@ fn server.Pulls.moved(mut p: server.Pulls, old: u64, peer: u64) {
 enum server.PullJob {
     CheckOut { ticket: u64, env: Map<str, str>, url: str }
     Look { session: str, env: Map<str, str>, pull: protocol.PullOf }
+    /// The pull requests of intents, by their names, with what is known of them.
+    Chain { env: Map<str, str>, of: Vec<(str, Vec<protocol.Pull>)> }
     /// What `pull.NAME` asks for.
     Do { who: u64, id: std.json.Value, name: str, session: str, cwd: str, env: Map<str, str>, pull: protocol.PullOf, words: str, threads: Vec<(protocol.Thread, str)> }
 }
@@ -372,6 +405,20 @@ priv fn answers(notes: std.sync.Sink<server.Note>, who: u64, id: std.json.Value,
 fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: std.sync.Sink<server.Note>) needs { rt.World } {
     match j {
         .CheckOut { ticket, env, url } => { let _ = notes.send(.Pull(.Ready { ticket, got: try check_out(home, env, url) })) }
+        .Chain { env, of } => {
+            let out: Vec<(str, Vec<protocol.Pull>)> = []
+            let known: Map<str, protocol.Pull> = Map.new()
+            for (id, all) in of {
+                let own: Vec<protocol.Pull> = []
+                for p in all {
+                    // Without an answer it stays as it was.
+                    if known.lookup(p.name) is .None { known.insert(p.name.clone(), chained(env, p)) }
+                    own.push(known.lookup(p.name) ?? p.clone())
+                }
+                out.push((id.clone(), own))
+            }
+            let _ = notes.send(.Pull(.Chained(out)))
+        }
         // Without an answer it shows what was known before, and is asked again later.
         .Look { session, env, pull } => if (try look(env, pull)) is .Ok(pull) { let _ = notes.send(.Pull(.Seen { session: session.clone(), pull, hears: "" })) }
         .Do { who, id, name, session, cwd, env, pull, words, threads } => {
@@ -419,6 +466,7 @@ fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { rt.World } {
                 }
             }
         }
+        .Chained(all) => h.chained(all)
         .Seen { session, pull, hears } => {
             if pull_for(h.shelf, h.s.home, session) != .Some(pull.clone()) {
                 let _ = try server.tree.set_pull(h.shelf, h.s.home, session, pull)

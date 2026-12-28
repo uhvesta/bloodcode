@@ -1,0 +1,136 @@
+/// From a chat to an intent that its user signs off once: parts that agents begin by themselves, one
+/// that tries what they made, and what waits for the user in between.
+namespace server.tests
+
+priv const REFUND: str = "# You can refund from the order page\nDone when:\n- A refund shows on the order\n- The customer gets a mail\n\nLeave alone: The invoices"
+
+priv fn Front.makes(mut f: Front, id: str, n: protocol.NewIntent) needs { rt.World } {
+    let p = serde.to_value(n)
+    serde.put_key(mut p, "session", serde.string(id))
+    let _ = f.ok("intents.make", p)
+}
+
+@timeout(ms: 240000)
+test "a chat becomes an intent, whose parts go on by themselves until another agent saw them" {
+    provide { rt.Real } {
+        let s = script([])
+            .when("The piece that the agent wants to begin", [says("ALLOW"), says("ASK: nobody spoke of coupons")])
+            .when("1. A mail comes within a minute", [
+                says("I looked around."),
+                bash("echo hello > mail.txt"),
+                says("The mail came.\n\n1: yes, it came after four seconds\nshow: mail.txt | The mail"),
+            ])
+            .when("2. The customer gets a mail", [says("1: yes, it shows\n2: no, there was no mail"), says("1: yes, it shows\n2: yes, there it was")])
+            .when("Title: Send the mail", [
+                progress(r#"{"done": "It is sent."}"#),
+                progress(r#"{"done": "It is sent.", "use": "Run ./order refund 7"}"#),
+                says("Bye."),
+            ])
+            .when("Title: You can refund", [
+                progress(r#"{"part": {"title": "Send the mail", "intent": "Done when: A mail comes within a minute"}}"#),
+                progress(r#"{"part": {"title": "Coupons too", "intent": "Done when: A coupon comes back"}}"#),
+                progress(r#"{"done": "All of it"}"#),
+                says("I wait for the mail."),
+                progress(r#"{"before": "You ask support", "now": "There is a button", "show": [{"name": "The shop", "link": "https://example.com/orders"}], "look": ["src/refund.rs:7, the retry"], "done": "It refunds.", "use": "Open /orders/7"}"#),
+                says("Bye."),
+                progress(r#"{"done": "Now it mails."}"#),
+                says("Bye."),
+            ])
+            .when("Hello", [says("Hello to you.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let id = f.open(r.new_session())
+        let _ = f.tree()
+        f.takes_turn(id, "Hello")
+        f.makes(id, protocol.NewIntent { text: REFUND.clone(), due: "2030-01-16" })
+        // Nobody had to say that agents may run, and at most one works at once.
+        let t = f.until_tree("the mail is done") { t => t.intents.any({ i => i.title == "Send the mail" && i.is_over() }) }
+        let mail = titled(t, "Send the mail")
+        assert mail.part && mail.signed && mail.parent == id && mail.from == id
+        assert mail.tried.len() == 1 && mail.tried[0].seen && mail.tried[0].why == "it came after four seconds"
+        assert mail.shown.len() == 1 && mail.shown[0].by == .Check && mail.shown[0].name == "The mail"
+        assert (std.sys.Fs.read_text(mail.shown[0].target) ?? "") == "hello\n"
+
+        // What was new waits for its user, and holds nothing else up.
+        let coupons = titled(t, "Coupons too")
+        assert coupons.is_proposed() && coupons.parent == ""
+        assert why_of(t, coupons.id) == (.SignOff, "nobody spoke of coupons")
+
+        let t = f.until_tree("it was tried") { t => is_at(t, id, .NeedsYou) }
+        let i = titled(t, "You can refund from the order page")
+        assert i.title == "You can refund from the order page" && i.due == "2030-01-16"
+        assert i.noticed == .Some(protocol.Noticed { before: "You ask support", now: "There is a button" })
+        assert i.look == ["src/refund.rs:7, the retry"] && i.shown[0].target == "https://example.com/orders"
+        assert i.tried.map({ t => t.seen }) == [true, false] && i.tried[1].why == "there was no mail"
+        assert why_of(t, id) == (.SaysDone, "It refunds.")
+        // It is the same chat, with all that was said in it.
+        let told = serde.encode(at(r.asked_of("The intent of this session"), "messages"))
+        check(told.contains("Hello to you."), told)
+        // The one that tried it heard neither of the code nor of what the agent said of it.
+        let told = serde.encode(at(r.asked_of("2. The customer gets a mail"), "messages"))
+        check(!told.contains("src/refund.rs") && !told.contains("It refunds.") && told.contains("Open /orders/7"), told)
+
+        f.changes(id, .NotYet { text: "No mail came." })
+        let t = f.until_tree("it was tried again") { t => is_at(t, id, .NeedsYou) }
+        let i = titled(t, "You can refund from the order page")
+        assert i.tried.all({ t => t.seen })
+        f.changes(id, .Agree)
+        let _ = f.until_tree("it is done") { t => is_at(t, id, .Done) }
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "while intents are off there are only chats" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("Hello."), says("Again.")])) else { return }
+        let f = r.front()
+        let shop = f.is_set("Shop", "")
+        let id = f.open(r.new_session())
+        f.takes_turn(id, "Hello")
+        let _ = f.ok("settings.set", params([("key", "intents"), ("value", "false")]))
+        let t = f.until_tree("they are off") { t => t.off }
+        assert t.intents.is_empty()
+        assert f.no("intents.start", of_session(shop)).contains("switched off")
+        assert f.no("intents.make", serde.obj([("session", serde.string(id)), ("text", serde.string(REFUND))])).contains("switched off")
+        assert f.no("intents.add", serde.obj([("title", serde.string("x"))])).contains("switched off")
+        // A chat goes on, and may stand under another.
+        f.takes_turn(id, "Again")
+        let _ = f.open(protocol.OpenSession { resume: id.clone() })
+
+        // All of it is there again afterwards, and nothing begins by itself.
+        let _ = f.ok("settings.set", params([("key", "intents"), ("value", "true")]))
+        let t = f.until_tree("they are back") { t => !t.off }
+        assert t.of(shop) is .Some(i) && !i.draft && t.held
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "a chat belongs to an intent, and a proposal goes back" {
+    provide { rt.Real } {
+        let s = script([])
+            .when("doesn't sign this intent off", [says("Here.\n\n```intent\n# Refund, but not twice\nDone when: The second try is refused\n```")])
+            .when("What is it about", [says("Refunds.")])
+            .when("Title: Refund", [progress(r#"{"later": {"title": "Twice", "intent": "Done when: It pays twice"}}"#), says("Bye."), says("Bye.")])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let id = f.is_set("Refund", "")
+        let _ = f.ok("intents.start", of_session(id))
+        let t = f.until_tree("one is proposed") { t => t.intents.any({ i => i.is_proposed() }) }
+        let twice = titled(t, "Twice").id
+        f.changes(twice, .SendBack { text: "Never twice" })
+        let t = f.until_tree("it is there anew") { t => t.of(twice) is .Some(i) && i.is_proposed() && i.text.contains("refused") }
+        assert t.of(twice) is .Some(i) && i.title == "Refund, but not twice"
+        f.changes(twice, .Out)
+        assert f.tree().of(twice) is .None
+
+        let chat = f.open(r.new_session())
+        f.changes(id, .Chat { session: chat.clone(), on: true })
+        assert f.tree().home_of(chat) is .Some(i) && i.id == id
+        f.takes_turn(chat, "What is it about?")
+        let told = serde.encode(at(r.asked_of("What is it about?"), "messages"))
+        check(told.contains("belongs to an intent of the user") && told.contains("Refund works"), told)
+        r.end(f)
+    }
+}
