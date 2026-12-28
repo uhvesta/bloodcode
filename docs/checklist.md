@@ -96,6 +96,8 @@ Each line has three marks:
 | `pr`, `create` · ours alone, `bloodcode pr create` is what `review` is called now: opens a local pull request; also `--draft`, `--to here` or `--to github` | x | x |  |
 | `pr`, `list`, `view` · ours alone: the pull requests that are known here, and one of them; `--all`, `--json`, `--diff` | x | x |  |
 | `pr` with `comment`, `merge`, `close`, `reopen`, `publish` · ours alone, and not for an agent: what a user does with a local one; `--anyway`, `--mark MARK` | x | x |  |
+| `storage` · ours alone: what is on this disk, by what can be done about it; `--json` | x | x |  |
+| `storage`, `clean` · ours alone, and not for an agent: takes away what comes back when it is needed, after it showed what goes and asked; `-y`, `--yes` | x | x |  |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
 
 ## Environment and files
@@ -340,6 +342,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/login` · sign in to GitHub Copilot. What it asks the server for is tested and compared, but not the code that GitHub gives | x | ~ | ~ |
 | `/detach` · leave while the model goes on | x | x | x |
 | `/quit` · leave, and end the chat unless another window has it open | x | x | x |
+| `/storage` · ours alone: what is on the disk, and what can go | x | x |  |
 | `/fleet` · ours alone: all machines in one list, with what runs on each; begins chats there, connects, adds and takes off | x | x |  |
 | `/ycode [FILE[:LINE]\|diff]` · ours alone: open the project or a local/remote file (at optional line) in `ycode`, or all changes or the pull request in its review | x | x |  |
 | `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
@@ -370,6 +373,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/checkpoint` · for `/rewind` | x | x | x |
 | `/cwd` · for `/cd` | x | x | x |
 | `/machines`, `/remote` · for `/machine` | x | x | x |
+| `/disk` · ours alone: for `/storage` | x | x |  |
 | `/hosts` · ours alone: for `/fleet` | x | x |  |
 | `/edit`, `/ide` · ours alone: for `/ycode` | x | x |  |
 | `/share` · for `/export` | x | x | x |
@@ -559,6 +563,9 @@ Ours alone. Beside those of any review, and each is a button too.
 | Key | P | T | C |
 |---|---|---|---|
 | `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc Esc` stop, or go back, `Down` to what is working, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put bloodcode aside | x | x | x |
+| The page of `/storage` · ours alone: `Up`, `Down`, `Enter` what is in a line, `c` cleans up after a question, with `Space` at each part of it, `Tab` another machine, `s` the setting, `r` measures again, `Esc` | x | x |  |
+| The things of a line there · ours alone: `Enter` its chat or pull request, `x` cleans it up, `a` archives, `d` deletes after a question, `o` another order, `Esc` back | x | x |  |
+| Click there · ours alone: on a machine, a line, a tick, an answer, a key at the foot; the wheel | x | x |  |
 | A question of `ssh` · words, a passphrase that isn't shown, `yes` and `no`, `Ctrl-U`, `Enter`, `Esc` | x | x | x |
 
 ## Keys in the desktop app
