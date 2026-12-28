@@ -111,7 +111,8 @@ holds "a file is kept in the panel" until_reads 'notes.txt' 6
 
 # The pointer.
 holds "it is a bar in the message box" points $(box) text
-holds "it is a hand on a button" points $(middle settings) hand
+holds "it stays an arrow on a button" points $(middle Settings) arrow
+sleep 1; see 10-note
 holds "it is an arrow elsewhere" points 500 25 arrow
 
 # A terminal.
@@ -152,7 +153,7 @@ hand other $(middle Shop); holds "the right button brings what can be done with 
 clean; hand key cmd+k; sleep 0.5; hand type "archive"; sleep 0.5; see 20-go; hand key escape
 
 # Everything larger, and back.
-wide() { hand said 2>/dev/null | sed -n 's/.*AXButton "send" \[[-0-9]* [-0-9]* \([0-9]*\) .*/\1/p'; }
+wide() { hand said 2>/dev/null | sed -n 's/.*AXButton "Send" \[[-0-9]* [-0-9]* \([0-9]*\) .*/\1/p'; }
 was=$(wide); hand key cmd+=; sleep 1; is=$(wide); see 21-larger; hand key cmd+-; sleep 1
 holds "Cmd and + makes it all larger ($was, $is), and - smaller again" [ "$is" -gt "$was" ] && holds "as it was" [ "$(wide)" = "$was" ]
 

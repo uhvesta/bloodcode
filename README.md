@@ -181,7 +181,7 @@ A key or a click answers a question only once it has been there for a moment, so
 
 ## In the desktop app
 
-What it shows and does is the same as in the terminal, with the sessions as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a session at the right. Under the title stands the folder that the session works in: a click copies its path, opens it or picks another. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
+What it shows and does is the same as in the terminal, with the sessions as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a session at the right. Under the title stands the folder that the session works in: a click copies its path, opens it or picks another. Rest the pointer on a button that is only a picture, and a note says what it does and which key does the same. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
 
 | Keys | What they do |
 | --- | --- |

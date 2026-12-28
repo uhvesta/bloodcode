@@ -40,6 +40,10 @@ gpui has a focus handle for each thing. Here `v.at` is a `Seat`: one of the fiel
 
 What a key does stands in one table, `bindings` in `shell/binds.blood`, with the words that gpui's have: the key, the `Command`, and where it holds, such as `Composer > Input`. `v.contexts(d)` says where the keys are in the same words. The innermost place wins, then the later line. A command that says `false` leaves the key to the field.
 
+### Notes of buttons
+
+A button that is only a picture says what it does once the pointer rests on it: `v.tells(mut p, "Hide the sessions", .ToggleSessions)` right after its `on_click`, or `p.note(says, keys)` in the pages of `review`. The key comes from the table, so it is written down once. `boxes/note.blood` knows when a note is due, where it goes and how it is drawn, also for a button in the page with a review, and a screen reader calls the button by the same words. `Shell.unsaid` finds buttons without one, and every scene that is played fails by it.
+
 ### What keeps it quick
 
 - What the servers told is taken in as it comes, but the rows follow once for each picture (`Shell.catch_up`).
