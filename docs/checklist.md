@@ -577,6 +577,7 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Ctrl-K` · goes to a chat, a review, a command or a setting | x | x | ~ |
 | `Ctrl-N`, `Ctrl-O` · a new chat, or one in another folder | x | x |  |
 | `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next chat and the one before | x | x |  |
+| `Ctrl-Alt-1`, `Ctrl-Alt-2`, `Ctrl-Alt-3` · ours alone: the page of a change as on GitHub, as in VS Code or as in ycode, at the same place | x | x |  |
 | `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: chats, and the reviews, sub-agents and chats under them | x | x | ~ |
 | `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
@@ -1051,6 +1052,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | All changes of a checkout · with the choice of one where there are several | x | x | ~ |
 | A review · title, description, commits, files changed, comments in threads, `@ask`, Done with it, the editor of the whole file with its tree | x | x | ~ |
 | A pull request · the same, with what is new, update, posting comments | x | x | ~ |
+| The page of a pull request · ours alone: one that no chat has and that isn't checked out, on this machine or on GitHub; one bar with the way back, the switch between GitHub, VS Code and ycode, Ask, Send Feedback, Publish, Merge and a menu with the rest | x | x |  |
+| A pull request in a line · ours alone, the same under its chat, in the tree of intents and in the details, with what it stands on and what stands on it; dragged onto a chat or an intent it goes to that | x | x |  |
+| What is asked before one is merged, published or closed · ours alone: all that goes, word for word, the files that conflict, and what becomes of those above it | x | x |  |
+| Those that stand on one · ours alone, the card at its chat: Tell Them Now or Leave Them; archiving and deleting a chat ask about its open ones | x | x |  |
 | Comments · write, answer, resolve, take away, unsent, send all, kept as drafts | x | x | ~ |
 | Definitions · where a name is defined, its uses, the peek, back | x | x | ~ |
 | What the agent writes · a file at a time, follow, code in colors | x | x | ~ |

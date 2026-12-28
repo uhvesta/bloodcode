@@ -43,6 +43,8 @@ func place(_ i: Int) -> CGPoint { let r = window().1; return CGPoint(x: r.minX +
 let source = CGEventSource(stateID: .hidSystemState)
 func mouse(_ t: CGEventType, _ p: CGPoint, _ b: CGMouseButton = .left, _ count: Int64 = 1) {
     let e = CGEvent(mouseEventSource: source, mouseType: t, mouseCursorPosition: p, mouseButton: b)!
+    // Else it has the Cmd of the key before it.
+    e.flags = []
     e.setIntegerValueField(.mouseEventClickState, value: count)
     e.post(tap: .cghidEventTap)
     rest(30)
