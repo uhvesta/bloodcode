@@ -312,7 +312,7 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 
 **What was used.** A tally has `requests`, `untold` (how many of them had no cost told), the tokens `input`, `output` and `cached` (of the input), and `nano`, billionths of an AI credit. What isn't there is 0. Where all requests are untold there is no cost to show, and it isn't 0. In a list its fields stand beside the others.
 
-**Sub-agents.** An event with a field `agent` is a sub-agent's: `tool_start`, `permission` and the rest mean the same, one level down. `agent` is the `id` of the `tool_start` with the tool `agent` that began it, so a front end can show its work there. That `tool_start` may itself have an `agent`: a sub-agent that `agent_depth` lets start others, to any level, and each ends before the one that began it. It is also a session of its own ([below](#sub-agents-and-other-sessions)). Its questions are answered with `session.answer` like any other. The output of its commands isn't replayed to a client that joins later.
+**Sub-agents.** An event with a field `agent` is a sub-agent's: `tool_start`, `permission` and the rest mean the same, one level down. `agent` is the `id` of the `tool_start` with the tool `agent` that began it, so a front end can show its work there. That `tool_start` may itself have an `agent`: a sub-agent that `agent_depth` lets start others, to any level, and each ends before the one that began it. It is also a session of its own ([below](#sub-agents-and-other-chats)). Its questions are answered with `session.answer` like any other. The output of its commands isn't replayed to a client that joins later.
 
 ## Errors
 

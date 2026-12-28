@@ -8,17 +8,17 @@ Get the app with `brew install --cask uhvesta/tap/bloodcode-desktop`, or from th
 
 1. Start the app with nobody signed in (`gh auth logout`, and `/logout` where you signed in with `/login`). *A line says that no sign-in was found, and what to do.*
 2. Type `/login` and Enter. *A code and a page to open show in the conversation. The page opens with a click, and after you typed the code there the app says who is signed in within some seconds. The button with the model lists your models.*
-3. Send a message. *It is answered, and the list at the left names the session.*
+3. Send a message. *It is answered, and the list at the left names the chat.*
 
 ## Notices
 
-1. In the settings (Cmd-,) set `notify` to `system`, send `sleep 10, then say done`, and go to another app. *The first time macOS asks whether the app may send notices. Allow it. When the turn is over, a notice comes with the name of the session. No notice comes while the window is in front.*
-2. Press on the notice while another session is in view. *The window comes to the front with the session that the notice is about.*
+1. In the settings (Cmd-,) set `notify` to `system`, send `sleep 10, then say done`, and go to another app. *The first time macOS asks whether the app may send notices. Allow it. When the turn is over, a notice comes with the name of the chat. No notice comes while the window is in front.*
+2. Press on the notice while another chat is in view. *The window comes to the front with the chat that the notice is about.*
 3. Send something that has to be asked for, such as `run touch x`, and go to another app. *A notice says that it waits for you.*
 
 ## The screen reader
 
-1. Turn VoiceOver on (Cmd-F5) and go through the window with Ctrl-Option-Right. *It reads the buttons, sessions, messages and the message box by their names, from the left to the right and down, and the frame that VoiceOver draws is around what it reads.*
+1. Turn VoiceOver on (Cmd-F5) and go through the window with Ctrl-Option-Right. *It reads the buttons, chats, messages and the message box by their names, from the left to the right and down, and the frame that VoiceOver draws is around what it reads.*
 2. At a button, press Ctrl-Option-Space. *It does what a click does.*
 3. In the message box, type a word and go back with the arrow. *VoiceOver says the letters, and the one that the caret goes over.*
 
@@ -42,9 +42,9 @@ Get the app with `brew install --cask uhvesta/tap/bloodcode-desktop`, or from th
 1. Scroll a long conversation with two fingers, and let go with a swing. *It follows the fingers, goes on for a while and slows down, with no jumps. A touch stops it.*
 2. Swipe sideways over a wide table or a line of code. *That moves alone, and the conversation stays where it is.*
 3. Press on a name in a diff with Cmd held. *It goes to where the name is defined.*
-4. Click with two fingers on a session. *Its menu opens there.*
+4. Click with two fingers on a chat. *Its menu opens there.*
 
 ## Sleep and the network
 
 1. Close the lid for a minute while an agent works, and open it. *The window shows how far it is, and goes on.*
-2. Add another computer with `/machine NAME`, open a session on it, and turn the network off and on. *Its line in the tree says that it is away, and it comes back by itself with all that was said meanwhile.*
+2. Add another computer with `/machine NAME`, open a chat on it, and turn the network off and on. *Its line in the tree says that it is away, and it comes back by itself with all that was said meanwhile.*

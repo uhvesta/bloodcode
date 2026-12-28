@@ -66,7 +66,7 @@ Each line has three marks:
 | `serve --port N` · listens there too, with the token | x | x | x |
 | `bridge` · hidden: joins input and output to the server, for another machine | x | x | x |
 | `names` · hidden: where names in code are defined, for the server | x | x | x |
-| `stop` · ends the server and every session | x | x | x |
+| `stop` · ends the server and every chat | x | x | x |
 | `login` · signs in to Copilot by a code; both with a script in place of the runtime, as there is no account to test with | x | x | x |
 | `setup` · installs the runtime from npm, or with curl; both with scripts in place of `npm`, `curl` and the runtime | x | x | x |
 | `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | x |
@@ -78,7 +78,7 @@ Each line has three marks:
 | `sessions archive SESSION` · for an agent: what it handed off and no longer needs | x | x | x |
 | `skills` · also `skill`; `list`, `on NAME`, `off NAME`, `add SOURCE`, `update [NAME]`, `remove NAME` | x | x | x |
 | `plugin` · also `plugins`; `list`, `add SOURCE` (`install`), `update [NAME]`, `remove NAME` (`uninstall`), `on NAME` (`enable`), `off NAME` (`disable`) | x | x | x |
-| `mcp` · the servers that a session here starts | x | x | x |
+| `mcp` · the servers that a chat here starts | x | x | x |
 | `mcp list` · the same | x | x | x |
 | `mcp add NAME COMMAND...` · or an address; `-e`, `--env NAME=VALUE`, `-H`, `--header` | x | x | x |
 | `mcp remove NAME` | x | x | x |
@@ -90,7 +90,7 @@ Each line has three marks:
 | `intents` · also `todo`: the tree, with how far each is; `--json` | x | x | x |
 | `intents lay -` · for an agent: lays out a goal as drafts | x | x | x |
 | `models` · those that the account can use | x | x | x |
-| `prompt` · the system prompt of a session here; `--profile NAME` | x | x | x |
+| `prompt` · the system prompt of a chat here; `--profile NAME` | x | x | x |
 | `profiles` · also `profile`; `profiles NAME` prints the whole file | x | x | x |
 | `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | x | x |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
@@ -103,13 +103,13 @@ Each line has three marks:
 | `BLOODCODE_RUNTIME` · another `copilot-runtime` | x | x | x |
 | `BLOODCODE_TOKEN` · for `--connect` to a port | x | x | x |
 | `BLOODCODE_SSH` · another `ssh`, or options for it | x | x | x |
-| `BLOODCODE_SESSION` · in the commands of a session: which one it is | x | x | x |
+| `BLOODCODE_SESSION` · in the commands of a chat: which one it is | x | x | x |
 | `BLOODCODE_CONTEXT` · in the commands of a model that may ask to edit its context (`context: edited`): the file with it | x | x | x |
 | `BLOODCODE_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
-| `BLOODCODE_HOOK`, `BLOODCODE_HOOKS_ALL` · between a session and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
+| `BLOODCODE_HOOK`, `BLOODCODE_HOOKS_ALL` · between a chat and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `BLOODCODE_EVENT`, `BLOODCODE_TITLE`, `BLOODCODE_BODY`, `BLOODCODE_CWD`, `BLOODCODE_HOST` · for `notify_command` | x | x | x |
-| `BLOODCODE_ASKS`, `BLOODCODE_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
-| `BLOODCODE_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
+| `BLOODCODE_ASKS`, `BLOODCODE_SENDS` · between ssh and the window that asks for it, and between a chat and its commands | x | x | x |
+| `BLOODCODE_RESTS_AFTER` · for tests: when a chat lets go of its runtime | x | x | x |
 | `BLOODCODE_NEIGHBOUR` · ours alone: another folder of the Rust app than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
 | `CHEAPHAND`, `CHEAPHAND_TOOLS`, `CHEAPHAND_EVENT` and the others for `notify_command` · the same as those that begin with `BLOODCODE`, for commands from before the program had this name | x | x | x |
 | `BLOODCODE_YCODE` · ours alone: path to the `ycode` binary (or `ycode` on `PATH`) used for IDE editing and viewing remote files | x | x |  |
@@ -128,16 +128,16 @@ Each line has three marks:
 | `sessions/` · the conversations of the runtime, with their events; the runtime writes them, so only which there are is compared, not what is in them | x | x | ~ |
 | `trust.json` · what was trusted, file by file | x | x | x |
 | `intents.json` · with `todo.json` taken over | x | x | x |
-| `places.json` · ours alone: the order that sessions were given by hand, by what they stand under | x | x |  |
+| `places.json` · ours alone: the order that chats were given by hand, by what they stand under | x | x |  |
 | `intents.json.before-pages` · ours alone: the file as an earlier version kept it, before its intents became pages | x | x |  |
 | `sessions/ID/versions.json` · ours alone: the versions of the page of an intent | x | x |  |
 | `sessions/ID/started.md` · ours alone: the page as its user stands behind it, for the model that judges a piece | x | x |  |
 | `snapshots/` · copies of a project's files, in Git | x | x | x |
-| `moves/` · sessions under way to another machine | x | x | x |
-| `spaces/` · folders that were made for sessions | x | x | x |
+| `moves/` · chats under way to another machine | x | x | x |
+| `spaces/` · folders that were made for chats | x | x | x |
 | `pulls/`, `received/` · checkouts of pull requests, files of another machine | x | x | x |
 | `profiles/`, `tools/`, `skills/`, `agents/`, `commands/`, `hooks/`, `plugins/`, `AGENTS.md` · one's own | x | x | x |
-| `bin/`, `runtime/` · what a session finds in its `PATH`, the installed runtime | x | x | x |
+| `bin/`, `runtime/` · what a chat finds in its `PATH`, the installed runtime | x | x | x |
 
 ## Settings
 
@@ -145,12 +145,12 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 
 | Setting | P | T | C |
 |---|---|---|---|
-| `model` · text. The model new sessions use. Empty leaves it to Copilot. With :long behind it, for a model that has it, it … | x | x | x |
-| `effort` · text. How hard the model thinks in new sessions, for models that offer it. | x | x | x |
-| `profile` · text, by itself `auto`. The prompt and tools of new sessions: auto (lean for small models, full for the rest, or a profile of your … | x | x | x |
+| `model` · text. The model new chats use. Empty leaves it to Copilot. With :long behind it, for a model that has it, it … | x | x | x |
+| `effort` · text. How hard the model thinks in new chats, for models that offer it. | x | x | x |
+| `profile` · text, by itself `auto`. The prompt and tools of new chats: auto (lean for small models, full for the rest, or a profile of your … | x | x | x |
 | `profile_rules` · list. Profiles by model, the first that fits wins: 'MODEL*: lean'. The rest go by profile. | x | x | x |
-| `permissions` · text, by itself `ask`. What runs without asking in new sessions: ask (only commands that read), edits (also changes to files in the … | x | x | x |
-| `mode` · text, by itself `chat`. How new sessions begin: chat, plan (look around and write a plan first) or autopilot (go on until the task is … | x | x | x |
+| `permissions` · text, by itself `ask`. What runs without asking in new chats: ask (only commands that read), edits (also changes to files in the … | x | x | x |
+| `mode` · text, by itself `chat`. How new chats begin: chat, plan (look around and write a plan first) or autopilot (go on until the task is … | x | x | x |
 | `allow` · list. Rules for what runs without asking, such as bash(npm test:*) or server/tool. | x | x | x |
 | `ask` · list. Rules for what is always asked about. | x | x | x |
 | `deny` · list. Rules for what never runs, in every mode. | x | x | x |
@@ -162,9 +162,9 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `goal_turns` · number, by itself `0`. How many turns a goal may take before it pauses. 0 is no limit. | x | x | x |
 | `most_credits` · number, by itself `0`. How many AI credits may be used after your last word, with all sub-agents: a message, a goal, or Run for all … | x | x | x |
 | `keep_warm` · flag, by itself `true`. Send a tiny request now and then while tools, commands or sub-agents work, so that the model's prompt cache … | x | x | x |
-| `plan_model` · text. The model for plan mode; the session's own takes over again to carry the plan out. Empty plans with the … | x | x | x |
+| `plan_model` · text. The model for plan mode; the chat's own takes over again to carry the plan out. Empty plans with the … | x | x | x |
 | `side_model` · text. The model that a new side chat begins with, alone or with how hard it thinks, such as NAME high. Empty takes … | x | x | x |
-| `judge_model` · text. The model that checks commands under auto. Empty takes the session's. | x | x | x |
+| `judge_model` · text. The model that checks commands under auto. Empty takes the chat's. | x | x | x |
 | `notify` · text, by itself `away`. When to tell you through the terminal: while it isn't in front, always, or never. | x | x | x |
 | `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error. | x | x | x |
 | `notify_command` · text. A shell command to run as well for each notification. It gets BLOODCODE_EVENT, BLOODCODE_TITLE … | x | x | x |
@@ -186,7 +186,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `details` · text, by itself `output`. How much shows of what a tool did: output (one line, and under a command the first lines of what it … | x | x | x |
 | `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | x | x |
 | `paste_pill` · number, by itself `10`. How many lines a pasted text may have before it shows as one pill that opens on a click; a hundred characters … | x | x | x |
-| `show_credits` · flag, by itself `true`. Show what the session and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
+| `show_credits` · flag, by itself `true`. Show what the chat and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
 | `pair` · flag, by itself `false`. Show what the agent writes beside the conversation, as it writes it. /pair opens and closes that for now. | x | x | x |
 | `status_command` · text. A shell command whose first line shows at the bottom left while nothing goes on. It gets the state of the … | x | x | x |
 | `sandbox` · flag, by itself `false`. Keep the model's commands from writing outside the project and the temporary folder. Needs bubblewrap on …; there is no bubblewrap here, so only the refusal without it is compared | x | x | ~ |
@@ -194,7 +194,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `questions` · flag, by itself `true`. Let the model put a question with choices to you. | x | x | x |
 | `snapshots` · flag, by itself `true`. Remember the project's files before each message, so that /rewind can bring them back. | x | x | x |
 | `agents` · flag, by itself `true`. Let the model hand tasks to sub-agents. | x | x | x |
-| `agent_depth` · number, by itself `3`. How many levels of agents a session may start, up to 5: 1 keeps those from starting their own. However deep … | x | x | x |
+| `agent_depth` · number, by itself `3`. How many levels of agents a chat may start, up to 5: 1 keeps those from starting their own. However deep … | x | x | x |
 | `bash_timeout` · number, by itself `120`. Seconds a command may run when the model names no limit. | x | x | x |
 | `output_limit` · number, by itself `30000`. Most bytes of a command's output the model is given. | x | x | x |
 | `output_filter` · ours alone: `off`, `auto` or `agent`, by itself `off`. What the model gets of long output: what failed, how it went and a map of what is where, or less with what all of it would cost. All of it is kept in a file. | x | x |  |
@@ -210,19 +210,19 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `use_config` · list. The programs whose setup is used here too: copilot, claude, agy. /use-config does the same; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `intents` · ours alone: flag, by itself `true`. Off leaves only the chats | x | x |  |
 | `check_intents` · ours alone: flag, by itself `true`. Another agent tries what was made before it comes to its user | x | x |  |
-| `machines` · list. Other machines whose sessions show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
-| `move_sessions` · flag, by itself `false`. Let sessions move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
+| `machines` · list. Other machines whose chats show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
+| `move_sessions` · flag, by itself `false`. Let chats move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
-| `prompt_file` · text. A file whose text replaces the prompt of every profile for sessions. To change tools as well, write a profile. | x | x | x |
+| `prompt_file` · text. A file whose text replaces the prompt of every profile for chats. To change tools as well, write a profile. | x | x | x |
 | `runtime` · text. The path of the copilot-runtime program. Empty takes the one that bloodcode setup has put in. | x | x | x |
 | `provider` · object. A model provider with your own key, in place of GitHub Copilot. | x | x | x |
 | `mcp` · flag, by itself `true`. Use MCP servers. While this is off none starts, whatever brings it, also those that are added later. /mcp … | x | x | x |
 | `mcp_off` · list. MCP servers that are switched off, by name, wherever they come from. /mcp does the same. | x | x | x |
-| `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | x |
+| `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that chat), shared … | x | x | x |
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. bloodcode mcp add writes one. | x | x | x |
-| `copilot_list` · flag, by itself `false`. List Copilot CLI sessions alongside Bloodcode sessions and offer `/copilot` handoff. | x | x | x |
-| `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no session | x | x | ~ |
+| `copilot_list` · flag, by itself `false`. List Copilot CLI chats alongside Bloodcode chats and offer `/copilot` handoff. | x | x | x |
+| `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no chat | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
 | A project's own `.bloodcode/config.json`, or `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | x |
 
@@ -232,7 +232,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 
 | Page | P | T | C |
 |---|---|---|---|
-| New sessions | x | x | ~ |
+| New chats | x | x | ~ |
 | Look | x | x | ~ |
 | langserve on changes |  | x | x |
 | Notifications | x | x | ~ |
@@ -258,15 +258,15 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Command | P | T | C |
 |---|---|---|---|
 | `/help` · keys and commands | x | x | x |
-| `/model [NAME [EFFORT] [long]\|refresh]` · pick or name a model for this session; refresh asks which there are now | x | x | ~ |
+| `/model [NAME [EFFORT] [long]\|refresh]` · pick or name a model for this chat; refresh asks which there are now | x | x | ~ |
 | `/effort [LEVEL]` · how hard the model thinks | x | x | x |
 | `/mode [chat\|plan\|autopilot]` · how it works; Shift-Tab goes through them | x | x | x |
 | `/plan [TASK]` · look around and write a plan first | x | x | x |
 | `/autopilot [TASK]` · go on until the task is done | x | x | x |
 | `/intent [WORDS\|start\|draft\|due DAY\|history\|undo\|add\|out\|pin [TEXT]\|unpin\|clear]` · makes the chat an intent, or a draft of one, sets its day, shows its versions, takes the last step back, has it belong to one, or makes it an ordinary chat again; `pin` and what follows it are as in the Rust app | x | x | ~ |
 | `/intents [TITLE\|run\|pause\|N\|history\|undo]` · the view of intents, which agents work through; with a title, a new one | x | x | ~ |
-| `/tree` · the tree of all sessions, which `/intents` opens in the Rust app | x | x | ~ |
-| `/inbox` · what waits for you, from every session | x | x | x |
+| `/tree` · the tree of all chats, which `/intents` opens in the Rust app | x | x | ~ |
+| `/inbox` · what waits for you, from every chat | x | x | x |
 | `/goal [GOAL\|intent\|resume\|off]` · work until a check finds this met | x | x | x |
 | `/permissions [ask\|edits\|auto\|all\|never]` · what runs without asking, and the exceptions | x | x | x |
 | `/allow [all\|auto\|edits\|ask\|COMMAND]` · let all of it run, some of it, or one command | x | x | x |
@@ -274,61 +274,61 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/deny COMMAND` · never run this command | x | x | x |
 | `/yolo [off]` · run everything without asking | x | x | x |
 | `/settings [KEY VALUE]` · see and change the settings | x | x | x |
-| `/new [MESSAGE]` · start afresh in this folder, as /clear does; /resume has this session | x | x | x |
-| `/sub [MESSAGE]` · start a new session under this one, which goes on with what it does | x | x | x |
-| `/cd [FOLDER]` · start a new session in another folder | x | x | x |
-| `/resume [WORDS]` · go on with an earlier session | x | x | x |
-| `/go [WORDS\|-]` · go to a review or a session, or with - back to the one before | x | x | x |
-| `/machine [USER@BOX]` · sessions on other computers, over ssh | x | x | x |
-| `/move [MACHINE\|stop]` · move this session to another machine, with its conversation and its code | x | x | x |
+| `/new [MESSAGE]` · start afresh in this folder, as /clear does; /resume has this chat | x | x | x |
+| `/sub [MESSAGE]` · start a new chat under this one, which goes on with what it does | x | x | x |
+| `/cd [FOLDER]` · start a new chat in another folder | x | x | x |
+| `/resume [WORDS]` · go on with an earlier chat | x | x | x |
+| `/go [WORDS\|-]` · go to a review or a chat, or with - back to the one before | x | x | x |
+| `/machine [USER@BOX]` · chats on other computers, over ssh | x | x | x |
+| `/move [MACHINE\|stop]` · move this chat to another machine, with its conversation and its code | x | x | x |
 | `/rewind` · go back to an earlier message, with or without the files | x | x | x |
 | `/unrewind` · go back to where you were before a rewind; lists all that you rewound from. Only here | x | x | |
 | `/retry` · go on from where the model failed | x | x | x |
 | `/undo` · put back the files the last turn changed | x | x | x |
 | `/fork` · go on in a copy, from here or an earlier message | x | x | x |
 | `/diff [turn]` · all changes in this folder; with turn, only those of the last turn | x | x | ~ |
-| `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · a session about a pull request: open one, get what is new, comment on it | x | x | x |
+| `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · a chat about a pull request: open one, get what is new, comment on it | x | x | x |
 | `/pair` · see what the agent writes beside the conversation, as it writes it | x | x | x |
-| `/app [copilot] [MESSAGE]` · open this session in the desktop app, or with a message a new one; `/app copilot` is the GitHub Copilot app | x | x | ~ |
+| `/app [copilot] [MESSAGE]` · open this chat in the desktop app, or with a message a new one; `/app copilot` is the GitHub Copilot app | x | x | ~ |
 | `/review [WHAT]` · look for bugs in the changes here | x | x | x |
 | `/reviews` · the changes the agent sent you to review; /send-review asks it for one | x | x | x |
 | `/init` · write an AGENTS.md for this project | x | x | x |
 | `/side [new] [QUESTION]` · a chat beside this one, which reads it and which it doesn't see | x | x | x |
 | `/btw QUESTION` · ask something there right away | x | x | x |
 | `/compact [WHAT TO KEEP\|with TEXT\|show\|part]` · put the conversation aside, with a summary or your own words in its place | x | x | x |
-| `/session checkpoints [NUMBER]` · the checkpoints of this session: read what an earlier /compact made of it | x | x | x |
+| `/session checkpoints [NUMBER]` · the checkpoints of this chat: read what an earlier /compact made of it | x | x | x |
 | `/uncompact` · put back what the last /compact put aside | x | x | x |
 | `/context` · what fills the context | x | x | x |
-| `/usage` · the AI credits and tokens used: by this turn, the session and each model | x | x | x |
-| `/status` · the version, the session and how it is set up | x | x | x |
+| `/usage` · the AI credits and tokens used: by this turn, the chat and each model | x | x | x |
+| `/status` · the version, the chat and how it is set up | x | x | x |
 | `/doctor` · check that everything it needs is there | x | x | x |
-| `/copy [code\|output\|command\|id\|NUMBER]` · copy an answer, part of it, or this session's ID | x | x | x |
+| `/copy [code\|output\|command\|id\|NUMBER]` · copy an answer, part of it, or this chat's ID | x | x | x |
 | `/find WORDS` · look for words in the conversation, the last first | x | x | x |
-| `/links` · what you keep about this session: status, tags, links, pull requests | x | x | x |
-| `/unread` · mark this session as unread, until you come back to it | x | x | x |
-| `/archive` · put this session away, with those under it | x | x | x |
-| `/archived [WORDS]` · the sessions you put away, to bring one back | x | x | x |
-| `/delete` · delete this session for good | x | x | x |
-| `/rename NAME` · name this session | x | x | x |
+| `/links` · what you keep about this chat: status, tags, links, pull requests | x | x | x |
+| `/unread` · mark this chat as unread, until you come back to it | x | x | x |
+| `/archive` · put this chat away, with those under it | x | x | x |
+| `/archived [WORDS]` · the chats you put away, to bring one back | x | x | x |
+| `/delete` · delete this chat for good | x | x | x |
+| `/rename NAME` · name this chat | x | x | x |
 | `/export [FILE]` · write the conversation to a Markdown file | x | x | x |
-| `/tasks` · what is at work, each with its kind, what it does and for how long; x stops one, Enter opens the agent, or the command with its output. In the terminal it shows all of the list under the message | x | x | x |
+| `/tasks` · what is working, each with its kind, what it does and for how long; x stops one, Enter opens the agent, or the command with its output. In the terminal it shows all of the list under the message | x | x | x |
 | `/every TIME MESSAGE` · send a message again and again, such as /every 10m | x | x | x |
 | `/after TIME MESSAGE` · send a message once, later | x | x | x |
 | `/schedules` · messages that are sent later | x | x | x |
 | `/queue` · messages that wait for the turn to end | x | x | x |
 | `/add-dir FOLDER` · another folder that belongs to the work | x | x | x |
 | `/skills [add SOURCE\|on NAME\|off NAME]` · the skills: run, add, switch, update, remove (/NAME runs one) | x | x | x |
-| `/agents [NAME]` · list the named agents, or start a new session as one | x | x | x |
-| `/profile [NAME]` · list the profiles, or start a new session with one | x | x | x |
-| `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` · the model, tools and prompt of each kind of chat: sessions, side and intent chats, @ask and your own | x | x | x |
+| `/agents [NAME]` · list the named agents, or start a new chat as one | x | x | x |
+| `/profile [NAME]` · list the profiles, or start a new chat with one | x | x | x |
+| `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` · the model, tools and prompt of each kind of chat: chats, side and intent chats, @ask and your own | x | x | x |
 | `/plugins [add SOURCE\|remove NAME\|on NAME\|off NAME]` · the plugins: see, add, update, switch, remove | x | x | x |
 | `/use-config [copilot\|claude\|agy [off]]` · what is set up in another program: see it, use it, stop using it; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `/mcp [on NAME\|off NAME]` · the MCP servers: sign in, turn on and off for good, one or all | x | x | x |
 | `/trust` · load this project's instructions, skills and servers | x | x | x |
 | `/login` · sign in to GitHub Copilot. What it asks the server for is tested and compared, but not the code that GitHub gives | x | ~ | ~ |
 | `/detach` · leave while the model goes on | x | x | x |
-| `/quit` · leave, and end the session unless another window has it open | x | x | x |
-| `/fleet` · ours alone: all machines in one list, with what runs on each; begins sessions there, connects, adds and takes off | x | x |  |
+| `/quit` · leave, and end the chat unless another window has it open | x | x | x |
+| `/fleet` · ours alone: all machines in one list, with what runs on each; begins chats there, connects, adds and takes off | x | x |  |
 | `/ycode [FILE[:LINE]\|diff]` · ours alone: open the project or a local/remote file (at optional line) in `ycode`, or all changes or the pull request in its review | x | x |  |
 | `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
 
@@ -402,10 +402,10 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/move MACHINE`, `/move here`, `/move stop` | x | x | x |
 | `/every 10m TEXT`, `/after 1h TEXT` · `s`, `m`, `h`, `d` | x | x | x |
 | A command that has to wait · is done when its turn comes (`session.later`, `due`, `session.done`) | x | x | x |
-| In a chat beside a session · `/model`, `/clear`, `/compact`, `/rewind`, `/fork`, `/delete`, `/resume` are about that chat; others say so | x | x | x |
+| In a chat beside a chat · `/model`, `/clear`, `/compact`, `/rewind`, `/fork`, `/delete`, `/resume` are about that chat; others say so | x | x | x |
 | `!COMMAND`, `!!COMMAND` · run by the user, shown to the model or not | x | x | x |
 | `@FILE`, `@"A FILE"` · with a picture it is sent along | x | x | x |
-| `@KIND QUESTION` · opens a chat of that kind beside the session | x | x | x |
+| `@KIND QUESTION` · opens a chat of that kind beside the chat | x | x | x |
 | `@ask`, `@KIND` in a comment · with `/clear`, `/compact`, `/rewind`, `/model`, `/SKILL` behind it. Compared are a question, `/clear` and a command that isn't there | x | x | ~ |
 
 ## Keys in the terminal: the conversation
@@ -424,8 +424,8 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-V` · puts in the picture or files that you copied, as does dropping them here. Most terminals tell nothing of a Command-V with a picture | x | x | x |
 | `Ctrl-U`, `Ctrl-K`, `Ctrl-W` · cut, and Ctrl-Y puts it back | x | x | x |
 | `Tab` · opens a long text that you pasted, which is one pill; Backspace takes it out | x | x | x |
-| `Esc` · closes what you opened, or goes back from a task, which works on; twice it stops the model, or with nothing at work goes back to an earlier message | x | x |  |
-| `Down` · from the end of the message goes to what is at work: Enter opens one, x stops it, Esc goes back | x | x |  |
+| `Esc` · closes what you opened, or goes back from a task, which works on; twice it stops the model, or with nothing working goes back to an earlier message | x | x |  |
+| `Down` · from the end of the message goes to what is working: Enter opens one, x stops it, Esc goes back | x | x |  |
 | `Shift-Tab` · chat, plan or autopilot; at a question about an edit, allows them all | x | x | x |
 | `Ctrl-P` · what runs without asking | x | x | x |
 | `Alt-P` · picks the model | x | x | x |
@@ -440,7 +440,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Drag` · copies what you mark; two clicks take a word, three a line | x | x | x |
 | `Ctrl-F` · finds words | x | x | x |
 | `PgUp`, `PgDn`, `End` · scroll, and go to the bottom | x | x | x |
-| `Ctrl-X G`, `Ctrl-X L` · go to a review or a session, and back to the one before | x | x | x |
+| `Ctrl-X G`, `Ctrl-X L` · go to a review or a chat, and back to the one before | x | x | x |
 | `Ctrl-X O`, `Ctrl-X S` · go to the side chat and back, and put its last answer into your message; Esc closes it | x | x | x |
 | `Ctrl-X I`, `Ctrl-X U` · ours alone: makes an intent of this chat, on a card with what to press, and takes that back | x | x |  |
 | `Left`, `Right`, `Tab`, `Enter`, `Esc` · ours alone: on that card, from button to button, presses, closes; `Up`, `Down` scroll a long page | x | x |  |
@@ -462,8 +462,8 @@ Each does what the one behind it does, and is offered once it is typed.
 | An open paste · `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter` puts it in, `Delete` takes it out, `Esc` | x | x | x |
 | A list · letters look for something, `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter`, `Esc`, `Tab` completes | x | x | x |
 | The list of models · `Left`, `Right` how hard it thinks, `Tab` how much it holds | x | x | x |
-| The table of sessions · `Left`, `Right` the source, `Tab` the order, `Ctrl-Y` the id | x | x | x |
-| The list of what is at work, always under the message, five at once, with its count over it, where `Enter` or a click shows all · `Up`, `Down` and the wheel scroll it, `Enter`, `x` stops one, `Esc`, a click; no other key does anything | x | x |  |
+| The table of chats · `Left`, `Right` the source, `Tab` the order, `Ctrl-Y` the id | x | x | x |
+| The list of what is working, always under the message, five at once, with its count over it, where `Enter` or a click shows all · `Up`, `Down` and the wheel scroll it, `Enter`, `x` stops one, `Esc`, a click; no other key does anything | x | x |  |
 | A question · `1` to `9`, `Up`, `Down`, `Enter`, `Left`, `Right`, `Tab`, words with a no, yes and ok by themselves | x | x | x |
 | Several questions, a form · `Tab`, `Shift-Tab`, `Space`, `Ctrl-D`, `Esc` | x | x | x |
 | Vim · `i a I A o O x X D C s S p P u r G gg j k h l w b e 0 ^ $`, `d`, `c` and `y` with a motion or doubled, counts, and Esc for its normal mode (`editor_mode`) | x | x | x |
@@ -474,10 +474,10 @@ Each does what the one behind it does, and is offered once it is typed.
 |---|---|---|---|
 | `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End` · from line to line | x | x | x |
 | `Left`, `Right` · fold, open, to the one above | x | x | x |
-| `Enter` · opens the session, or what was folded; in the inbox the chat or the review | x | x | x |
+| `Enter` · opens the chat, or what was folded; in the inbox the chat or the review | x | x | x |
 | `Tab` · from the intent to its chat | x | x | x |
 | `Esc`, `Ctrl-C` · back, or closes the tree | x | x | x |
-| `/` · finds a session | x | x | x |
+| `/` · finds a chat | x | x | x |
 | `a` · a new one; `Tab` under it, `Shift-Tab` beside it | x | x | x |
 | `e` · edits the intent; ours opens the whole page in the user's editor, and a box only without one | x | x | x |
 | `o` · its own instructions | x | x | x |
@@ -498,7 +498,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `i` · the inbox | x | x | x |
 | `1` to `9` · answers what waits | x | x | x |
 | `?` · the rest of the keys | x | x | x |
-| `Alt-arrows` · ours alone: a session or an intent goes up, down, under the one above it, or out from under its own | x | x |  |
+| `Alt-arrows` · ours alone: a chat or an intent goes up, down, under the one above it, or out from under its own | x | x |  |
 | `Shift-arrows` · `Shift-Up`, `Shift-Down`, `Shift-Left`, `Shift-Right` move an intent | x | x | x |
 | `l` · ours alone: all by when they were used, with no order by hand | x | x |  |
 | `u` right after a move · ours alone: takes it back | x | x |  |
@@ -529,7 +529,7 @@ Ours alone. The desktop app has the same as buttons and keys.
 
 | Key | P | T | C |
 |---|---|---|---|
-| `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc Esc` stop, or go back, `Down` to what is at work, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put bloodcode aside | x | x | x |
+| `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc Esc` stop, or go back, `Down` to what is working, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put bloodcode aside | x | x | x |
 | A question of `ssh` · words, a passphrase that isn't shown, `yes` and `no`, `Ctrl-U`, `Enter`, `Esc` | x | x | x |
 
 ## Keys in the desktop app
@@ -549,14 +549,15 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Tab adds words, Left and Right say for how long | x | x | ~ |
 | `Tab`, `Space`, `Ctrl-D` · where the agent asks you something: the next question, ticks an answer, and declines; Escape cancels | x | x | ~ |
 | `Left`, `Right`, `Tab` · in the list of models: how hard it thinks, and how much context it gets | x | x | ~ |
-| `Ctrl-K` · goes to a session, a review, a command or a setting | x | x | ~ |
-| `Ctrl-N`, `Ctrl-O` · a new session, or one in another folder | x | x |  |
-| `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next session and the one before | x | x |  |
-| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them | x | x | ~ |
+| `Ctrl-K` · goes to a chat, a review, a command or a setting | x | x | ~ |
+| `Ctrl-N`, `Ctrl-O` · a new chat, or one in another folder | x | x |  |
+| `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next chat and the one before | x | x |  |
+| `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: chats, and the reviews, sub-agents and chats under them | x | x | ~ |
 | `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
-| `Ctrl-0` · to the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
-| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the sessions, and the panel of this one | x | x | ~ |
+| `Ctrl-0` · to the tree of chats: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
+| `Ctrl-1`, `Ctrl-2` · ours alone: the places at the top, each as it was left |  | x | x |
+| `Ctrl-B`, `Ctrl-Shift-I` · show or hide the chats, and the panel of this one | x | x | ~ |
 | `Ctrl-I` · ours alone: makes an intent of this chat, and `Ctrl-Enter` in the empty message box starts it | x | x |  |
 | `Ctrl-E`, `Ctrl-Shift-H` · ours alone: writes in the whole page of an intent, and shows its versions | x | x |  |
 | `Enter`, `Ctrl-Enter`, `Esc` in a passage of a page · ours alone: goes on with a list, keeps it, puts it back | x | x |  |
@@ -567,16 +568,16 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `F12`, `Alt-F12`, `Alt-Left` · in code: where the name that you pressed is defined, the same without leaving, and back; so does a press with Ctrl | x | x | ~ |
 | `Ctrl-Shift-E` · what the agent writes, as it writes it | x | x | ~ |
 | `Ctrl-Shift-A` · the sub-agents; Ctrl-[ and Ctrl-] go from one to the next | x | x | ~ |
-| `` Ctrl-` `` · a terminal in the session's folder; in there, keys without Shift are for what runs in it | x | x | ~ |
-| `Ctrl-Shift-U` · marks the session as unread | x | x |  |
+| `` Ctrl-` `` · a terminal in the chat's folder; in there, keys without Shift are for what runs in it | x | x | ~ |
+| `Ctrl-Shift-U` · marks the chat as unread | x | x |  |
 | `PageUp`, `PageDown` · scroll the conversation, with Ctrl-Home and Ctrl-End to its ends | x | x | ~ |
 | `Ctrl +`, `Ctrl -` · everything larger, or smaller | x | x | ~ |
 | `Ctrl-A`, `Ctrl-C`, `Ctrl-V`, `Ctrl-X`, `Ctrl-Z` · in a box, and `Ctrl-A` for all of the conversation | x | x | ~ |
 | `Alt-Enter` · a new line | x | x |  |
 | `Alt-P` · the model | x | x |  |
 | `Ctrl--` · back from a definition | x | x |  |
-| `X` · stops one in the list of what is at work | x | x | ~ |
-| `Shift-F10` and the right button · a small menu at the pointer, for sessions, intents, pull requests, machines, files, what the panel keeps, texts and boxes | x | x | ~ |
+| `X` · stops one in the list of what is working | x | x | ~ |
+| `Shift-F10` and the right button · a small menu at the pointer, for chats, intents, pull requests, machines, files, what the panel keeps, texts and boxes | x | x | ~ |
 | Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | x | x | ~ |
 | Arrows and `Enter` in the box over the window | x | x | ~ |
 | `Enter`, `Shift-Enter` in an answer in the inbox | x | x |  |
@@ -906,7 +907,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | messages, a command and a model wait | x | x | x |
 | models | x | x | x |
 | models that can't be had | x | x | x |
-| new session | x | x | x |
+| new chat | x | x | x |
 | no room for a question | x | x | x |
 | nothing is new any more | x | x | x |
 | only Copilot CLI's, by when they were used, one that can't be opened chosen | x | x | x |
@@ -970,9 +971,9 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Part | P | T | C |
 |---|---|---|---|
 | The window · its size and place kept, the title, close and leave, one window for a second start | x | ~ |  |
-| Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
-| A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
-| Dragging sessions and intents · between two others at any depth, under another, several at once, onto a machine, why not, back with Esc | x | x | ~ |
+| Chats at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
+| A machine in the tree · its chats, away, waiting, a question of ssh | x | x | ~ |
+| Dragging chats and intents · between two others at any depth, under another, several at once, onto a machine, why not, back with Esc | x | x | ~ |
 | Undo of a move and of a step with an intent · in the menu Edit with its name, `Ctrl-Z` where the message box has nothing to take back, and a button over that box for a few seconds | x | x |  |
 | `Sort by Last Used` · in the menu of the list and in View | x | x |  |
 | The menu of a session · open, rename, under it, move to the top, the last few, a machine or any other, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
@@ -984,25 +985,25 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What waits · over the box: take back, take away, send now, held | x | x | ~ |
 | A question about a command · the whole command, answers, for how long, words | x | x | ~ |
 | A question of the agent, a form of a server · tabs, choices, words, decline, cancel | x | x | ~ |
-| A new session · the folder, the machine, the kind, `/` and what it can do | x | x | ~ |
+| A new chat · the folder, the machine, the kind, `/` and what it can do | x | x | ~ |
 | No runtime, no sign-in, a server that is away · what to do about it | x | x | ~ |
-| The box over the window (Ctrl-K) · go to a session, a review, a pull request, a command, a setting; what was said | x | x | ~ |
-| The box for `Go` · Go to a session, or paste the link of a pull request | x | x | ~ |
-| The box for `Stand` · Status: Where this session stands | x | x | ~ |
-| The box for `Move` · Move to: Pick the session that it goes under | x | x | ~ |
-| The box for `Link` · Link to: Pick the session to link to | x | x | ~ |
+| The box over the window (Ctrl-K) · go to a chat, a review, a pull request, a command, a setting; what was said | x | x | ~ |
+| The box for `Go` · Go to a chat, or paste the link of a pull request | x | x | ~ |
+| The box for `Stand` · Status: Where this chat stands | x | x | ~ |
+| The box for `Move` · Move to: Pick the chat that it goes under | x | x | ~ |
+| The box for `Link` · Link to: Pick the chat to link to | x | x | ~ |
 | The box for `Tag` · Tag: Pick a tag, or write a new one | x | x | ~ |
-| The box for `Row` · Session: Do something with this session | x | x | ~ |
+| The box for `Row` · Chat: Do something with this chat | x | x | ~ |
 | The box for `Checkout` · All changes of: Pick the checkout whose changes to see | x | x | ~ |
 | The box for `Rename` · Rename: Write the name it should have | x | x | ~ |
 | The box for `Agents` · Sub-agents: Open one, to see what it does and talk to it | x | x | ~ |
 | The box for `Add` · Add: Kept for you: the agent doesn't see it | x | x | ~ |
-| The box for `Machines` · Machines: Their sessions show in the tree, beside yours here | x | x | ~ |
+| The box for `Machines` · Machines: Their chats show in the tree, beside yours here | x | x | ~ |
 | The box for `Machine` · Add a machine: It is reached with your own ssh | x | x | ~ |
 | The box for `OfMachine` · Machine: Do something with this machine | x | x | ~ |
-| The box for `Folder` · Work in: Pick the folder that this session works in | x | x | ~ |
-| The box for `Place` · Folder: Where this session works | x | x | ~ |
-| The box for `New` · New session on: Pick where the session runs | x | x | ~ |
+| The box for `Folder` · Work in: Pick the folder that this chat works in | x | x | ~ |
+| The box for `Place` · Folder: Where this chat works | x | x | ~ |
+| The box for `New` · New chat on: Pick where the chat runs | x | x | ~ |
 | The box for `Attach` · Attach: Paste a link, like a pull request | x | x | ~ |
 | The panel at the right · title, status, tags, links, attachments, pull requests, reviews, sub-agents, chats, files, usage; Add, folding its parts | x | x | ~ |
 | The archive · search, only one group, bring back, delete | x | x | ~ |
@@ -1017,7 +1018,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The tree of intents and Run · how many at once, paused and why | x | x | ~ |
 | The inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one | x | x | ~ |
 | What a turn changed · one or two columns, files, folding | x | x | ~ |
-| All that a session changed | x | x | ~ |
+| All that a chat changed | x | x | ~ |
 | All changes of a checkout · with the choice of one where there are several | x | x | ~ |
 | A review · title, description, commits, files changed, comments in threads, `@ask`, Done with it, the editor of the whole file with its tree | x | x | ~ |
 | A pull request · the same, with what is new, update, posting comments | x | x | ~ |
@@ -1030,7 +1031,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Light and dark, with the system | x | ~ | ~ |
 | Notices of the system | x | ~ |  |
 | Drafts · of messages, comments and intents are there the next time | x | x |  |
-| Speed · a long session, a long answer, many sessions, a large diff, a huge paste, nothing drawn while nothing moves | x | ~ |  |
+| Speed · a long chat, a long answer, many chats, a large diff, a huge paste, nothing drawn while nothing moves | x | ~ |  |
 
 ## What the agent can do
 
