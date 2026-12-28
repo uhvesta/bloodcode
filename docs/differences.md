@@ -180,6 +180,7 @@ These are on purpose, and apart from the Rust app:
 - While the conversation is summarized, a line at its end says so and for how long (`Body.Compacting`), and what came of it takes its place. The line under the message box stays as it is. How full the context is afterwards shows at once.
 - How many lines are left to the end stands in the middle over the message box, and no line stands over what is new.
 - In the terminal a message has the half of a row under it as over it, also where it is the last thing said.
+- In the terminal what can be picked stands on grey, and what is picked on a light blue with dark words: the tabs, the choices and buttons in a line, and the line of a list (`term/choice.blood`). In the Rust app an arrow, brackets or bold letters say it.
 
 ## `ycode`, multi-machine Fleet Management, and `tca-blood-v2`
 
