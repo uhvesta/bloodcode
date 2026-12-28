@@ -93,6 +93,7 @@ Each line has three marks:
 | `prompt` · the system prompt of a session here; `--profile NAME` | x | x | x |
 | `profiles` · also `profile`; `profiles NAME` prints the whole file | x | x | x |
 | `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | x | x |
+| `pr`, `create` · ours alone, `bloodcode pr create` is what `review` is called now: opens a local pull request; also `--draft`, `--to here` or `--to github` | x | x |  |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
 
 ## Environment and files
@@ -109,6 +110,7 @@ Each line has three marks:
 | `BLOODCODE_HOOK`, `BLOODCODE_HOOKS_ALL` · between a session and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
 | `BLOODCODE_EVENT`, `BLOODCODE_TITLE`, `BLOODCODE_BODY`, `BLOODCODE_CWD`, `BLOODCODE_HOST` · for `notify_command` | x | x | x |
 | `BLOODCODE_ASKS`, `BLOODCODE_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
+| `BLOODCODE_NEW_PRS` · ours alone: where the user wants new pull requests, for the commands of an agent | x | x |  |
 | `BLOODCODE_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
 | `BLOODCODE_NEIGHBOUR` · ours alone: another folder of the Rust app than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
 | `CHEAPHAND`, `CHEAPHAND_TOOLS`, `CHEAPHAND_EVENT` and the others for `notify_command` · the same as those that begin with `BLOODCODE`, for commands from before the program had this name | x | x | x |
@@ -130,6 +132,8 @@ Each line has three marks:
 | `intents.json` · with `todo.json` taken over | x | x | x |
 | `places.json` · ours alone: the order that sessions were given by hand, by what they stand under | x | x |  |
 | `intents.json.before-pages` · ours alone: the file as an earlier version kept it, before its intents became pages | x | x |  |
+| `prs/NAME.json`, `prs/NAME.sent`, `sessions/ID/prs.json` · ours alone: who has a pull request and what was said about it, the change as it was sent last, and those that go to another machine with their chat | x | x |  |
+| `$XDG_STATE_HOME/ycode/pulls/NAME/pulls.json` · ours alone: the local pull requests of a repository, which ycode has in the same file | x | x |  |
 | `sessions/ID/versions.json` · ours alone: the versions of the page of an intent | x | x |  |
 | `sessions/ID/started.md` · ours alone: the page as its user stands behind it, for the model that judges a piece | x | x |  |
 | `snapshots/` · copies of a project's files, in Git | x | x | x |
@@ -221,6 +225,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | x |
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. bloodcode mcp add writes one. | x | x | x |
+| `new_prs` · ours alone. Text, by itself `here`. Where agents open pull requests: here, github, or ask. | x | x |  |
 | `copilot_list` · flag, by itself `false`. List Copilot CLI sessions alongside Bloodcode sessions and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no session | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
@@ -706,6 +711,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | x | x | x |
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
 | `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x | x | x |
+| `pull.all`, `pull.page`, `pull.change`, `pull.merge`, `pull.unmerge`, `pull.publish` · ours alone: all pull requests with who has them, the page of one, and what is done with a local one | x | x |  |
 | `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | x | x | x |
 | `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | x | x | x |
 | `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x | x | x |
@@ -805,6 +811,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `unheard` · These came too late for the session, which was ending. They go to whoever gave them, after `Event.Stopped`, and are for … | x | x | x |
 | `sessions` · Something in the list of sessions is different now, of whichever session: one came or went, began or ended to work or … | x | x | x |
 | `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | x | x |
+| `pulls` · ours alone: something about pull requests is different | x | x |  |
 | `reminds` · ours alone: an intent that waits for its user is due tomorrow, or was already | x | x |  |
 | `settings` · A setting was changed, here or in another window. It comes to the same people. | x | x | x |
 
