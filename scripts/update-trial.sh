@@ -67,7 +67,8 @@ diff before after && echo "Nothing is different." || true
 step "Without what may differ"
 # The program's own name for its background, and the words about the variables of notify_command.
 even() { sed -E 's/cheaphand/bloodcode/g; s/CHEAPHAND/BLOODCODE/g; s/[0-9]+ (second|minute)s? ago/now/; s/just now/now/' "$1"; }
-diff <(even before) <(even after)
+# A newer release may have more, and nothing less.
+if diff <(even before) <(even after) | grep "^<"; then echo "That is gone or another." >&2; exit 1; fi
 grep -q theirs after
 bloodcode doctor || true
 bloodcode stop
