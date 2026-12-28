@@ -1,0 +1,615 @@
+/// Output that is too long to be given to the model as it is. What it gets instead is lines of it as
+/// they stand: what failed and what belongs to that, how it went in all, and a map of what is where,
+/// so that it can read the rest where it needs it. Nothing here runs or reads anything.
+///
+/// What isn't recognized is no case for this: then it is cut in the middle, as ever.
+namespace agent.large
+
+/// The setting `output_filter`.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Off
+    /// Bloodcode picks what the model gets.
+    Auto
+    /// The model gets little more than what failed, with what the whole would cost, and picks itself.
+    Agent
+}
+
+pub fn Mode.of(name: str) -> Option<Mode> { match name { "off" | "" => .Some(.Off), "auto" => .Some(.Auto), "agent" => .Some(.Agent), _ => .None } }
+
+/// What a rule in `output_rules` has done with the output of a command.
+@derive(Copy, Eq, Show)
+pub enum How {
+    /// Given as it is, as far as `output_limit` goes.
+    Whole
+    /// Filtered, however it ended.
+    Filter
+}
+
+/// How outputs are treated in a session.
+@derive(Eq, Show)
+pub struct Ways {
+    pub mode: Mode = .Off
+    /// So many bytes are given as they are.
+    pub inline: u64 = 12_000
+    /// Commands, with `*` for any text, and what is done with their output. The first that fits wins.
+    pub rules: Vec<(str, How)> = []
+    /// What a token costs, now and with each later request, in thousandths of an AI credit; without it
+    /// only tokens are told.
+    pub price: Option<(f64, f64)> = .None
+}
+
+/// The rules as they are written, `COMMAND*: whole` or `COMMAND*: filter`.
+pub fn read_rules(rules: Vec<str>) -> Vec<(str, How)> fails { agent.Why } {
+    let out: Vec<(str, How)> = []
+    for r in rules {
+        let (command, how) = text.rsplit_once(r, ":") ?? ("", "")
+        let how: How = match text.trim(how) {
+            "whole" => .Whole
+            "filter" => .Filter
+            _ => fail no_rule(r)
+        }
+        if text.is_blank(command) { fail no_rule(r) }
+        out.push((text.trim(command).to_owned(), how))
+    }
+    out
+}
+
+priv fn no_rule(r: str) -> agent.Why { agent.said("${text.quoted(r)} is no rule; write one like 'COMMAND*: whole' or 'COMMAND*: filter'") }
+
+/// An output to look at.
+pub struct Output {
+    pub command: str
+    pub ok: bool
+    /// All of it, and where that is.
+    pub whole: str
+    pub path: str
+    /// Most bytes that the model is given in any case.
+    pub limit: u64
+}
+
+/// What the model is given.
+@derive(Eq, Show)
+pub struct Short {
+    pub text: str
+    /// Something in it was found that matters, or where its parts are. Of one without either a small
+    /// model may make a map.
+    pub found: bool = true
+}
+
+/// Lines at the start and the end that are always there.
+priv const FIRST: u64 = 5
+priv const LAST: u64 = 20
+/// Of failures that are the same but for their numbers so many are shown.
+priv const ALIKE: u64 = 3
+/// How many lines may belong to a failure.
+priv const DEEP: u64 = 40
+/// A line that is longer is cut.
+priv const WIDE: u64 = 400
+/// So few lines aren't left out between others: saying so takes as much room.
+priv const GAP: u64 = 4
+/// How many parts a map names.
+priv const PARTS: u64 = 24
+priv const MOST_FILES: u64 = 100
+/// A line that comes this often repeats itself.
+priv const OFTEN: u64 = 20
+
+/// What to give the model in place of this output, or `None` where it is given as ever.
+pub fn shorten(o: Output, w: Ways) -> Option<Short> {
+    if w.mode == .Off || o.whole.len() <= w.inline { return .None }
+    let said = commands(o.command)
+    let rule = ruled(w.rules, o.command, said)
+    if rule == .Some(.Whole) { return .None }
+    let cut = o.whole.len() > o.limit
+    let room = w.room()
+    if shape(o.whole) is .Some(map) {
+        if !cut && w.mode == .Auto && rule is .None { return .None }
+        return .Some(put_together(o, w, "", "This is JSON, so `jq` finds what is needed. Its parts:\n$map", ""))
+    }
+    let r = read(o.whole)
+    let lines = text.lines(r.text)
+    let tool = known(said, lines)
+    let asked = rule == .Some(.Filter) || w.mode == .Agent
+    if tool is .None {
+        let matches = is_search(lines)
+        let diff = !matches && is_diff(lines)
+        if matches || diff {
+            // The model asked for these very lines.
+            if !cut && !asked { return .None }
+            let (t, map) = if matches { of_search(r, lines, room * 2) } else { of_diff(r, lines, room * 2) }
+            return .Some(put_together(o, w, r.without, map, t))
+        }
+    }
+    let k = Kept.new(r, lines, tool)
+    let judged = tool is .Some(_) || !o.ok
+    if judged && (!k.bad.is_empty() || tool is .Some(_)) {
+        k.pick(r, lines, room)
+        return .Some(put_together(o, w, r.without, k.map(r, lines), k.told(r, lines)))
+    }
+    if (cut || asked) && !only_reads(said) && k.fold(r, lines, w.inline / 2) { return .Some(put_together(o, w, r.without, "", k.told(r, lines))) }
+    if !asked { return .None }
+    k = Kept.new(r, lines, tool)
+    k.pick(r, lines, room)
+    let map = k.map(r, lines)
+    .Some(Short { found: map != "" || !k.bad.is_empty(), ..put_together(o, w, r.without, map, k.told(r, lines)) })
+}
+
+/// Whether a rule has the output of this command left as it is.
+pub fn stays_whole(command: str, w: Ways) -> bool { ruled(w.rules, command, commands(command)) == .Some(.Whole) }
+
+priv fn put_together(o: Output, w: Ways, without: str, map: str, lines: str) -> Short {
+    let n = text.lines(o.whole).len()
+    let out = "[${text.plural(n, "line")}, ${text.bytes(o.whole.len())}; all of it is in ${o.path}"
+    if lines != "" { out.push(". These lines are as they stand there") }
+    if lines != "" && without != "" { out.push(", without $without") }
+    out.push(if lines != "" { ":]\n" } else { "]\n" })
+    out.push(lines)
+    if map != "" {
+        if !out.ends_with("\n") { out.push("\n") }
+        out.push(map)
+    }
+    if !out.ends_with("\n") { out.push("\n") }
+    out.push(w.price_of(o.whole.len()))
+    Short { text: text.trim_end(out).to_owned() }
+}
+
+/// How many bytes of a long text are picked.
+fn Ways.room(w: Ways) -> u64 { if w.mode == .Agent { std.num.max(w.inline / 8, 800) } else { w.inline / 2 } }
+
+/// For an agent that decides itself: what so many bytes would take. Otherwise nothing.
+fn Ways.price_of(w: Ways, size: u64) -> str { if w.mode == .Agent { cost(size, w.price) } else { "" } }
+
+/// What it would take to have all of it in the context.
+fn cost(size: u64, price: Option<(f64, f64)>) -> str {
+    let tokens = size / 4
+    let all = "[All of it would be about ${text.count(tokens)} tokens"
+    let .Some((now, later)) = price else { return "$all.]" }
+    "$all: about ${credits(now, tokens)} credits now, and ${credits(later, tokens)} with each later request.]"
+}
+
+priv fn credits(each: f64, tokens: u64) -> str { text.credits((each * tokens.to_f64() + 0.5).to_u64()) }
+
+// ── What it is the output of ───────────────────────────────────────────────────────────────
+
+/// The commands of a script, each without what only wraps it. One that only sets a variable is none.
+priv fn commands(script: str) -> Vec<str> {
+    let s = agent.shell.parse(script)
+    let all = s.commands.map { c => agent.shell.line_of(agent.shell.unwrapped(c.words)) }
+    all.retain { c => !text.is_blank(c) }
+    all
+}
+
+priv fn ruled(rules: Vec<(str, How)>, script: str, all: Vec<str>) -> Option<How> {
+    for (pattern, how) in rules { if agent.fits(pattern, script) || all.any({ c => agent.fits(pattern, c) }) { return .Some(how) } }
+    .None
+}
+
+/// Whether it only shows what is in files, which is what the model wants to see.
+priv fn only_reads(all: Vec<str>) -> bool {
+    !all.is_empty() && all.all { c => match agent.paths.name_of(text.words(c)[0].to_owned()) { "cat" | "sed" | "head" | "tail" | "nl" | "less" | "more" | "bat" | "awk" | "cut" | "strings" | "jq" | "yq" => true, _ => false } }
+}
+
+priv fn of(pattern: str) -> Option<regex.Matcher> { if pattern == "" { .None } else { (try regex.Matcher.compile_with_unicode(pattern, regex.ascii(), regex.CompileOptions { budget: .Runtime })).ok() } }
+
+priv fn hits(m: Option<regex.Matcher>, line: str) -> bool { if m is .Some(m) { regex.is_match(m, line) } else { false } }
+
+/// So many lines at the start and at the end are looked at for whose they are.
+priv const LOOKED_AT: u64 = 3000
+
+/// The program that wrote it: by its command, or by lines that only it writes.
+fn known(all: Vec<str>, lines: Vec<view str>) -> Option<Tool> {
+    let reads = only_reads(all)
+    for t in TOOLS {
+        let runs = of(if reads { "" } else { t.runs })
+        if runs is .Some(_) && all.any({ c => hits(runs, c) }) { return .Some(t.clone()) }
+    }
+    for t in TOOLS {
+        let marks = of(t.marks)
+        for i in 0..lines.len() {
+            if i >= LOOKED_AT && i + LOOKED_AT < lines.len() { continue }
+            if hits(marks, lines[i]) { return .Some(t.clone()) }
+        }
+    }
+    .None
+}
+
+/// `src/a.rs:12:text`, as grep and its like write.
+priv fn place(l: str) -> Option<(view str, view str)> {
+    let a = std.bytes.find_byte(l, 0, l.len(), ':')
+    if a == 0 || a + 2 >= l.len() || a >= 400 { return .None }
+    let i = a + 1
+    while i < l.len() && l.byte(i) >= '0' && l.byte(i) <= '9' { i += 1 }
+    // A time looks like that too.
+    if i == a + 1 || i >= l.len() || l.byte(i) != ':' || text.has_space(l[0..a]) || is_number(l[0..a]) { return .None }
+    .Some((l[0..a], l[i + 1..]))
+}
+
+priv fn is_number(s: str) -> bool {
+    // Such as the start of `2026-12-28T06:58:34`.
+    s.len() >= 2 && s.byte(s.len() - 1) >= '0' && s.byte(s.len() - 1) <= '9' && s.byte(0) >= '0' && s.byte(0) <= '9'
+}
+
+priv fn is_search(lines: Vec<view str>) -> bool {
+    let (all, fit): (u64, u64) = (0, 0)
+    for l in lines {
+        if l.is_empty() { continue }
+        all += 1
+        if place(l) is .Some(_) { fit += 1 }
+        if all == 400 { break }
+    }
+    all > 20 && fit * 10 > all * 9
+}
+
+priv fn is_diff(lines: Vec<view str>) -> bool {
+    let n: u64 = 0
+    for l in lines { if l.starts_with("diff --git ") { return true }; n += 1; if n == 200 { break } }
+    false
+}
+
+// ── The lines that are kept ────────────────────────────────────────────────────────────────
+
+/// What of the lines the model gets, by their places in [[Read]].
+struct Kept {
+    keep: Vec<bool>
+    used: u64 = 0
+    /// Those that say what failed, and which of them the program itself is known to write.
+    bad: Vec<u64> = []
+    known: Vec<bool> = []
+    warns: Vec<u64> = []
+    sums: Vec<u64> = []
+    /// For each line whether many are like it.
+    common: Vec<bool> = []
+    /// Where the parts begin, and what they are called.
+    heads: Vec<(u64, str)> = []
+    above: u64 = 2
+    /// Said after the lines.
+    notes: Vec<str> = []
+}
+
+/// Puts the line there, without its middle where it is long.
+fn put_line(l: str, mut out: str) {
+    if l.len() <= WIDE { out.push(l) } else {
+        let (from, to) = (WIDE * 3 / 4, l.len() - WIDE / 4)
+        while l.byte(from) & 0xc0 == 0x80 { from -= 1 }
+        while to < l.len() && l.byte(to) & 0xc0 == 0x80 { to += 1 }
+        out.push(l[..from])
+        out.push(" … ${to - from} more bytes … ")
+        out.push(l[to..])
+    }
+    out.push("\n")
+}
+
+/// How far a line is indented.
+priv fn indent(l: str) -> u64 { l.len() - text.trim_start(l).len() }
+
+/// The line without what is another each time: numbers, and names such as `7f3b19a2`.
+fn alike(l: str) -> str {
+    let out = std.text.with_capacity(std.num.min(l.len(), 200))
+    let i = indent(l)
+    while i < l.len() && out.len() < 160 {
+        let from = i
+        let digits = false
+        while i < l.len() && is_hex(l.byte(i)) { digits = digits || l.byte(i) <= '9'; i += 1 }
+        if i == from {
+            i = std.num.min(i + std.text.scalar_len(l.byte(i)), l.len())
+            out.push(l[from..i])
+        } else if digits && i - from >= 8 { out.push("#") } else {
+            for at in from..i {
+                let b = l.byte(at)
+                if b > '9' { out.push(l[at..at + 1]) } else if at == from || l.byte(at - 1) > '9' { out.push("#") }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_hex(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }
+
+/// The lines by what they have in common.
+struct Kinds {
+    /// How many there are of each, and the first.
+    all: Vec<(u64, u64)> = []
+    /// Which kind each line is.
+    of: Vec<u64> = []
+}
+
+fn Kinds.new(lines: Vec<view str>) -> Kinds {
+    let k = Kinds { of: Vec.with_capacity(lines.len()) }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..lines.len() {
+        let key = alike(lines[i])
+        match at.lookup(key) {
+            .Some(j) => { k.all[j].0 += 1; k.of.push(j) }
+            .None => { at.insert(key, k.all.len()); k.of.push(k.all.len()); k.all.push((1, i)) }
+        }
+    }
+    k
+}
+
+fn Kept.new(r: Read, lines: Vec<view str>, tool: Option<Tool>) -> Kept {
+    let k = Kept { keep: Vec.filled(lines.len(), false), heads: r.steps.clone() }
+    let own: Option<regex.Matcher> = .None
+    let heads: Option<regex.Matcher> = .None
+    let names: Option<regex.Pike> = .None
+    let sums = of(SUMS)
+    if tool is .Some(t) {
+        own = of(t.fails)
+        heads = of(t.heads)
+        names = (try regex.pike(t.heads, regex.ascii())).ok()
+        k.above = t.above
+        if t.sums != "" { sums = of(t.sums) }
+    }
+    let (from, to) = if tool is .Some(t) { (of(t.script_from), of(t.script_to)) } else { (of(""), of("")) }
+    let (fails, fine, warns) = (of(FAILS), of(FINE), of(WARNS))
+    let kinds = Kinds.new(lines)
+    let script = false
+    for i in 0..lines.len() {
+        k.common.push(kinds.all[kinds.of[i]].0 >= OFTEN)
+        let l = lines[i]
+        if l.is_empty() { continue }
+        if script { script = !hits(to, l) } else if hits(from, l) { script = true }
+        if script {}
+        else if hits(own, l) { k.bad.push(i); k.known.push(true) }
+        else if hits(fails, l) && !hits(fine, l) { k.bad.push(i); k.known.push(false) }
+        else if hits(warns, l) { k.warns.push(i) }
+        if hits(sums, l) { k.sums.push(i) }
+        if hits(heads, l) && names is .Some(n) { k.heads.push((i, named(n, l))) }
+    }
+    if !r.steps.is_empty() { k.heads.sort_by { a, b => a.0.cmp(b.0) } }
+    k
+}
+
+/// What the first group that took part has of the line.
+priv fn named(p: regex.Pike, l: str) -> str {
+    let w = p.work()
+    if regex.captures(p, mut w, l) is .Some(c) {
+        for g in 1..c.len() { if c.get(g) is .Some(s) { return text.first_line(l[s.lo..s.hi], 100) } }
+    }
+    text.first_line(l, 100)
+}
+
+/// Keeps these lines too, if they still fit.
+priv fn Kept.add(mut k: Kept, lines: Vec<view str>, from: u64, to: u64, room: u64) -> bool {
+    let cost: u64 = 0
+    let to = std.num.min(to, lines.len())
+    for i in from..to { if !k.keep[i] { cost += std.num.min(lines[i].len(), WIDE + 40) + 1 } }
+    if k.used + cost > room { return false }
+    for i in from..to { k.keep[i] = true }
+    k.used += cost
+    true
+}
+
+/// What failed, once for each kind of it, those of the program first and the rare ones before the
+/// others; how it went in all; and the first and last lines.
+fn Kept.pick(mut k: Kept, r: Read, lines: Vec<view str>, room: u64) {
+    let n = lines.len()
+    let small = room < 2000
+    let _ = k.add(lines, 0, if small { 1 } else { FIRST }, room)
+    let ends = if small { 3 } else { LAST }
+    // The last lines of a long one may be long themselves.
+    while ends > 0 && !k.add(lines, n.saturating_sub(ends), n, room / 2) { ends /= 2 }
+    // Of those that go on as ever a few say enough.
+    if n > ends + FIRST { for i in n - ends..n - std.num.min(ends, 4) { if k.common[i] && !text.is_blank(lines[i]) { k.keep[i] = false; k.used -= std.num.min(lines[i].len(), WIDE + 40) + 1 } } }
+    let at: Map<str, u64> = Map.new()
+    let kinds: Vec<(bool, Vec<u64>)> = []
+    for i in 0..k.bad.len() {
+        let key = alike(lines[k.bad[i]])
+        match at.lookup(key) {
+            .Some(j) => kinds[j].1.push(k.bad[i])
+            .None => { at.insert(key, kinds.len()); kinds.push((k.known[i], [k.bad[i]])) }
+        }
+    }
+    kinds.sort_by { a, b => {
+        if a.0 != b.0 { return if a.0 { .Less } else { .Greater } }
+        let (x, y) = (a.1.len() > ALIKE, b.1.len() > ALIKE)
+        if x != y { return if x { .Greater } else { .Less } }
+        a.1[0].cmp(b.1[0])
+    } }
+    // One of each kind comes before a second of any.
+    for round in 0..ALIKE {
+        for (_, all) in kinds {
+            if round >= all.len() { continue }
+            let i = all[round]
+            if small { let _ = k.add(lines, i, i + 1, room); continue }
+            let end = k.belongs(lines, i)
+            let from = i.saturating_sub(k.above)
+            if !k.add(lines, from, end, room) && !k.add(lines, i.saturating_sub(2), i + 4, room) { let _ = k.add(lines, i, i + 1, room) }
+        }
+    }
+    // In little room every kind has its line first, and what belongs to it where there is room left.
+    if small { for (_, all) in kinds { let _ = k.add(lines, all[0], k.belongs(lines, all[0]), room) } }
+    let first = k.sums.len().saturating_sub(6)
+    for i in k.sums[first..] { let _ = k.add(lines, i, i + 1, room + 600) }
+    k.join(lines)
+    k.tell_of_hidden(r)
+}
+
+/// Until where the lines after this one belong to it: what is indented under it, or else what follows
+/// until the output goes on as ever.
+priv fn Kept.belongs(k: Kept, lines: Vec<view str>, i: u64) -> u64 {
+    let (end, deep) = (i + 1, indent(lines[i]))
+    while end < lines.len() && end < i + DEEP && !text.is_blank(lines[end]) && indent(lines[end]) > deep { end += 1 }
+    while end < lines.len() && end < i + 9 && !(k.common[end] && !text.is_blank(lines[end])) { end += 1 }
+    end
+}
+
+/// Lines that are left out one by one between others: one of them may be what it was about.
+priv fn Kept.join(mut k: Kept, lines: Vec<view str>) {
+    let last: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !k.keep[i] { continue }
+        if last is .Some(l) && i - l > 1 && i - l <= GAP { for j in l + 1..i { if lines[j].len() <= WIDE { k.keep[j] = true } } }
+        last = .Some(i)
+    }
+}
+
+priv fn Kept.tell_of_hidden(mut k: Kept, r: Read) {
+    let hidden = k.hidden(k.bad, r)
+    k.notes.push(
+        if k.bad.is_empty() { "[No line looks like a failure.]" }
+        else if !hidden.is_empty() { "[${hidden.len()} of the ${k.bad.len()} lines that look like a failure aren't here: ${spans(hidden)}]" }
+        else if k.bad.len() == 1 { "[No other line looks like a failure.]" }
+        else { "[All ${k.bad.len()} lines that look like a failure are here.]" })
+    let quiet = k.hidden(k.warns, r)
+    if !quiet.is_empty() { k.notes.push("[${text.plural(quiet.len(), "line")} with a warning ${if quiet.len() == 1 { "isn't" } else { "aren't" }} here: ${spans(quiet)}]") }
+}
+
+/// Which of these aren't kept, by their numbers in the file.
+priv fn Kept.hidden(k: Kept, all: Vec<u64>, r: Read) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in all { if !k.keep[i] { let n = r.nr(i); if out.is_empty() || out[out.len() - 1] != n { out.push(n) } } }
+    out
+}
+
+/// For output that repeats itself: a line of each kind that comes often, and all the others. Nothing
+/// is kept where it doesn't repeat itself, or the others don't fit.
+fn Kept.fold(mut k: Kept, r: Read, lines: Vec<view str>, room: u64) -> bool {
+    let kinds = Kinds.new(lines)
+    let often: u64 = 0
+    for (n, _) in kinds.all { if n >= OFTEN { often += n } }
+    if often * 10 < lines.len() * 8 { return false }
+    let _ = k.add(lines, 0, 3, room)
+    let _ = k.add(lines, lines.len().saturating_sub(LAST), lines.len(), room / 2)
+    for i in 0..lines.len() {
+        let (n, first) = kinds.all[kinds.of[i]]
+        if (n < OFTEN || first == i) && !k.add(lines, i, i + 1, room) { return false }
+    }
+    k.join(lines)
+    let many = kinds.all.filter { x => x.0 >= OFTEN }
+    many.sort_by { a, b => b.0.cmp(a.0) }
+    let told: Vec<str> = []
+    for (n, first) in many { if told.len() < 6 { told.push("$n like line ${r.nr(first)}") } }
+    k.notes.push("[Of lines that differ only in their numbers one is here: ${std.text.join(told, ", ")}.]")
+    true
+}
+
+/// The kept lines as they stand, and where some are left out.
+fn Kept.told(k: Kept, r: Read, lines: Vec<view str>) -> str {
+    let out = ""
+    let next: u64 = 0
+    for i in 0..lines.len() {
+        if !k.keep[i] { continue }
+        if i > next { left_out(r, next, i - 1, mut out) }
+        put_line(lines[i], mut out)
+        next = i + 1
+    }
+    if next < lines.len() { left_out(r, next, lines.len() - 1, mut out) }
+    for n in k.notes { out.push(n); out.push("\n") }
+    out
+}
+
+priv fn left_out(r: Read, from: u64, to: u64, mut out: str) {
+    let (a, b) = (r.nr(from), r.nr(to))
+    out.push(if a == b { "[line $a left out]\n" } else { "[lines $a to $b left out]\n" })
+}
+
+/// Where the parts of the output are, and in which of them something failed.
+fn Kept.map(k: Kept, r: Read, lines: Vec<view str>) -> str {
+    if k.heads.len() < 2 { return "" }
+    // From where to where, what it is, and how many lines in it look like a failure.
+    let parts: Vec<(u64, u64, str, u64)> = []
+    let b: u64 = 0
+    for i in 0..k.heads.len() {
+        let (from, name) = k.heads[i].clone()
+        let to = if i + 1 < k.heads.len() { k.heads[i + 1].0 } else { lines.len() }
+        while b < k.bad.len() && k.bad[b] < from { b += 1 }
+        let n: u64 = 0
+        while b < k.bad.len() && k.bad[b] < to { b += 1; n += 1 }
+        // Two at one place are one part, and so are neighbours of the same name.
+        if to <= from { continue }
+        if !parts.is_empty() && parts[parts.len() - 1].2 == name { let l = parts.len() - 1; parts[l].1 = to; parts[l].3 += n; continue }
+        parts.push((from, to, name, n))
+    }
+    if parts.len() < 2 { return "" }
+    let shown = parts.filter { x => x.3 > 0 || x.1 - x.0 > 2 }
+    if shown.len() > PARTS {
+        // Those where something failed matter most, and then the long ones.
+        shown.sort_by { a, b => if (a.3 > 0) != (b.3 > 0) { if a.3 > 0 { .Less } else { .Greater } } else { (b.1 - b.0).cmp(a.1 - a.0) } }
+        shown.truncate(PARTS)
+        shown.sort_by { a, b => a.0.cmp(b.0) }
+    }
+    let out = "What is where, by its lines:\n"
+    for (from, to, name, n) in shown {
+        out.push("${r.nr(from)}-${r.nr(to - 1)} $name")
+        if n > 0 { out.push(", ${if n == 1 { "1 line looks" } else { "$n lines look" }} like a failure") }
+        out.push("\n")
+    }
+    if parts.len() > shown.len() { out.push("and ${text.plural(parts.len() - shown.len(), "part")} more, shorter ones\n") }
+    out
+}
+
+// ── Searches and changes ───────────────────────────────────────────────────────────────────
+
+/// Some matches of each file, and how many it has.
+priv fn of_search(r: Read, lines: Vec<view str>, room: u64) -> (str, str) {
+    let at: Map<str, u64> = Map.new()
+    let files: Vec<(str, Vec<u64>)> = []
+    for i in 0..lines.len() {
+        let .Some((file, _)) = place(lines[i]) else { continue }
+        match at.lookup(file) {
+            .Some(j) => files[j].1.push(i)
+            .None => { at.insert(file.to_owned(), files.len()); files.push((file.to_owned(), [i])) }
+        }
+    }
+    let all: u64 = 0
+    for f in files { all += f.1.len() }
+    let each = std.num.max(room / 130 / std.num.max(files.len(), 1), 1)
+    let out = ""
+    let rest: Vec<str> = []
+    for (file, has) in files {
+        let block = ""
+        for i in 0..std.num.min(each, has.len()) { put_line(lines[has[i]], mut block) }
+        if has.len() > each { block.push("[${has.len() - each} more in $file, lines ${r.nr(has[each])} to ${r.nr(has[has.len() - 1])}]\n") }
+        if out.len() + block.len() > room { rest.push("$file (${has.len()})"); continue }
+        out.push(block)
+    }
+    let map = "[${if all == 1 { "1 match" } else { "$all matches" }} in ${text.plural(files.len(), "file")}.]\n"
+    if !rest.is_empty() { map.push("Nothing is here of: ${text.cut_bytes(std.text.join(rest, ", "), 1500)}\n") }
+    (out, map)
+}
+
+/// The files of a change with their lines here, and as many of them whole as fit.
+priv fn of_diff(r: Read, lines: Vec<view str>, room: u64) -> (str, str) {
+    // Its name, where it begins, and what comes and goes.
+    let files: Vec<(str, u64, u64, u64)> = []
+    for i in 0..lines.len() {
+        let l = lines[i]
+        if l.starts_with("diff --git ") {
+            let name = if text.rsplit_once(l, " b/") is .Some((_, n)) { n.to_owned() } else { l[11..].clone() }
+            files.push((name, i, 0, 0))
+        } else if !files.is_empty() {
+            let f = files.len() - 1
+            if l.starts_with("+") && !l.starts_with("+++") { files[f].2 += 1 } else if l.starts_with("-") && !l.starts_with("---") { files[f].3 += 1 }
+        }
+    }
+    let out = ""
+    // What the change says of itself.
+    for l in lines[0..std.num.min(files[0].1, 30)] { put_line(l, mut out) }
+    let map = "The files that change, by their lines there:\n"
+    let whole: u64 = 0
+    for i in 0..files.len() {
+        let (name, from, more, less) = files[i].clone()
+        let to = if i + 1 < files.len() { files[i + 1].1 } else { lines.len() }
+        let block = ""
+        for l in lines[from..to] { put_line(l, mut block); if block.len() > room { break } }
+        let fits = out.len() + block.len() <= room
+        if fits { out.push(block); whole += 1 }
+        if i < MOST_FILES { map.push("${r.nr(from)}-${r.nr(to - 1)} $name +$more -$less${if fits { ", above" } else { "" }}\n") }
+    }
+    if files.len() > MOST_FILES { map.push("and ${files.len() - MOST_FILES} files more\n") }
+    (out, map)
+}
+
+/// Numbers in order, the ones that follow each other as `from-to`.
+fn spans(at: Vec<u64>) -> str {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < at.len() {
+        let j = i
+        while j + 1 < at.len() && at[j + 1] == at[j] + 1 { j += 1 }
+        if out.len() == 12 { out.push("…"); break }
+        out.push(if i == j { "${at[i]}" } else { "${at[i]}-${at[j]}" })
+        i = j + 1
+    }
+    std.text.join(out, ", ")
+}

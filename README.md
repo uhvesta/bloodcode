@@ -289,6 +289,23 @@ on = false
 
 Without the file it goes by what the Copilot runtime says with each answer, and otherwise by [what is known](docs/performance.md#the-prompt-cache): 5 minutes for Claude, 30 for GPT-5.6 and later and for MAI.
 
+## Long output
+
+A command can print more than the model has use for, and all that it gets stays in the conversation and is paid for again with each request. By itself Bloodcode gives it up to `output_limit` bytes, and of more the start and the end. With `output_filter` it picks instead, from `output_inline` bytes on (12,000):
+
+- `"auto"`: the model gets what failed with the lines that belong to it, how it went in all, and a map of what is where, such as `67-705 Task :test, 10 lines look like a failure`. What went well and fits into `output_limit` stays whole, unless a program that Bloodcode knows wrote it.
+- `"agent"`: it gets less than that, and with it what all of it would cost, so that the model decides what to read.
+
+Either way all of the output is in a file of the session, whose path the model gets, so it can search it or read some lines of it. The files go after two weeks. The lines that are picked stand as they are in the file, and what is left out is said with its numbers.
+
+Bloodcode knows the output of GitHub Actions, Gradle, Maven, Bazel, Blood, Cargo and Clippy, Go, pytest and unittest, TypeScript, npm, RSpec, .NET, Xcode, Docker and make, and test reports of JUnit. Of other programs it goes by words that say something failed. Of JSON it tells the fields and how many entries a list has, for `jq`; of a long search the files with the first matches of each, and of a long diff the files. Of a code file that is longer than `output_limit`, the model gets the start, and in which lines each function and type stands. The answer of a sub-agent gets no more than `output_limit` either, and is whole in a file.
+
+`output_rules` decides for single commands: `"terraform *: whole"` leaves them as they are, and `"./check.sh*: filter"` filters them also when they went well. The first that fits wins.
+
+A long text in which none of this finds its way, such as a log of your own program or a document, stays cut in the middle. With `output_reader` a small model reads all of it first and says which lines hold what: `"output_reader": "NAME low"`. It has no tools, and gets the text, the command and your last message. A text that would cost more than `output_reader_cost` (1) goes without, and so does one that takes the model longer than 20 seconds. The model that works is told that the map isn't its own and may be wrong. What the maps cost stands in `/usage` in a line of its own.
+
+A command that was filtered says so, as in `exit 1 · the model got 4.9 kB of 19 kB`. You see all of its output as ever, and below it, once you open it, what the model got.
+
 ## Notifications
 
 When a turn is done, a question waits or something fails while the terminal isn't in front, Bloodcode tells you which project and what. Inside [cmux](https://cmux.com) it runs `cmux notify`; elsewhere it sends the terminal's own sequence: OSC 99 for kitty, OSC 777 for Ghostty, Warp, foot, urxvt and cmux without its command, OSC 9 for iTerm2 and others. tmux passes it on only with `set -g allow-passthrough on`. `notify` in the settings is `away`, `always` or `off`, `notify_on` picks from `done`, `question` and `error`, and `notify_command` runs a command of yours, with `BLOODCODE_EVENT`, `_TITLE`, `_BODY`, `_CWD`, `_HOST` and `_SESSION` in its environment.
