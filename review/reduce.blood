@@ -8,11 +8,22 @@ pub enum Key { Detail, Reviews, Symbols, BaseSymbols, Uses }
 priv const FINDING: str = "Still finding where things are defined. One moment."
 
 pub fn reduce(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request, Key>) {
-    step(mut s, move a, mut fx)
+    step(mut s, if s.look == .Ycode { by_file(move a) } else { move a }, mut fx)
     // The editor asks where things are defined once it shows. After a failure, only another go to
     // definition asks again.
     if s.view == .Editor && !s.symbols_failed { load_symbols(mut s, mut fx) }
     load_names(mut s, mut fx)
+    load_says(mut s, mut fx)
+}
+
+/// What an action is in ycode's look, which has the files changed in the editor, one at a time.
+priv fn by_file(move a: Action) -> Action {
+    match move a {
+        .ShowView(.Files) | .OpenPullMode => .ShowView(.Editor)
+        .JumpTo { path, line: .Some(line) } => .GoToLine { path, line }
+        .JumpTo { path, .. } => .OpenInEditor(path)
+        other => move other
+    }
 }
 
 priv fn load_detail(name: str, mut fx: tca.Effect<Action, Request, Key>) { fx.run_as(.Detail, .Review { review: name.clone() }) }
@@ -31,8 +42,8 @@ priv fn read_shown(mut s: State, mut fx: tca.Effect<Action, Request, Key>) {
         let .Some(d) = s.read() else { return }
         let shown: Vec<str> = []
         for p in s.panes { if p.shown() is .Some(.File(path)) { shown.push(path.clone()) } }
-        // Files changed shows every file's diff, and the conversation the lines each thread is on.
-        if s.view == .Files { for c in d.files { shown.push(c.path.clone()) } }
+        // Files changed shows every file's diff, ycode's look what changed in each, and the conversation the lines each thread is on.
+        if s.view == .Files || s.look == .Ycode { for c in d.files { shown.push(c.path.clone()) } }
         if s.view == .Conversation { for c in d.comments { shown.push(c.path.clone()) } }
         shown.sort()
         shown.dedup()
@@ -132,6 +143,24 @@ priv fn load_names(mut s: State, mut fx: tca.Effect<Action, Request, Key>) {
         fx.run(.Names { review: review.clone(), slot: slot.clone(), version: s.names_version })
         s.names.insert(move slot, .Waiting)
     }
+}
+
+/// Asks what langserve says of the change as soon as its code shows, if that is wanted.
+priv fn load_says(mut s: State, mut fx: tca.Effect<Action, Request, Key>) {
+    if !s.wants_says || !s.langserve_extras || !(s.view is .Files | .Editor) || s.says_asked || s.read() is .None { return }
+    let .Some(review) = s.review.clone() else { return }
+    s.says_asked = true
+    fx.run(.Says { review, version: s.says_version })
+}
+
+/// Which files a review changes, and which reading of each.
+priv fn as_read(d: Detail) -> (u64, Vec<(str, str)>) { (d.reading, [(c.path.clone(), c.hash.clone()) for c in d.files]) }
+
+/// Forgets what it said, since the files or what is wanted of it changed.
+priv fn forget_says(mut s: State) {
+    s.says_version += 1
+    s.says_asked = false
+    s.says = .None
 }
 
 /// Asks where things are defined, in any view, unless it's known or on its way.
@@ -393,6 +422,13 @@ priv fn step(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request, K
             s.view = view
             read_shown(mut s, mut fx)
         }
+        .SetLook(look) => {
+            if s.look == look { return }
+            s.look = look
+            s.panel = if look == .Ycode { .Pull } else { .Explorer }
+            // The files that one was at stay in sight.
+            if look == .Ycode && s.view == .Files { reduce(mut s, .ShowView(.Editor), mut fx) } else { read_shown(mut s, mut fx) }
+        }
         .JumpTo { path, line } => {
             s.landed = .None
             s.menu = .None
@@ -494,6 +530,7 @@ priv fn step(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request, K
             s.pull_closed.clear()
             forget_symbols(mut s)
             forget_names(mut s)
+            forget_says(mut s)
             s.pending_def = .None
             s.def_peek = .None
             s.landed = .None
@@ -506,6 +543,8 @@ priv fn step(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request, K
         .DetailLoaded { review, detail } => {
             if !s.is_open(review) { return }
             let first = s.detail is .None
+            // langserve read these files already, whatever else came with them.
+            let same = match (s.detail, detail) { (.Some(.Ok(was)), .Ok(now)) => as_read(was) == as_read(now), _ => false }
             s.detail = .Some(detail)
             let empty = true
             for p in s.panes { if !p.tabs.is_empty() { empty = false } }
@@ -655,7 +694,18 @@ priv fn step(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request, K
                 s.back.clear()
             }
         }
-        .GoToLine { path, line } => go_to(mut s, path, line, mut fx)
+        .WantSays { on, problems } => {
+            s.wants_says = on
+            s.old_problems = problems == .All
+            forget_says(mut s)
+        }
+        .SaysLoaded { review, version, says } => if s.is_open(review) && version == s.says_version { s.says = .Some(says) }
+        .ShowOldProblems(on) => { s.old_problems = on }
+        .GoToLine { path, line } => {
+            s.view = .Editor
+            s.at_file = .None
+            go_to(mut s, path, line, mut fx)
+        }
         .ClosePeek => { s.peek = .None }
         .Notice(words) => { s.notice = .Some(words) }
         .ShowAbout => open(mut s, .Context, mut fx)
@@ -773,15 +823,16 @@ priv fn step(mut s: State, move a: Action, mut fx: tca.Effect<Action, Request, K
             }
             if found is .Some(_) { s.composer = found }
         }
+        .Aim(ask) => if s.composer is .Some(c) { s.composer = .Some(c.aimed(ask)) }
         .Compose(words) => if s.composer is .Some(c) { s.composer = .Some(Composer { text: words, ..c.clone() }) }
         .Send => {
             let what: Option<Write> = .None
             if s.composer is .Some(c) {
-                let body = text.trim(c.text).to_owned()
+                let body = c.said()
                 if body.is_empty() || c.sending { return }
                 what = .Some(match c.reply_to {
                     .Some(id) => .Reply { id, body }
-                    .None => if c.path.is_empty() { .Remark { body } } else { .Comment { path: c.path.clone(), from: c.from, line: c.line, side: c.side, body } }
+                    .None => if c.goes_along() { .Ask { path: c.path.clone(), from: c.from, line: c.line, side: c.side, body } } else if c.path.is_empty() { .Remark { body } } else { .Comment { path: c.path.clone(), from: c.from, line: c.line, side: c.side, body } }
                 })
             }
             if move what is .Some(w) {

@@ -165,6 +165,17 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | x | x |
 | `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
 | `background` · text, by itself `cheaphand`. What is behind the text in the terminal: cheaphand (a dark blue grey, or white), or what your terminal has … | x | x | x |
+| `review_look` · text, by itself `github`. How changes show: github, or ycode.; how that is drawn is under the pages |  | x | x |
+| `code_dark` · text. The colors of the code in changes while the window is dark: a theme of ycode's, such as Tokyo Night, or one of yours from ~/.config/ycode/themes. Empty has those of how changes show. |  | x | x |
+| `code_light` · text. The same while the window is light, such as Solarized Light. |  | x | x |
+| `langserve_problems` · text, by itself `new`. Problems that langserve finds in a change: new (those that the change brings; one click shows the others), all, or off. |  | x | x |
+| `langserve_errors` · text, by itself `functions`. Errors that a function can end with and doesn't say, in the review: functions (beside each function), calls (beside each call too), or off. |  | x | x |
+| `langserve_types` · flag, by itself `false`. Show types that aren't written out among the code of a review. |  | x | x |
+| `langserve_parameters` · flag, by itself `false`. Show the names of parameters before what a call in a review gives them. |  | x | x |
+| `langserve_python` · text, by itself `certain`. What langserve says of Python: certain (what is surely wrong), or all that a type checker says. |  | x | x |
+| `langserve_rust` · flag, by itself `true`. Whether langserve looks for problems in Rust. |  | x | x |
+| `langserve_speed` · text, by itself `balanced`. What langserve may take for a review: efficient (less memory), balanced, or instant (all it can get, and answers sooner). |  | x | x |
+| `langserve_languages` · list. The languages that langserve looks at in a review. Empty is all. |  | x | x |
 | `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | x | x |
 | `details` · text, by itself `output`. How much shows of what a tool did: output (one line, and under a command the first lines of what it … | x | x | x |
 | `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | x | x |
@@ -212,6 +223,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 |---|---|---|---|
 | New sessions | x | x | ~ |
 | Look | x | x | ~ |
+| langserve on changes |  | x | x |
 | Notifications | x | x | ~ |
 | Long conversations | x | x | ~ |
 | Safety | x | x | ~ |
