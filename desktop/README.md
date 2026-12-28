@@ -38,6 +38,8 @@ A click on a box gives an `Act`, a value that was put there when the box was dra
 
 gpui has a focus handle for each thing. Here `v.at` is a `Seat`: one of the fields, a list, the tree, the terminal, a box that Tab stops at, by its name, or nothing. A box that Tab stops at says so by `v.reach(mut p, name)` right after it is begun, which draws the ring too; their order in the page is the order for Tab.
 
+What can be done in the window stands in one table, `Desk.says` in `deeds.blood`: what a `Command` is called, the words that people look for it with, whether it can be done now, and the `Action` that does it. The menu bar, the small menu of the right button (`shell/menu.blood`) and the box that Ctrl-K opens all take it from there. A test finds everything of it in the menu bar.
+
 What a key does stands in one table, `bindings` in `shell/binds.blood`, with the words that gpui's have: the key, the `Command`, and where it holds, such as `Composer > Input`. `v.contexts(d)` says where the keys are in the same words. The innermost place wins, then the later line. A command that says `false` leaves the key to the field.
 
 ### What keeps it quick
@@ -72,7 +74,7 @@ gpui puts every box on a whole dot of the screen, and `boxes` does the same, by 
 
 | | |
 |---|---|
-| The menu bar | `ui` sets one of its own and takes no items, so `mac` puts another in its place: `Shell.menu_bar` has the items of the Rust app's. A key goes to the window first, as in gpui; the bar shows it. |
+| The menu bar | `ui` sets one of its own and takes no items, so `mac` puts another in its place: `Shell.menu_bar` says what stands in it, how that is called now and whether it can be done, all of it from `deeds.blood`. A key goes to the window first, as in gpui; the bar shows it. What the system does by itself, such as `hide:`, goes by the bar's own keys. |
 | Notifications, and a press on one | `ui.desktop`: `notify`, `poll_notification_click`. The identifier is the number of the conversation. |
 | The folder panel | `ui.desktop.open_files` with `directories` |
 | A picture on the clipboard, and copied files | `ui.desktop.clipboard_read_png`, `clipboard_read_files`. Text goes by `ui.engine.host_clipboard_read` and `_write`. On Linux `term.clipboard` asks `wl-paste` or `xclip`. |
