@@ -299,7 +299,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/delete` · delete this session for good | x | x | x |
 | `/rename NAME` · name this session | x | x | x |
 | `/export [FILE]` · write the conversation to a Markdown file | x | x | x |
-| `/tasks` · what is at work, each with its kind, what it does and for how long; x stops one, Enter opens the agent, or the command with its output. In the terminal it goes to the list under the message | x | x | x |
+| `/tasks` · what is at work, each with its kind, what it does and for how long; x stops one, Enter opens the agent, or the command with its output. In the terminal it shows all of the list under the message | x | x | x |
 | `/every TIME MESSAGE` · send a message again and again, such as /every 10m | x | x | x |
 | `/after TIME MESSAGE` · send a message once, later | x | x | x |
 | `/schedules` · messages that are sent later | x | x | x |
@@ -449,7 +449,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | A list · letters look for something, `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End`, `Enter`, `Esc`, `Tab` completes | x | x | x |
 | The list of models · `Left`, `Right` how hard it thinks, `Tab` how much it holds | x | x | x |
 | The table of sessions · `Left`, `Right` the source, `Tab` the order, `Ctrl-Y` the id | x | x | x |
-| The list of what is at work, under the message · `Up`, `Down`, `Enter`, `x` stops one, `Esc`, a click; no other key does anything | x | x |  |
+| The list of what is at work, always under the message, five at once, with its count over it, where `Enter` or a click shows all · `Up`, `Down` and the wheel scroll it, `Enter`, `x` stops one, `Esc`, a click; no other key does anything | x | x |  |
 | A question · `1` to `9`, `Up`, `Down`, `Enter`, `Left`, `Right`, `Tab`, words with a no, yes and ok by themselves | x | x | x |
 | Several questions, a form · `Tab`, `Shift-Tab`, `Space`, `Ctrl-D`, `Esc` | x | x | x |
 | Vim · `i a I A o O x X D C s S p P u r G gg j k h l w b e 0 ^ $`, `d`, `c` and `y` with a motion or doubled, counts, and Esc for its normal mode (`editor_mode`) | x | x | x |
