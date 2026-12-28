@@ -21,7 +21,7 @@ work=$(mktemp -d); work=$(cd "$work" && pwd -P); cd "$work"; git init -q .
 bloodcode setup
 for s in "effort high" "background cheaphand" "review_look ycode" "langserve_problems all" "check_intents off" "details folded" "notify_command echo" "model m"; do
   # shellcheck disable=SC2086
-  bloodcode config $s
+  bloodcode config $s || echo "not in $old: $s"
 done
 bloodcode mcp add notes echo hello
 mkdir -p kit/skills/sell && echo '{"name": "kit", "version": "1"}' > kit/plugin.json && printf -- '---\nname: sell\ndescription: d\n---\n' > kit/skills/sell/SKILL.md
