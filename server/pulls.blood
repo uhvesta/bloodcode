@@ -74,6 +74,23 @@ fn at_host(host: str) -> Vec<str> { if host == "" || host == protocol.GITHUB { [
 /// What GitHub answers, by the sign-in that `gh` has. In `repos/…` a repository stands by its whole
 /// name, with its host.
 priv fn gh(env: Map<str, str>, args: Vec<str>, input: str, what: str) -> str needs { rt.World } fails { protocol.RpcError } {
+    let out = asks_gh(env, args, input)?
+    if !out.ok { fail failed(why_not(out.err, what)) }
+    out.out
+}
+
+/// What GitHub answers to a question of many parts, also where it can't answer some of them.
+fn gh_some(env: Map<str, str>, args: Vec<str>, what: str) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let out = asks_gh(env, args, "")?
+    if !out.ok {
+        let some = (try serde.parse(out.out)).ok() ?? std.json.Value.Null
+        if some.under("data") is .Object { values, .. } { for i in 0..values.len() { if !(values[i] is .Null) { return some } } }
+        fail failed(why_not(out.err, what))
+    }
+    said_in(out.out)?
+}
+
+priv fn asks_gh(env: Map<str, str>, args: Vec<str>, input: str) -> rt.Ran needs { rt.World } fails { protocol.RpcError } {
     let all: Vec<str> = ["api"]
     let far = ""
     for i in 0..args.len() {
@@ -87,17 +104,16 @@ priv fn gh(env: Map<str, str>, args: Vec<str>, input: str, what: str) -> str nee
     }
     // The address may be anybody's, and what `gh` signs in with goes to no host that its user didn't.
     if far != "" && !hosts(env).contains(far) { fail failed("You aren't signed in to $far here. Run gh auth login --hostname $far, then try again.") }
-    let out = run("gh", all, env, input) catch { _ =>
+    run("gh", all, env, input) catch { _ =>
         fail failed("GitHub's program gh isn't installed. Get it from cli.github.com and run gh auth login, then try again.")
     }
-    if !out.ok { fail failed(why_not(out.err, what)) }
-    out.out
 }
 
 fn gh_json(env: Map<str, str>, args: Vec<str>, input: str, what: str) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
-    let out = gh(env, args, input, what)?
-    serde.parse(out) catch { e => fail failed("What GitHub says can't be read: ${serde.text(e)}.") }
+    said_in(gh(env, args, input, what)?)?
 }
+
+priv fn said_in(out: str) -> std.json.Value fails { protocol.RpcError } { serde.parse(out) catch { e => fail failed("What GitHub says can't be read: ${serde.text(e)}.") } }
 
 /// The text at `a/b/c`.
 fn text_in(v: std.json.Value, at: str) -> str {
@@ -138,9 +154,15 @@ fn read(shelf: server.Shelf, home: str, env: Map<str, str>, url: str, again: boo
     let listed = gh_json(env, ["repos/$repo/pulls/$n/commits?per_page=100"], "", "commits") ?? std.json.Value.Null
     let commits: Vec<protocol.Commit> = []
     if listed.is_array() { for i in 0..listed.len() { if listed.at_view(i) is .Some(c) { commits.push(commit(c)) } } }
+    let own = text_in(v, "base/repo/full_name")
+    let host = protocol.host_of(repo).0
+    let called = if own == "" { "" } else { "${if host == protocol.GITHUB { "" } else { "$host/" }}$own#$n" }
+    // A branch of somebody else's copy has a name that others may have too.
+    let far = text_in(v, "head/label") != "" && text_in(v, "head/repo/full_name") != own
     let p = protocol.Pulled {
+        called: if called == "$repo#$n" { "" } else { called }
         about: "${state_of(v)} · $title", title, head: text_in(v, "head/sha"), diff, body: v.text("body").to_owned(), by: text_in(v, "user/login"),
-        branch: text_in(v, "head/ref"), base: text_in(v, "base/ref"), commits, talk, read: agent.now_ms(),
+        branch: text_in(v, if far { "head/label" } else { "head/ref" }), base: text_in(v, "base/ref"), commits, talk, read: agent.now_ms(),
     }
     let kept = kept_pull(home, repo, n)
     if std.path.parent_view(kept) is .Some(dir) { let _ = try rt.make_dirs(dir, 0o700) }
@@ -389,6 +411,32 @@ fn update(env: Map<str, str>, at: str, p: protocol.PullOf) -> protocol.PullOf ne
     protocol.PullOf { latest: head.clone(), head, newer: 0, rewritten: false, ..now }
 }
 
+/// The comments at the lines that they are about, which may be others since they were written.
+fn placed(diff: str, notes: Vec<(protocol.Thread, str)>) -> Vec<(protocol.Thread, str)> fails { protocol.RpcError } {
+    let files = ycode.parse_diff(diff)
+    let out: Vec<(protocol.Thread, str)> = []
+    for (t, words) in notes {
+        let now = t.clone()
+        if t.at.file != "" && !text.is_blank(t.code) {
+            let best: Option<u64> = .None
+            for f in files {
+                if f.path != t.at.file && f.old_path != t.at.file { continue }
+                for l in f.rows {
+                    let line = if t.at.side is .Old { l.old } else { l.new }
+                    if l.kind is .Hunk || line == 0 || (if t.at.side is .Old { l.kind is .New } else { l.kind is .Gone }) || text.trim(l.text) != text.trim(t.code) { continue }
+                    if best is .None || best is .Some(b) && apart(line, t.at.line.to_u64()) < apart(b, t.at.line.to_u64()) { best = .Some(line) }
+                }
+            }
+            let .Some(line) = best else { fail failed("The line that ${t.at.file}:${t.at.line} is about isn't in the changes, so GitHub can't show it. Nothing was posted.") }
+            now.at.line = line.to_u32()
+        }
+        out.push((now, words.clone()))
+    }
+    out
+}
+
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
 /// Puts a review on GitHub: words about the whole, comments on lines, or both, and what its writer came
 /// to if they say so.
 fn post(env: Map<str, str>, p: protocol.PullOf, words: str, notes: Vec<(protocol.Thread, str)>, verdict: Option<protocol.PullVerdict>) -> str needs { rt.World } fails { protocol.RpcError } {
@@ -552,8 +600,15 @@ fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: 
             try {
                 if name == "post" {
                     // They are about the commit that their writer read.
-                    let at = if pull.head == "" { protocol.PullOf { head: read(shelf, home, env, pull.name, false)?.head, ..pull.clone() } } else { pull.clone() }
-                    let url = post(env, at, words, threads, verdict)?
+                    let at = pull.clone()
+                    let goes = threads.clone()
+                    if cwd == "" {
+                        let now = read(shelf, home, env, pull.name, false)?
+                        if pull.head != "" && pull.head != now.head { fail failed("There are new commits since you looked at it. See what is new, then send your review.") }
+                        at.head = now.head.clone()
+                        goes = placed(now.diff, threads)?
+                    }
+                    let url = post(env, at, words, goes, verdict)?
                     answers(notes, who, id, serde.obj([("url", serde.string(url))]))
                     let _ = notes.send(.Posted { session: session.clone(), ids: threads.map({ t => t.0.id }), judged: if verdict is .Some(v) { .Some((pull.name.clone(), v, words.clone())) } else { .None } })
                     return
@@ -589,7 +644,7 @@ fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { rt.World } {
                 .Ok((at, p)) => {
                     if !h.peers.has(peer) {
                         if p.is_local() { return }
-                        if agent.space_of(h.s.home, at) is .Some(space) { let _ = try agent.remove_space(space) }
+                        server.prs.drop_code(h.s.home, at)
                         return
                     }
                     h.begin_with(peer, id, protocol.OpenSession { cwd: at.clone(), ..o }, .Some(p.clone()))
@@ -643,7 +698,7 @@ fn server.Hub.post_on(mut h: server.Hub, peer: u64, id: std.json.Value, name: st
     let verdict: Option<protocol.PullVerdict> = if p.under("verdict") is .Null { .None } else { .Some(serde.from_value<protocol.PullVerdict>(p.under("verdict")) catch { e => fail protocol.RpcError.bad("pull.post: \"verdict\": ${serde.text(e)}.") }) }
     let threads = h.threads_for(session, wanted_notes(p)?)?
     let .Some(who) = h.who_is(peer) else { return }
-    h.help(.Pull(.Do { who, id: id.clone(), name: "post", session: session.clone(), cwd: "", env: h.env.clone(), pull: protocol.PullOf { name: name.clone() }, words: p.text("text").to_owned(), threads, verdict }))
+    h.help(.Pull(.Do { who, id: id.clone(), name: "post", session: session.clone(), cwd: "", env: h.env.clone(), pull: protocol.PullOf { name: name.clone(), head: p.text("at").to_owned() }, words: p.text("text").to_owned(), threads, verdict }))
 }
 
 /// What `pull.NAME` does with the pull request of a session.
