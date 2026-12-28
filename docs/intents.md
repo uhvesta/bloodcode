@@ -25,7 +25,7 @@ It has the tree, and beside it what is chosen, with what there is to do about th
 
 | | What it asks | What you say |
 |---|---|---|
-| **Proposal** | An agent proposes this. Is it right? | `y` starts it, `n` sends it back with a word of yours |
+| **Proposal** | An agent proposes this. Is it right? | `s` starts it, `n` sends it back with a word of yours |
 | **Review** | Is this what you wanted? | `y` it's done, `n` not yet, and what is missing |
 | **Question** | An agent asks | `1` to `9`, or your own words |
 | **Permission** | An agent wants to do what has to be asked about | `1` yes, `2` no, with the command in full |
