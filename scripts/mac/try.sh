@@ -181,16 +181,16 @@ light=$(hand color 640 80); dark true; is=$(hand color 640 80); see 24-dark; dar
 holds "it turns dark with the system ($light, $is)" [ "$light" -gt 200 -a "$is" -lt 90 ]
 holds "and light again" [ "$(hand color 640 80)" = "$light" ]
 
-# An input method: what it is at stands in the box, and what comes of it is written.
+# An input method: what it is at stands in the box, and what comes of it is written. The system loads one
+# with the first key that it gets, and lets those before through as they are, so a plain box has it first.
+# It also tells whether this Mac has one that writes.
+front() { osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true'; sleep 1; }
 if hand source com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese; then
+  there=$(hand plain k a n a enter); front; hand click $(box)
+  say "      a plain box has: $there"
   hand key k a n a; sleep 1; see 25-japanese; hand said | grep AXTextArea
   hand key enter; sleep 0.5; hand said | grep AXTextArea
-  if reads 'かな'; then say "ok    an input method writes"; else
-    # Whether it writes in a plain box of the system tells whose fault it is.
-    there=$(hand plain k a n a enter); say "      a plain box has: $there"
-    osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is '"$pid"') to true'; sleep 1
-    if [ "$there" = "かな" ]; then holds "an input method writes" false; else say "      this Mac has no input method that writes"; fi
-  fi
+  [ "$there" != "かな" ] || holds "an input method writes" reads 'かな'
   hand source com.apple.keylayout.US
 fi
 clean
