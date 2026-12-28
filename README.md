@@ -205,7 +205,8 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | Ctrl-Alt-Down, Ctrl-Alt-Up | The next line at the left and the one before: sessions, and the reviews, sub-agents and chats under them |
 | Ctrl-Alt-Left | Back to where you were, and there again |
 | Tab | Goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back |
-| Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. With an intent, R is ready and D draft, and Alt with the arrows moves it |
+| Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. Alt with the arrows moves it, and with an intent R is ready and D draft |
+| Ctrl-Z | Takes back the last move in the tree, where the message box has nothing to take back |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the sessions, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
 | Alt-I | The view of intents, and back to the chats: Up and Down go through the tree, Left and Right fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and what else there is to do stands there with its key |
@@ -221,6 +222,12 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | Ctrl-Shift-U | Marks the session as unread |
 
 On the page with the settings the arrows go from one to the next, Left and Right through what there is to pick, Enter takes it, and PageUp and PageDown scroll; what you type goes to the box at its top, which looks through all of them. `/help` shows all this in the window.
+
+### Putting sessions in order
+
+Drag a session or an intent to where you want it. A blue line shows between which two it lands, and left and right say how deep; a line that turns blue takes it under itself, and one with a red edge says why it can't. A closed line opens when you rest on it, the list scrolls at its ends, and Esc puts everything back. Shift or Ctrl with a click picks several, which go together and keep their order. The menu of a line has the same as **Move To**: the top, the last few places, your machines, and any other session by its name.
+
+Where you put something between two others, that level stands as you left it: using a session there no longer moves it to the top, and a new one stands on top of it. Everything else stands by when it was used, as before. **Sort by Last Used** in the menu of the list goes back to that everywhere. Undo takes a move back, and so does `u` in the terminal, where `/tree` and `/intents` have the same by Alt with the arrows and by the mouse, and `l` sorts. Moving something changes only where it stands: a session at work goes on, and nothing is copied. A session that goes under an intent becomes one of its chats, and is none any more when you take it away. The order is kept in `~/.bloodcode/places.json` on each machine for its own sessions.
 
 ## Going back, branching off and summing up
 
