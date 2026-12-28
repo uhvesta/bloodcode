@@ -1,0 +1,154 @@
+/// The place for reviews: the pull requests of others that wait for the user, and what they did with
+/// each. Another look at GitHub takes one question for all of them.
+namespace server.waiting
+
+/// What makes a pull request one of them, by the words that GitHub searches by. The first that finds
+/// one says why it is there. Teams come last: `review-requested` finds what one is asked for by name
+/// too. The user's own are only there for what stands on them.
+priv const SEARCHES: [(str, protocol.PullWhy, str); 5] = [
+    ("asked", .Asked, "user-review-requested:@me"), ("changed", .Changed, "reviewed-by:@me -author:@me"), ("assigned", .Assigned, "assignee:@me -author:@me"),
+    ("team", .Team, "review-requested:@me"), ("own", .Team, "author:@me"),
+]
+
+/// What is asked of each. Of the last commits it is only told which they are, to count the new ones.
+priv const PULL: str = "fragment pull on PullRequest { number title isDraft state additions deletions updatedAt baseRefName headRefName headRefOid isCrossRepository viewerDidAuthor author { login } repository { nameWithOwner } commits(last: 30) { nodes { commit { oid } } } last: commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } viewerLatestReview { state commit { oid } } }"
+
+fn question(added: Vec<str>) -> str {
+    let q = "query {"
+    for (name, _, of) in SEARCHES { q.push(" $name: search(type: ISSUE, first: 50, query: \"is:pr is:open archived:false sort:updated-desc $of\") { nodes { ...pull } }") }
+    for i in 0..added.len() {
+        if protocol.pull_of(added[i]) is .Some((repo, n)) && text.split_once(repo, "/") is .Some((owner, own)) { q.push(" added$i: repository(owner: ${quoted(owner)}, name: ${quoted(own)}) { pullRequest(number: $n) { ...pull } }") }
+    }
+    "$q } $PULL"
+}
+
+/// A text as GraphQL takes it, which is as JSON has it.
+priv fn quoted(s: str) -> str { serde.encode(serde.string(s)) }
+
+/// What the user did with one of them.
+@derive(serde.Json, Eq, Show)
+priv struct Mark {
+    pub name: str = ""
+    /// The last commit that it had when it was opened here.
+    @serde.Json(skip: true) pub opened: str = ""
+    /// It is out of the list until somebody asks anew.
+    @serde.Json(skip: true) pub aside: bool = false
+    @serde.Json(skip: true) pub added: bool = false
+}
+
+/// What is kept between two looks, and while there is no network.
+@derive(serde.Json, Eq, Show)
+priv struct Kept { pub list: protocol.ReviewList = protocol.ReviewList {}, pub marks: Vec<Mark> = [] }
+
+priv fn kept_at(home: str) -> str { std.path.join(home, "reviews.json") }
+
+priv fn kept(home: str) -> Kept needs { std.sys.Fs } { if agent.text_of_file(kept_at(home)) is .Some(t) { serde.decode<Kept>(t) ?? Kept {} } else { Kept {} } }
+
+/// The list as its user has it: without what they put aside, and with what they have opened.
+priv fn shown(k: Kept, now: u64) -> protocol.ReviewList {
+    let out = protocol.ReviewList { read: k.list.read }
+    let since = if now > k.list.read { now - k.list.read } else { 0 }
+    for w in k.list.all {
+        let m = Mark {}
+        for x in k.marks { if x.name == w.pull.name { m = x.clone() } }
+        if m.aside && !w.own { continue }
+        // One that was reviewed and has more now is only seen once those are.
+        out.all.push(protocol.ReviewEntry { ago: w.ago + since, opened: if w.why is .Changed { m.opened == w.at } else { m.opened != "" }, ..w.clone() })
+    }
+    out
+}
+
+/// What waits for the user, as it was at the last look or, with `again`, after another one. Without
+/// GitHub it is the last one with why there is no other.
+fn list(shelf: server.Shelf, home: str, env: Map<str, str>, again: bool) -> protocol.ReviewList needs { rt.World } fails { protocol.RpcError } {
+    let was = kept(home)
+    if !again && was.list.read > 0 { return shown(was, agent.now_ms()) }
+    let added = was.marks.filter { m => m.added }.map { m => m.name.clone() }
+    let got = ask(env, added) catch { e => {
+        if was.list.read == 0 { fail e }
+        return protocol.ReviewList { trouble: e.message.clone(), ..shown(was, agent.now_ms()) }
+    } }
+    let k = shelf.held(|| {
+        // Something may have been marked meanwhile.
+        let k = kept(home)
+        k.list = protocol.ReviewList { all: got.clone(), read: agent.now_ms() }
+        // What GitHub no longer has here is forgotten, so that it is new if it comes back.
+        k.marks.retain({ m => got.any({ w => w.pull.name == m.name && !(w.own && !m.added) }) || m.added && !added.contains(m.name) })
+        let _ = try agent.write_whole(kept_at(home), serde.encode(k))
+        k
+    })
+    shown(k, agent.now_ms())
+}
+
+/// Writes down what the user did with one: it was `opened`, put `aside` or taken `back`, or `added`.
+fn mark(shelf: server.Shelf, home: str, name: str, how: str) -> protocol.ReviewList needs { rt.World } fails { protocol.RpcError } {
+    if protocol.pull_of(name) is .None { fail protocol.RpcError.bad("\"$name\" isn't a pull request on GitHub.") }
+    let k = shelf.held(|| {
+        let k = kept(home)
+        let i = k.marks.find_index({ m => m.name == name }) ?? { k.marks.push(Mark { name: name.clone() }); k.marks.len() - 1 }
+        match how {
+            "opened" => for w in k.list.all { if w.pull.name == name { k.marks[i].opened = w.at.clone() } }
+            "aside" => { k.marks[i].aside = true; k.marks[i].added = false }
+            "back" => k.marks[i].aside = false
+            "added" => { k.marks[i].added = true; k.marks[i].aside = false }
+            _ => fail protocol.RpcError.bad("pull.mark: \"$how\" is nothing that can be done with it.")
+        }
+        agent.write_whole(kept_at(home), serde.encode(k)) catch { e => fail protocol.RpcError.failed("It can't be written down: ${rt.io_told(e)}.") }
+        k
+    })?
+    shown(k, agent.now_ms())
+}
+
+priv fn ask(env: Map<str, str>, added: Vec<str>) -> Vec<protocol.ReviewEntry> needs { rt.World } fails { protocol.RpcError } {
+    let v = server.pulls.gh_json(env, ["graphql", "-f", "query=${question(added)}"], "", "list of them")?
+    read(v.under("data"), agent.now_ms())
+}
+
+/// What an answer to `question` holds, each once.
+fn read(v: std.json.Value, now: u64) -> Vec<protocol.ReviewEntry> {
+    let out: Vec<protocol.ReviewEntry> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..1000 {
+        let one = v.under("added$i").under("pullRequest").clone()
+        if v.get_view("added$i") is .None { break }
+        if entry(one, .Added, now) is .Some(w) && w.pull.is_open() && seen.insert(w.pull.name.clone()) { out.push(w) }
+    }
+    for (of, why, _) in SEARCHES {
+        for one in v.under(of).list("nodes") {
+            let .Some(w) = entry(one, why, now) else { continue }
+            // Nothing is new since the review, so it doesn't wait for them.
+            if why is .Changed && w.reviewed { continue }
+            if of == "own" { w.own = true }
+            if seen.insert(w.pull.name.clone()) { out.push(w) }
+        }
+    }
+    out
+}
+
+priv fn entry(v: std.json.Value, why: protocol.PullWhy, now: u64) -> Option<protocol.ReviewEntry> {
+    let repo = server.pulls.text_in(v, "repository/nameWithOwner")
+    if repo == "" { return .None }
+    let head = v.text("headRefOid").to_owned()
+    let theirs = server.pulls.text_in(v, "viewerLatestReview/commit/oid")
+    // The new ones are those after the one that was reviewed. Without it they were written anew.
+    let commits = v.under("commits").list("nodes").map { c => server.pulls.text_in(c, "commit/oid") }
+    let newer: u64 = 0
+    if theirs != "" && theirs != head { newer = if commits.find_index({ c => c == theirs }) is .Some(at) { commits.len() - 1 - at } else { 1 } }
+    let last = v.under("last").list("nodes")
+    let checks: protocol.Checks = match if last.is_empty() { "" } else { server.pulls.text_in(last[0], "commit/statusCheckRollup/state") } {
+        "SUCCESS" => .Pass, "FAILURE" | "ERROR" => .Fail, "PENDING" | "EXPECTED" => .Running, _ => .None
+    }
+    let state: protocol.PullState = match v.text("state") { "MERGED" => .Merged, "CLOSED" => .Closed, _ => if v.flag("isDraft") { .Draft } else { .Open } }
+    let by = server.pulls.text_in(v, "author/login")
+    let at = agent.time_of(v.text("updatedAt"))
+    let branch = v.text("headRefName").to_owned()
+    .Some(protocol.ReviewEntry {
+        pull: protocol.Pull {
+            name: "$repo#${v.num("number")}", title: text.one_line(v.text("title")), base: v.text("baseRefName").to_owned(), state, checks, add: v.num("additions"), del: v.num("deletions"), by: by.clone(), at,
+            // A branch of somebody else's copy has a name that others may have too.
+            head: if v.flag("isCrossRepository") { "$by:$branch" } else { branch },
+        }
+        why, at: head, newer, reviewed: theirs != "" && theirs == v.text("headRefOid"), own: v.flag("viewerDidAuthor")
+        ago: if at > 0 && now > at { now - at } else { 0 }
+    })
+}

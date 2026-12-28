@@ -744,6 +744,10 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
 | `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x | x | x |
 | `pull.all`, `pull.page`, `pull.change`, `pull.merge`, `pull.unmerge`, `pull.publish`, `pull.tell` · ours alone: all pull requests with who has them, the page of one, and what is done with a local one | x | x |  |
+| `pull.waiting` · ours alone: the pull requests of others that wait for the user, and why each does | x | ~ |  |
+| `pull.mark` · ours alone: one of those was opened, put aside, taken back or added | x | ~ |  |
+| `pull.talk` · ours alone: what others said about a pull request on GitHub, and its checks | x | ~ |  |
+| `pull.file` · ours alone: one file of a repository at a commit, without a checkout | x | ~ |  |
 | `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | x | x | x |
 | `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | x | x | x |
 | `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x | x | x |

@@ -1,0 +1,55 @@
+/// What others said about a pull request on GitHub, and how its checks are.
+namespace server.talk
+
+priv const QUESTION: str = "query($$owner: String!, $$name: String!, $$number: Int!) { repository(owner: $$owner, name: $$name) { pullRequest(number: $$number) { viewerDidAuthor reviews(first: 100) { nodes { author { login } state body submittedAt } } comments(first: 100) { nodes { author { login } body createdAt } } reviewThreads(first: 100) { nodes { path line startLine originalLine diffSide isResolved isOutdated comments(first: 50) { nodes { author { login } body createdAt } } } } commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun { name status conclusion detailsUrl } ... on StatusContext { context state targetUrl } } } } } } } } } }"
+
+fn talk(env: Map<str, str>, name: str) -> protocol.PullTalk needs { rt.World } fails { protocol.RpcError } {
+    let .Some((repo, n)) = protocol.pull_of(name) else { fail protocol.RpcError.bad("\"$name\" isn't a pull request on GitHub.") }
+    let (owner, own) = text.split_once(repo, "/") ?? ("", "")
+    let v = server.pulls.gh_json(env, ["graphql", "-f", "query=$QUESTION", "-f", "owner=$owner", "-f", "name=$own", "-F", "number=$n"], "", "pull request $name")?
+    read(v.under("data").under("repository").under("pullRequest"))
+}
+
+/// What the answer holds.
+fn read(v: std.json.Value) -> protocol.PullTalk {
+    let out = protocol.PullTalk { own: v.flag("viewerDidAuthor") }
+    for r in v.under("reviews").list("nodes") {
+        let state = r.text("state")
+        // One that isn't sent is only there for its writer. One without words says something on lines,
+        // where it shows.
+        if state == "PENDING" || state == "COMMENTED" && text.is_blank(r.text("body")) { continue }
+        let one = remark(r, "submittedAt")
+        one.verdict = match state { "APPROVED" => .Some(.Approved), "CHANGES_REQUESTED" => .Some(.Changes), _ => .None }
+        one.dismissed = state == "DISMISSED"
+        out.remarks.push(one)
+    }
+    for c in v.under("comments").list("nodes") { out.remarks.push(remark(c, "createdAt")) }
+    out.remarks.sort_by { a, b => a.at.cmp(b.at) }
+    for t in v.under("reviewThreads").list("nodes") {
+        let line = if t.num("line") > 0 { t.num("line") } else { t.num("originalLine") }
+        out.threads.push(protocol.RemarkThread {
+            at: protocol.Spot { file: t.text("path").to_owned(), side: if t.text("diffSide") == "LEFT" { .Old } else { .New }, line: line.to_u32() }
+            from: t.num("startLine").to_u32(), resolved: t.flag("isResolved"), outdated: t.flag("isOutdated")
+            said: t.under("comments").list("nodes").map { c => remark(c, "createdAt") }
+        })
+    }
+    for c in v.under("commits").list("nodes") {
+        for one in c.under("commit").under("statusCheckRollup").under("contexts").list("nodes") { out.checks.push(check(one)) }
+    }
+    out
+}
+
+priv fn remark(v: std.json.Value, when: str) -> protocol.Remark {
+    let by = server.pulls.text_in(v, "author/login")
+    // An account that is gone has no name.
+    protocol.Remark { by: if by == "" { "ghost" } else { by }, text: v.text("body").to_owned(), at: agent.time_of(v.text(when)) }
+}
+
+priv fn check(v: std.json.Value) -> protocol.PullCheck {
+    if v.text("context") != "" {
+        let how: protocol.Checks = match v.text("state") { "SUCCESS" => .Pass, "FAILURE" | "ERROR" => .Fail, _ => .Running }
+        return protocol.PullCheck { name: v.text("context").to_owned(), how, url: v.text("targetUrl").to_owned() }
+    }
+    let how: protocol.Checks = if v.text("status") != "COMPLETED" { .Running } else { match v.text("conclusion") { "SUCCESS" | "NEUTRAL" | "SKIPPED" => .Pass, _ => .Fail } }
+    protocol.PullCheck { name: v.text("name").to_owned(), how, url: v.text("detailsUrl").to_owned() }
+}
