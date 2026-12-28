@@ -279,7 +279,7 @@ The numbers stay with the chat. What was used before a rewind stays in them, sin
 
 Settings › Storage, `/storage` in the terminal and `bloodcode storage` show what Bloodcode keeps on a machine, by what can be done about it:
 
-- **Can go at any time:** what builds made in the folders of chats, copies of pull requests from GitHub, lists of models. All of it comes back when something needs it. `bloodcode storage clean` takes it away, shows what goes, and asks first.
+- **Can go at any time:** what builds made in the folders of chats, copies of pull requests from GitHub and their code, lists of models. All of it comes back when something needs it. `bloodcode storage clean` takes it away, shows what goes, and asks first.
 - **Goes by itself after a while:** points to rewind to, the whole output of commands (14 days, 1 GB at most), files that you sent from another computer (30 days) and old logs.
 - **Only here:** chats, archived chats, the folders that they work in, local pull requests and intents. They go when you delete them, one by one.
 
