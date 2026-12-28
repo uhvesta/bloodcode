@@ -17,6 +17,9 @@ pub enum View {
     Inbox
     /// A session without one that something in the inbox comes from.
     Chat
+    /// The view of intents: the tree of them, and beside it what the chosen one is about or its
+    /// chats.
+    Board
 }
 
 /// What the server is asked, and whose question it was.
@@ -57,6 +60,10 @@ pub enum term.Want {
     Ycode { host: str, root: str, path: str, line: u64 }
     /// Open a change in the review of `ycode`.
     YcodeReview(protocol.YcodeReview)
+    /// Open a page or a file with what this computer has for it.
+    Open(str)
+    /// Say to the user, wherever they look, that something is due.
+    Notify(view.Notice)
 }
 
 /// The chat of what is in view.
@@ -72,7 +79,12 @@ pub struct Talk {
 
 /// A session whose chat is wanted, and a review to show in it.
 @derive(Eq, Show)
-struct Wanted { session: str, review: Option<protocol.Attachment> = .None }
+struct Wanted {
+    session: str
+    review: Option<protocol.Attachment> = .None
+    /// The chat that goes along, about this.
+    asks: Option<protocol.AskedAt> = .None
+}
 
 /// The session that the next `x` puts away, and whether it stops what is at work there.
 @derive(Eq, Show)
@@ -116,6 +128,18 @@ pub struct term.Planner {
     chat_area: term.Rect = term.Rect {}
     /// The session of the conversation.
     main: str = ""
+    board: view.board.Board = view.board.Board.new()
+    /// What was chosen there when that was looked at last.
+    board_was: str = ""
+    /// What can become a chat of the chosen intent, while that is asked, and which is chosen.
+    joins: Option<(Vec<(str, str)>, u64)> = .None
+    /// The chat that goes along stands there, about what is chosen.
+    along: bool = false
+    /// The sessions that chats beside the conversation have.
+    lent: Vec<str> = []
+    /// The changes to show once the chat is there: of a pull request, or with an empty address what is
+    /// changed in the folder.
+    code: Option<str> = .None
     /// The session that the conversation is to go to.
     goes: Option<str> = .None
     out: Vec<term.Want> = []
@@ -144,6 +168,8 @@ pub struct term.Planner {
     all_keys: bool = false
     /// Ctrl-X was pressed, and the next key says what for.
     begun: bool = false
+    /// The view of intents shows once it is known that there are any.
+    begins_there: bool = false
     follow: bool = true
     /// The intents are asked for, and changed since. The same of the sessions.
     asked: bool = false
@@ -165,10 +191,11 @@ pub fn term.Planner.is_open(p: term.Planner) -> bool { p.view != .Shut }
 pub fn term.Planner.waiting(p: term.Planner) -> u64 { p.tree.all.inbox.len() }
 
 /// Whether the keys go to its chat, which is the first of `talk`.
-pub fn term.Planner.talks_now(p: term.Planner) -> bool { p.at_chat && (p.view == .Intent || p.view == .Chat) && !p.talk.is_empty() }
+pub fn term.Planner.talks_now(p: term.Planner) -> bool { p.at_chat && (p.view == .Intent || p.view == .Chat || p.view == .Board && (p.board.chats || p.along)) && !p.talk.is_empty() }
 
 /// Whether something in view changes by itself.
 pub fn term.Planner.is_moving(p: term.Planner) -> bool {
+    if p.board.due_at() is .Some(_) { return true }
     if !p.is_open() { return false }
     if p.saying() is .Some(_) { return true }
     if p.talk.is_empty() { return false }
@@ -188,10 +215,11 @@ pub fn term.Planner.recolor(mut p: term.Planner, theme: term.Theme) { if !p.talk
 /// Does what `/intents` asks for that was typed in the session `by`.
 pub fn term.Planner.wish(mut p: term.Planner, w: view.intents.Wish, by: str) {
     match w {
-        .Show => p.open(by)
+        .Show => p.open_board(by)
+        .Tree => p.open(by)
         .New(word) => {
             if p.deed(word, by) { return }
-            p.open(by)
+            p.open_board(by)
             p.add(word, "", "")
         }
         .Undo => p.undo(by)
@@ -259,6 +287,7 @@ fn term.Planner.show(mut p: term.Planner, v: View) {
     p.fresh = false
     if p.is_open() { p.list() }
     p.lay()
+    p.mind_board()
 }
 
 /// Shows the session of an intent with that beside it.
@@ -304,7 +333,7 @@ fn term.Planner.behind(p: term.Planner) -> View {
 }
 
 /// The session goes on without anybody who watches.
-priv fn term.Planner.drop_talk(mut p: term.Planner) {
+fn term.Planner.drop_talk(mut p: term.Planner) {
     p.wanted = .None
     p.at_chat = false
     if p.talk.is_empty() { return }
@@ -323,13 +352,15 @@ priv fn term.Planner.drop_talk(mut p: term.Planner) {
 
 /// Stops watching a session that the conversation isn't in.
 priv fn term.Planner.leave(mut p: term.Planner, number: u64, session: str) {
-    if session != p.main { p.out.push(.Ask(.Talk(number, .Leave(session.clone())))) }
+    if session != p.main && !p.lent.contains(session) { p.out.push(.Ask(.Talk(number, .Leave(session.clone())))) }
 }
 
 /// Begins the chat that is wanted. `main` is the conversation, which has the folder and the
 /// settings; what waits there is shown there.
 priv fn term.Planner.begin(mut p: term.Planner, mut main: term.Screen) {
     p.main = main.chat.session.clone()
+    // What was typed for the conversation beside the tree is there when its user comes back to it.
+    if !p.is_open() && main.chat.message() == "" && p.main != "" { if p.drafts.remove(p.main) is .Some(t) { main.fill(t) } }
     if std.mem.replace(mut p.goes, .None) is .Some(to) && to != main.chat.session {
         main.chat.open(to)
     }
@@ -339,7 +370,9 @@ priv fn term.Planner.begin(mut p: term.Planner, mut main: term.Screen) {
         return p.show(.Shut)
     }
     p.talks += 1
-    let screen = term.Screen.new(main.chat.of_session(w.session), main.theme, main.mac)
+    // The conversation itself shows there as it is. Opened once more, all of it would come twice.
+    let chat = if w.asks is .Some(at) { main.chat.along(at.clone()) } else if w.session == main.chat.session && main.chat.ready { main.chat.same() } else { main.chat.of_session(w.session) }
+    let screen = term.Screen.new(chat, main.theme, main.mac)
     // It takes the place of one that lost its connection.
     if !p.talk.is_empty() { screen.fill(p.talk[0].screen.chat.message()) }
     else if p.drafts.remove(w.session) is .Some(t) { screen.fill(t) }
@@ -381,6 +414,10 @@ pub fn term.Planner.happened(mut p: term.Planner, session: str, h: protocol.Happ
         }
         .Moved { to, how, .. } => p.moved(session, to, how, h)
         .Writing { .. } | .Wrote { .. } => {}
+        .Reminds { session, title, due } => {
+            p.reminds(session, title, due)
+            return true
+        }
         e => {
             if e is .Sessions && p.is_open() { p.list() }
             else if !p.talk.is_empty() { p.talk[0].screen.chat.happened(session, h.clone()) }
@@ -452,7 +489,11 @@ priv fn term.Planner.told(mut p: term.Planner, a: view.intents.IntentAsk, answer
         .Get => if (try serde.from_value<protocol.Intents>(v)) is .Ok(t) { p.take(t) }
         .Add(_) => {
             // The tree with the new one in it is on its way, and it can be opened without.
-            if p.view == .Tree && p.entry is .None {
+            if p.view == .Board {
+                p.board.at = word_of(v, "session")
+                p.board.pull = ""
+                p.board.chats = true
+            } else if p.view == .Tree && p.entry is .None {
                 p.open_intent(word_of(v, "session"))
                 p.fresh = true
             }
@@ -465,6 +506,12 @@ priv fn term.Planner.told(mut p: term.Planner, a: view.intents.IntentAsk, answer
             if p.view == .Tree { return }
             p.say(if on { "Agents take the ready intents now, ${std.num.max(p.tree.all.at_once, 1)} at once." }
                 else { "No agent takes another intent. Those at work finish." })
+        }
+        .AddChat { session } => {
+            p.board.chat = word_of(v, "session")
+            if p.tree.all.find(session) is .Some(n) { p.tree.all.intents[n].chats.push(p.board.chat.clone()) }
+            p.at_chat = true
+            p.get()
         }
         .AtOnce(n) => if p.view != .Tree { p.say("$n at once: ${small(view.intents.AT_ONCE)}.") }
         _ => {}
@@ -481,6 +528,9 @@ priv fn term.Planner.take(mut p: term.Planner, move all: protocol.Intents) {
         if p.tree.all.inbox.find_index({ w => w.session == session && w.why.id == id }) is .Some(n) { p.at = n }
     }
     p.at = std.num.min(p.at, p.waiting().saturating_sub(1))
+    if std.mem.replace(mut p.begins_there, false) && p.view == .Shut && view.board.is_used(p.tree.all) { p.open_board("") }
+    p.board.settle(p.tree.all)
+    p.mind_board()
     if p.view != .Intent { return }
     let there = if p.tree.all.of(p.of) is .Some(i) { !i.archived } else { false }
     if there { p.fresh = false }
@@ -577,16 +627,21 @@ priv fn term.Planner.undone(mut p: term.Planner, move to: term.To) {
 /// What is left to do for the program around this.
 pub fn term.Planner.wants(mut p: term.Planner, mut both: term.Both) -> Vec<term.Want> {
     p.begin(mut both.main)
+    p.lent = [x.screen.chat.session.clone() for x in both.panes]
     if p.is_open() {
         both.hide_questions()
         // What it waits for is in the inbox now.
         both.main.chat.sees(false)
     }
     p.away = both.main.away()
+    if both.main.chat.clock is .Some(w) { p.board.today = protocol.today_at(w.now, w.ahead) }
+    let _ = p.board.tick(p.now)
+    for a in move std.mem.replace(mut p.board.out, []) { p.ask(a) }
     if !p.talk.is_empty() { p.talk[0].screen.chat.cut = both.main.chat.cut.clone() }
     p.do_effects()
     if !p.talk.is_empty() && p.talk[0].screen.chat.ready {
         if std.mem.replace(mut p.talk[0].review, .None) is .Some(of) { p.talk[0].screen.chat.read_sent(of) }
+        if std.mem.replace(mut p.code, .None) is .Some(url) { p.talk[0].screen.chat.read_changes(url) }
     }
     p.do_effects()
     for w in p.out {
@@ -608,7 +663,7 @@ priv fn term.Planner.do_effects(mut p: term.Planner) {
             .Ask(a) => {
                 // Work goes on where nobody watches it.
                 if a is .Close(s) { p.leave(number, s) }
-                else if a is .Open(o) && o.resume != p.talk[0].session {
+                else if a is .Open(o) && o.resume != p.talk[0].session && !p.talk[0].screen.chat.goes_along() {
                     p.stays = o.resume == ""
                     if p.stays { p.wanted = .Some(Wanted { session: p.talk[0].session.clone() }) }
                     // It isn't what stands beside it any more.
@@ -629,6 +684,11 @@ priv fn term.Planner.do_effects(mut p: term.Planner) {
             }
             .Inbox => p.open_inbox()
             .Task(call) => p.talk[0].screen.chat.go_to_call(call)
+            // The chat that goes along is to have the whole window.
+            .Elsewhere { session, .. } if p.view == .Board => {
+                p.goes = .Some(session)
+                return p.show(.Shut)
+            }
             .App { link, says } => p.out.push(.App { link, says })
             .Ycode { host, root, path, line } => p.out.push(.Ycode { host, root, path, line })
             .YcodeReview(r) => p.out.push(.YcodeReview(r))
@@ -751,6 +811,7 @@ fn term.Planner.chosen(p: term.Planner) -> Option<view protocol.Intent> from { p
     match p.view {
         .Tree => if p.through { .None } else { p.tree.all.get(p.tree.at) }
         .Intent => p.tree.all.get(p.of)
+        .Board => p.tree.all.of(p.board.at)
         .Inbox => if p.at < p.tree.all.inbox.len() { p.tree.all.get(p.tree.all.inbox[p.at].session) } else { .None }
         _ => .None
     }
@@ -788,9 +849,8 @@ fn term.Planner.answer(mut p: term.Planner, nth: u64) {
     // Nobody allows what they haven't seen all of, or picks what they can't see.
     let unseen = if why.kind == .Permission { nth == 0 } else { p.view == .Inbox }
     if unseen && p.cut { return if p.view == .Inbox { p.open_waiting(false) } else { p.open_session(session) } }
-    if why.kind == .Permission && nth < 2 { return p.answer_with(.Allow { session, question, yes: nth == 0 }) }
+    if view.intents.choose(protocol.Waiting { session: session.clone(), why: why.clone() }, nth) is .Some(a) { return p.answer_with(a.clone()) }
     if why.kind != .Question { return }
-    if nth < why.choices.len() { return p.answer_with(.Reply { session, question, text: why.choices[nth].label.clone() }) }
     if nth == why.choices.len() { p.entry = .Some(Entry.new(.Answer { session, question }, "")) }
 }
 
@@ -986,6 +1046,7 @@ pub fn term.Planner.key(mut p: term.Planner, k: term.KeyEvent) -> term.Act {
         return .Nothing
     }
     let sure = std.mem.replace(mut p.sure, .None)
+    if p.view == .Board { return p.board_key(k, sure) }
     if k.has(term.SHIFT) && k.code is .Up | .Down | .Left | .Right {
         if p.view != .Inbox { p.shift(k.code) }
         return .Nothing
@@ -1002,6 +1063,7 @@ priv fn term.Planner.chat_key(mut p: term.Planner, k: term.KeyEvent) -> term.Act
         plain = s.chat.menu is .None && s.chat.opened_paste() is .None && !s.shows_keys && s.editor.is_empty()
     }
     if k.code == .Esc && plain && !p.talk[0].screen.close_opened() {
+        if p.view == .Board { p.at_chat = false; return .Nothing }
         p.go_back()
         return .Nothing
     }
@@ -1010,7 +1072,11 @@ priv fn term.Planner.chat_key(mut p: term.Planner, k: term.KeyEvent) -> term.Act
             p.at_chat = p.view == .Chat
             .Nothing
         }
-        .Over | .Pair | .Follow => .Nothing
+        .Over => {
+            p.note_from_chat()
+            .Nothing
+        }
+        .Pair | .Follow => .Nothing
         act => act
     }
 }
@@ -1102,29 +1168,28 @@ fn term.Planner.choose_waiting(mut p: term.Planner, to: u64) {
 priv fn term.Planner.walk(mut p: term.Planner, k: term.KeyCode) {
     p.follow = true
     let .Some(n) = p.chosen_row() else { return p.step(false) }
-    let deep = p.rows[n].deep
-    let open = p.rows[n].open
-    match k {
-        .Up => p.step(true)
-        .Down => p.step(false)
-        .Home => p.choose_row(0)
-        .End => p.choose_row(std.u64.MAX)
-        .Left => {
-            if open == Option.Some(true) { return p.fold(true) }
-            // To the one it stands under.
-            let i = n
-            while i > 0 {
-                i -= 1
-                if p.rows[i].deep < deep { return p.choose_row(i) }
-            }
-        }
-        .Right => {
-            if p.through { p.turn_through() }
-            else if open == Option.Some(false) { p.fold(false) }
-            else if open == Option.Some(true) { p.choose_row(n + 1) }
-        }
-        _ => {}
+    if k == .Right && p.through { return p.turn_through() }
+    let .Some(way) = way_of(k) else { return }
+    match view.outline.walk([view.outline.At { deep: r.deep, open: r.open } for r in p.rows], .Some(n), way) {
+        .Nowhere => {}
+        .To(n) => p.choose_row(n)
+        .Fold { open } => p.fold(!open)
     }
+}
+
+/// Where a key goes among lines that stand under each other.
+fn way_of(k: term.KeyCode) -> Option<view.outline.Way> {
+    .Some(match k {
+        .Up => .By(-1)
+        .Down => .By(1)
+        .PageUp => .By(-10)
+        .PageDown => .By(10)
+        .Home => .First
+        .End => .Last
+        .Left => .Out
+        .Right => .In
+        _ => return .None
+    })
 }
 
 /// Hides what stands under the chosen one, or shows it.
@@ -1139,7 +1204,7 @@ fn term.Planner.turn_through(mut p: term.Planner) {
     p.lay()
 }
 
-priv fn term.Planner.scroll(mut p: term.Planner, by: u64, up: bool) {
+fn term.Planner.scroll(mut p: term.Planner, by: u64, up: bool) {
     p.follow = false
     // No line of what waits is passed over unseen.
     let by = if p.view == .Inbox { std.num.min(by, std.num.max(p.room, 1)) } else { by }
@@ -1181,6 +1246,7 @@ pub fn term.Planner.draw(mut p: term.Planner, mut buf: term.Buffer, theme: term.
         .Shut => .None
         .Tree => p.draw_tree(mut buf, area, theme)
         .Inbox => p.draw_inbox(mut buf, area, theme)
+        .Board => p.draw_board(mut buf, area, theme)
         _ => p.draw_intent(mut buf, area, theme)
     }
 }

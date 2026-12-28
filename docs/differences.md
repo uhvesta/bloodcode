@@ -43,6 +43,14 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A file or folder whose name isn't UTF-8, or that a link leads to over such a name, counts as one that nobody can tell. A command that would come to it is asked about, and a search leaves it out. The Rust app reads such names as they are.
 - Folders are read in the order of their names, there in the one that the system gives them. Where links lead in a circle, that can change which files are named as left out, though not whether a command is asked about.
 
+## Intents
+
+- The view of intents, the chat that goes along (`@ask`), due dates, what an agent shows, the agent that tries it, chains of pull requests and what agents begin by themselves are only here. With the setting `intents` off there are no intents at all, and with it on the sessions, their tree and the inbox are as in the Rust app.
+- `/intent` makes the chat itself an intent. In the Rust app it opens the chat beside it that finds out what to build, which is `@intent` here. `/intents` opens the view of intents, and `/tree` the tree of sessions.
+- `@ask` in the message box opens a chat. In the Rust app it only answers comments on a change, which it does here as well.
+- An intent can be written as Markdown, with a title and headings, and is read like one with lines such as `Done when:`.
+- An agent begins with an intent that was signed off without Run, and has shown something of it before it says that it is done.
+
 ## The window in the terminal
 
 - When the program ends by a trap, what the trap says is printed before the window is left, so that some terminals don't keep it. The Rust app leaves the window first.

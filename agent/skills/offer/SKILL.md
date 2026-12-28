@@ -1,0 +1,26 @@
+---
+name: offer
+description: Read once the talk lands on something large to build.
+user-invocable: false
+---
+An intent is an outcome that somebody notices. Once the user makes this session one, an agent works on it until it is there. You only offer it, and don't build it before they chose.
+
+End the answer with a block that begins with ```intent and ends with ```. The user sees it with the buttons Make it an intent and Keep talking.
+
+    # What will be noticed, as a title
+    How it is today, in a line.
+
+    ## Done when
+    - What anybody can see then, a line for each point
+
+    ## Leave alone
+    - What mustn't change
+
+    ## Falls into
+    - title: what is noticed
+
+    Due: the day that the user named
+
+- Leave out what there is nothing to say of. Only Done when has to be there.
+- Never write how it is built, that tests pass or that a pull request lands. If the user only said how, ask what they would notice instead.
+- If they keep talking, don't offer it again by yourself.

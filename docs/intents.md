@@ -1,6 +1,44 @@
 # Intents and the inbox
 
-Your sessions are a tree: any session can have others under it. Each can have an **intent**, which says what it is for. Agents work through those that are ready, and what they need from you comes to the inbox. Until a session has an intent, nothing shows of either.
+Your sessions are a tree: any session can have others under it. Each can have an **intent**: an outcome that somebody notices, and never the code that brings it about. "You can refund from the order page" is one, "Land the refund PR" isn't. Agents work until it is there, and come to you when they need you.
+
+There are two ways to look at all this, and Alt-I, or `Chats | Intents` at the top, goes from one to the other:
+
+- **Chats** are your sessions as they always were, with the inbox. Nothing there needs an intent.
+- **Intents** are what you want to notice, as a tree, with what each needs from you.
+
+Nothing starts, stops or moves when you go over, and cheaphand opens with the one you left it in. The setting `intents` turned off leaves only the chats: no view, no commands, and nothing that an agent is told of. What you had is kept until you turn it on again.
+
+## From a chat to an intent
+
+- You talk as in any chat. When it lands on something larger that you would notice, the agent offers once to make it an intent, with what falls under it. **Make it an intent** or **Keep talking**.
+- `/intent` has it written down at any time, with words of yours behind it if you like. `/intent yes` takes it.
+- The chat itself becomes the intent, with all that was said there. Taking it signs off what it showed you, so agents begin.
+- `/intent due next friday` sets the day, `/intent out` makes it an ordinary chat again.
+- A text in `intent.md` in cheaphand's folder, or in `.cheaphand` of a project that you trust, is the template for yours.
+
+## The view of intents
+
+It has the tree, and beside it what is chosen, with what there is to do about that.
+
+| | What it asks | What you say |
+|---|---|---|
+| **sign off** | An agent proposes this. Is it right? | `y` signs it off, `n` sends it back with a word of yours |
+| **review** | Is this what you wanted? | `y` it's done, `n` not yet, and what is missing |
+| **question** | An agent asks | `1` to `9`, or your own words |
+| **permission** | An agent wants to do what has to be asked about | `1` yes, `2` no, with the command in full |
+
+- **Tab** goes to the next that needs you: permissions first, then by the day it is due. An amber line leads to what waits for your answer.
+- **Enter** has the chats of an intent beside the tree. One of them is the work; `+` adds another, new or one that you have. **`e`** edits its text, **`t`** the day it is due, **`a`** begins a new one, **`x`** puts it away, **`/`** finds and **`!`** leaves only what needs you. **`P`** pauses all agents, and goes on.
+- **`@`** asks about it, in [the chat that goes along with you](commands.md#ask).
+- An answer goes out after five seconds, and until then `u` takes it back. A key answers only what has been in view for a moment.
+- **Pull requests** stand under their intent, the first to land furthest in. One that two others need stands once, and the other chain points to it. **`p`** shows all, **`d`** the code and **`o`** GitHub.
+
+**Due dates** are optional, and only you set them. The day shows amber from two days before, and red once it has passed. If the intent waits for you the day before, you get one notice.
+
+**What an agent may begin by itself** is a part of an intent that you signed off: something that its "Done when" needs, that touches nothing under "Leave alone", and that you would notice nothing else of. A second model looks at that. It shows as **by agent**. Anything else that it comes across waits for you as **sign off**.
+
+**A review** has the outcome first: how it was and how it is, then what the agent shows, as many files, links and texts as it takes. `1` to `9` opens one: a file with what your system has for it, a link in your browser. Files are copies, kept with the intent. Then comes "Done when", point by point, with what another agent saw that used the thing and never saw the code (the setting `check_intents` turns that off), then the pull requests and the places in the code that are worth a look. Your yes lands the pull requests that it names, one after the other, and then it is looked at once more. If something is in the way, it comes back to you.
 
 ## Intents
 
@@ -27,7 +65,7 @@ A session that was never opened costs nothing: it has no process and asks no mod
 
 ## The tree in the terminal
 
-`/intents` opens it: all your sessions, those with an intent with a sign before them. `·` is a draft, `○` ready, `◐` at work, `?` needs you and `✓` done. `●` stands before an ordinary session that is at work. What a session handed off and got back is one line, which Enter unfolds.
+`/tree` opens it: all your sessions, those with an intent with a sign before them. `·` is a draft, `○` ready, `◐` at work, `?` needs you and `✓` done. `●` stands before an ordinary session that is at work. What a session handed off and got back is one line, which Enter unfolds.
 
 - The arrows go through it and fold, and `/` finds a session by its title.
 - Enter opens a session. One with an intent shows its chat with the intent beside it, and Esc goes back. What an agent handed off shows as a chat too, where you can talk to it, and `x` stops it. Any other session takes the place of the conversation, and the one before it goes on.
@@ -37,7 +75,7 @@ A session that was never opened costs nothing: it has no process and asks no mod
 
 ## Agents
 
-With **Run**, an agent takes the first ready one from the top, then the next one. **Pause** starts nothing new, and lets those at work finish.
+Agents take up what you signed off without another word of yours, what is due first before the rest. With **Run**, they also take what you only marked as ready, from the top. **Pause** starts nothing new, and lets those at work finish.
 
 - How many intents agents work on at the same time stands beside `Run`, and you change it there or with `/intents 3`. If more are at work than you allow, those finish first.
 - Each intent has a folder of its own under `~/.cheaphand/spaces`, and its agent fetches what it needs there.

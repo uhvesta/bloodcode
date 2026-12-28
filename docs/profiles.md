@@ -34,8 +34,9 @@ A chat beside a session and an answer to a comment are for something else than a
 | Profile | What it is for | Where |
 |---|---|---|
 | `side` | `/side`: questions beside a session, which hears nothing of them | chats |
-| `intent` | `/intent`: finds out with you what there is to know, before anything is built | chats |
-| `ask` | `@ask` in front of a comment on a change: explains the code, and leaves it as it is | reviews |
+| `intent` | `@intent`: finds out with you what there is to know, before anything is built | chats |
+| `ask` | `@ask`: explains the code or what came of it, and leaves it as it is; in front of a comment on a change, and as a chat that goes along with you | chats and reviews |
+| `check` | Tries what the agent of an intent made, as you would, and never sees the code | nowhere: it begins by itself |
 
 In the desktop app each has its page under Settings, and in the terminal `/kinds` lists them: the model, the tools, the prompt, what is really sent and about how many tokens that is. You can change each there, for some models only as well, add kinds of your own, and go back to the default. What you change is written into `~/.cheaphand/profiles`, and nothing else is, so the rest still gets better with updates.
 

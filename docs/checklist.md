@@ -186,6 +186,8 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `plugins_off` · list. Plugins that are switched off, by name. /plugins does the same. | x | x | x |
 | `skills_off` · list. Skills that are switched off, by name. /skills does the same. | x | x | x |
 | `use_config` · list. The programs whose setup is used here too: copilot, claude, agy. /use-config does the same; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
+| `intents` · ours alone: flag, by itself `true`. Off leaves only the chats | x | x |  |
+| `check_intents` · ours alone: flag, by itself `true`. Another agent tries what was made before it comes to its user | x | x |  |
 | `machines` · list. Other machines whose sessions show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
 | `move_sessions` · flag, by itself `false`. Let sessions move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
@@ -218,6 +220,8 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Skills, plugins and servers | x | x | ~ |
 | This computer | x | x | ~ |
 | In the terminal | x | x | ~ |
+| Views · ours alone: `intents`, on the first page | x | x |  |
+| Intents · ours alone: `check_intents` | x | x |  |
 | Kinds of chats · the list of kinds: main, small, side, intent, ask and one's own | x | x | ~ |
 | A kind · its model, effort, prompt, tools, `offered`, what is really sent and its tokens | x | x | ~ |
 | A kind for some models only | x | x | ~ |
@@ -236,8 +240,9 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/mode [chat\|plan\|autopilot]` · how it works; Shift-Tab goes through them | x | x | x |
 | `/plan [TASK]` · look around and write a plan first | x | x | x |
 | `/autopilot [TASK]` · go on until the task is done | x | x | x |
-| `/intent [pin [TEXT]\|unpin\|clear\|undo]` · find out what to build in a chat beside this one, make a spec of it there and pin it to the session | x | x | x |
-| `/intents [TITLE\|run\|pause\|N\|undo]` · the tree of sessions with their intents, which agents work through; with a title, a new one | x | x | x |
+| `/intent [WORDS\|yes\|due DAY\|add\|out\|pin [TEXT]\|unpin\|clear\|undo]` · makes the chat an intent, sets its day, has it belong to one, or makes it an ordinary chat again; `pin` and what follows it are as in the Rust app | x | x | ~ |
+| `/intents [TITLE\|run\|pause\|N\|undo]` · the view of intents, which agents work through; with a title, a new one | x | x | ~ |
+| `/tree` · the tree of all sessions, which `/intents` opens in the Rust app | x | x | ~ |
 | `/inbox` · what waits for you, from every session | x | x | x |
 | `/goal [GOAL\|intent\|resume\|off]` · work until a check finds this met | x | x | x |
 | `/permissions [ask\|edits\|auto\|all\|never]` · what runs without asking, and the exceptions | x | x | x |
@@ -340,7 +345,6 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/version`, `/env` · for `/status` | x | x | x |
 | `/pull`, `/pr-comments` · for `/pr` | x | x | x |
 | `/todo`, `/todos` · for `/intents` | x | x | x |
-| `/tree` · for `/intents` | x | x | x |
 | `/reasoning` · for `/effort` | x | x | x |
 | `/approvals`, `/allowed-tools`, `/reset-allowed-tools` · for `/permissions` | x | x | x |
 | `/compress` · for `/compact` | x | x | x |
@@ -400,6 +404,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Shift-Tab` · chat, plan or autopilot; at a question about an edit, allows them all | x | x | x |
 | `Ctrl-P` · what runs without asking | x | x | x |
 | `Alt-P` · picks the model | x | x | x |
+| `Alt-I` · ours alone: the view of intents, and back | x | x |  |
 | `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Left and Right say for how long, Tab adds words | x | x | x |
 | `Ctrl-B` · puts the command that runs into the background | x | x | x |
 | `Ctrl-O` · opens everything, or folds it | x | x | x |
@@ -467,6 +472,22 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-L`, `Ctrl-Z` · as in the conversation | x | x | x |
 | A line that is written · the keys of the message box, `Enter` keeps it, `Shift-Enter` or `Ctrl-J` a new line, `Esc` leaves it | x | x | x |
 | Click · on a line, a sign, a key at the foot, Run | x | x | x |
+
+## Keys in the terminal: the view of intents
+
+Ours alone. The desktop app has the same as buttons and keys.
+
+| Key | P | T | C |
+|---|---|---|---|
+| `Up`, `Down`, `Left`, `Right`, `Home`, `End` · through the tree, fold, open | x | x |  |
+| `Tab` · the next that needs you | x | x |  |
+| `Enter`, `Esc` · the chats of an intent, and back; `Esc` in the tree goes to the chats | x | x |  |
+| `y`, `n`, `1` to `9`, `u` · answers, opens what is shown, takes an answer back | x | x |  |
+| `t`, `e`, `a`, `+`, `x`, `s` · due date, text, a new one, a chat, archive, start or stop | x | x |  |
+| `@` · the chat that goes along; `Ctrl-X S` puts its answer into yours | x | x |  |
+| `p`, `d`, `o` · all pull requests, the code, on GitHub | x | x |  |
+| `/`, `!`, `P`, `?` · find, only what needs you, pause, all keys | x | x |  |
+| Click · on a line, a key at the foot, `Chats` or `Intents` at the top | x | x |  |
 
 ## Keys in the terminal: at a glance and for a machine
 
@@ -557,6 +578,9 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `skill.list` · `skills`, those that are switched off too: `name`, `description`, `path`, `on`, `told` (the model is told of it) … | x | x | x |
 | `skill.switch` · `name`, `on` | x | x | x |
 | `intents.add` · `session`. It is a draft, and nothing starts for it before it is opened or taken up | x | x | x |
+| `intents.make` · ours alone: makes an ordinary session one with an intent, signed off | x | x |  |
+| `intents.chat` · ours alone: a new session that belongs to an intent | x | x |  |
+| `intents.look` · ours alone: how the pull requests of all intents are now | x | x |  |
 | `intents.change` · `session`, `change`: `{"do": ...}` with `title` (`text`), `text` (`text`), `ready` (`under`: with all under it that say … | x | x | x |
 | `intents.get` · `intents`, `run` (whether agents take what is next), `at_once` (how many may work at the same time), `paused` (why it … | x | x | x |
 | `intents.laid` · Lays out what the command `cheaphand intents lay` of its agent left for it by this name, and gives `told`, which says … | x | x | x |
@@ -583,6 +607,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.abort` · Stops the turn and every command it runs, but those in the background | x | x | x |
 | `session.add_dir` · Another folder that belongs to the work | x | x | x |
 | `session.answer` · Answers a `permission` event. `feedback` goes to the model with a refusal. With `always`, `rule` is what runs without … | x | x | x |
+| `session.ask` · ours alone: a question in the chat that goes along, with what its user looks at | x | x |  |
 | `session.archive` · `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at … | x | x | x |
 | `session.background` · Moves the command of this tool call into the background | x | x | x |
 | `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | x | x | x |
@@ -743,6 +768,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `unheard` · These came too late for the session, which was ending. They go to whoever gave them, after `Event.Stopped`, and are for … | x | x | x |
 | `sessions` · Something in the list of sessions is different now, of whichever session: one came or went, began or ended to work or … | x | x | x |
 | `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | x | x |
+| `reminds` · ours alone: an intent that waits for its user is due tomorrow, or was already | x | x |  |
 | `settings` · A setting was changed, here or in another window. It comes to the same people. | x | x | x |
 
 ## The server: what a change can be
@@ -769,6 +795,14 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.change: agree` · Yes, it is done. | x | x | x |
 | `intents.change: not_yet` · No, and what is missing. The agent goes on. | x | x | x |
 | `intents.change: reopen` · One that was done is open again. | x | x | x |
+| `intents.change: sign_off` · ours alone: its user signs off what it says, so an agent begins | x | x |  |
+| `intents.change: send_back` · ours alone: what an agent proposed isn't right yet, and why | x | x |  |
+| `intents.change: land` · ours alone: it is done, and its pull requests land in their order | x | x |  |
+| `intents.change: due` · ours alone: the day it is due, or none | x | x |  |
+| `intents.change: after` · ours alone: it comes after another one beside it | x | x |  |
+| `intents.change: chat` · ours alone: another session belongs to it, or no longer | x | x |  |
+| `intents.change: unshow` · ours alone: takes away something that is shown | x | x |  |
+| `intents.change: out` · ours alone: an ordinary session again | x | x |  |
 | `notes.change: add` | x | x | x |
 | `notes.change: reply` | x | x | x |
 | `notes.change: resolve` | x | x | x |
@@ -858,6 +892,11 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | the inbox · the tree | x | x | x |
 | the inbox in a small window · the tree | x | x | x |
 | the tree · the tree | x | x | x |
+| board question · ours alone, the view of intents | x | x |  |
+| board review · ours alone, the view of intents | x | x |  |
+| board sign off · ours alone, the view of intents | x | x |  |
+| board narrow · ours alone, the view of intents | x | x |  |
+| board chats · ours alone, the view of intents | x | x |  |
 | the tree in a small window · the tree | x | x | x |
 | the tree with all its keys · the tree | x | x | x |
 | what is known of an intent · the tree | x | x | x |
