@@ -1,0 +1,194 @@
+/// Moving sessions about in the tree and in the view of intents: what is asked of the server, how
+/// things stand until it answers, and what can be taken back. What may go where is told by [[view.land]].
+namespace desktop
+
+/// How many moves can be taken back, and how many places are offered again.
+priv const MOST_BACK: u64 = 20
+priv const LATELY: u64 = 3
+
+/// Something about where sessions stand.
+@derive(Eq, Show)
+pub enum Moving {
+    Place(protocol.PlaceThere)
+    /// Asks what to put these under.
+    Ask(Vec<str>)
+    /// Everything stands by when it was used last again, as nobody put it in order.
+    Unsort
+    /// Takes back the last of these.
+    Back
+    /// What the machine `host` said to the one with this number.
+    Did { of: u64, host: str, answer: Result<std.json.Value, str> }
+    TookBack { host: str, answer: Result<std.json.Value, str> }
+}
+
+/// One that can be taken back: what it is called in the menu, and what it takes on which machine.
+struct Moved { of: u64, name: str, backs: Vec<(str, u64)> = [] }
+
+struct Moves {
+    all: Vec<Moved> = []
+    /// What sessions were put under, the last one first, and how many moves there were.
+    lately: Vec<str> = []
+    /// Those that the box over the window asks about.
+    asks: Vec<str> = []
+    last: u64 = 0
+}
+
+/// What taking the last move back is called, if there is one that can be.
+pub fn Desk.takes_back(d: Desk) -> Option<str> {
+    for k in 0..d.moves.all.len() { let m = d.moves.all[d.moves.all.len() - 1 - k]; if !m.backs.is_empty() { return .Some(m.name.clone()) } }
+    .None
+}
+
+/// Whether a level has an order that somebody gave it.
+pub fn Desk.is_sorted(d: Desk) -> bool { d.sessions.any({ s => s.place > 0 }) }
+
+/// What holds for the lists of the window.
+fn Desk.rules(d: Desk, flat: bool) -> view.land.Rules { view.land.Rules { flat, moves: d.can_move() } }
+
+priv fn Desk.begins_move(mut d: Desk, name: str) -> u64 {
+    d.moves.last += 1
+    d.moves.all.push(Moved { of: d.moves.last, name: name.clone() })
+    if d.moves.all.len() > MOST_BACK { d.moves.all.drop_front(1) }
+    d.moves.last
+}
+
+fn Desk.with_moves(mut d: Desk, move it: Moving, mut fx: tca.Effect<Action, Request, Slot>) {
+    match move it {
+        .Place(p) => {
+            if p.sessions.is_empty() { return }
+            let host = d.host_of(p.sessions[0])
+            let of = d.begins_move(if p.sessions.len() == 1 { "Move of “${text.first_line(d.title_of(p.sessions[0]), 24)}”" } else { "Move of ${p.sessions.len()}" })
+            if p.parent != "-" {
+                d.moves.lately.retain({ s => s != p.parent })
+                let _ = try d.moves.lately.insert(0, p.parent.clone())
+                d.moves.lately.truncate(LATELY)
+            }
+            call(mut fx, host, "session.place", serde.to_value(p), .Moved { of })
+            d.stands_there(p, host)
+        }
+        .Ask(these) => if !these.is_empty() {
+            let of = these[0].clone()
+            d.moves.asks = these
+            d.act(.PaletteFor(.Move, of), mut fx)
+        }
+        .Unsort => {
+            let of = d.begins_move("Sort")
+            for host in d.sorted_on() { call(mut fx, host, "session.unsort", serde.obj([]), .Moved { of }) }
+            for s in mut d.sessions { s.place = 0 }
+            d.listed += 1
+        }
+        .Back => {
+            while (try d.moves.all.pop()).ok() is .Some(m) {
+                if m.backs.is_empty() { continue }
+                for (host, undo) in m.backs { call(mut fx, host, "session.unplace", serde.to_value(protocol.HasPlaced { undo }), .TookBack) }
+                return
+            }
+        }
+        .Did { of, host, answer } => {
+            match move answer {
+                .Ok(v) => if (try serde.from_value<protocol.HasPlaced>(v)).ok() is .Some(h) { for m in mut d.moves.all { if m.of == of { m.backs.push((host.clone(), h.undo)) } } }
+                .Err(why) => { d.flash(why); d.moves.all.retain({ m => m.of != of || !m.backs.is_empty() }) }
+            }
+            d.as_told(host, mut fx)
+        }
+        .TookBack { host, answer } => {
+            if answer is .Err(why) { d.flash(why) }
+            d.as_told(host, mut fx)
+        }
+    }
+}
+
+/// The machines that have an order.
+priv fn Desk.sorted_on(d: Desk) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in d.sessions { if s.place > 0 && !out.contains(s.host) { out.push(s.host.clone()) } }
+    out
+}
+
+/// How it stands is as the server says from here on.
+priv fn Desk.as_told(mut d: Desk, host: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.list(host, mut fx)
+    if host.is_empty() && d.has_intents() { d.get_intents(mut fx) }
+}
+
+/// Has them stand there at once, as they will once the server did it.
+priv fn Desk.stands_there(mut d: Desk, p: protocol.PlaceThere, host: str) {
+    for id in p.sessions {
+        // One in which nothing was said yet is in no list.
+        if d.entry_of(id) is .Some(_) { continue }
+        let about = d.about(id).to_owned()
+        about.parent = p.parent.clone()
+        d.keep(id, about)
+    }
+    d.listed += 1
+    d.plan.rev += 1
+    let none = protocol.Intents {}
+    if host.is_empty() { view.land.stand(mut d.sessions, mut d.plan.all, host, p) } else { view.land.stand(mut d.sessions, mut none, host, p) }
+}
+
+// ------------------------------------------------------------ where they may go
+
+/// Every session that isn't put away, as the lines of a list in which everything is open.
+fn Desk.all_lines(d: Desk) -> Vec<view.land.Line> {
+    let up = view.land.parents(d.sessions)
+    let under: Map<str, Vec<u64>> = Map.new()
+    for i in 0..d.sessions.len() {
+        let of = up.lookup(d.sessions[i].id) ?? ""
+        let own = under.lookup(of) ?? []
+        own.push(i)
+        under.insert(of, move own)
+    }
+    let out: Vec<view.land.Line> = [view.land.Line { kind: .Head }]
+    // One in which nothing was said yet is in no list.
+    for t in d.talks { if d.entry_of(t.chat.session) is .None { out.push(d.line_for(t.chat.session, 0, t.chat.host, false)) } }
+    d.lines_under(under, "", 0, mut out)
+    out
+}
+
+priv fn Desk.lines_under(d: Desk, under: Map<str, Vec<u64>>, of: str, deep: u64, mut out: Vec<view.land.Line>) {
+    for i in under.lookup(of) ?? [] {
+        let s = d.sessions[i]
+        out.push(d.line_for(s.id, deep, s.host, s.place > 0))
+        d.lines_under(under, s.id, deep + 1, mut out)
+    }
+}
+
+fn Desk.line_for(d: Desk, id: str, deep: u64, host: str, placed: bool) -> view.land.Line {
+    let intent = host.is_empty() && if d.plan.of(id) is .Some(i) { !i.plain } else { false }
+    view.land.Line { id: id.clone(), kind: if id.is_empty() { .Other } else if intent { .Intent } else { .Chat }, deep, host: host.clone(), placed }
+}
+
+/// What has to be done for these to land there, or nothing where they can't or are there already.
+fn Desk.lands(d: Desk, l: view.land.Lands, h: view.land.Held) -> Option<Action> {
+    if l is .Over { host, parent, .. } { return if !d.is_up(host) { .None } else { .Some(.Carry(.To { session: h.ids[0].clone(), machine: host.clone(), under: parent.clone() })) } }
+    if l.place(h) is .Some(p) { .Some(.Move(.Place(p))) } else { .None }
+}
+
+/// The sessions that the box is about that asks what to put `of` under.
+fn Desk.to_move(d: Desk, of: str) -> Vec<str> { if d.moves.asks.contains(of) { d.moves.asks.clone() } else { [of.clone()] } }
+
+/// What puts these under a session, or with nothing at the top, wherever they stand now.
+fn Desk.puts_under(d: Desk, all: [view.land.Line], these: Vec<str>, parent: str) -> Option<Action> {
+    let from = all.find_index({ l => these.contains(l.id) })?
+    let h = view.land.take(all, these, from)
+    let row = if parent.is_empty() { 0 } else { all.find_index({ l => l.id == parent })? }
+    d.lands(view.land.land(all, h, view.land.Spot { row }, d.rules(false)), h)
+}
+
+/// The top and the last few that something was put under, where these can go, each by its name.
+fn Desk.places_for(d: Desk, these: Vec<str>) -> Vec<(str, Action)> {
+    let all = d.all_lines()
+    let out: Vec<(str, Action)> = []
+    if d.puts_under(all, these, "") is .Some(go) { out.push(("The Top", go)) }
+    for to in d.moves.lately { if d.puts_under(all, these, to) is .Some(go) { out.push((text.first_line(d.title_of(to), 40), go)) } }
+    out
+}
+
+/// The machines that one of them can go to, each by its name.
+fn Desk.machines_for(d: Desk, these: Vec<str>) -> Vec<(str, Action)> {
+    if these.len() != 1 || !d.can_move() || d.about(these[0]).went is .Some(_) { return [] }
+    let h = view.land.Held { ids: these.clone(), host: d.host_of(these[0]) }
+    let out: Vec<(str, Action)> = []
+    for name in d.landings() { if d.lands(view.land.on_machine(h, name), h) is .Some(go) { out.push((if name.is_empty() { "This computer" } else { short(name) }, go)) } }
+    out
+}

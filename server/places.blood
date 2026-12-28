@@ -1,0 +1,188 @@
+/// Moving sessions about in the tree, one or several at once, and the order that a user gives a level of
+/// it by hand. Only their places change: nothing is copied, stopped or begun by it.
+namespace server
+
+/// How many moves can be taken back.
+priv const MOST_BACK: u64 = 20
+
+/// What it takes to have things as they were before a move.
+priv struct Back {
+    id: u64
+    /// The orders by hand.
+    places: protocol.Places
+    /// What was written down of where each stood, and the intents that chats belonged to, or nothing.
+    stood: Vec<(str, str)> = []
+    homes: Vec<(str, str)> = []
+    /// The intents with what they stood under and before.
+    intents: Vec<(str, str, str)> = []
+}
+
+/// The orders by hand, and the last moves.
+struct Order {
+    at: str
+    now: protocol.Places
+    priv backs: Vec<Back> = []
+    priv last: u64 = 0
+}
+
+/// One that can't be read is as good as none: all sessions are there, and stand by when they were used.
+fn Order.load(home: str) -> Order needs { std.sys.Fs } {
+    let at = std.path.join(home, "places.json")
+    Order { now: serde.decode<protocol.Places>(agent.text_of_file(at) ?? "") ?? protocol.Places {}, at }
+}
+
+priv fn Order.save(o: Order) needs { rt.World } fails { protocol.RpcError } {
+    agent.write_whole(o.at, serde.encode(o.now)) catch { e => fail protocol.RpcError.failed("The order can't be saved: ${rt.io_told(e)}.") }
+}
+
+priv fn Order.remember(mut o: Order, move b: Back) -> u64 {
+    o.last += 1
+    b.id = o.last
+    o.backs.push(b)
+    if o.backs.len() > MOST_BACK { o.backs.drop_front(o.backs.len() - MOST_BACK) }
+    o.last
+}
+
+/// The intents right under a session, or with `-` at the top, in their order.
+priv fn intents_under(t: protocol.Intents, of: str) -> Vec<str> { [i.id.clone() for i in t.under(if of == "-" { "" } else { of }) if !i.plain] }
+
+/// The orders by hand as they are now: in each the intents stand as in the view of them.
+fn Hub.places(h: Hub) -> protocol.Places {
+    let out = h.order.now.clone()
+    let t = h.intents.all()
+    for l in h.order.now.levels { let _ = out.follow(l.of, intents_under(t, l.of)) }
+    out
+}
+
+/// Takes the sessions `p` names there. The number that comes back is for [[Hub.unplace]].
+fn Hub.place(mut h: Hub, p: protocol.PlaceThere) -> u64 needs { rt.World } fails { protocol.RpcError } {
+    let of = if p.parent == "" { "-" } else { p.parent.clone() }
+    let t = tree.standing(h.shelf, h.s.home)
+    let ids: Vec<str> = []
+    for id in p.sessions {
+        if t.above(id) is .None && !h.is_live(id) { fail protocol.RpcError.failed("There is no session $id.") }
+        if !ids.contains(id) { ids.push(id.clone()) }
+    }
+    if ids.is_empty() { fail protocol.RpcError.bad("session.place: \"sessions\" names none.") }
+    if of != "-" {
+        if t.above(of) is .None && !h.is_live(of) { fail protocol.RpcError.failed("There is no session $of.") }
+        for id in ids { if id == of || t.under(of, id) is .Some(_) { fail protocol.RpcError.failed("A session can't stand under itself, or under one that stands under it.") } }
+    }
+    // What stands under another of them goes along with that.
+    let whole = ids.clone()
+    ids.retain { id => !whole.any({ o => o != id && t.under(id, o) is .Some(_) }) }
+
+    let all: protocol.Intents = h.intents.all().to_owned()
+    let back = Back { id: 0, places: h.order.now.clone() }
+    for id in ids {
+        back.stood.push((id.clone(), h.shelf.about(h.s.home, id).parent))
+        back.homes.push((id.clone(), match all.home_of(id) { .Some(i) => i.id.clone(), .None => "" }))
+        if all.of(id) is .Some(i) {
+            let own = intents_under(all, if i.parent == "" { "-" } else { i.parent.clone() })
+            let n = own.find_index({ o => o == id }) ?? 0
+            back.intents.push((id.clone(), i.parent.clone(), if n + 1 < own.len() { own[n + 1].clone() } else { "" }))
+        }
+    }
+
+    // How the level is to stand, and how it would by itself.
+    let own = intents_under(all, of)
+    let chats: Vec<str> = [s.0.clone() for s in t.all if s.1 == of && !own.contains(s.0)]
+    let places = t.now(h.places())
+    let hand = places.of(of)
+    let level = own.clone()
+    level.append_move(chats.clone())
+    if hand is .Some(l) {
+        level = [c.clone() for c in chats if !l.contains(c)]
+        // Those that are gone, or stand elsewhere by now, have no place here.
+        for s in l { if own.contains(s) || chats.contains(s) { level.push(s.clone()) } }
+    }
+    let new = level.clone()
+    if p.before is .Some(b) { new = protocol.put_among(level, ids, if b == "" { "" } else { t.under(b, of) ?? "" }) }
+
+    let moved = false
+    for id in ids {
+        if t.above(id) == .Some(of.clone()) { continue }
+        moved = true
+        let _ = tree.change(h.shelf, h.s.home, id, h.is_live(id), .Move { parent: of.clone() })?
+        h.is_minded(id)
+    }
+    if moved { h.intents.hold(of); h.intents.refresh() }
+    // The last one first, so that the one behind each is in its place by then.
+    let next = ""
+    let line: Vec<str> = if p.before is .Some(_) { new.clone() } else { let l = own.clone(); l.retain({ o => !ids.contains(o) }); for id in ids { l.push(id.clone()) }; l }
+    line.reverse()
+    for id in line {
+        if all.of(id) is .None { continue }
+        if ids.contains(id) { h.put_intent(id, of, next)? }
+        next = id.clone()
+    }
+    // A chat that was put onto an intent is one of its chats.
+    if p.before is .None && moved && all.of(of) is .Some(_) {
+        for id in ids { if all.of(id) is .None { h.joins_intent(id, of, true)? } }
+    } else {
+        // And one that was taken away from it isn't any more.
+        for (id, home) in back.homes { if home != "" && home != id && home != of && t.above(id) == .Some(home.clone()) { h.joins_intent(id, home, false)? } }
+    }
+
+    places.leave(ids, of)
+    if p.before is .None {
+        if hand is .Some(l) { l.retain({ s => !ids.contains(s) || all.of(s) is .Some(_) }); places.set(of, .Some(l)) }
+    } else {
+        let bare = intents_under(h.intents.all(), of)
+        let rest = [s.0.clone() for s in t.all if (chats.contains(s.0) || ids.contains(s.0)) && !bare.contains(s.0)]
+        bare.append_move(rest)
+        // One that stands like that by itself needs no order by hand.
+        if hand is .Some(_) || new != bare { places.set(of, .Some(new)) }
+    }
+    if places != h.order.now { h.order.now = places; h.order.save()? }
+    h.stands_anew()
+    h.order.remember(move back)
+}
+
+/// Has the tree and all that show it know.
+priv fn Hub.stands_anew(mut h: Hub) needs { rt.World } {
+    h.intents.refresh()
+    h.settle_intents()
+    h.announce()
+}
+
+priv fn Hub.put_intent(mut h: Hub, id: str, of: str, before: str) needs { rt.World } fails { protocol.RpcError } {
+    let parent = if of == "-" { "" } else { of.clone() }
+    h.intents.change<()>({ mut t => try t.change(id, .Move { parent: parent.clone(), before: before.clone() }, agent.now_ms()) }) catch { e => fail protocol.RpcError.failed(e.why) }
+}
+
+priv fn Hub.joins_intent(mut h: Hub, session: str, of: str, on: bool) needs { rt.World } fails { protocol.RpcError } {
+    h.intents.change<()>({ mut t => try t.change(of, .Chat { session: session.clone(), on }, agent.now_ms()) }) catch { e => fail protocol.RpcError.failed(e.why) }
+    h.write_home(session)
+}
+
+/// Has everything stand as before the move with this number. What was moved since then stays under what
+/// it was moved to, where that isn't about the same ones.
+fn Hub.unplace(mut h: Hub, id: u64) needs { rt.World } fails { protocol.RpcError } {
+    let n = h.order.backs.find_index({ b => b.id == id }) ?? fail protocol.RpcError.failed("This can't be taken back any more.")
+    let b = h.order.backs.remove(n) ?? return
+    for (session, parent) in b.stood {
+        if h.shelf.about(h.s.home, session).parent == parent { continue }
+        let _ = tree.change(h.shelf, h.s.home, session, h.is_live(session), .Move { parent: parent.clone() })?
+    }
+    h.intents.refresh()
+    let back = b.intents.clone()
+    back.reverse()
+    for (session, parent, before) in back { if h.intents.all().of(session) is .Some(_) { h.put_intent(session, if parent == "" { "-" } else { parent.clone() }, before)? } }
+    for (session, home) in b.homes {
+        if home == session { continue }
+        let now = match h.intents.all().home_of(session) { .Some(i) => i.id.clone(), .None => "" }
+        if now == home { continue }
+        if home != "" && h.intents.all().of(home) is .Some(_) { h.joins_intent(session, home, true)? } else if now != "" { h.joins_intent(session, now, false)? }
+    }
+    if b.places != h.order.now { h.order.now = b.places.clone(); h.order.save()? }
+    h.stands_anew()
+}
+
+/// Every level stands by itself again: the intents in their order, and then what was used last.
+fn Hub.unsort(mut h: Hub) -> u64 needs { rt.World } fails { protocol.RpcError } {
+    let was = std.mem.replace(mut h.order.now, protocol.Places {})
+    h.order.save()?
+    h.announce()
+    h.order.remember(Back { id: 0, places: was })
+}

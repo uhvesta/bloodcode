@@ -128,6 +128,7 @@ Each line has three marks:
 | `sessions/` · the conversations of the runtime, with their events; the runtime writes them, so only which there are is compared, not what is in them | x | x | ~ |
 | `trust.json` · what was trusted, file by file | x | x | x |
 | `intents.json` · with `todo.json` taken over | x | x | x |
+| `places.json` · ours alone: the order that sessions were given by hand, by what they stand under | x | x |  |
 | `snapshots/` · copies of a project's files, in Git | x | x | x |
 | `moves/` · sessions under way to another machine | x | x | x |
 | `spaces/` · folders that were made for sessions | x | x | x |
@@ -488,7 +489,11 @@ Each does what the one behind it does, and is offered once it is typed.
 | `i` · the inbox | x | x | x |
 | `1` to `9` · answers what waits | x | x | x |
 | `?` · the rest of the keys | x | x | x |
+| `Alt-arrows` · ours alone: a session or an intent goes up, down, under the one above it, or out from under its own | x | x |  |
 | `Shift-arrows` · `Shift-Up`, `Shift-Down`, `Shift-Left`, `Shift-Right` move an intent | x | x | x |
+| `l` · ours alone: all by when they were used, with no order by hand | x | x |  |
+| `u` right after a move · ours alone: takes it back | x | x |  |
+| Drag · ours alone: a line goes between two others, or onto a title and under that one | x | x |  |
 | `Ctrl-X O` · from the chat to the intent and back | x | x | x |
 | `Ctrl-L`, `Ctrl-Z` · as in the conversation | x | x | x |
 | A line that is written · the keys of the message box, `Enter` keeps it, `Shift-Enter` or `Ctrl-J` a new line, `Esc` leaves it | x | x | x |
@@ -630,6 +635,9 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.answer` · Answers a `permission` event. `feedback` goes to the model with a refusal. With `always`, `rule` is what runs without … | x | x | x |
 | `session.ask` · ours alone: a question in the chat that goes along, with what its user looks at | x | x |  |
 | `session.archive` · `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at … | x | x | x |
+| `session.place` · ours alone: puts sessions under another or beside one, in the order they are given in, and gives `undo` | x | x |  |
+| `session.unplace` · ours alone: takes back that move | x | x |  |
+| `session.unsort` · ours alone: forgets every order by hand | x | x |  |
 | `session.background` · Moves the command of this tool call into the background | x | x | x |
 | `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | x | x | x |
 | `session.checkpoints` · Asks for a `checkpoints` event: the summary of each compaction | x | x | x |
@@ -941,8 +949,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The window · its size and place kept, the title, close and leave, one window for a second start | x | ~ |  |
 | Sessions at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
 | A machine in the tree · its sessions, away, waiting, a question of ssh | x | x | ~ |
-| Dragging a session · under another, onto a machine, an intent before another | x | x | ~ |
-| The menu of a session · open, rename, under it, move, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
+| Dragging sessions and intents · between two others at any depth, under another, several at once, onto a machine, why not, back with Esc | x | x | ~ |
+| Undo of a move · in the menu Edit with its name, and `Ctrl-Z` where the message box has nothing to take back | x | x |  |
+| `Sort by Last Used` · in the menu of the list and in View | x | x |  |
+| The menu of a session · open, rename, under it, move to the top, the last few, a machine or any other, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
 | The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | x | x | ~ |
 | The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took | x | x | ~ |
 | Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | x | x | ~ |
@@ -956,7 +966,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | The box over the window (Ctrl-K) · go to a session, a review, a pull request, a command, a setting; what was said | x | x | ~ |
 | The box for `Go` · Go to a session, or paste the link of a pull request | x | x | ~ |
 | The box for `Stand` · Status: Where this session stands | x | x | ~ |
-| The box for `Move` · Move under: Pick the session to put this one under | x | x | ~ |
+| The box for `Move` · Move to: Pick the session that it goes under | x | x | ~ |
 | The box for `Link` · Link to: Pick the session to link to | x | x | ~ |
 | The box for `Tag` · Tag: Pick a tag, or write a new one | x | x | ~ |
 | The box for `Row` · Session: Do something with this session | x | x | ~ |

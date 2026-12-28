@@ -61,6 +61,7 @@ gpui puts every box on a whole dot of the screen, and `boxes` does the same, by 
 - A field is a `boxes.Field`, kept in `Sight`. When the state wants another text in it, a number changes (`refill`, `puts`), and `Shell.keep_step` puts it there.
 - Whatever can be marked is a text with `p.reads()`, in the order in which it is written down. Marking and copying in `shell/copying.blood` go by that: `Sight.texts_at` says which text is whose, `Page.before` what goes before a line when it is copied.
 - A long text or a file that was pasted is a `boxes.Token` of the field, a pill of one piece.
+- What is dragged lands where `view.land` says, for any list that can say its lines as `view.land.Line`: between two at a depth, into one, on a machine, or not and why. The pointer (`shell/drag.blood`), the keys, the menu and the terminal ask the same part. The tree shows the move at once by `view.land.stand`, and the answer of the server puts it right.
 - What lies under a box with `blocks` and a colour that is seen through is drawn anew in the mixed colours: `ui` can't lay a colour over text.
 - Markdown is laid out by `prose.blood`, as gpui-base's `TextView` does it with our style.
 - A conversation is a `Scroller` of rows in `shell/rows.blood`: it measures only those that show, keeps their heights until they change, and stays at the end while it is there.
