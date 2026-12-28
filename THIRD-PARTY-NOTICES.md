@@ -38,7 +38,7 @@ The window holds the fonts [Inter](https://github.com/rsms/inter) and [JetBrains
 
 ## review-base and knowledge-base
 
-The page with a review (`review`) is that of [review-base](https://github.com/uhvesta/knowledge-base), by the authors of knowledge-base, under the Apache License 2.0 (see [LICENSE-APACHE](review/LICENSE-APACHE)). Its crates `review-base-app`, `review-query` and `knowledge-base-app` (`rb-app`, `rb-names` and `kb-app`) are written again here in Blood, and changed: the parts that CheapHand doesn't show are left out. The readers of `rb-names` are the namespace `names.code` in `names`.
+The page with a review (`review`) is that of [review-base](https://github.com/uhvesta/knowledge-base), by the authors of knowledge-base, under the Apache License 2.0 (see [LICENSE-APACHE](review/LICENSE-APACHE)). Its crates `review-base-app`, `review-query` and `knowledge-base-app` (`rb-app`, `rb-names` and `kb-app`) are written again here in Blood, and changed: the parts that Bloodcode doesn't show are left out. The readers of `rb-names` are the namespace `names.code` in `names`.
 
 ## tree-sitter
 
@@ -68,7 +68,7 @@ The page with a review (`review`) is that of [review-base](https://github.com/uh
 - `boxes/icons/codicon`: Microsoft's [codicons](https://github.com/microsoft/vscode-codicons), under the Creative Commons Attribution 4.0 International License (see [NOTICE](boxes/icons/codicon/NOTICE)).
 - `boxes/icons/seti`: the file icons of [seti-ui](https://github.com/jesseweed/seti-ui) as Visual Studio Code has them, under the MIT License (see [NOTICE](boxes/icons/seti/NOTICE)).
 - `boxes/icons/plain`: knowledge-base's own, under the Apache License 2.0.
-- `boxes/icons/desktop`: cheaphand's own.
+- `boxes/icons/desktop`: bloodcode's own.
 
 `boxes/fonts/Icons.otf` is made of these by `scripts/icons.py`: the same outlines, as the letters of a font.
 

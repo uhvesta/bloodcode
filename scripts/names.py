@@ -11,7 +11,7 @@ import collections, json, os, shutil, subprocess, sys, tempfile, time
 
 
 def ask(program, root, asks):
-    env = {"HOME": root + "/..", "CHEAPHAND_HOME": root + "/../home", "PATH": "/usr/bin:/bin"}
+    env = {"HOME": root + "/..", "BLOODCODE_HOME": root + "/../home", "PATH": "/usr/bin:/bin"}
     p = subprocess.Popen([program, "names"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env, cwd=root)
     out = []
     for a in asks:

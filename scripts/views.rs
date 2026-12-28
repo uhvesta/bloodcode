@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use cheaphand_protocol::{Command, Event, Going, Happened, Haul, Intents, Leg, OpenSession, Room, SessionEntry, SettingView, Take};
-use cheaphand_view::{
+use bloodcode_protocol::{Command, Event, Going, Happened, Haul, Intents, Leg, OpenSession, Room, SessionEntry, SettingView, Take};
+use bloodcode_view::{
     intents::{self, IntentAsk, Tree, Wish}, pair::{Pair, Pairing}, settings::{How, parts, toggled, real},
     Ask, Body, CarryWish, Chat, Effect, Entry, Intent, Leaving, MachineWish, Shown, Side, Target, Which, of_agent,
 };
@@ -96,7 +96,7 @@ fn body(b: &Body) -> Value {
         Body::Call(c) => {
             let b = c.brief();
             let (out, how) = c.result();
-            let below: Vec<_> = cheaphand_view::Step::flat(&c.steps).iter().map(|s| json!([s.0, s.1.line()])).collect();
+            let below: Vec<_> = bloodcode_view::Step::flat(&c.steps).iter().map(|s| json!([s.0, s.1.line()])).collect();
             json!(["call", c.id, c.tool, c.args, format!("{:?}", c.state).to_lowercase(), c.ms, c.since, c.head(), out, how,
                 b.verb, b.what, b.note, b.change.map(|c| json!([c.0, c.1])), c.sub.title, c.sub.name, c.sub.model, c.sub.works, c.sub.seconds, below, c.doing()])
         }

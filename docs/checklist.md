@@ -14,7 +14,7 @@ Each line has three marks:
 
 ## Command line: options
 
-`cheaphand [OPTIONS] [MESSAGE]...`; without a command it opens the window in the terminal.
+`bloodcode [OPTIONS] [MESSAGE]...`; without a command it opens the window in the terminal.
 
 | Option | P | T | C |
 |---|---|---|---|
@@ -51,7 +51,7 @@ Each line has three marks:
 | `--help`, `-h` · in the words of clap, also for each command | x | x | x |
 | `--version`, `-V` | x | x | x |
 | Options that exclude each other · the refusals of clap: `--plan --autopilot`, `-c -r`, `--goal` with a message, and so on, with exit code 2 | x | x | x |
-| A message that begins like a command · `cheaphand stop the timer when …` is a message | x | x | x |
+| A message that begins like a command · `bloodcode stop the timer when …` is a message | x | x | x |
 | What is piped in · read to its end, with a word after 3 seconds of silence | x | x | x |
 | Exit codes of `-p` · 0, and others for a failure, a refusal, a limit and a break | x | x | x |
 | The first start · offers to fetch the runtime, asks to trust the folder where it brings something | x | x | x |
@@ -71,7 +71,7 @@ Each line has three marks:
 | `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | x |
 | `sessions` · this folder's | x | x | x |
 | `sessions --all` · every folder's | x | x | x |
-| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:cheaphand`, `-n COUNT` | x | x | x |
+| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:bloodcode`, `-n COUNT` | x | x | x |
 | `sessions read SESSION [WORDS]` · `ID#N`, `--all`, `-n COUNT` | x | x | x |
 | `sessions remove ID` · with `--older DAYS` those not used for so long | x | x | x |
 | `sessions archive SESSION` · for an agent: what it handed off and no longer needs | x | x | x |
@@ -98,20 +98,20 @@ Each line has three marks:
 
 | What | P | T | C |
 |---|---|---|---|
-| `CHEAPHAND_HOME` · another folder than `~/.cheaphand` | x | x | x |
-| `CHEAPHAND_RUNTIME` · another `copilot-runtime` | x | x | x |
-| `CHEAPHAND_TOKEN` · for `--connect` to a port | x | x | x |
-| `CHEAPHAND_SSH` · another `ssh`, or options for it | x | x | x |
-| `CHEAPHAND_SESSION` · in the commands of a session: which one it is | x | x | x |
-| `CHEAPHAND_CONTEXT` · in the commands of a model that edits its context: the file with it | x | x | x |
-| `CHEAPHAND_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
-| `CHEAPHAND_HOOK`, `CHEAPHAND_HOOKS_ALL` · between a session and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
-| `CHEAPHAND_EVENT`, `CHEAPHAND_TITLE`, `CHEAPHAND_BODY`, `CHEAPHAND_CWD`, `CHEAPHAND_HOST` · for `notify_command` | x | x | x |
-| `CHEAPHAND_ASKS`, `CHEAPHAND_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
-| `CHEAPHAND_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
-| `CHEAPHAND_NEIGHBOUR` · ours alone, for the one that is installed: another folder of the Rust app beside it than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
-| `CHEAPHAND_YCODE` · ours alone: path to the `ycode` binary (or `ycode` on `PATH`) used for IDE editing and viewing remote files | x | x |  |
-| `CHEAPHAND_TEST_RUNTIME`, `CHEAPHAND_TEST_RB`, `CHEAPHAND_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
+| `BLOODCODE_HOME` · another folder than `~/.bloodcode` | x | x | x |
+| `BLOODCODE_RUNTIME` · another `copilot-runtime` | x | x | x |
+| `BLOODCODE_TOKEN` · for `--connect` to a port | x | x | x |
+| `BLOODCODE_SSH` · another `ssh`, or options for it | x | x | x |
+| `BLOODCODE_SESSION` · in the commands of a session: which one it is | x | x | x |
+| `BLOODCODE_CONTEXT` · in the commands of a model that edits its context: the file with it | x | x | x |
+| `BLOODCODE_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
+| `BLOODCODE_HOOK`, `BLOODCODE_HOOKS_ALL` · between a session and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
+| `BLOODCODE_EVENT`, `BLOODCODE_TITLE`, `BLOODCODE_BODY`, `BLOODCODE_CWD`, `BLOODCODE_HOST` · for `notify_command` | x | x | x |
+| `BLOODCODE_ASKS`, `BLOODCODE_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
+| `BLOODCODE_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
+| `BLOODCODE_NEIGHBOUR` · ours alone, for the one that is installed: another folder of the Rust app beside it than `~/.bloodcode`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
+| `BLOODCODE_YCODE` · ours alone: path to the `ycode` binary (or `ycode` on `PATH`) used for IDE editing and viewing remote files | x | x |  |
+| `BLOODCODE_TEST_RUNTIME`, `BLOODCODE_TEST_RB`, `BLOODCODE_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | x | x |
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | x |
 | `NO_COLOR`, `COLORTERM`, `TERM` · what colors there are | x | x | x |
@@ -135,7 +135,7 @@ Each line has three marks:
 
 ## Settings
 
-Each can be read and changed by `cheaphand config`, `/settings`, the page of the desktop app and `settings.set`. A line is ported once what it governs goes by it.
+Each can be read and changed by `bloodcode config`, `/settings`, the page of the desktop app and `settings.set`. A line is ported once what it governs goes by it.
 
 | Setting | P | T | C |
 |---|---|---|---|
@@ -161,10 +161,10 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `judge_model` · text. The model that checks commands under auto. Empty takes the session's. | x | x | x |
 | `notify` · text, by itself `away`. When to tell you through the terminal: while it isn't in front, always, or never. | x | x | x |
 | `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error. | x | x | x |
-| `notify_command` · text. A shell command to run as well for each notification. It gets CHEAPHAND_EVENT, CHEAPHAND_TITLE … | x | x | x |
+| `notify_command` · text. A shell command to run as well for each notification. It gets BLOODCODE_EVENT, BLOODCODE_TITLE … | x | x | x |
 | `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | x | x |
 | `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
-| `background` · text, by itself `cheaphand`. What is behind the text in the terminal: cheaphand (a dark blue grey, or white), or what your terminal has … | x | x | x |
+| `background` · text, by itself `bloodcode`. What is behind the text in the terminal: bloodcode (a dark blue grey, or white), or what your terminal has … | x | x | x |
 | `review_look` · text, by itself `github`. How changes show: github, or ycode.; how that is drawn is under the pages |  | x | x |
 | `code_dark` · text. The colors of the code in changes while the window is dark: a theme of ycode's, such as Tokyo Night, or one of yours from ~/.config/ycode/themes. Empty has those of how changes show. |  | x | x |
 | `code_light` · text. The same while the window is light, such as Solarized Light. |  | x | x |
@@ -203,17 +203,17 @@ Each can be read and changed by `cheaphand config`, `/settings`, the page of the
 | `move_sessions` · flag, by itself `false`. Let sessions move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
 | `prompt_file` · text. A file whose text replaces the prompt of every profile for sessions. To change tools as well, write a profile. | x | x | x |
-| `runtime` · text. The path of the copilot-runtime program. Empty takes the one that cheaphand setup has put in. | x | x | x |
+| `runtime` · text. The path of the copilot-runtime program. Empty takes the one that bloodcode setup has put in. | x | x | x |
 | `provider` · object. A model provider with your own key, in place of GitHub Copilot. | x | x | x |
 | `mcp` · flag, by itself `true`. Use MCP servers. While this is off none starts, whatever brings it, also those that are added later. /mcp … | x | x | x |
 | `mcp_off` · list. MCP servers that are switched off, by name, wherever they come from. /mcp does the same. | x | x | x |
 | `mcp_runs` · text, by itself `on_use`. When an MCP server runs: on_use (from the first call of one of its tools on, for that session), shared … | x | x | x |
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
-| `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. cheaphand mcp add writes one. | x | x | x |
-| `copilot_list` · flag, by itself `false`. List Copilot CLI sessions alongside CheapHand sessions and offer `/copilot` handoff. | x | x | x |
+| `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. bloodcode mcp add writes one. | x | x | x |
+| `copilot_list` · flag, by itself `false`. List Copilot CLI sessions alongside Bloodcode sessions and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no session | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
-| A project's own `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | x |
+| A project's own `.bloodcode/config.json` · adds to the user's, but may not loosen anything | x | x | x |
 
 ## Pages of the settings
 
@@ -432,7 +432,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-X O`, `Ctrl-X S` · go to the side chat and back, and put its last answer into your message; Esc closes it | x | x | x |
 | `Ctrl-X P`, `Ctrl-X F` · show what the agent writes, and go along with it again after scrolling | x | x | x |
 | `?` · the keys at a glance, while nothing is typed | x | x | x |
-| `Ctrl-Z` · puts cheaphand aside | x | x | x |
+| `Ctrl-Z` · puts bloodcode aside | x | x | x |
 | `Ctrl-C twice`, `Ctrl-D` · leave | x | x | x |
 | `Ctrl-L` · draws all anew | x | x | x |
 | `Alt-Up`, `Alt-Down` · with nothing typed: from one of the user's messages to the next | x | x | x |
@@ -506,7 +506,7 @@ Ours alone. The desktop app has the same as buttons and keys.
 
 | Key | P | T | C |
 |---|---|---|---|
-| `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc Esc` stop, or go back, `Down` to what is at work, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put cheaphand aside | x | x | x |
+| `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc Esc` stop, or go back, `Down` to what is at work, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put bloodcode aside | x | x | x |
 | A question of `ssh` · words, a passphrase that isn't shown, `yes` and `no`, `Ctrl-U`, `Enter`, `Esc` | x | x | x |
 
 ## Keys in the desktop app
@@ -567,7 +567,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 |---|---|---|---|
 | `server.info` · `version`, `build`, `protocol`, `pid`, `sessions` (how many are open) | x | x | x |
 | `server.stop` · `stopped`: without `force` it is `false`, and the server stays, while a session is at work | x | x | x |
-| `file.put` · `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in … | x | x | x |
+| `file.put` · `path`: where the file was put, `received/NAME` in bloodcode's folder. For a picture of another machine, to name it in … | x | x | x |
 | `file.read` · `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most | x | x | x |
 | `file.end` · ours alone: the last whole lines of a file, and whether there is more before them. For the output of a command in the background | x | x |  |
 | `file.write` · the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is … | x | x | x |
@@ -596,7 +596,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.look` · ours alone: how the pull requests of all intents are now | x | x |  |
 | `intents.change` · `session`, `change`: `{"do": ...}` with `title` (`text`), `text` (`text`), `ready` (`under`: with all under it that say … | x | x | x |
 | `intents.get` · `intents`, `run` (whether agents take what is next), `at_once` (how many may work at the same time), `paused` (why it … | x | x | x |
-| `intents.laid` · Lays out what the command `cheaphand intents lay` of its agent left for it by this name, and gives `told`, which says … | x | x | x |
+| `intents.laid` · Lays out what the command `bloodcode intents lay` of its agent left for it by this name, and gives `told`, which says … | x | x | x |
 | `intents.run` · Has agents take what is next, or no more of it. Those at work finish, also when `at_once` is less than there are. … | x | x | x |
 | `intents.start` · Has an agent begin this one, or go on with it, whether the others run or not | x | x | x |
 | `intents.stop` · Stops its agent, and what that has in the background unless somebody watches the session. What was said and done stays | x | x | x |

@@ -6,8 +6,8 @@
 #
 #   blood build testkit.demo.main -o build/demo
 #   swiftc -O scripts/mac/hand.swift -o build/hand
-#   export CHEAPHAND_TEST_RUNTIME=...the Copilot runtime
-#   scripts/mac/try.sh dist/CheapHand.app pictures
+#   export BLOODCODE_TEST_RUNTIME=...the Copilot runtime
+#   scripts/mac/try.sh dist/Bloodcode.app pictures
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 app=$(cd "$1" && pwd)
@@ -32,18 +32,18 @@ mkfifo "$work/in"
 "$root/build/demo" < "$work/in" > "$work/world" &
 exec 9> "$work/in"
 for _ in $(seq 100); do [ -s "$work/world" ] && break; sleep 0.2; done
-grep -q '^cd ' "$work/world" || { say "The demo doesn't run. Is \$CHEAPHAND_TEST_RUNTIME set?"; exit 1; }
+grep -q '^cd ' "$work/world" || { say "The demo doesn't run. Is \$BLOODCODE_TEST_RUNTIME set?"; exit 1; }
 
 # The scripted model's commands are written for the sed of Linux, which takes -i without a name.
 mkdir "$work/bin"
 printf '#!/bin/sh\n[ "$1" = -i ] || exec /usr/bin/sed "$@"\nshift\nexec /usr/bin/sed -i "" "$@"\n' > "$work/bin/sed"
 chmod +x "$work/bin/sed"
 echo "export PATH='$work/bin:$PATH'" >> "$work/world"
-home=$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")
+home=$(sed -n "s/^export BLOODCODE_HOME='\(.*\)'$/\1/p" "$work/world")
 
 start() {
   # TERM says that the environment is whole, and no shell is asked for it.
-  (. "$work/world"; export TERM=xterm-256color; exec "$app/Contents/MacOS/cheaphand-desktop" "$@") > "$work/log" 2>&1 &
+  (. "$work/world"; export TERM=xterm-256color; exec "$app/Contents/MacOS/bloodcode-desktop" "$@") > "$work/log" 2>&1 &
   pid=$!
   for _ in $(seq 60); do hand window > "$work/where" 2>/dev/null && break; sleep 0.5; done
   say "The window of $pid: $(cat "$work/where")"
@@ -198,7 +198,7 @@ full true; is=$(hand window); see 26-full; full false
 holds "it fills the screen ($is) and goes back" [ "$was" != "$is" -a "$was" = "$(hand window)" ]
 
 # A window in a terminal has its session shown here, also out of the Dock.
-term() { (. "$work/world"; export TERM=xterm-256color; APP="$app/Contents/MacOS/cheaphand" expect -c 'set timeout 40; set stty_init "rows 40 columns 120"; spawn $env(APP); sleep 6; send "/app\r"; expect "desktop app"; sleep 1; send "/quit\r"; expect eof'); }
+term() { (. "$work/world"; export TERM=xterm-256color; APP="$app/Contents/MacOS/bloodcode" expect -c 'set timeout 40; set stty_init "rows 40 columns 120"; spawn $env(APP); sleep 6; send "/app\r"; expect "desktop app"; sleep 1; send "/quit\r"; expect eof'); }
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXMinimized" of window 1 to true'; sleep 2
 holds "it can be put away" eval '! hand window > /dev/null 2>&1'
 term > "$work/term" 2>&1
@@ -210,12 +210,12 @@ hand click $(middle Shop); sleep 1; hand click $(box); hand type "for tomorrow";
 # It stands where it stood.
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set position of window 1 to {120, 90}' -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set size of window 1 to {980, 640}'
 sleep 2; was=$(hand window); see 14-smaller
-menu cheaphand "Quit cheaphand"
+menu bloodcode "Quit bloodcode"
 holds "the menu ends it" ended
 start
 holds "what wasn't sent is there again" eval 'click_on Shop; until_reads "= \"for tomorrow\"" 12'
 holds "it opens where it was ($was)" [ "$was" = "$(hand window)" ]
-say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export CHEAPHAND_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
+say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export BLOODCODE_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
 hand key cmd+w
 holds "Cmd-W ends it" ended
 id=$(grep -rl '"Shop"' "$home/sessions" | sed -n '1s|.*/sessions/\([^/]*\)/.*|\1|p')
@@ -225,19 +225,19 @@ hand key cmd+w; ended; kill "$pid" 2> /dev/null
 cat "$work/log"
 
 # As the Finder opens it: in the root, and without what a shell sets.
-mkdir -p ~/.cheaphand; [ -e ~/.cheaphand/config.json ] || printf '{"runtime":"%s"}' "$CHEAPHAND_TEST_RUNTIME" > ~/.cheaphand/config.json
+mkdir -p ~/.bloodcode; [ -e ~/.bloodcode/config.json ] || printf '{"runtime":"%s"}' "$BLOODCODE_TEST_RUNTIME" > ~/.bloodcode/config.json
 open "$app"; sleep 8
 say "      in front: $(lsappinfo info -only name "$(lsappinfo front)")"
-pid=$(pgrep -nf "$app/Contents/MacOS/cheaphand-desktop")
+pid=$(pgrep -nf "$app/Contents/MacOS/bloodcode-desktop")
 holds "the Finder opens it" [ -n "$pid" ]
 screencapture -x "$pictures/finder.png"
 hand type "without a click"
 open "$app"; sleep 2
-holds "to open it twice opens one" [ "$(pgrep -f "$app/Contents/MacOS/cheaphand-desktop" | wc -l)" -eq 1 ]
+holds "to open it twice opens one" [ "$(pgrep -f "$app/Contents/MacOS/bloodcode-desktop" | wc -l)" -eq 1 ]
 holds "keys come to it without a click" until_reads '= "without a click"' 6
 see 15-finder
-osascript -e 'tell application "cheaphand" to quit' || hand key cmd+q
+osascript -e 'tell application "bloodcode" to quit' || hand key cmd+q
 holds "it quits when it is told to" ended
-if ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i cheaphand; then cp ~/Library/Logs/DiagnosticReports/*heaphand* "$pictures/"; bad=1; fi
+if ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i bloodcode; then cp ~/Library/Logs/DiagnosticReports/*loodcode* "$pictures/"; bad=1; fi
 exec 9>&-
 exit $bad

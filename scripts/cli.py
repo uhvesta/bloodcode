@@ -7,7 +7,7 @@ Each case has the same folders at the same paths, made anew for each of the two.
 standard output, standard error, the exit code and every file that is left. What can't be the same
 is evened out first: ids, times, process numbers and ports.
 
-RUST is the program `cheaphand` of the Rust app at 95e387d, OURS is `blood build cli.main`. With
+RUST is the program `bloodcode` of the Rust app at 95e387d, OURS is `blood build cli.main`. With
 `--runtime` whole tasks are run with `-p` as well, against the real runtime and a scripted model that
 says what the one of `testkit` does. What the model was asked is compared too.
 """
@@ -106,7 +106,7 @@ def even(text, root):
     text = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>", text)
     text = re.sub(r"\b1[6-9]\d{8}(\d{3})?(\d{6})?\b", "<time>", text)
     text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|\+00:00)", "<date>", text)
-    text = re.sub(r"cheaphand -r [0-9a-f]{8}\b", "cheaphand -r <id>", text)
+    text = re.sub(r"bloodcode -r [0-9a-f]{8}\b", "bloodcode -r <id>", text)
     text = re.sub(r"(?m)^( *)(?!abc0|dead|1111)[0-9a-f]{8}(  |#)", r"\1<id>\2", text)
     # The runtime counts tokens, and an id has now more of them and now fewer.
     text = re.sub(r"context \d+ of", "context <n> of", text)
@@ -149,7 +149,7 @@ def tree(root, home):
                     lines = {even(l, root) for l in body.decode().splitlines(True)}
                     body = "".join(sorted(l for l in lines if not re.search(r"session\.(detach|account|model|options)", l))).encode()
                 # What the runtime keeps is its own.
-                if rel.startswith(("home/.cheaphand/logs/", "home/.copilot/session-state/<uuid>/")) or "/.git/" in "/" + rel or "/snapshots/" in rel and rel.endswith("/index"):
+                if rel.startswith(("home/.bloodcode/logs/", "home/.copilot/session-state/<uuid>/")) or "/.git/" in "/" + rel or "/snapshots/" in rel and rel.endswith("/index"):
                     body = b"(not compared)"
                 # Of two sessions either can come first, by their ids.
                 same = "file %o\n%s" % (st.st_mode & 0o7777, even(body.decode("utf-8", "replace"), root))
@@ -180,7 +180,7 @@ def prepare(root, case, runner):
     env = {"HOME": root + "/home", "PATH": root + "/bin", "TMPDIR": root + "/tmp", "LANG": "C.UTF-8", "TERM": "xterm", "USER": "you"}
     env.update({k: v.replace("ROOT", root) for k, v in case.env.items()})
     if runner:
-        with open(root + "/home/.cheaphand/config.json" if os.path.isdir(root + "/home/.cheaphand") else os.makedirs(root + "/home/.cheaphand", 0o700) or root + "/home/.cheaphand/config.json", "w") as f:
+        with open(root + "/home/.bloodcode/config.json" if os.path.isdir(root + "/home/.bloodcode") else os.makedirs(root + "/home/.bloodcode", 0o700) or root + "/home/.bloodcode/config.json", "w") as f:
             f.write(json.dumps(runner).replace("ROOT", root))
         env["SCRIPTED_KEY"] = "key"
     if case.before:
@@ -398,7 +398,7 @@ SKILL = "---\nname: %s\ndescription: %s\n---\nDo it.\n"
 
 def commands():
     servers = {"files": {"command": "npx", "args": ["-y", "some-server"]}, "web": {"type": "http", "url": "https://x.example/mcp"}}
-    config = "home/.cheaphand/config.json"
+    config = "home/.bloodcode/config.json"
     yield Case("config", ["config"])
     for key in ["model", "nothing", "permissions", "mcp_servers", ""]:
         yield Case("config", ["config", key])
@@ -411,7 +411,7 @@ def commands():
         yield Case("every setting", [key], files={"tmp/prompt": "Be brief.", "tmp/run": ""}, steps=steps + [(["config"], "")])
         for body in [5, "x", True, ["x"], {"x": 1}, None, -1, 1.5, "", [], [5]]:
             yield Case("every setting in the file", [key], files={config: {key: body}}, steps=[(["config", key], ""), (["sessions"], "")])
-    yield Case("config of an agent", ["config", "mcp", "true"], env={"CHEAPHAND_SENDS": "ROOT/tmp/sends"})
+    yield Case("config of an agent", ["config", "mcp", "true"], env={"BLOODCODE_SENDS": "ROOT/tmp/sends"})
     for body in ["{", "[]", "", "{\"model\": 5}", "{\"model\": \"x\", \"mode\": \"nope\"}", "{\"permissions\": \"yes\"}", "{\"allow\": [\"(\"]}", "{\"nope\": 1, \"autopilot_turns\": -1}"]:
         for args in [["config"], ["sessions"], ["doctor"], ["mcp"], ["prompt"]]:
             yield Case("settings that are wrong", args, files={config: body})
@@ -431,7 +431,7 @@ def commands():
     # Folders whose names begin as that of the home does.
     for name in ["home-too", "home.too", "home", "home..", "home_x", "a/home"]:
         yield Case("doctor beside the home", ["doctor", "-C", "ROOT/" + name], files={name + "/x": ""})
-    logs = {"home/.cheaphand/logs/server.log": "".join("line %d of ROOT/home\n" % i for i in range(20)) + "x" * 400 + " ghp_0123456789abcdefghijABCDEFGHIJ012345\n", "home/.cheaphand/logs/runtime.log": "Bearer abc.def token=5 https://u:p@h/x\n\n\n"}
+    logs = {"home/.bloodcode/logs/server.log": "".join("line %d of ROOT/home\n" % i for i in range(20)) + "x" * 400 + " ghp_0123456789abcdefghijABCDEFGHIJ012345\n", "home/.bloodcode/logs/runtime.log": "Bearer abc.def token=5 https://u:p@h/x\n\n\n"}
     yield Case("doctor and the logs", ["doctor"], files=logs)
     others = {"tmp/claude/.claude.json": {"mcpServers": {"theirs": {"command": "x"}}}, "tmp/claude/skills/his/SKILL.md": SKILL % ("his", "His own"), "tmp/copilot/mcp-config.json": {"mcpServers": {"cop": {"command": "y"}}}, "tmp/copilot/skills/hers/SKILL.md": SKILL % ("hers", "Hers")}
     for env in [{}, {"CLAUDE_CONFIG_DIR": "ROOT/tmp/claude"}, {"COPILOT_HOME": "ROOT/tmp/copilot"}, {"CLAUDE_CONFIG_DIR": "ROOT/tmp/claude", "COPILOT_HOME": "ROOT/tmp/copilot"}]:
@@ -439,7 +439,7 @@ def commands():
     plug = {"tmp/shop/.claude-plugin/plugin.json": {"name": "shop", "version": "1.2", "description": "Sells"}, "tmp/shop/skills/sell/SKILL.md": SKILL % ("sell", "Sell things"), "tmp/shop/commands/buy.md": "Buy it", "tmp/shop/hooks/hooks.json": {"hooks": {}}, "tmp/one/skills/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "tmp/bare/SKILL.md": SKILL % ("bare", "One alone"), "tmp/nothing/x": "x"}
     yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["plugin add ROOT/tmp/shop", "plugin", "skills", "plugin add ROOT/tmp/shop", "plugin off shop", "plugin", "skills", "plugin remove shop", "plugin", "plugin on shop", "config plugins_off"]])
     yield Case("plugins", [], files=plug, steps=[(s.split(" "), "") for s in ["skills add ROOT/tmp/one", "skills", "skills off knit", "skills", "skills on knit", "skills remove knit", "skills", "skills add ROOT/tmp/shop", "skills remove sell", "skills update sell", "plugin update", "plugin update shop", "plugin add ROOT/tmp/nothing", "plugin add ROOT/tmp/nowhere", "plugin add ROOT/tmp/bare", "skills"]])
-    project = {"work/.claude/skills/own/SKILL.md": SKILL % ("own", "Of the project"), "work/AGENTS.md": "Be kind.\n", "work/.mcp.json": {"mcpServers": {"proj": {"command": "p", "args": ["q"]}}}, "home/.claude/skills/mine/SKILL.md": SKILL % ("mine", "Of the user"), "work/.cheaphand/profiles/x.md": "---\nname: x\ndescription: An X\ntools: [read]\n---\nBe X. {context}\n"}
+    project = {"work/.claude/skills/own/SKILL.md": SKILL % ("own", "Of the project"), "work/AGENTS.md": "Be kind.\n", "work/.mcp.json": {"mcpServers": {"proj": {"command": "p", "args": ["q"]}}}, "home/.claude/skills/mine/SKILL.md": SKILL % ("mine", "Of the user"), "work/.bloodcode/profiles/x.md": "---\nname: x\ndescription: An X\ntools: [read]\n---\nBe X. {context}\n"}
     for args in [["skills"], ["mcp"], ["prompt"], ["profiles"], ["profiles", "x"], ["doctor"], ["plugin"], ["skills", "off", "mine"], ["skills", "off", "own"], ["skills", "remove", "mine"], ["skills", "remove", "lay-out"], ["skills", "update", "mine"], ["prompt", "--profile", "x"]]:
         yield Case("a project", args, files=project)
         yield Case("a project that is trusted", args + ["--trust"], files=project)
@@ -450,7 +450,7 @@ def commands():
         git("add", "."), git("commit", "-qm", "One")
         open(root + "/work/a", "w").write("two\n")
         os.makedirs(root + "/tmp/sends")
-    agent = {"CHEAPHAND_SENDS": "ROOT/tmp/sends"}
+    agent = {"BLOODCODE_SENDS": "ROOT/tmp/sends"}
     yield Case("a worktree", [], before=repo, steps=[(["-w", "side", "-p", ""], ""), (["-w", "side", "x"], ""), (["-w", "bad..name", "x"], ""), (["--worktree", "main", "x"], "")])
     yield Case("a worktree without a repository", ["-w", "side", "x"])
     for args, text in [(["review"], ""), (["review", "--title", "T", "--body", "B"], ""), (["review", "--title", "T", "--body", "-"], "From a pipe\n"), (["review", "--base", "nope"], ""), (["review", "--base", "main", "--title", "x"], ""), (["review", "--body", "--title"], "")]:
@@ -464,13 +464,13 @@ def commands():
     own = {}
     for i, (title, cwd) in enumerate([("The cart", "work"), ("Cart again", "work"), ("Elsewhere", "home"), ("", "work")]):
         id = "%08x-0000-4000-8000-00000000000%d" % (0xabc00000 + i, i)
-        own["home/.cheaphand/sessions/%s/session.json" % id] = {"cwd": "ROOT/" + cwd, "title": title, "model": "m", "used": 1600000000000 + i * 86400000, "created": 1600000000000}
-        own["home/.cheaphand/sessions/%s/transcript.jsonl" % id] = ""
-    own["home/.cheaphand/sessions/deadbeef-0000-4000-8000-000000000009/session.json"] = "{"
+        own["home/.bloodcode/sessions/%s/session.json" % id] = {"cwd": "ROOT/" + cwd, "title": title, "model": "m", "used": 1600000000000 + i * 86400000, "created": 1600000000000}
+        own["home/.bloodcode/sessions/%s/transcript.jsonl" % id] = ""
+    own["home/.bloodcode/sessions/deadbeef-0000-4000-8000-000000000009/session.json"] = "{"
     for files in [own, foreign, dict(own, **foreign)]:
         for args in [["sessions"], ["sessions", "--all"], ["sessions", "find"], ["sessions", "find", "cart"], ["sessions", "find", "cart", "after:2021-01-01"], ["sessions", "find", "title:cart"], ["sessions", "find", "in:work", "-n", "1"], ["sessions", "find", "\"the cart\""], ["sessions", "read", "abc0"], ["sessions", "read", "abc00000"], ["sessions", "read", "The cart"], ["sessions", "read", "1111"], ["sessions", "read", "1111", "cart"], ["sessions", "read", "1111#1"], ["sessions", "read", "1111", "--all"], ["sessions", "remove", "abc"], ["sessions", "remove", "abc00000"], ["sessions", "remove", "--older", "9999999"], ["-p", "x", "-r", "abc"], ["-r", "abc00000"], ["-c"], ["doctor"]]:
             yield Case("sessions", args, files=files)
-        yield Case("sessions for an agent", ["sessions", "find", "cart"], files=files, env={"CHEAPHAND_SESSION": "abc00000-0000-4000-8000-000000000000"})
+        yield Case("sessions for an agent", ["sessions", "find", "cart"], files=files, env={"BLOODCODE_SESSION": "abc00000-0000-4000-8000-000000000000"})
 
 
 def pipes():
@@ -495,7 +495,7 @@ def account():
     """A sign-in and what fetches the runtime, with programs that stand in for all that needs the network."""
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "account.py")) as f:
         runtime = "#!%s\n%s" % (sys.executable, f.read().split("\n", 1)[1])
-    files = {"home/.cheaphand/config.json": {"runtime": "ROOT/tmp/copilot-runtime", "snapshots": False}, "tmp/copilot-runtime": runtime}
+    files = {"home/.bloodcode/config.json": {"runtime": "ROOT/tmp/copilot-runtime", "snapshots": False}, "tmp/copilot-runtime": runtime}
 
     def runs(root, env):
         for at in ["tmp/copilot-runtime", "bin/npm", "bin/curl"]:
@@ -509,10 +509,10 @@ def account():
                 yield Case("a sign-in", [how, *env], files=dict(files, **{"home/.copilot/sign-in": how}), env=env, before=runs, steps=each)
     for why in ["(401) Unauthorized", "error sending request for url (https://api.github.com/user)"]:
         yield Case("a sign-in", [why], files=dict(files, **{"home/.copilot/why": why}), before=runs, steps=[(["doctor"], ""), (["models"], "")])
-    places = {"npm": "ROOT/home/.cheaphand/runtime/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64"}
+    places = {"npm": "ROOT/home/.bloodcode/runtime/node_modules/@microsoft/copilot-sdk-linux-x64/prebuilds/linux-x64"}
     puts = '#!/bin/sh\necho "npm $*"\nmkdir -p %(npm)s && cat ROOT/tmp/copilot-runtime > %(npm)s/copilot-runtime && chmod +x %(npm)s/copilot-runtime\n' % places
     fetches = '#!/bin/sh\necho "curl $*" >&2\nfor a; do [ "$last" = --output ] && echo x > "$a"; last=$a; done\n'
-    provider = {"home/.cheaphand/config.json": {"provider": {"base_url": "http://x"}}}
+    provider = {"home/.bloodcode/config.json": {"provider": {"base_url": "http://x"}}}
     for name, made in {"npm": {"bin/npm": puts}, "npm that fails": {"bin/npm": "#!/bin/sh\necho no >&2; exit 1\n", "bin/curl": fetches}, "npm that does nothing": {"bin/npm": "#!/bin/sh\n"}, "nothing": {}, "curl": {"bin/curl": fetches}, "no network": {"bin/curl": "#!/bin/sh\nexit 6\n"}, "a refusal": {"bin/curl": "#!/bin/sh\nexit 22\n"}}.items():
         for more in [{"home/.copilot/x": ""}, {"home/.copilot/signed-in": ""}, provider]:
             yield Case("setup", ["setup", name], files=dict({"tmp/copilot-runtime": runtime}, **made, **more), before=runs, steps=[(["setup"], ""), (["doctor"], "")])
@@ -524,7 +524,7 @@ def bridged():
     call = lambda n, method, **params: json.dumps({"jsonrpc": "2.0", "id": n, "method": method, "params": params}) + "\n"
     lines = call(1, "settings.get") + call(2, "nothing.there") + call(3, "sessions.list") + "no json\n"
     yield Case("bridge", ["bridge"], keep=True, shell="{ cat ROOT/tmp/in; sleep 3; } | CH bridge", files={"tmp/in": lines})
-    yield Case("bridge", ["bridge"], shell="CH bridge < /dev/null", files={"home/.cheaphand/config.json": "{"})
+    yield Case("bridge", ["bridge"], shell="CH bridge < /dev/null", files={"home/.bloodcode/config.json": "{"})
 
 
 def by_settings():
@@ -532,14 +532,14 @@ def by_settings():
     touch, long = bash("touch made; echo x"), bash("seq 1 3000")
     done = say("Done.")
     agent = say("", ("agent", {"task": "Look around"}))
-    skill = {"tmp/more/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "home/.cheaphand/skills/own/SKILL.md": SKILL % ("own", "Mine")}
+    skill = {"tmp/more/knit/SKILL.md": SKILL % ("knit", "Knit a hat"), "home/.bloodcode/skills/own/SKILL.md": SKILL % ("own", "Mine")}
     plug = {"tmp/shop/.claude-plugin/plugin.json": {"name": "shop"}, "tmp/shop/skills/sell/SKILL.md": SKILL % ("sell", "Sell things")}
     serves = {"own": {"command": "sh", "args": ["ROOT/tmp/server", "ROOT/tmp/own"]}}
     asks = lambda **args: say("", ("mcp", args), after=1)
     looks = [asks(), asks(server="own", tool="add", args={"a": 1}), done]
     a_lot = [bash("seq 1 6000"), say("One."), say("Two."), say("It was about a walrus."), say("Three."), say("Four.")]
     again = [(["-p", "first"], ""), (["-c", "-p", "second"], ""), (["-c", "-p", "third"], "")]
-    tool = {"home/.cheaphand/tools/env.json": {"description": "Its variables", "command": "env | grep '^CHEAPHAND_\\|^arg_' | sort", "parameters": {"properties": {"to": {"type": "string"}}}}}
+    tool = {"home/.bloodcode/tools/env.json": {"description": "Its variables", "command": "env | grep '^BLOODCODE_\\|^arg_' | sort", "parameters": {"properties": {"to": {"type": "string"}}}}}
     for settings, files, script, *how in [
         ({"model": "other"}, {}, [done]), ({"model": "other:long"}, {}, [done]), ({"effort": "high"}, {}, [done]), ({"profile": "lean"}, {}, [done]), ({"profile": "none"}, {}, [done]),
         ({"profile_rules": ["scr*: lean"]}, {}, [done]), ({"profile_rules": ["x*: lean", "*: full"]}, {}, [done]),
@@ -556,13 +556,13 @@ def by_settings():
         ({"bash_timeout": 1, "permissions": "all"}, {}, [bash("echo begun; sleep 20"), done]), ({"output_limit": 1000, "permissions": "all"}, {}, [long, done]), ({"permissions": "all"}, {}, [long, done]),
         ({"tools": ["web_fetch"]}, {}, [done]), ({"tools": ["nothing_such"]}, {}, [done]), ({"skill_dirs": ["ROOT/tmp/more"]}, skill, [done]), ({"skills_off": ["own", "lay-out"]}, skill, [done]),
         ({"plugins": ["ROOT/tmp/shop"]}, plug, [done]), ({"plugins": ["ROOT/tmp/shop"], "plugins_off": ["shop"]}, plug, [done]), ({"plugins": ["ROOT/tmp/none"]}, plug, [done]),
-        *[({"trusted": t}, {"work/AGENTS.md": "Be kind.\n", "work/.cheaphand/config.json": {"deny": ["bash"], "permissions": "all", "model": "of-the-project"}}, [done]) for t in [[], ["ROOT/work"], ["ROOT"]]],
+        *[({"trusted": t}, {"work/AGENTS.md": "Be kind.\n", "work/.bloodcode/config.json": {"deny": ["bash"], "permissions": "all", "model": "of-the-project"}}, [done]) for t in [[], ["ROOT/work"], ["ROOT"]]],
         ({"prompt_file": "ROOT/tmp/prompt"}, {"tmp/prompt": "Be brief."}, [done]), ({"prompt_file": "ROOT/tmp/none"}, {}, [done]), ({"runtime": "ROOT/tmp/none"}, {}, []),
         *[(dict(more, mcp_servers=serves, permissions="all"), {"tmp/server": SERVER}, looks) for more in [{}, {"mcp": False}, {"mcp_off": ["own"]}, {"mcp_runs": "shared"}, {"mcp_runs": "session"}, {"mcp_listed": True}]],
-        ({"permissions": "all"}, tool, [say("", ("env", {"to": "x"})), done]), ({"permissions": "all"}, {}, [bash("env | grep '^CHEAPHAND_' | sort; command -v cheaphand; cheaphand --version"), done]),
-        ({"keep_warm": True, "permissions": "all"}, {"home/.cheaphand/cache.toml": '[models."scr*"]\nlasts = "4s"\nbefore = "2s"\n'}, [say("", ("bash", {"command": "sleep 5"}), tokens=9000), done, done, done]),
-        ({"keep_warm": False, "permissions": "all"}, {"home/.cheaphand/cache.toml": '[models."scr*"]\nlasts = "4s"\nbefore = "2s"\n'}, [say("", ("bash", {"command": "sleep 5"}), tokens=9000), done]),
-        *[({}, {"home/.cheaphand/cache.toml": t}, [done]) for t in ["on = [", "on", "on = tru", "lasts = 5", "lasts = '5m", 'lasts = "soon"', "[models.x\n", "[models.x]\nnope = 1", "most = -1", "most = 01"]],
+        ({"permissions": "all"}, tool, [say("", ("env", {"to": "x"})), done]), ({"permissions": "all"}, {}, [bash("env | grep '^BLOODCODE_' | sort; command -v bloodcode; bloodcode --version"), done]),
+        ({"keep_warm": True, "permissions": "all"}, {"home/.bloodcode/cache.toml": '[models."scr*"]\nlasts = "4s"\nbefore = "2s"\n'}, [say("", ("bash", {"command": "sleep 5"}), tokens=9000), done, done, done]),
+        ({"keep_warm": False, "permissions": "all"}, {"home/.bloodcode/cache.toml": '[models."scr*"]\nlasts = "4s"\nbefore = "2s"\n'}, [say("", ("bash", {"command": "sleep 5"}), tokens=9000), done]),
+        *[({}, {"home/.bloodcode/cache.toml": t}, [done]) for t in ["on = [", "on", "on = tru", "lasts = 5", "lasts = '5m", 'lasts = "soon"', "[models.x\n", "[models.x]\nnope = 1", "most = -1", "most = 01"]],
     ]:
         yield Case("a task by its settings", [json.dumps(settings)], files=dict(files, settings=settings), script=script, steps=how[0] if how else [(["-p", "do it", "--output", "json"], "")])
 
@@ -596,7 +596,7 @@ def tasks():
         has = {"own": {"command": "sh", "args": ["ROOT/tmp/server", "ROOT/tmp/own"], "runs": runs, "description": "Adds"}, "no": {"command": "false"}}
         for more in [[], ["--yolo"], ["--allow", "own/add"], ["--yolo", "--deny", "own"], ["--yolo", "--profile", "lean"]]:
             yield Case("a task with a server", ["-p", "do it"] + more, files={"work/.mcp.json": {"mcpServers": has}, "tmp/server": SERVER}, script=[asks(after=2), asks(server="own"), asks(server="own", tool="add", args={"a": 1}), asks(server="no", tool="x"), asks(server="nobody"), say("Done.")], steps=[(["-p", "do it", "--trust"] + more, "")])
-    own = {"home/.cheaphand/skills/%s/SKILL.md" % n: SKILL % (n, n) for n in ["tidy", "ship"]}
+    own = {"home/.bloodcode/skills/%s/SKILL.md" % n: SKILL % (n, n) for n in ["tidy", "ship"]}
     yield Case("a task with skills", ["-p", "/tidy the shop and /ship it, not /nothing"], files=own, script=[say("Done.")])
     yield Case("going on", [], script=[say("One."), say("Two."), say("Three.")], steps=[(["-p", "first"], ""), (["-p", "second", "-c"], ""), (["sessions"], ""), (["-p", "third", "-c", "--output", "json"], ""), (["sessions", "find", "second"], ""), (["sessions", "remove", "--older", "0"], ""), (["sessions"], "")])
     yield Case("models", ["models"], script=[])
@@ -618,7 +618,7 @@ def main():
     base = tempfile.mkdtemp(prefix="cli-")
     root = os.path.join(base, "r")
     # Both have the same name at the same place, since some of them say where they are.
-    prog = os.path.join(base, "p", "cheaphand")
+    prog = os.path.join(base, "p", "bloodcode")
     os.makedirs(os.path.dirname(prog))
     all_cases = itertools.chain(helps(), wrong(), commands(), pipes(), servers(), builds(), account(), bridged(), by_settings() if a.runtime else [], tasks() if a.runtime else [], at_random(a.random, a.seed))
     count, bad, kinds = 0, 0, {}
@@ -635,9 +635,9 @@ def main():
         for x, y in zip(rp, op):
             for part in ["out", "err"]:
                 if x[part] != y[part]:
-                    said.append("$ cheaphand %s\n%s" % (" ".join(map(repr, x["args"])), differ(x[part], y[part], part)))
+                    said.append("$ bloodcode %s\n%s" % (" ".join(map(repr, x["args"])), differ(x[part], y[part], part)))
             if x["code"] != y["code"]:
-                said.append("$ cheaphand %s\nexit code %s (Rust), %s (ours)" % (" ".join(map(repr, x["args"])), x["code"], y["code"]))
+                said.append("$ bloodcode %s\nexit code %s (Rust), %s (ours)" % (" ".join(map(repr, x["args"])), x["code"], y["code"]))
         for name in sorted(set(rt) | set(ot)):
             if rt.get(name) != ot.get(name):
                 said.append("%s\n%s" % (name, differ(rt.get(name, "(not there)"), ot.get(name, "(not there)"), name)))

@@ -4,12 +4,12 @@ mouse, each with a project and a scripted model of its own, and compares what st
 colors, the caret and the title after every step.
 
     blood build term.alone.main -o build/window
-    export CHEAPHAND_TEST_RUNTIME=...the Copilot runtime
+    export BLOODCODE_TEST_RUNTIME=...the Copilot runtime
     scripts/windows.py DEMO RUST build/window [NAME...]
 
-DEMO is the program of that name in the reference's testkit, RUST its `cheaphand`, whose server both
+DEMO is the program of that name in the reference's testkit, RUST its `bloodcode`, whose server both
 windows talk to. In place of build/window it can be the whole program (`blood build cli.main -o
-build/cheaphand`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
+build/bloodcode`), which then talks to a server of its own. Without names it goes through all of SCENES. A number is the seed of a scene made up by chance. The terminals are tmux's (3.4 was used).
 With KEEP=1 a scene goes on after a difference, and with SHOW=1 it prints what each step shows.
 """
 import base64, glob, json, os, random, re, shutil, socket, subprocess, sys, tempfile, time
@@ -93,14 +93,14 @@ def drag(a, b, dx=0, ex=0):
 
 def told(*args):
     """Runs the program with these arguments beside the window, as in another terminal."""
-    return Do("cheaphand " + " ".join(args), lambda t: subprocess.run([t.program, *args], env=t.all, cwd=t.cwd, capture_output=True, stdin=subprocess.DEVNULL))
+    return Do("bloodcode " + " ".join(args), lambda t: subprocess.run([t.program, *args], env=t.all, cwd=t.cwd, capture_output=True, stdin=subprocess.DEVNULL))
 
 
 def config(**k):
     """Changes the settings in their file."""
 
     def f(t):
-        path = os.path.join(t.env["CHEAPHAND_HOME"], "config.json")
+        path = os.path.join(t.env["BLOODCODE_HOME"], "config.json")
         with open(path) as was:
             now = json.load(was)
         with open(path, "w") as out:
@@ -198,7 +198,7 @@ def change(style, codes):
 
 # What is of one run alone: ids, commits, ports, the time, and how many tokens the name of its folder has.
 OWN = [re.compile(r"(?<=localhost:)\d+"), re.compile(r"[\d.]+k?(?=/\d+k\b)"), re.compile(r"^  +[0-9a-f-]{8,}$"), re.compile(r"\b\d+(?= of( *$| *│))"), re.compile(r"\b[\d.]+k?(?= of 128k )"), re.compile(r"(?<=• )[0-9a-f]{7}(?= )"), re.compile(r"(?<=output-)\d+"), re.compile(r"(?<=system prompt  ) *\d+"), re.compile(r"(?<=conversation  ) *\d+(?=  )"), re.compile(r"\b[\d.k]+(?=/\d+k\b)"), re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}\b"), re.compile(r"(?<=127\.0\.0\.1:)\d+")]
-SESSION = re.compile(r"(?<=cheaphand -r )[0-9a-f]{8}")
+SESSION = re.compile(r"(?<=bloodcode -r )[0-9a-f]{8}")
 CLOCK = re.compile(r"\b\d\d:\d\d(:\d\d)?\b")
 SECONDS = re.compile(r"\b\d+(\.\d)?(?= ?(s|ms|min)\b)")
 
@@ -249,10 +249,10 @@ class Terminal:
             elif not l.strip():
                 break
         if not self.cwd:
-            raise SystemExit("The demo doesn't run. Is $CHEAPHAND_TEST_RUNTIME set?")
+            raise SystemExit("The demo doesn't run. Is $BLOODCODE_TEST_RUNTIME set?")
         # What is different in every world: the name of its folder.
         self.world_name = os.path.basename(self.env["HOME"])
-        e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "CHEAPHAND_TEST_RUNTIME", "TMUX_TMPDIR", "TMPDIR")}
+        e = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "BLOODCODE_TEST_RUNTIME", "TMUX_TMPDIR", "TMPDIR")}
         e |= self.env
         e |= {"PS1": "$ ", "EDITOR": "ed-it", "SHELL": "/bin/sh", "HISTFILE": "", "BASH_SILENCE_DEPRECATION_WARNING": "1"}
         # An editor for the message: it adds a line.
@@ -261,13 +261,13 @@ class Terminal:
         with open(os.path.join(bin, "ed-it"), "w") as f:
             f.write('#!/bin/sh\necho "and a line of the editor" >> "$1"\n')
         # Both under one name and path. Our window alone takes no options, only a session.
-        named = os.path.join(bin, "cheaphand")
+        named = os.path.join(bin, "bloodcode")
         if " " in program:
             with open(named, "w") as f:
-                f.write(f'#!/bin/sh\n[ "$1" = -r ] && set -- "$(ls "$CHEAPHAND_HOME/sessions" | grep "^$2")"\nexec {program} "$@"\n')
+                f.write(f'#!/bin/sh\n[ "$1" = -r ] && set -- "$(ls "$BLOODCODE_HOME/sessions" | grep "^$2")"\nexec {program} "$@"\n')
         else:
             shutil.copy(program, named)
-        for n in ("ed-it", "cheaphand"):
+        for n in ("ed-it", "bloodcode"):
             os.chmod(os.path.join(bin, n), 0o755)
         e["PATH"] = bin + ":" + e["PATH"]
         self.all = e | {"TERM": "xterm-256color", "COLORTERM": "truecolor"} | more
@@ -304,7 +304,7 @@ class Terminal:
         return out
 
     def start(self, args=""):
-        self.keys(f"clear; {self.all['HOME']}/bin/cheaphand {args}{ENTER}")
+        self.keys(f"clear; {self.all['HOME']}/bin/bloodcode {args}{ENTER}")
 
     def keys(self, s):
         b = s.encode()
@@ -346,7 +346,7 @@ class Terminal:
         self.tmux("kill-session", "-t", self.name)
         far = os.path.join(self.env["HOME"], "far")
         if os.path.exists(far):
-            subprocess.run([os.path.join(far, ".local/bin/cheaphand"), "stop"], env={"HOME": far, "PATH": self.all["PATH"]}, capture_output=True)
+            subprocess.run([os.path.join(far, ".local/bin/bloodcode"), "stop"], env={"HOME": far, "PATH": self.all["PATH"]}, capture_output=True)
         self.world.stdin.close()
         self.world.wait()
 
@@ -423,7 +423,7 @@ SCENES = {
     "help": [READY, *command("/help", PGDN, PGDN, PGUP, "search", BACK)],
     "models": [READY, *command("/model", DOWN, DOWN, RIGHT, "q", BACK), *command("/effort"), *command("/mode", DOWN), *command("/permissions", DOWN, DOWN), "/plan", ENTER, "/autopilot", ENTER, "/mode chat", ENTER, "/yolo", ENTER, "/yolo off", ENTER,
                *command("/allow"), "/allow npm test", ENTER, "/ask rm", ENTER, "/deny curl", ENTER, *command("/permissions")],
-    "settings": [READY, "/settings", ENTER, QUIET, *[DOWN] * 6, PGDN, PGDN, HOME, END, "theme", ENTER, DOWN, DOWN, ENTER, ESC, ESC, "/settings theme light", ENTER, "/settings background terminal", ENTER, "/settings colorblind true", ENTER, "/settings background cheaphand", ENTER,
+    "settings": [READY, "/settings", ENTER, QUIET, *[DOWN] * 6, PGDN, PGDN, HOME, END, "theme", ENTER, DOWN, DOWN, ENTER, ESC, ESC, "/settings theme light", ENTER, "/settings background terminal", ENTER, "/settings colorblind true", ENTER, "/settings background bloodcode", ENTER,
                  "/settings theme dark", ENTER, "/settings colorblind false", ENTER, "/settings details all", ENTER, "/settings goal_turns 7", ENTER, "/settings goal_turns x", ENTER, "/settings nope 1", ENTER, "/settings status_command echo hello", ENTER, until("hello"), "/settings status_command", ENTER, ESC, ESC],
     "lists": [READY, *command("/resume", TAB, RIGHT, RIGHT, DOWN, "x"), *command("/archived"), *command("/skills", DOWN), *command("/agents", DOWN), *command("/profile", DOWN, DOWN), *command("/kinds", DOWN, ENTER, DOWN), *command("/plugins"), *command("/mcp"), *command("/queue"),
               *command("/schedules"), *command("/reviews"), *command("/machine"), *command("/tasks"), *command("/links"), *command("/go"), *command("/session")],
@@ -445,7 +445,7 @@ SCENES = {
     "inbox": [READY, "/intents Say when a code ran out", ENTER, QUIET, ESC, WAIT, "e", "What: Codes that end", "\n", "Done when: an old one takes nothing off", ENTER, "r", WAIT, "p", until("How long should", 40), QUIET, "i", WAIT, "1", QUIET, until("says it's done", 40), QUIET, "i", WAIT, ENTER, QUIET, ESC, WAIT, "y", QUIET, ESC, WAIT, ENTER, QUIET, "o", ESC, ESC],
     "allowing": [READY, *TASK, RIGHT, LEFT, DOWN, RIGHT, RIGHT, ENTER, QUIET, BTAB, QUIET, until("overflow"), gone("Esc stops"), "/permissions", ENTER, ESC],
     "a gone terminal": [READY, "text", Do("the terminal goes", lambda t: (t.keys(ctrl("z")), time.sleep(0.5), t.keys("kill -HUP %1; fg" + ENTER))), QUIET],
-    "ended from outside": [READY, *TASK, Do("SIGTERM", lambda t: subprocess.run(["pkill", "-TERM", "-t", t.tmux("display-message", "-p", "-t", t.name, "#{pane_tty}").strip().removeprefix("/dev/"), "-x", "cheaphand|window.*"])), until("To go on with"), QUIET],
+    "ended from outside": [READY, *TASK, Do("SIGTERM", lambda t: subprocess.run(["pkill", "-TERM", "-t", t.tmux("display-message", "-p", "-t", t.name, "#{pane_tty}").strip().removeprefix("/dev/"), "-x", "bloodcode|window.*"])), until("To go on with"), QUIET],
     "sizes": [READY, *DONE, size(60, 24), size(40, 16), size(20, 10), size(9, 5), size(3, 2), size(200, 50), size(100, 12), size(100, 32), PGUP, size(70, 32), size(130, 40), END],
     "mouse": [READY, *DONE, *[mouse("wheel up", 5, 5)] * 4, mouse("wheel down", 5, 5), drag("The coupon was", "is fixed in", 0, 9), mouse("up", 40, 12), press_on("coupon", 1, 2), press_on("coupon", 1, 3), press_on("sh test.sh", 2), press_on("sh test.sh", 2),
               WAIT, END, gone("Sent to the terminal", 15), press_on("Asks first"), press_on("scripted"), ESC, ESC, "some words here", press_on("words", 2), "x"],
@@ -541,13 +541,13 @@ def far_machine(t):
     """Another home with a program, settings and a folder of its own."""
     far = os.path.join(t.env["HOME"], "far")
     os.makedirs(os.path.join(far, ".local/bin"))
-    shutil.copy(t.program, os.path.join(far, ".local/bin/cheaphand"))
-    os.makedirs(os.path.join(far, ".cheaphand"))
-    with open(os.path.join(t.env["CHEAPHAND_HOME"], "config.json")) as f:
+    shutil.copy(t.program, os.path.join(far, ".local/bin/bloodcode"))
+    os.makedirs(os.path.join(far, ".bloodcode"))
+    with open(os.path.join(t.env["BLOODCODE_HOME"], "config.json")) as f:
         now = json.load(f)
     now["trusted"] = [os.path.join(far, "work"), far]
     now["move_sessions"] = True
-    with open(os.path.join(far, ".cheaphand/config.json"), "w") as f:
+    with open(os.path.join(far, ".bloodcode/config.json"), "w") as f:
         json.dump(now, f)
     config(move_sessions=True).f(t)
 
@@ -556,7 +556,7 @@ AWAY, BACK_AGAIN = f"{ESC}[O", f"{ESC}[I"
 TOLD = [READY, "/settings notify_on done, question, error", ENTER, QUIET, AWAY, "which database", ENTER, until("Postgres"), QUIET, WAIT, BACK_AGAIN, ENTER, until("Good, I'll use that."), gone("Esc stops"), QUIET, "/settings notify always", ENTER, QUIET, "which database", ENTER, QUIET, WAIT, AWAY, ESC, QUIET, "/settings notify off", ENTER, "which database", ENTER, QUIET, BACK_AGAIN]
 SCENES |= {
     "told": TOLD, "told by kitty": TOLD, "told by ghostty": TOLD, "told by cmux": TOLD, "told by tmux": TOLD,
-    "told by a command": [READY, "/settings notify_command echo \"$CHEAPHAND_EVENT|$CHEAPHAND_TITLE|$CHEAPHAND_BODY\" >> ~/heard", ENTER, QUIET, *TOLD[1:]],
+    "told by a command": [READY, "/settings notify_command echo \"$BLOODCODE_EVENT|$BLOODCODE_TITLE|$BLOODCODE_BODY\" >> ~/heard", ENTER, QUIET, *TOLD[1:]],
     "pictures": [READY, ctrl("v"), QUIET, " what is it", QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, ctrl("c"), "look at @pi", TAB, "please", QUIET, ENTER, QUIET, WAIT, ESC, QUIET, ctrl("c"), '@"a b', QUIET, ctrl("c"), "see @a", QUIET, TAB, "too", ENTER, QUIET, WAIT, ESC, QUIET, ctrl("c")],
     "no pictures": [READY, ctrl("v"), QUIET, ESC],
     "an open paste": [READY, paste("".join(f"line {i} of a log\n" for i in range(90))), QUIET, TAB, DOWN, DOWN, UP, PGDN, PGDN, PGUP, END, HOME, QUIET, DEL, QUIET, paste("".join(f"line {i} of a log\n" for i in range(30))), TAB, QUIET, ENTER, QUIET, UP, ctrl("c"), paste("".join(f"line {i} of a log\n" for i in range(30))), press_on("Pasted"), QUIET, press_on("Pasted"), QUIET, " and", TAB, ESC, QUIET, ENTER, until("Enter answers"), WAIT, ESC, QUIET, press_on("Pasted"), QUIET, ctrl("c")],
@@ -587,9 +587,9 @@ def far_server(*more):
         far = os.path.join(t.env["HOME"], "far")
         env = {"HOME": far, "PATH": t.all["PATH"], "SCRIPTED_KEY": t.env.get("SCRIPTED_KEY", ""), "SHELL": "/bin/sh"}
         out = open(os.path.join(far, "served"), "w")
-        subprocess.Popen([os.path.join(far, ".local/bin/cheaphand"), "serve", *more], env=env, cwd=far, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        subprocess.Popen([os.path.join(far, ".local/bin/bloodcode"), "serve", *more], env=env, cwd=far, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
         end = time.time() + 20
-        while time.time() < end and not (os.path.exists(os.path.join(far, ".cheaphand/server.sock")) and (not more or os.path.exists(os.path.join(far, ".cheaphand/token")))):
+        while time.time() < end and not (os.path.exists(os.path.join(far, ".bloodcode/server.sock")) and (not more or os.path.exists(os.path.join(far, ".bloodcode/token")))):
             time.sleep(0.05)
 
     return Do("a server elsewhere", f)
@@ -607,11 +607,11 @@ def by_port(token):
     def f(t):
         port = free_port()
         far_server("--port", str(port)).f(t)
-        with open(os.path.join(t.env["HOME"], "far/.cheaphand/token")) as was:
+        with open(os.path.join(t.env["HOME"], "far/.bloodcode/token")) as was:
             says = was.read().strip()
-        t.keys(f"clear; CHEAPHAND_TOKEN={says if token else 'wrong'} {t.all['HOME']}/bin/cheaphand --connect {port}{ENTER}")
+        t.keys(f"clear; BLOODCODE_TOKEN={says if token else 'wrong'} {t.all['HOME']}/bin/bloodcode --connect {port}{ENTER}")
 
-    return Do("cheaphand --connect PORT", f)
+    return Do("bloodcode --connect PORT", f)
 
 
 FAR = [Do("another machine", far_machine)]
@@ -623,15 +623,15 @@ SCENES |= {
     # Each option that says where, or how it begins.
     "by a host": THERE, "by a host's folder": THERE, "by a host that isn't there": [QUIET, WAIT, QUIET], "by a socket": THERE, "by a socket that isn't there": [QUIET, WAIT, QUIET],
     "by a port": [by_port(True), *THERE], "by a port with a wrong token": [by_port(False), QUIET, WAIT, QUIET],
-    "with a message": [until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, ctrl("d"), QUIET, "cheaphand --resume" + ENTER, QUIET, WAIT, DOWN, ENTER, QUIET, ctrl("d"), QUIET, "cheaphand -c more of it" + ENTER, QUIET, ctrl("d"), QUIET],
-    "with options": [until("Edits run"), QUIET, "/status", ENTER, QUIET, "/permissions", ENTER, QUIET, ESC, ESC, "/profile", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "cheaphand --autopilot --yolo --goal 'the tests pass'" + ENTER, QUIET, "/goal", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET],
-    "whether to trust": [QUIET, WAIT, DOWN, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/trust", ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "cheaphand" + ENTER, QUIET, "/status", ENTER, QUIET],
+    "with a message": [until("Postgres"), WAIT, ENTER, until("Good, I'll use that."), QUIET, ctrl("d"), QUIET, "bloodcode --resume" + ENTER, QUIET, WAIT, DOWN, ENTER, QUIET, ctrl("d"), QUIET, "bloodcode -c more of it" + ENTER, QUIET, ctrl("d"), QUIET],
+    "with options": [until("Edits run"), QUIET, "/status", ENTER, QUIET, "/permissions", ENTER, QUIET, ESC, ESC, "/profile", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "bloodcode --autopilot --yolo --goal 'the tests pass'" + ENTER, QUIET, "/goal", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET],
+    "whether to trust": [QUIET, WAIT, DOWN, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/trust", ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, ctrl("d"), QUIET, "bloodcode" + ENTER, QUIET, "/status", ENTER, QUIET],
     "whether to trust, yes": [QUIET, WAIT, ENTER, QUIET, "/skills", ENTER, QUIET, ESC, ESC, "/status", ENTER, QUIET],
     # The settings of the window as it finds them in the file.
     "set light": SEEN, "set for others": SEEN, "set to show all": SEEN, "set to pair": SEEN,
 }
 ARGS = {
-    "by a host": "--host me@box", "by a host's folder": "--host me@box:work", "by a host that isn't there": "--host me@nowhere", "by a socket": '--connect "$HOME/far/.cheaphand/server.sock"', "by a socket that isn't there": "--connect /tmp/none/server.sock",
+    "by a host": "--host me@box", "by a host's folder": "--host me@box:work", "by a host that isn't there": "--host me@nowhere", "by a socket": '--connect "$HOME/far/.bloodcode/server.sock"', "by a socket that isn't there": "--connect /tmp/none/server.sock",
     "with a message": "which database", "with options": "--model other --effort high --plan --permissions edits --profile lean --allow 'bash(npm test:*)' --deny 'bash(rm:*)' --add-dir /tmp",
 }
 TYPED = {"by a port", "by a port with a wrong token"}
@@ -641,12 +641,12 @@ BEFORE |= {
     "by a socket": [*FAR, far_server()], "by a port": FAR, "by a port with a wrong token": FAR, "whether to trust": BRINGS, "whether to trust, yes": BRINGS,
     "set light": [config(theme="light", background="terminal", show_credits=False, side_model="other high", paste_pill=2)],
     "set for others": [config(theme="dark", colorblind=True, editor_mode="vim", details="some", paste_pill=0, status_command="echo a line of my own")],
-    "set to show all": [config(details="all", notify="always", notify_on=["question"], notify_command='echo "$CHEAPHAND_EVENT $CHEAPHAND_TITLE $CHEAPHAND_CWD $CHEAPHAND_HOST" >> ~/heard')],
+    "set to show all": [config(details="all", notify="always", notify_on=["question"], notify_command='echo "$BLOODCODE_EVENT $BLOODCODE_TITLE $BLOODCODE_CWD $BLOODCODE_HOST" >> ~/heard')],
     "set to pair": [config(pair=True, paste_pill=4)],
 }
 ENV_MORE["the other editor"] = {"VISUAL": "ed-too"}
 BEFORE["the other editor"] = [script("ed-too", '#!/bin/sh\necho "seen by the other" >> "$1"\n')]
-ENV_MORE |= {n: {"CHEAPHAND_SSH": "my-ssh -o BatchMode=no"} for n in SCENES if n.startswith("by a host")}
+ENV_MORE |= {n: {"BLOODCODE_SSH": "my-ssh -o BatchMode=no"} for n in SCENES if n.startswith("by a host")}
 
 LOOK = [READY, "?", "?", *DONE, TAB, ENTER, ESC, ctrl("o"), ctrl("o"), "/", DOWN, *OFF, "/model", ENTER, ESC, "/intents", ENTER, ESC, "!ls", ctrl("u"), BTAB, BTAB, drag("The coupon", "twice"), mouse("up", 30, 12), "/side", ENTER, size(140, 40), ESC]
 SCENES |= {"no colors": LOOK, "few colors": LOOK, "light": LOOK}
@@ -659,7 +659,7 @@ def procs(t, word):
     """The programs of a window, by a word of their command lines."""
     for p in glob.glob("/proc/[0-9]*/environ"):
         try:
-            if ("CHEAPHAND_HOME=" + t.env["CHEAPHAND_HOME"]).encode() in open(p, "rb").read() and word in open(p.replace("environ", "cmdline"), "rb").read().replace(b"\0", b" "): yield int(p.split("/")[2])
+            if ("BLOODCODE_HOME=" + t.env["BLOODCODE_HOME"]).encode() in open(p, "rb").read() and word in open(p.replace("environ", "cmdline"), "rb").read().replace(b"\0", b" "): yield int(p.split("/")[2])
         except OSError: pass
 def kill(word, sig=9): return Do("kill " + word.decode(), lambda t: [os.kill(p, sig) for p in procs(t, word)])
 def sh(cmd): return Do(cmd, lambda t: subprocess.run(cmd, shell=True, env=t.all, cwd=t.cwd, capture_output=True))
@@ -672,15 +672,15 @@ SCENES |= {
  "runtime killed": [READY, *DONE, kill(b"copilot-runtime"), QUIET, "still there?", ENTER, QUIET, WAIT, QUIET],
  "runtime killed at work": [READY, "look around", ENTER, until("Only"), kill(b"copilot-runtime"), QUIET, "more", ENTER, QUIET, WAIT, QUIET],
  "folder gone": [READY, sh("rm -rf \"$HOME/work\""), "!ls", ENTER, QUIET, "look around", ENTER, QUIET, WAIT, QUIET, "@a", QUIET, ctrl("u"), "/diff", ENTER, QUIET, "/new", ENTER, QUIET, "hello", ENTER, QUIET, WAIT, QUIET],
- "home gone": [READY, *DONE, sh("rm -rf \"$CHEAPHAND_HOME/sessions\""), "more", ENTER, QUIET, WAIT, QUIET, "/resume", ENTER, QUIET, ESC, ESC, "/settings paste_pill 5", ENTER, QUIET, "/usage", ENTER, QUIET],
- "config breaks": [READY, sh("echo '{' > \"$CHEAPHAND_HOME/config.json\""), QUIET, "/settings", ENTER, QUIET, ESC, ESC, "/settings paste_pill 5", ENTER, QUIET, "/new", ENTER, QUIET, "/model", ENTER, QUIET, ESC, ESC],
+ "home gone": [READY, *DONE, sh("rm -rf \"$BLOODCODE_HOME/sessions\""), "more", ENTER, QUIET, WAIT, QUIET, "/resume", ENTER, QUIET, ESC, ESC, "/settings paste_pill 5", ENTER, QUIET, "/usage", ENTER, QUIET],
+ "config breaks": [READY, sh("echo '{' > \"$BLOODCODE_HOME/config.json\""), QUIET, "/settings", ENTER, QUIET, ESC, ESC, "/settings paste_pill 5", ENTER, QUIET, "/new", ENTER, QUIET, "/model", ENTER, QUIET, ESC, ESC],
  "long lines": [READY, "!head -c 300000 /dev/zero | tr '\\0' x", ENTER, QUIET, TAB, ENTER, QUIET, *[mouse("wheel up", 5, 5)] * 5, QUIET, ESC, ESC, "!seq 1 50000", ENTER, QUIET, TAB, ENTER, QUIET, PGUP, PGUP, QUIET, ESC, ESC, "!printf 'a\\tb\\r\\nc\\rd\\033[31mred\\033[0m\\007\\b\\302\\205\\342\\200\\256x\\n\\377\\376\\n'", ENTER, QUIET, TAB, ENTER, QUIET, ESC, ESC, "!yes '日本語 ' | head -500 | tr -d '\\n'", ENTER, QUIET, TAB, ENTER, QUIET],
  "many lines typed": [READY, "word " * 700, QUIET, UP, UP, HOME, END, ctrl("a"), ctrl("k"), QUIET, ctrl("y"), QUIET, ENTER, QUIET, WAIT, QUIET, UP, QUIET, ctrl("c")],
  "clock": [READY, *DONE, "/status", ENTER, QUIET, "/resume", ENTER, QUIET, ESC, ESC],
  "a deep folder": [READY, "/cd " + "d/" * 60, ENTER, QUIET, "/cd ..", ENTER, QUIET, "/cd ~/nowhere/x", ENTER, QUIET, "/cd ~", ENTER, QUIET, "/cd \"a b\"", ENTER, QUIET],
- "two windows": [READY, *DONE, told("sessions", "remove", "--older", "0"), QUIET, "more", ENTER, QUIET, WAIT, QUIET, told("sessions", "remove", "x"), sh("$HOME/bin/cheaphand -p other -c < /dev/null"), QUIET, "/go", ENTER, QUIET, ESC, ESC],
+ "two windows": [READY, *DONE, told("sessions", "remove", "--older", "0"), QUIET, "more", ENTER, QUIET, WAIT, QUIET, told("sessions", "remove", "x"), sh("$HOME/bin/bloodcode -p other -c < /dev/null"), QUIET, "/go", ENTER, QUIET, ESC, ESC],
 }
-BRINGS = [file("work/AGENTS.md", "Be kind.\n"), file("work/.mcp.json", '{"mcpServers": {"m": {"command": "true"}}}'), file("work/.cheaphand/skills/s/SKILL.md", "---\nname: s\ndescription: Does\n---\nx\n"), sh("rm -f \"$CHEAPHAND_HOME/trust.json\"; git add -A; git -c user.name=a -c user.email=a@a commit -qm x")]
+BRINGS = [file("work/AGENTS.md", "Be kind.\n"), file("work/.mcp.json", '{"mcpServers": {"m": {"command": "true"}}}'), file("work/.bloodcode/skills/s/SKILL.md", "---\nname: s\ndescription: Does\n---\nx\n"), sh("rm -f \"$BLOODCODE_HOME/trust.json\"; git add -A; git -c user.name=a -c user.email=a@a commit -qm x")]
 BEFORE |= {"trust": BRINGS, "trust, no": BRINGS}
 
 

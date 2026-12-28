@@ -1,17 +1,17 @@
 # The local server
 
-`cheaphand serve` is the agent without a front end. The terminal UI is a client of it, and a desktop app or an editor can be one too: everything the UI does goes through the methods below.
+`bloodcode serve` is the agent without a front end. The terminal UI is a client of it, and a desktop app or an editor can be one too: everything the UI does goes through the methods below.
 
-- **Address:** the Unix socket `~/.cheaphand/server.sock` (or `$CHEAPHAND_HOME/server.sock`). Only the user who started it can open it (mode `0600`), which matters, because whoever can open it can run commands as you. With `cheaphand serve --port N` it listens on that port of the machine's own address (`127.0.0.1`) as well, for a port that you forward yourself. That is off unless you ask for it, wants the [token](#from-another-machine), and is never on another address.
+- **Address:** the Unix socket `~/.bloodcode/server.sock` (or `$BLOODCODE_HOME/server.sock`). Only the user who started it can open it (mode `0600`), which matters, because whoever can open it can run commands as you. With `bloodcode serve --port N` it listens on that port of the machine's own address (`127.0.0.1`) as well, for a port that you forward yourself. That is off unless you ask for it, wants the [token](#from-another-machine), and is never on another address.
 - **Format:** [JSON-RPC 2.0](https://www.jsonrpc.org/specification), one UTF-8 JSON object per line in both directions, with no batches.
-- **Lifetime:** the UI starts a server by itself when none runs, with `cheaphand serve --leave`, which exits five seconds after the last client and session are gone. `cheaphand serve` stays until Ctrl-C or `cheaphand stop`. One folder has one server.
+- **Lifetime:** the UI starts a server by itself when none runs, with `bloodcode serve --leave`, which exits five seconds after the last client and session are gone. `bloodcode serve` stays until Ctrl-C or `bloodcode stop`. One folder has one server.
 - **Protocol:** version 2, in `server.info`. New events, fields and methods can appear within a version, so ignore what you don't know.
 
 ## A session in five lines
 
 ```sh
-cheaphand serve &
-nc -U ~/.cheaphand/server.sock
+bloodcode serve &
+nc -U ~/.bloodcode/server.sock
 {"jsonrpc":"2.0","id":1,"method":"session.open","params":{"cwd":"/home/me/project"}}
 {"jsonrpc":"2.0","id":2,"method":"session.prompt","params":{"session":"THE ID FROM THE ANSWER","text":"What is in this project?"}}
 ```
@@ -31,7 +31,7 @@ A command such as `session.prompt` is answered with `{}` as soon as it is taken.
 |---|---|---|
 | `server.info` | | `version`, `build`, `protocol`, `pid`, `sessions` (how many are open) |
 | `server.stop` | `force` | `stopped`: without `force` it is `false`, and the server stays, while a session is at work |
-| `file.put` | `name`, `data` in Base64 | `path`: where the file was put, `received/NAME` in cheaphand's folder. For a picture of another machine, to name it in a message. It stays for 30 days |
+| `file.put` | `name`, `data` in Base64 | `path`: where the file was put, `received/NAME` in bloodcode's folder. For a picture of another machine, to name it in a message. It stays for 30 days |
 | `folder.github` | `cwd` | `repo`, as `OWNER/REPO`, and `branch`, the one that is checked out if GitHub has it. Both are empty for a folder that is of no repository there |
 | `folder.info` | `cwd` | `root`, `trusted`, `has_files` (whether trust would load anything), `skills`, `agents`, `profiles`, `kinds` (the profiles that are kinds of chats to open beside a session) and `commands` (each with `name`, `description`, `path`, which is empty for a profile that is built in), `plugins` (as in `plugin.list`), `mcp_servers` (names), `notes` (what could not be loaded) |
 | `folder.files` | `cwd` | `files`: the paths in it that Git doesn't ignore, those that it has before new ones, 100,000 at most |
@@ -43,7 +43,7 @@ A command such as `session.prompt` is answered with `{}` as soon as it is taken.
 | `kinds.remove` | `cwd`, `name` | the same. Your own file goes, so one that is `given` is as it was |
 | `folder.worktree` | `cwd`, `name` | `cwd`: the folder of a Git worktree on the branch `name`, beside the repository, and `known`: whether it was there already |
 | `folder.trust` | `cwd` | the same, after trusting the folder. Sessions opened from then on load its instructions, skills and MCP servers |
-| `runtime.install` | | Fetches the Copilot runtime, about 250 MB, from npm's registry into cheaphand's own folder, and checks that it is the one cheaphand is made for. With one there already nothing is done. The error of `session.open` begins with "The Copilot runtime isn't installed." where this helps |
+| `runtime.install` | | Fetches the Copilot runtime, about 250 MB, from npm's registry into bloodcode's own folder, and checks that it is the one bloodcode is made for. With one there already nothing is done. The error of `session.open` begins with "The Copilot runtime isn't installed." where this helps |
 
 ## Beside a session
 
@@ -72,12 +72,12 @@ What these change holds for the sessions that are opened from then on. An open o
 
 | Method | Parameters | Result |
 |---|---|---|
-| `plugin.list` | `cwd` | `plugins`, those that are switched off too: `name`, `description`, `version`, `root`, `project` (it comes with the project, which is trusted), `on`, `own` (it is in CheapHand's folder and can be removed), `theirs` (the program that it is set up in, for one that is here by `use.set`), `source` (where it came from, if that is known; only then can it be updated), what it `brings` in words, the names of its `skills`, `agents`, `commands`, `profiles`, `tools` and `mcp_servers`, how many files of `hooks` it has, and what of it is `unused` here |
+| `plugin.list` | `cwd` | `plugins`, those that are switched off too: `name`, `description`, `version`, `root`, `project` (it comes with the project, which is trusted), `on`, `own` (it is in Bloodcode's folder and can be removed), `theirs` (the program that it is set up in, for one that is here by `use.set`), `source` (where it came from, if that is known; only then can it be updated), what it `brings` in words, the names of its `skills`, `agents`, `commands`, `profiles`, `tools` and `mcp_servers`, how many files of `hooks` it has, and what of it is `unused` here |
 | `plugin.add` | `source`: a folder, `OWNER/REPO` on GitHub with `:PATH` or `#BRANCH` after it, a Git address, or `NAME@` and any of these for one that a marketplace offers. `cwd` (optional) is where a folder is looked for | `plugin`, as in the list, and `notes`: what its user should know, such as that it runs programs. If `source` is a marketplace, nothing is added, and `offers` has the `name` and `description` of each plugin to pick from |
 | `plugin.update` | `name`, or nothing for all | the names of those that were `updated` and of those that are the `same`, and `failed`: why the others are as they were |
 | `plugin.remove` | `name` | |
 | `plugin.switch` | `name`, `on` | |
-| `skill.list` | `cwd` | `skills`, those that are switched off too: `name`, `description`, `path`, `on`, `told` (the model is told of it), `named` (the user can run it by name), `from` (`user`, `project`, `plugin`, `cheaphand`, or the program that the user has its plugin in, such as `Claude Code`) and the name of that `plugin` |
+| `skill.list` | `cwd` | `skills`, those that are switched off too: `name`, `description`, `path`, `on`, `told` (the model is told of it), `named` (the user can run it by name), `from` (`user`, `project`, `plugin`, `bloodcode`, or the program that the user has its plugin in, such as `Claude Code`) and the name of that `plugin` |
 | `skill.switch` | `name`, `on` | |
 
 | `use.list` | | `programs`: Copilot CLI, Claude Code and Antigravity, whose setup can be used here. Each has a `name` (`copilot`, `claude`, `agy`), a `title`, `at` (its folder, or empty where it isn't set up), `on`, and its `parts`: `kind` (`runs` starts a program, `allows` lets something run without asking, `holds` asks or forbids, `words`, and `left`, which isn't used here), `name`, `about` with keys covered, and `new` where the user hasn't said yes to it yet. `waits` is how many are new, and `seen` stands for all that needs a yes as it is now |
@@ -100,14 +100,14 @@ What the user wants done, by the sessions it is found out and worked on in, and 
 | `intents.run` | `on`, `at_once`, `env`, all optional | Has agents take what is next, or no more of it. Those at work finish, also when `at_once` is less than there are. Turning it on also tries again what failed or was stopped |
 | `intents.start` | `session`, `env` | Has an agent begin this one, or go on with it, whether the others run or not |
 | `intents.stop` | `session` | Stops its agent, and what that has in the background unless somebody watches the session. What was said and done stays |
-| `intents.laid` | `session`, `name` | Lays out what the command `cheaphand intents lay` of its agent left for it by this name, and gives `told`, which says to the agent what stands there now |
+| `intents.laid` | `session`, `name` | Lays out what the command `bloodcode intents lay` of its agent left for it by this name, and gives `told`, which says to the agent what stands there now |
 | `intents.undo` | `session` | Takes back what the agent of this session laid out last, and gives `said`, which says what that came to |
 
 A question in the inbox is answered with `session.answer` or `session.reply`, whether or not the client watches that session.
 
 ## From another machine
 
-`cheaphand --host me@box` runs `cheaphand bridge` there through `ssh`. It starts the server if none runs, writes one line with the method `bridge` (its `params` have an `error` if there is no server to be had), and from then on joins its input and output to the server's socket, so the protocol is the same. It gives a `session.open` without `env` the variables that signing in there sets. Skip whatever comes before that line, which may be from the user's profile.
+`bloodcode --host me@box` runs `bloodcode bridge` there through `ssh`. It starts the server if none runs, writes one line with the method `bridge` (its `params` have an `error` if there is no server to be had), and from then on joins its input and output to the server's socket, so the protocol is the same. It gives a `session.open` without `env` the variables that signing in there sets. Skip whatever comes before that line, which may be from the user's profile.
 
 A wire between machines can be cut at any time, so a connection can be made to outlive it. The client's first line on each wire is then:
 
@@ -118,13 +118,13 @@ A wire between machines can be cut at any time, so a connection can be made to o
 | Line | From | Fields | |
 |---|---|---|---|
 | `link.begin` | client | `link`, `got`, `token` | The connection's name, the same on each wire, how many lines came so far, and the token if this is the port |
-| `link.made` | server | `got`, `known`, `version`, `protocol`, `host`, `home`, `folder`, `runtime` | How many lines the server has. `known` is `false` for a name that is new to it. The rest is the server's version, the machine's name, the user's home directory, cheaphand's folder, and whether the Copilot runtime is there |
+| `link.made` | server | `got`, `known`, `version`, `protocol`, `host`, `home`, `folder`, `runtime` | How many lines the server has. `known` is `false` for a name that is new to it. The rest is the server's version, the machine's name, the user's home directory, bloodcode's folder, and whether the Copilot runtime is there |
 | `link.ping`, `link.pong` | client, server | `got` | Asked every few seconds. What the other end has needn't be kept any more, and silence means that the wire is dead |
 | `link.end` | client | | It leaves for good |
 
 - Both ends count all lines but those of this table, and keep what they sent until the other end has it. After a cut, the client makes a new wire, says `link.begin` with the same name, and each end sends on from the line that the other wants next. Nothing is lost or comes twice.
 - The server keeps a client that is away for 30 minutes, with its sessions. If it answers a name that it should know with `known: false`, it has ended or given the client up: begin anew, and open the session with `resume`.
-- **The token** is in `~/.cheaphand/token` (mode `0600`), made by the first `serve --port`. Whoever comes by the port has 10 seconds to say `link.begin` with it, and is let go for saying anything else first. The socket wants none.
+- **The token** is in `~/.bloodcode/token` (mode `0600`), made by the first `serve --port`. Whoever comes by the port has 10 seconds to say `link.begin` with it, and is let go for saying anything else first. The socket wants none.
 
 ## Moving sessions
 
@@ -156,7 +156,7 @@ Any number of sessions can be open. Up to 16 share a process of the Copilot runt
 | `session.delete` | `sessions`, a list of ids and optionally `force` | Deletes them with all that was said in them, and with the folder that was made for them once nobody else works there. Without `force` it says no, and what would be lost, if something in that folder is nowhere else. One that is at work or that somebody else has open can't be |
 | `session.losses` | `sessions` | `folders`: those that would go with them, and `losses`: what is in them and nowhere else |
 | `session.archive` | `session`, `on` (default true), `force` | `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at work or wait for an answer and there is no `force`. With it they are stopped |
-| `about.change` | `session`, `change`: `{"do": ...}` with `stand` (`standing`: `open`, `shelved`, `done`), `pin` (`on`), `unread` (`on`), `tag` (`tag`, `on`), `move` (`parent`: an id, or `-` for the top), `link` (`session`, `label`), `unlink` (`session`), `attach` (`target`: a link or a full path), `detach` (`id`), `prompt` (`text`, `alone`: instructions for its agent alone, behind cheaphand's prompt or in place of it; without a text there are none any more), `looked` (`id`: a review that was looked at) or `dealt` (`id`, `on`: its user is through with that review, or with `false` isn't after all; it is open again too once it is sent again. The inbox has those that nobody is through with) | What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it but `prompt` |
+| `about.change` | `session`, `change`: `{"do": ...}` with `stand` (`standing`: `open`, `shelved`, `done`), `pin` (`on`), `unread` (`on`), `tag` (`tag`, `on`), `move` (`parent`: an id, or `-` for the top), `link` (`session`, `label`), `unlink` (`session`), `attach` (`target`: a link or a full path), `detach` (`id`), `prompt` (`text`, `alone`: instructions for its agent alone, behind bloodcode's prompt or in place of it; without a text there are none any more), `looked` (`id`: a review that was looked at) or `dealt` (`id`, `on`: its user is through with that review, or with `false` isn't after all; it is open again too once it is sent again. The inbox has those that nobody is through with) | What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it but `prompt` |
 | `session.look` | `session`, `on` | Says that the user has the end of this session before their eyes, or no more. That makes it a read one. A turn that ends while no client has said so makes it unread: `about` has `unread`, since when, and `turns`, how many are over since |
 | `pull.read` | `url`, `again` | A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as `body`, `by`, the branches `branch` and `base`, and `commits` (each with `sha`, `by`, `at` and `subject`). What was read before is kept unless `again` |
 | `pull.list` | | The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` (`owner/repo#142`), `title`, `by`, `draft` and how long `ago` it changed, in milliseconds |
@@ -334,7 +334,7 @@ that watched it work gets `stopped` and `unheard`, and opens it again.
 
 One that nobody but agents ever used goes to the archive once the next turn that its parent's user
 began is over, and is deleted with its parent. `about.wrote` says that the user wrote in one, and that
-keeps it. An agent can put away what it handed off or started with `cheaphand sessions archive`,
+keeps it. An agent can put away what it handed off or started with `bloodcode sessions archive`,
 which says why if that isn't possible.
 
 Other sessions are independent of each other, and their place in the tree (`about.parent`) connects

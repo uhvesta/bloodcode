@@ -7,7 +7,7 @@ There are two ways to look at all this, and Alt-I, or `Chats | Intents` at the t
 - **Chats** are your sessions as they always were, with the inbox. Nothing there needs an intent.
 - **Intents** are what you want to notice, as a tree, with what each needs from you.
 
-Nothing starts, stops or moves when you go over, and cheaphand opens with the one you left it in. The setting `intents` turned off leaves only the chats: no view, no commands, and nothing that an agent is told of. What you had is kept until you turn it on again.
+Nothing starts, stops or moves when you go over, and bloodcode opens with the one you left it in. The setting `intents` turned off leaves only the chats: no view, no commands, and nothing that an agent is told of. What you had is kept until you turn it on again.
 
 ## From a chat to an intent
 
@@ -15,7 +15,7 @@ Nothing starts, stops or moves when you go over, and cheaphand opens with the on
 - `/intent` has it written down at any time, with words of yours behind it if you like. `/intent yes` takes it.
 - The chat itself becomes the intent, with all that was said there. Taking it signs off what it showed you, so agents begin.
 - `/intent due next friday` sets the day, `/intent out` makes it an ordinary chat again.
-- A text in `intent.md` in cheaphand's folder, or in `.cheaphand` of a project that you trust, is the template for yours.
+- A text in `intent.md` in bloodcode's folder, or in `.bloodcode` of a project that you trust, is the template for yours.
 
 ## The view of intents
 
@@ -57,9 +57,9 @@ It has the tree, and beside it what is chosen, with what there is to do about th
 3. **Each of them in turn.** The tree says which one is next. You settle it there or in its own chat, where `/lay-out` does the same.
 4. What is too large for one agent falls into pieces only once its own intent holds. All of a level come first.
 
-cheaphand holds to that: an agent can't lay out anything under an intent that doesn't say yet what done means, or where something is still open. Tell it to go on by itself, for a level or for all, and it may. What you add by hand goes anywhere at any time. Nothing starts by itself, `/intents undo` takes back what was laid out last, and what you have changed since stays.
+bloodcode holds to that: an agent can't lay out anything under an intent that doesn't say yet what done means, or where something is still open. Tell it to go on by itself, for a level or for all, and it may. What you add by hand goes anywhere at any time. Nothing starts by itself, `/intents undo` takes back what was laid out last, and what you have changed since stays.
 
-**Instructions for one session alone.** The agent of a session can give one under it instructions of its own, when you ask for that: how that agent is to work. They go behind cheaphand's prompt, or in place of it where the agent says so, and hold for that session and none under it. You see them beside its intent, where you can change them or take them out. Then they are yours, and no agent writes over them. A change counts from the next message. They loosen nothing: what you set yourself, `AGENTS.md` and your prompts go on holding, and the same is asked about. What stands in place of cheaphand's prompt does so from when the session is opened next.
+**Instructions for one session alone.** The agent of a session can give one under it instructions of its own, when you ask for that: how that agent is to work. They go behind bloodcode's prompt, or in place of it where the agent says so, and hold for that session and none under it. You see them beside its intent, where you can change them or take them out. Then they are yours, and no agent writes over them. A change counts from the next message. They loosen nothing: what you set yourself, `AGENTS.md` and your prompts go on holding, and the same is asked about. What stands in place of bloodcode's prompt does so from when the session is opened next.
 
 A session that was never opened costs nothing: it has no process and asks no model.
 
@@ -78,7 +78,7 @@ A session that was never opened costs nothing: it has no process and asks no mod
 Agents take up what you signed off without another word of yours, what is due first before the rest. With **Run**, they also take what you only marked as ready, from the top. **Pause** starts nothing new, and lets those at work finish.
 
 - How many intents agents work on at the same time stands beside `Run`, and you change it there or with `/intents 3`. If more are at work than you allow, those finish first.
-- Each intent has a folder of its own under `~/.cheaphand/spaces`, and its agent fetches what it needs there.
+- Each intent has a folder of its own under `~/.bloodcode/spaces`, and its agent fetches what it needs there.
 - The agent is told the intent and those above it. It keeps a list of steps, attaches what it makes, and notes work it comes across as a draft behind its own.
 - With a credit limit in the settings, what all agents use after **Run** counts together. Once it is reached, those at work say where things stand and stop, nothing new begins, and Run gives them as many again. Without one there is no limit.
 - If a sign-in or credits are missing, or the model's provider is in trouble twice in a row, it pauses by itself and says why.
@@ -98,4 +98,4 @@ All that waits for you, the latest first, from every session:
 
 ## Where it is kept
 
-In `~/.cheaphand/intents.json`. If that file can't be read, it is kept under another name, the server says so, and nothing is written over it. The items of the todo tree that there was before become sessions with intents by themselves, and their file stays as `todo.json.old`. `cheaphand intents` prints the tree, and with `--json` all that is known of it. [rpc.md](rpc.md) has what a front end asks for.
+In `~/.bloodcode/intents.json`. If that file can't be read, it is kept under another name, the server says so, and nothing is written over it. The items of the todo tree that there was before become sessions with intents by themselves, and their file stays as `todo.json.old`. `bloodcode intents` prints the tree, and with `--json` all that is known of it. [rpc.md](rpc.md) has what a front end asks for.

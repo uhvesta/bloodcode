@@ -19,7 +19,7 @@ The reference is [CheapHand](https://github.com/uhvesta/CheapHand) at commit `95
 | `client` | `client` | |
 | `view` | `view` | |
 | `tui` | `term` | Blood has a package `tui` |
-| `cli` | `cli` | the program `cheaphand` |
+| `cli` | `cli` | the program `bloodcode` |
 | `testkit` | `testkit` | |
 | (gpui) | `boxes` | layout, text and clicks as plain values, without a window |
 | (gpui) | `easel` | draws that by Blood's `ui`, and hears its input |

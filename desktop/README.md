@@ -10,7 +10,7 @@ The Blood version of `crates/desktop`. It is drawn by our own `boxes` and Blood'
 | `scenes` | Goes through the same days and writes a picture wherever they ask for one, to hold against those of the Rust app. |
 | `mac` | What a Mac has and `ui` doesn't: see [below](#what-of-macos-is-used). |
 | `bus` | D-Bus, as far as the window needs it on Linux: see [below](#what-of-linux-is-used). It gets bytes and gives bytes, so all of it is tested without a desktop. |
-| `window` | The program `cheaphand-desktop`: opens the window by `easel` and `ui.app`, does what `desktop` asks for, and tells it what comes back. |
+| `window` | The program `bloodcode-desktop`: opens the window by `easel` and `ui.app`, does what `desktop` asks for, and tells it what comes back. |
 
 ## State and drawing
 
@@ -101,7 +101,7 @@ gpui puts every box on a whole dot of the screen, and `boxes` does the same, by 
 | Copied files and pictures | `term.clipboard` |
 | To the front, when `/app` in a terminal or a notice asks for it | `window/csrc/front.c`, on X11. On Wayland no program may do that by itself. |
 
-The workflow `app` builds CheapHand.app on a runner by `scripts/mac-app.sh`, goes through its window by `scripts/mac/try.sh` (keys, the menus, files let go of, the pointer, a terminal, a review, its place, as the Finder opens it), and keeps the app and the pictures.
+The workflow `app` builds Bloodcode.app on a runner by `scripts/mac-app.sh`, goes through its window by `scripts/mac/try.sh` (keys, the menus, files let go of, the pointer, a terminal, a review, its place, as the Finder opens it), and keeps the app and the pictures.
 
 ## Which file is which
 
@@ -136,7 +136,7 @@ All files of `crates/desktop` are here, and all of its tests. What isn't:
 ```
 BLOOD_CC=$PWD/scripts/cc blood build scenes -o /tmp/scenes
 /tmp/scenes /tmp/shots [NAME..]
-scripts/shots.py /tmp/shots PATH/TO/CheapHand/crates/desktop/tests/pictures
+scripts/shots.py /tmp/shots PATH/TO/Bloodcode/crates/desktop/tests/pictures
 ```
 
 `shots.py` says for each picture how many of its points differ, and with `--out DIR` puts the two side by side with what differs marked. Where text stands there is always some: HarfBuzz and the renderer of gpui round the edges of letters otherwise. The second number says how much is left once each point is the mean of those around it, which is where to look for a mistake of ours. [parity.md](../docs/parity.md#the-pages-of-the-desktop-app) has what the 232 came to.

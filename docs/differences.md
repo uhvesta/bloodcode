@@ -16,8 +16,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## The one that is installed
 
-- What Homebrew installs is `bloodcode`, with `~/.bloodcode` and variables that begin with `BLOODCODE_`. `scripts/brand.py` changes the names in a copy of the source when a release is built, and says which stay and why: those by which both programs know something, such as a project's folder `.cheaphand`.
-- `agent/neighbour.blood` is only at work there. It takes the Rust app's settings over once, uses its Copilot runtime where that is of the same version, and lists its sessions, which are gone on with in a copy. `BLOODCODE_NEIGHBOUR` names another folder than `~/.cheaphand`, or none with `-`.
+- What Homebrew installs is `bloodcode`, with `~/.bloodcode` and variables that begin with `BLOODCODE_`. `scripts/brand.py` changes the names in a copy of the source when a release is built, and says which stay and why: those by which both programs know something, such as a project's folder `.bloodcode`.
+- `agent/neighbour.blood` is only at work there. It takes the Rust app's settings over once, uses its Copilot runtime where that is of the same version, and lists its sessions, which are gone on with in a copy. `BLOODCODE_NEIGHBOUR` names another folder than `~/.bloodcode`, or none with `-`.
 - `.bloodcode` is among the folders with keys, and `bloodcode` among the programs that run anything if they are told to.
 
 ## Profiles, skills, plugins and trust
@@ -30,8 +30,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - `/use-config` is only here. It was written for the Rust app (its branch `use-config`), which was never released with it. What it does was ported from there with its tests.
 - A command that a hook lets run, and that may hide something the user has a rule about, is asked about, such as `sh -c "$(cat f)"` with a rule against `rm`. The Rust app refuses it.
-- `cheaphand use` is short for `cheaphand use-config` only where the name of one of the three programs follows, or nothing. Otherwise it begins a message, as in `cheaphand use the other parser`.
-- The session in which a shared MCP server runs is kept in `cache/servers` of CheapHand's folder, where the runtime doesn't find the servers of Copilot CLI. It is deleted once the runtime has let go of it, as it would write its record again otherwise.
+- `bloodcode use` is short for `bloodcode use-config` only where the name of one of the three programs follows, or nothing. Otherwise it begins a message, as in `bloodcode use the other parser`.
+- The session in which a shared MCP server runs is kept in `cache/servers` of Bloodcode's folder, where the runtime doesn't find the servers of Copilot CLI. It is deleted once the runtime has let go of it, as it would write its record again otherwise.
 
 ## Other sessions
 
@@ -68,7 +68,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - What happens in a session that nobody has open is dropped. The SDK keeps a little of it for whoever opens the session next, which this app never relied on.
 - When a runtime's output ends, calls fail up to a second later: the client waits that long for the process to say how it ended, so that a failure and the reason come together. The Rust app hears of the failure first and of the end after it.
-- A runtime without `session.sendAndWait` can't be used for the second model: the SDK would send a message and wait for the events instead. The runtime that `cheaphand setup` installs has it.
+- A runtime without `session.sendAndWait` can't be used for the second model: the SDK would send a message and wait for the events instead. The runtime that `bloodcode setup` installs has it.
 - The variables that an MCP server gets from the terminal are in the order of their names. In the Rust app they are in any order.
 - `$/cancelRequest` goes out for a call that isn't waited for any more under the same methods as with the SDK. One that opens a session is given up at once, also where it was only at the settings that come after.
 - In the server, sessions without environment overrides share `Hub.env` via `Live.own_env: Option<Map<str, str>>` (`Hub.env_of_live`), and each `agent.Engine` keeps a single map in `on.env`. Where a session or helper thread needs its own owned copy, it clones the map (the Rust app shares an `Arc<HashMap<..>>`).
@@ -104,7 +104,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
 - The place of the window and its size are kept however it is left. The Rust app keeps them only when the window is closed, and not when the program is told to quit.
 - On Linux files can't be let go of over the window, since `ui` tells of none there, and on Wayland the window stands where the system puts it. Files can be pasted.
-- The app on a Mac is called `CheapHand.app`, and says so to the system by the same name as the Rust app's, `dev.cheaphand.desktop`: of the two only one should be in the folder with the applications.
+- The app on a Mac is called `Bloodcode.app`, and says so to the system by the same name as the Rust app's, `dev.bloodcode.desktop`: of the two only one should be in the folder with the applications.
 - HTML in an answer shows as the text in it, without its tags, and a picture in one by its words.
 - Text that is fainter because something lies over it is drawn in the mixed colour, and not seen through a layer. What shows is the same but for pictures, which stay as bright.
 - On Linux without D-Bus, or without a portal for settings, which colours the system has is asked for when the window comes to the front.
@@ -161,8 +161,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - In a folder whose own path isn't UTF-8 the program says so and does nothing. The Rust app begins there and goes by a path that doesn't exist, so its commands and files fail.
 - An argument that isn't UTF-8 is read with a sign in place of what is wrong in it. The Rust app ends with a panic.
-- `cheaphand --host` ends with code 130 when Ctrl-C comes before its window is there; the Rust app is ended by the signal, which a shell shows as the same.
-- `cheaphand serve` that somebody starts by hand on Linux holds more memory than one that a window started, which gets `MALLOC_ARENA_MAX=2` in both apps: each session has a thread here. The tests of many sessions set it.
+- `bloodcode --host` ends with code 130 when Ctrl-C comes before its window is there; the Rust app is ended by the signal, which a shell shows as the same.
+- `bloodcode serve` that somebody starts by hand on Linux holds more memory than one that a window started, which gets `MALLOC_ARENA_MAX=2` in both apps: each session has a thread here. The tests of many sessions set it.
 - A server that has read a very long conversation keeps more of the room for it: 44 to 60 MB after 3,000 turns, where the Rust app has 24. The test of that has a limit of 75 MB in place of 35.
 - `stopping_is_heard_before_and_after` of the client is about two branches of one `select`. There is none here, and "stopping is heard while something is waited for" is in its place.
 

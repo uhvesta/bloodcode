@@ -5,7 +5,7 @@
 #   scripts/try-release.sh FOLDER VERSION          with Homebrew, from a tap of its own, bloodcode/try
 #   scripts/try-release.sh FOLDER VERSION SYSTEM   without, from the archive for SYSTEM
 #
-# It installs cheaphand and bloodcode on this machine, and writes to ~/.cheaphand and ~/.bloodcode:
+# It installs bloodcode and bloodcode on this machine, and writes to ~/.bloodcode and ~/.bloodcode:
 # it is for a machine that nobody uses. It publishes nothing.
 set -euo pipefail
 folder=$(cd "${1:?}" && pwd)
@@ -13,7 +13,7 @@ version=${2:?}
 scripts=$(cd "$(dirname "$0")" && pwd)
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
 # Whoever is signed in here isn't: it takes a sign-in from any of these.
-unset GH_TOKEN GITHUB_TOKEN COPILOT_GITHUB_TOKEN CHEAPHAND_HOME BLOODCODE_HOME
+unset GH_TOKEN GITHUB_TOKEN COPILOT_GITHUB_TOKEN BLOODCODE_HOME BLOODCODE_HOME
 
 step() { echo "== $*"; }
 
@@ -31,8 +31,8 @@ if [ -z "${3:-}" ]; then
   step "Install it, beside the Rust app"
   brew tap uhvesta/tap
   brew trust uhvesta/tap 2>/dev/null || true
-  brew install uhvesta/tap/cheaphand
-  rust=$(cheaphand --version)
+  brew install uhvesta/tap/bloodcode
+  rust=$(bloodcode --version)
   brew tap-new --no-git bloodcode/try > /dev/null
   tap=$(brew --repository bloodcode/try)
   python3 "$scripts/tap.py" "$version" "$folder" "$tap" "file://$folder"
@@ -41,7 +41,7 @@ if [ -z "${3:-}" ]; then
   if [ "$(uname)" = Linux ]; then brew style bloodcode/try; fi
   brew install bloodcode/try/bloodcode
   brew test bloodcode/try/bloodcode
-  [ "$(cheaphand --version)" = "$rust" ]
+  [ "$(bloodcode --version)" = "$rust" ]
 else
   step "Unpack it"
   tar -xzf "$folder/bloodcode-$version-$3.tar.gz" -C "$home" --strip-components=1
@@ -55,10 +55,10 @@ BLOODCODE_NEIGHBOUR=- BLOODCODE_HOME="$home/alone" PATH="$(dirname "$(command -v
 
 if [ -z "${3:-}" ]; then
   step "Set it up beside the Rust app, which goes on as it was"
-  cheaphand setup
-  cheaphand config effort high
-  (cheaphand serve > "$home/rust" 2>&1 &)
-  sums() { find ~/.cheaphand -type f ! -name '*.log' ! -path '*/runtime/*' -exec cksum {} + | sort; }
+  bloodcode setup
+  bloodcode config effort high
+  (bloodcode serve > "$home/rust" 2>&1 &)
+  sums() { find ~/.bloodcode -type f ! -name '*.log' ! -path '*/runtime/*' -exec cksum {} + | sort; }
   sleep 2
   before=$(sums)
   bloodcode setup | tee "$home/setup"
@@ -68,7 +68,7 @@ if [ -z "${3:-}" ]; then
   "$scripts/opens.py" 60 "No GitHub sign-in was found" bloodcode
   bloodcode stop
   # That stopped its own server alone, and wrote nothing there.
-  cheaphand stop 2>&1 | tee "$home/stopped"
+  bloodcode stop 2>&1 | tee "$home/stopped"
   if grep -q "no server" "$home/stopped"; then exit 1; fi
   [ "$(sums)" = "$before" ]
 else

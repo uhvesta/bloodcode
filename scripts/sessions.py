@@ -4,13 +4,13 @@ and a scripted model, and compares all that passes: what each sends to the runti
 sends to the model for each, and what each tells its user.
 
     blood build testkit.drive.main -o build/drive
-    export CHEAPHAND_TEST_RUNTIME=.../copilot-runtime
+    export BLOODCODE_TEST_RUNTIME=.../copilot-runtime
     python3 scripts/sessions.py build/drive-rust build/drive [-v] [-k FOLDER] [SCENE...]
 
 `build/drive-rust` is `scripts/drive.rs`, linked with the Rust app's core:
 
-    rustc --edition 2024 -O scripts/drive.rs -Ldependency=DEPS --extern cheaphand_core=.. \\
-        --extern cheaphand_protocol=.. --extern serde_json=.. --extern tokio=.. -o build/drive-rust
+    rustc --edition 2024 -O scripts/drive.rs -Ldependency=DEPS --extern bloodcode_core=.. \\
+        --extern bloodcode_protocol=.. --extern serde_json=.. --extern tokio=.. -o build/drive-rust
 
 `$SUMS` names the MCP server that the scenes `servers` need, `blood build testkit.sums.main`. A program that writes down all frames stands between each and its runtime. Both have a home of their
 own, which has the same path for both by a mount of its own, so this runs on Linux as root, or where
@@ -22,7 +22,7 @@ import collections, difflib, http.server, itertools, json, os, queue, random, re
 VERBOSE = "-v" in sys.argv
 KEEP = sys.argv[sys.argv.index("-k") + 1] if "-k" in sys.argv else ""
 ARGS = [a for a in sys.argv[1:] if not a.startswith("-") and a != KEEP]
-RUNTIME = os.environ.get("CHEAPHAND_TEST_RUNTIME", "")
+RUNTIME = os.environ.get("BLOODCODE_TEST_RUNTIME", "")
 PATIENCE = 40
 # After a beginning and before an end the app asks how full the conversation is. Whether what is said
 # comes before the answer is chance.
@@ -188,7 +188,7 @@ class Web:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
-                if self.path == "/register": return self.give(201, {**json.loads(body), "client_id": "cheaphand"})
+                if self.path == "/register": return self.give(201, {**json.loads(body), "client_id": "bloodcode"})
                 if self.path == "/token":
                     with me.lock:
                         if "refresh_token=" in body and not me.renews: return self.give(400, {"error": "invalid_grant"})
@@ -244,7 +244,7 @@ class World:
         for k, v in scene.get("files", {}).items(): self.write(k, v)
         git = ["git", "-C", self.real + "/work", "-c", "user.name=a", "-c", "user.email=a@example.com"]
         for a in (["init", "-qb", "main"], ["add", "-A"], ["commit", "-qm", "begin", "--allow-empty"]): subprocess.run(git + a, check=True)
-        env = {"HOME": self.at, "CHEAPHAND_HOME": self.at + "/home", "COPILOT_HOME": self.at + "/copilot", "SCRIPTED_KEY": "none", "PATH": os.environ["PATH"]}
+        env = {"HOME": self.at, "BLOODCODE_HOME": self.at + "/home", "COPILOT_HOME": self.at + "/copilot", "SCRIPTED_KEY": "none", "PATH": os.environ["PATH"]}
         self.log = open(self.real + "/said-to-stderr", "wb")
         self.p = subprocess.Popen(["unshare", "-rm", "sh", "-c", 'mount --bind "$1" "$2" && cd "$2/work" && exec "$3" "$4"', "sh", self.real, self.at, os.path.abspath(program), str(scene.get("stays", 0))],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log, env=env)
@@ -864,7 +864,7 @@ def killed_waiting(w):
     w.open()
     w.turn("hi")
     at = next(d for d in (os.path.join(w.real, "home/snapshots", n) for n in os.listdir(w.real + "/home/snapshots")) if os.path.isdir(d))
-    with open(at + "/cheaphand.lock", "w") as f:
+    with open(at + "/bloodcode.lock", "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
         w.say("go")
         w.tell("kill", id=w.event("tool_start")["id"])
@@ -1041,7 +1041,7 @@ class Mask:
         t = UUID.sub(lambda m: self.ids.setdefault(m[0], "ID%d" % (len(self.ids) + 1)), t)
         # A pill's id and a file with output are named by the time.
         t = re.sub(r"(?<=compacted:)[0-9a-f]{6}\b|(?<=pills/)[0-9a-f]{6}\b|^[0-9a-f]{6}$", lambda m: self.ids.setdefault(m[0], "PILL%d" % (len(self.ids) + 1)), t)
-        t = re.sub(r"(cheaphand's copy) \d+ \d{13}\b", r"\1 PROCESS TIME", t)
+        t = re.sub(r"(bloodcode's copy) \d+ \d{13}\b", r"\1 PROCESS TIME", t)
         t = re.sub(r"output-\d{13}-", "output-TIME-", t)
         t = re.sub(r"127\.0\.0\.1(:|%3A)\d+(?!\d)(?<!:9)", "ADDRESS", t)
         t = re.sub(r"\b(state|code_challenge)=[\w-]+", r"\1=SECRET", t)

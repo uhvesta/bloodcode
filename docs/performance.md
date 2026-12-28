@@ -29,7 +29,7 @@ Sessions share what they need. Up to 16 of them are on one process of the Copilo
 The limits are in the tests, which also write down what they measured:
 
 ```sh
-CHEAPHAND_TEST_NUMBERS=numbers.txt blood test cli/speed_tests.blood cli/many_tests.blood
+BLOODCODE_TEST_NUMBERS=numbers.txt blood test cli/speed_tests.blood cli/many_tests.blood
 blood test term/quick_tests.blood
 ```
 
@@ -56,10 +56,10 @@ This run is of `fbcf778` beside the Rust app at `95e387d`, both release builds, 
 
 | | | Rust app | Ours | Ours / Rust |
 |---|---|---|---|---|
-| `cheaphand --version` | ms | 2.51 (2.22–3.69) | 1.42 (1.30–1.61) | 0.57 |
-| `cheaphand --help` | ms | 2.62 (2.32–3.71) | 1.55 (1.46–1.88) | 0.59 |
+| `bloodcode --version` | ms | 2.51 (2.22–3.69) | 1.42 (1.30–1.61) | 0.57 |
+| `bloodcode --help` | ms | 2.62 (2.32–3.71) | 1.55 (1.46–1.88) | 0.59 |
 | the server, until its first answer | ms | 3.25 (2.85–4.16) | 2.62 (2.52–6.21) | 0.81 |
-| `cheaphand sessions` with none | ms | 2.54 (2.28–3.97) | 1.83 (1.48–3.04) | 0.72 |
+| `bloodcode sessions` with none | ms | 2.54 (2.28–3.97) | 1.83 (1.48–3.04) | 0.72 |
 | server without a session, own | MB | 1.13 (1.12–1.15) | 0.55 (0.54–0.55) | 0.48 |
 | server without a session, all | MB | 12.8 (12.6–13.0) | 11.6 (11.5–11.7) | 0.90 |
 | the first session, until it is ready (starts a runtime) | ms | 56.0 (34.2–59.7) | 43.3 (36.5–50.4) | 0.77 |
@@ -111,7 +111,7 @@ This run is of `fbcf778` beside the Rust app at `95e387d`, both release builds, 
 | server after the second window, own | MB | 9.63 (9.42–9.83) | 9.67 (9.43–10.2) | 1.00 |
 | a list of 1,000 sessions, the first | ms | 23.5 (20.4–29.9) | 25.4 (21.0–47.2) | 1.08 |
 | that list again | ms | 16.8 (14.4–23.6) | 20.6 (17.3–25.3) | 1.22 |
-| `cheaphand sessions` with 1,000 | ms | 21.1 (19.7–31.5) | 17.1 (16.3–21.9) | 0.81 |
+| `bloodcode sessions` with 1,000 | ms | 21.1 (19.7–31.5) | 17.1 (16.3–21.9) | 0.81 |
 | words looked for in 1,000 sessions | ms | 15.4 (12.5–21.2) | 13.1 (11.7–17.6) | 0.85 |
 | `-p hello`, from start to end | ms | 85.7 (68.3–191) | 92.2 (67.8–143) | 1.08 |
 | `-p` with 20 commands that do nothing | ms | 352 (265–592) | 429 (274–569) | 1.22 |
@@ -137,7 +137,7 @@ With Blood `0.0.25`, `tca-blood-v2` (`0.2.0`), event-driven `POLLOUT` non-blocki
 
 | Benchmark (`--release` on Linux) | Measured | Peak RSS / Memory |
 |---|---|---|
-| `cheaphand --version` / `--help` / `sessions` | 2.12 / 2.23 / 2.21 ms | — |
+| `bloodcode --version` / `--help` / `sessions` | 2.12 / 2.23 / 2.21 ms | — |
 | Idle server (`BLOOD_RT_NOCACHE=1`, 2 threads) | — | **496 KiB** own (`RssAnon`), **9.24 MiB** total (`VmRSS`) |
 | `term.bench_a_frame` (200×60 full redraw) | **0.19 ms** median (p95 0.22 ms) | **2.5 MiB** peak RSS |
 | `term.bench_scroll_a_long_conversation` (2,000 entries) | **0.15 ms** median (p95 0.16 ms) | **6.5 MiB** peak RSS |

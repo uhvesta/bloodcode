@@ -22,7 +22,7 @@ args = sys.argv[1:]
 RT = os.path.abspath(args[args.index("--runtime") + 1]) if "--runtime" in args else sys.exit(__doc__)
 del args[args.index("--runtime") : args.index("--runtime") + 2]
 RUST, OURS, *REST = [a if a.startswith("--") or i > 1 else os.path.abspath(a) for i, a in enumerate(args)]
-os.environ["CHEAPHAND_TEST_RUNTIME"] = RT
+os.environ["BLOODCODE_TEST_RUNTIME"] = RT
 sys.argv = sys.argv[:1]
 import cli, wire
 from cli import bash, say
@@ -35,9 +35,9 @@ ROOT = TOP + "/root"
 # Both under one name, since a program says what it is called.
 for who, at in (("rust", RUST), ("ours", OURS)):
     os.makedirs(f"{TOP}/{who}")
-    shutil.copy(at, f"{TOP}/{who}/cheaphand")
-    os.chmod(f"{TOP}/{who}/cheaphand", 0o755)
-RUST, OURS = f"{TOP}/rust/cheaphand", f"{TOP}/ours/cheaphand"
+    shutil.copy(at, f"{TOP}/{who}/bloodcode")
+    os.chmod(f"{TOP}/{who}/bloodcode", 0o755)
+RUST, OURS = f"{TOP}/rust/bloodcode", f"{TOP}/ours/bloodcode"
 CASES = []
 
 # ---------------------------------------------------------------- scripts for a shell
@@ -77,7 +77,7 @@ def run(program, c):
     if model:
         runner = {"model": "scripted", "runtime": RT, "provider": {"type": "openai", "base_url": model.url, "wire_api": "completions", "api_key_env": "SCRIPTED_KEY"}}
     env = cli.prepare(ROOT, cli.Case(c["name"], []), runner)
-    env |= {"P": program, "R": ROOT, "PATH": "/usr/bin:/bin", "CHEAPHAND_RUNTIME": RT, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z", "CLOCK_SO": TOP + "/clock.so"}
+    env |= {"P": program, "R": ROOT, "PATH": "/usr/bin:/bin", "BLOODCODE_RUNTIME": RT, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z", "CLOCK_SO": TOP + "/clock.so"}
     if c["mount"]:
         os.makedirs(ROOT + "/small")
         subprocess.run(["mount", "-t", "tmpfs", "-o", c["mount"], "tmpfs", ROOT + "/small"], check=True)
@@ -118,15 +118,15 @@ case("empty HOME", W + "export HOME=; " + ALL)
 case("HOME that is not there", W + "export HOME=$R/none/deep; " + ALL + "find $R/none | sort")
 case("HOME is a file", W + "touch $R/file; export HOME=$R/file; " + ALL)
 case("a relative HOME", W + "mkdir h; export HOME=h; " + ALL + "find h | sort")
-case("a relative CHEAPHAND_HOME", W + "export CHEAPHAND_HOME=h; " + ALL + "find h | sort")
-case("CHEAPHAND_HOME with a space and ü", W + 'export CHEAPHAND_HOME="$R/a ü b"; ' + ALL + 'find "$R/a ü b" | sort')
-case("empty CHEAPHAND_HOME", W + "export CHEAPHAND_HOME=; " + ALL + "find $HOME . | sort")
-case("a home without rights to write", W + "mkdir $HOME/.cheaphand; chmod 555 $HOME/.cheaphand; " + ALL)
-case("a home without any rights", W + "mkdir $HOME/.cheaphand; chmod 0 $HOME/.cheaphand; " + ALL)
+case("a relative BLOODCODE_HOME", W + "export BLOODCODE_HOME=h; " + ALL + "find h | sort")
+case("BLOODCODE_HOME with a space and ü", W + 'export BLOODCODE_HOME="$R/a ü b"; ' + ALL + 'find "$R/a ü b" | sort')
+case("empty BLOODCODE_HOME", W + "export BLOODCODE_HOME=; " + ALL + "find $HOME . | sort")
+case("a home without rights to write", W + "mkdir $HOME/.bloodcode; chmod 555 $HOME/.bloodcode; " + ALL)
+case("a home without any rights", W + "mkdir $HOME/.bloodcode; chmod 0 $HOME/.bloodcode; " + ALL)
 case("a HOME without rights to write", W + "chmod 555 $HOME; " + ALL)
-case("a home that is a link to nothing", W + "ln -s $R/nowhere $HOME/.cheaphand; " + ALL)
-case("a home that is a link in a circle", W + "ln -s .cheaphand $HOME/.cheaphand; " + ALL)
-case("a home that is a file", W + "echo > $HOME/.cheaphand; " + ALL)
+case("a home that is a link to nothing", W + "ln -s $R/nowhere $HOME/.bloodcode; " + ALL)
+case("a home that is a link in a circle", W + "ln -s .bloodcode $HOME/.bloodcode; " + ALL)
+case("a home that is a file", W + "echo > $HOME/.bloodcode; " + ALL)
 for f in [
     "config.json",
     "sessions",
@@ -147,11 +147,11 @@ for f in [
     "kinds",
     "usage.json",
 ]:
-    case(f"{f} is a folder", W + f"mkdir -p $HOME/.cheaphand/{f}; " + ALL)
-    case(f"{f} can't be read", W + f"mkdir -p $HOME/.cheaphand; echo x > $HOME/.cheaphand/{f}; chmod 0 $HOME/.cheaphand/{f}; " + ALL)
-    case(f"{f} is nonsense", W + f"mkdir -p $HOME/.cheaphand; printf '\\377\\000{{[' > $HOME/.cheaphand/{f}; " + ALL)
-    case(f"{f} is empty", W + f"mkdir -p $HOME/.cheaphand; : > $HOME/.cheaphand/{f}; " + ALL)
-    case(f"{f} is a link to nothing", W + f"mkdir -p $HOME/.cheaphand; ln -s $R/nowhere $HOME/.cheaphand/{f}; " + ALL)
+    case(f"{f} is a folder", W + f"mkdir -p $HOME/.bloodcode/{f}; " + ALL)
+    case(f"{f} can't be read", W + f"mkdir -p $HOME/.bloodcode; echo x > $HOME/.bloodcode/{f}; chmod 0 $HOME/.bloodcode/{f}; " + ALL)
+    case(f"{f} is nonsense", W + f"mkdir -p $HOME/.bloodcode; printf '\\377\\000{{[' > $HOME/.bloodcode/{f}; " + ALL)
+    case(f"{f} is empty", W + f"mkdir -p $HOME/.bloodcode; : > $HOME/.bloodcode/{f}; " + ALL)
+    case(f"{f} is a link to nothing", W + f"mkdir -p $HOME/.bloodcode; ln -s $R/nowhere $HOME/.bloodcode/{f}; " + ALL)
 # --- where one stands
 case("the folder is gone", W + "mkdir x; cd x; rmdir ../x; " + ALL)
 case("the folder has no rights", W + "mkdir x; cd x; chmod 0 .; " + ALL + "chmod 755 $R/work/x")
@@ -160,7 +160,7 @@ case("the folder has a name that is no text", W + "mkdir $'b\\377d'; cd $'b\\377
 case("the folder has a line break in it", W + "mkdir $'a\\nb'; cd $'a\\nb'; " + ALL)
 case("a PWD that lies", W + "export PWD=$R/nowhere; " + ALL)
 case("a very deep folder", W + "for i in $(seq 1 30); do mkdir ddddddddddddddddddddddddddddddddddddddddddddddddd; cd ddddddddddddddddddddddddddddddddddddddddddddddddd; done; " + ALL)
-case("a home whose path is too long for a socket", W + "export CHEAPHAND_HOME=$R/$(printf 'x%.0s' $(seq 1 150)); " + ALL + 'timeout 3 $P serve; echo "-- $?"')
+case("a home whose path is too long for a socket", W + "export BLOODCODE_HOME=$R/$(printf 'x%.0s' $(seq 1 150)); " + ALL + 'timeout 3 $P serve; echo "-- $?"')
 # --- where it writes
 case("standard output is full", 'for a in config sessions skills mcp profiles prompt intents doctor "completions bash" --help --version; do echo "== $a"; $P $a > /dev/full; echo "-- $?"; done')
 case("standard output is closed", 'for a in config sessions skills mcp profiles prompt intents doctor "completions bash" --help --version; do echo "== $a"; $P $a >&-; echo "-- $?"; done')
@@ -170,10 +170,10 @@ case("standard input is closed", W + 'for a in config prompt "intents lay -" "-p
 case("standard input is a folder", W + 'for a in "intents lay -" "-p -" "-p x"; do echo "== $a"; $P $a < /tmp; echo "-- $?"; done')
 # --- disk full
 for size in ["4k", "8k", "16k", "64k"]:
-    case(f"a disk of {size}", W + "export CHEAPHAND_HOME=$R/small/h; " + ALL + "find $R/small | sort", mount=f"size={size}")
-case("a disk that fills up", W + "export CHEAPHAND_HOME=$R/small/h; $P config model a; cat /dev/zero > $R/small/fill 2>/dev/null; " + ALL + "cat $R/small/h/config.json", mount="size=256k")
-case("a disk that can only be read", W + "export CHEAPHAND_HOME=$R/small/h; " + ALL, mount="ro,size=64k")
-case("a disk without room for names", W + "export CHEAPHAND_HOME=$R/small/h; " + ALL + "find $R/small | sort", mount="nr_inodes=4,size=1m")
+    case(f"a disk of {size}", W + "export BLOODCODE_HOME=$R/small/h; " + ALL + "find $R/small | sort", mount=f"size={size}")
+case("a disk that fills up", W + "export BLOODCODE_HOME=$R/small/h; $P config model a; cat /dev/zero > $R/small/fill 2>/dev/null; " + ALL + "cat $R/small/h/config.json", mount="size=256k")
+case("a disk that can only be read", W + "export BLOODCODE_HOME=$R/small/h; " + ALL, mount="ro,size=64k")
+case("a disk without room for names", W + "export BLOODCODE_HOME=$R/small/h; " + ALL + "find $R/small | sort", mount="nr_inodes=4,size=1m")
 # --- lines
 case(
     "a very long word",
@@ -182,11 +182,11 @@ case(
 case(
     "a very long config",
     W
-    + "mkdir $HOME/.cheaphand; (printf '{\"allow\": ['; for i in $(seq 1 20000); do printf '\"bash(x%d:*)\",' $i; done; printf '\"x\"]}') > $HOME/.cheaphand/config.json; $P config allow | md5sum; w $P config model y; md5sum $HOME/.cheaphand/config.json; w $P prompt",
+    + "mkdir $HOME/.bloodcode; (printf '{\"allow\": ['; for i in $(seq 1 20000); do printf '\"bash(x%d:*)\",' $i; done; printf '\"x\"]}') > $HOME/.bloodcode/config.json; $P config allow | md5sum; w $P config model y; md5sum $HOME/.bloodcode/config.json; w $P prompt",
 )
-case("a config that is nested deep", W + "mkdir $HOME/.cheaphand; (head -c 100000 /dev/zero | tr '\\0' '['; ) > $HOME/.cheaphand/config.json; " + ALL)
-case("a config with a BOM", W + 'mkdir $HOME/.cheaphand; printf \'\\357\\273\\277{"model":"x"}\' > $HOME/.cheaphand/config.json; ' + ALL)
-case("a config with CRLF and comments", W + 'mkdir $HOME/.cheaphand; printf \'{\\r\\n// a\\r\\n"model":"x",\\r\\n}\' > $HOME/.cheaphand/config.json; ' + ALL)
+case("a config that is nested deep", W + "mkdir $HOME/.bloodcode; (head -c 100000 /dev/zero | tr '\\0' '['; ) > $HOME/.bloodcode/config.json; " + ALL)
+case("a config with a BOM", W + 'mkdir $HOME/.bloodcode; printf \'\\357\\273\\277{"model":"x"}\' > $HOME/.bloodcode/config.json; ' + ALL)
+case("a config with CRLF and comments", W + 'mkdir $HOME/.bloodcode; printf \'{\\r\\n// a\\r\\n"model":"x",\\r\\n}\' > $HOME/.bloodcode/config.json; ' + ALL)
 case("limits", W + "ulimit -n 12; " + ALL)
 case("few files", W + "ulimit -n 6; " + ALL)
 case("small files", W + "ulimit -f 1; " + ALL)
@@ -223,7 +223,7 @@ def t(name, script, model=None, **k):
     case(name, script, model=two() if model is None else model, **k)
 
 
-LS = "find $CHEAPHAND_HOME ${CHEAPHAND_HOME:-$HOME/.cheaphand} -not -path '*/logs/*' -not -path '*/session-state/*' -not -path '*/snapshots/*' -not -path '*/own/*' 2>/dev/null | sort -u"
+LS = "find $BLOODCODE_HOME ${BLOODCODE_HOME:-$HOME/.bloodcode} -not -path '*/logs/*' -not -path '*/session-state/*' -not -path '*/snapshots/*' -not -path '*/own/*' 2>/dev/null | sort -u"
 t("the plain one", "$P -p 'do it' --yolo; echo \"-- $?\"; " + LS)
 t("a read-only folder", "touch a; chmod 555 .; $P -p 'do it' --yolo; echo \"-- $?\"; chmod 755 .", model=[bash("touch b; echo $?"), say("Done.")])
 t("a git repository that is broken", "mkdir .git; echo x > .git/HEAD; $P -p 'do it' --yolo; echo \"-- $?\"")
@@ -237,14 +237,14 @@ t("AGENTS.md is a folder", "mkdir AGENTS.md; $P -p 'do it' --yolo --trust; echo 
 t("AGENTS.md is no text", "printf '\\377\\376' > AGENTS.md; $P -p 'do it' --yolo --trust; echo \"-- $?\"")
 t("AGENTS.md is huge", "head -c 3000000 /dev/zero | tr '\\0' 'a' > AGENTS.md; $P -p 'do it' --yolo --trust; echo \"-- $?\"")
 t("the folder goes away while it works", "mkdir x; cd x; $P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("rm -rf ../x; echo gone"), bash("ls"), say("Done.")])
-t("the home goes away while it works", "$P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("rm -rf $HOME/.cheaphand; echo gone"), bash("ls"), say("Done.")])
-t("the home loses its rights", "$P -p 'do it' --yolo; echo \"-- $?\"; chmod -R u+rwX $HOME/.cheaphand", model=[bash("chmod -R a-w $HOME/.cheaphand; echo gone"), bash("ls"), say("Done.")])
-t("the config breaks while it works", '$P -p \'do it\' --yolo; echo "-- $?"; $P -p more -c; echo "-- $?"', model=[bash("echo x > $HOME/.cheaphand/config.json"), bash("ls"), say("Done.")])
+t("the home goes away while it works", "$P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("rm -rf $HOME/.bloodcode; echo gone"), bash("ls"), say("Done.")])
+t("the home loses its rights", "$P -p 'do it' --yolo; echo \"-- $?\"; chmod -R u+rwX $HOME/.bloodcode", model=[bash("chmod -R a-w $HOME/.bloodcode; echo gone"), bash("ls"), say("Done.")])
+t("the config breaks while it works", '$P -p \'do it\' --yolo; echo "-- $?"; $P -p more -c; echo "-- $?"', model=[bash("echo x > $HOME/.bloodcode/config.json"), bash("ls"), say("Done.")])
 for size in ["100k", "400k", "2m"]:
-    t(f"a disk of {size}", "export CHEAPHAND_HOME=$R/small/h; mkdir $R/small/h; cp $HOME/.cheaphand/config.json $R/small/h; $P -p 'do it' --yolo; echo \"-- $?\"", mount=f"size={size}")
+    t(f"a disk of {size}", "export BLOODCODE_HOME=$R/small/h; mkdir $R/small/h; cp $HOME/.bloodcode/config.json $R/small/h; $P -p 'do it' --yolo; echo \"-- $?\"", mount=f"size={size}")
 t(
     "the disk fills up while it works",
-    'export CHEAPHAND_HOME=$R/small/h; mkdir $R/small/h; cp $HOME/.cheaphand/config.json $R/small/h; $P -p \'do it\' --yolo; echo "-- $?"; rm $R/small/fill; $P -p more -c; echo "-- $?"; $P sessions',
+    'export BLOODCODE_HOME=$R/small/h; mkdir $R/small/h; cp $HOME/.bloodcode/config.json $R/small/h; $P -p \'do it\' --yolo; echo "-- $?"; rm $R/small/fill; $P -p more -c; echo "-- $?"; $P sessions',
     model=[bash("cat /dev/zero > ../small/fill; echo full"), bash("ls"), say("Done."), say("More.")],
     mount="size=20m",
 )
@@ -267,29 +267,29 @@ t("a command that closes its output", "$P -p 'do it' --yolo; echo \"-- $?\"", mo
 t("a command that kills its shell", "$P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("kill -9 $$"), say("Done.")])
 t("a command that kills all it can", "$P -p 'do it' --yolo; echo \"-- $?\"", model=[bash("kill -TERM 0; sleep 1; echo x"), say("Done.")])
 t("no bash", "mkdir $R/b; ln -s /usr/bin/env $R/b/env; PATH=$R/b $P -p 'do it' --yolo; echo \"-- $?\"")
-t("a runtime that isn't there", "export CHEAPHAND_RUNTIME=$R/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
-t("a runtime that isn't one", "export CHEAPHAND_RUNTIME=/bin/true; $P -p 'do it' --yolo; echo \"-- $?\"", limit=60)
-t("a runtime that says nothing", "printf '#!/bin/sh\\nsleep 100' > $R/tmp/r; chmod +x $R/tmp/r; export CHEAPHAND_RUNTIME=$R/tmp/r; timeout 50 $P -p 'do it' --yolo; echo \"-- $?\"")
+t("a runtime that isn't there", "export BLOODCODE_RUNTIME=$R/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
+t("a runtime that isn't one", "export BLOODCODE_RUNTIME=/bin/true; $P -p 'do it' --yolo; echo \"-- $?\"", limit=60)
+t("a runtime that says nothing", "printf '#!/bin/sh\\nsleep 100' > $R/tmp/r; chmod +x $R/tmp/r; export BLOODCODE_RUNTIME=$R/tmp/r; timeout 50 $P -p 'do it' --yolo; echo \"-- $?\"")
 t(
     "a runtime that talks nonsense",
-    "printf '#!/bin/sh\\necho hello; echo bad >&2; sleep 2' > $R/tmp/r; chmod +x $R/tmp/r; export CHEAPHAND_RUNTIME=$R/tmp/r; timeout 50 $P -p 'do it' --yolo; echo \"-- $?\"",
+    "printf '#!/bin/sh\\necho hello; echo bad >&2; sleep 2' > $R/tmp/r; chmod +x $R/tmp/r; export BLOODCODE_RUNTIME=$R/tmp/r; timeout 50 $P -p 'do it' --yolo; echo \"-- $?\"",
 )
-t("a runtime that is a folder", "export CHEAPHAND_RUNTIME=/tmp; $P -p 'do it' --yolo; echo \"-- $?\"")
+t("a runtime that is a folder", "export BLOODCODE_RUNTIME=/tmp; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("few files open", "ulimit -n 40; $P -p 'do it' --yolo; echo \"-- $?\"")
-t("a model that isn't there", "sed -i 's/127.0.0.1:[0-9]*/127.0.0.1:1/' $HOME/.cheaphand/config.json; $P -p 'do it' --yolo; echo \"-- $?\"", limit=120)
+t("a model that isn't there", "sed -i 's/127.0.0.1:[0-9]*/127.0.0.1:1/' $HOME/.bloodcode/config.json; $P -p 'do it' --yolo; echo \"-- $?\"", limit=120)
 t(
     "two at once in one home",
     "($P -p 'do it' --yolo > $R/tmp/a; echo \"-- $?\" >> $R/tmp/a) & $P -p 'do it' --yolo; echo \"-- $?\"; wait; cat $R/tmp/a; $P sessions | wc -l",
     model=[say("A."), say("A.")],
 )
-t("no HOME", "cp -r $HOME/.cheaphand $R/ch; export CHEAPHAND_HOME=$R/ch; unset HOME; $P -p 'do it' --yolo; echo \"-- $?\"")
+t("no HOME", "cp -r $HOME/.bloodcode $R/ch; export BLOODCODE_HOME=$R/ch; unset HOME; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("a TMPDIR that isn't there", "export TMPDIR=$R/nowhere; $P -p 'do it' --yolo; echo \"-- $?\"")
 t("standard output is full", "$P -p 'do it' --yolo > /dev/full; echo \"-- $?\"; $P -p 'do it' --yolo --output stream > /dev/full; echo \"-- $?\"", model=two() + two())
 t("standard output is closed", "$P -p 'do it' --yolo >&-; echo \"-- $?\"")
 
 # ---------------------------------------------------------------- a clock that jumps
 
-PRE = "export LD_PRELOAD=$CLOCK_SO CLOCK=$R/tmp/clock; at() { echo $1 > $CLOCK; }; LS() { find $HOME/.cheaphand -not -path '*/logs/*' -not -path '*/session-state/*' -not -path '*/own/*' -not -path '*/hooks/*' -not -path '*/objects/*' | sort -u; }; git init -q .; echo a > a; "
+PRE = "export LD_PRELOAD=$CLOCK_SO CLOCK=$R/tmp/clock; at() { echo $1 > $CLOCK; }; LS() { find $HOME/.bloodcode -not -path '*/logs/*' -not -path '*/session-state/*' -not -path '*/own/*' -not -path '*/hooks/*' -not -path '*/objects/*' | sort -u; }; git init -q .; echo a > a; "
 Y = 31536000
 
 
@@ -325,12 +325,12 @@ case(
 # ---------------------------------------------------------------- the examples of the docs
 
 E1 = 'e() { echo "== $*" | sed "s#$P#P#"; "$@"; echo "-- $?"; }\n'
-PROF = r"""mkdir -p $HOME/.cheaphand/profiles $HOME/.cheaphand/tools
-printf -- '---\nof: ask\nmodel: gpt-5-mini\neffort: low\n---\n' > $HOME/.cheaphand/profiles/ask.md
-printf -- '---\nof: ask\ndescription: Looks for holes\noffered: both\n---\nYou look for ways to misuse the code under review.\n\nTools:\n{tools}\n' > $HOME/.cheaphand/profiles/holes.md
-printf -- '---\nof: side\nmodels: gpt-*\ntools: [read, bash]\n---\n' > $HOME/.cheaphand/profiles/mine.md
-printf -- '---\ndescription: Reads and comments, and changes nothing\nmodels: review-*\ntools: [read, grep, issues/*, lint]\n---\nYou review code. Look at what changed and say what is wrong with it, the worst first.\n\nTools:\n{tools}\n' > $HOME/.cheaphand/profiles/reviewer.md
-cat > $HOME/.cheaphand/tools/deploy.json <<'X'
+PROF = r"""mkdir -p $HOME/.bloodcode/profiles $HOME/.bloodcode/tools
+printf -- '---\nof: ask\nmodel: gpt-5-mini\neffort: low\n---\n' > $HOME/.bloodcode/profiles/ask.md
+printf -- '---\nof: ask\ndescription: Looks for holes\noffered: both\n---\nYou look for ways to misuse the code under review.\n\nTools:\n{tools}\n' > $HOME/.bloodcode/profiles/holes.md
+printf -- '---\nof: side\nmodels: gpt-*\ntools: [read, bash]\n---\n' > $HOME/.bloodcode/profiles/mine.md
+printf -- '---\ndescription: Reads and comments, and changes nothing\nmodels: review-*\ntools: [read, grep, issues/*, lint]\n---\nYou review code. Look at what changed and say what is wrong with it, the worst first.\n\nTools:\n{tools}\n' > $HOME/.bloodcode/profiles/reviewer.md
+cat > $HOME/.bloodcode/tools/deploy.json <<'X'
 {
   "description": "Puts a branch on the test server and gives its address.",
   "parameters": {
@@ -341,17 +341,17 @@ cat > $HOME/.cheaphand/tools/deploy.json <<'X'
   "timeout": 600
 }
 X
-printf -- '---\ndescription: d\ntools: [bash, deploy]\n---\nHi.\n{tools}\n' > $HOME/.cheaphand/profiles/dep.md
+printf -- '---\ndescription: d\ntools: [bash, deploy]\n---\nHi.\n{tools}\n' > $HOME/.bloodcode/profiles/dep.md
 mkdir scripts; printf '#!/bin/sh\necho "https://test/$1 $arg_branch $arg_fresh"; pwd; env | grep -i cheap | cut -d= -f1 | sort\n' > scripts/deploy.sh; chmod +x scripts/deploy.sh
 """
 case(
     "docs: settings",
     E1
-    + """e $P config compact_at 60%; e $P config compact_rules '>800k: 500k, small-*: 60%'; e $P config compact_keep 'the open points and every file path'; e $P config model NAME; e $P config effort default; e $P config profile lean; e $P config profile_rules 'local-*: lean, big-mini: full'; cat $HOME/.cheaphand/config.json; e $P config""",
+    + """e $P config compact_at 60%; e $P config compact_rules '>800k: 500k, small-*: 60%'; e $P config compact_keep 'the open points and every file path'; e $P config model NAME; e $P config effort default; e $P config profile lean; e $P config profile_rules 'local-*: lean, big-mini: full'; cat $HOME/.bloodcode/config.json; e $P config""",
 )
 case(
     "docs: the file with settings",
-    E1 + """mkdir -p $HOME/.cheaphand; cat > $HOME/.cheaphand/config.json <<'X'
+    E1 + """mkdir -p $HOME/.bloodcode; cat > $HOME/.bloodcode/config.json <<'X'
 {
   "model": "NAME",
   "permissions": "edits",
@@ -366,13 +366,13 @@ case(
   "provider": {"type": "openai", "base_url": "https://example.com/v1", "wire_api": "completions", "api_key_env": "EXAMPLE_KEY"}
 }
 X
-e $P config; e $P mcp; e $P prompt; e $P doctor; e $P mcp off db; e $P mcp off all; e $P mcp; cat $HOME/.cheaphand/config.json""",
+e $P config; e $P mcp; e $P prompt; e $P doctor; e $P mcp off db; e $P mcp off all; e $P mcp; cat $HOME/.bloodcode/config.json""",
 )
 case(
     "docs: profiles",
     E1
     + PROF
-    + """e $P profiles; for p in ask holes mine reviewer dep lean; do e $P profiles $p; e $P prompt --profile $p; done; $P profiles lean > $HOME/.cheaphand/profiles/copy.md; e $P prompt --profile copy; for m in gpt-5 review-1 x; do e $P config model $m; e $P prompt; done""",
+    + """e $P profiles; for p in ask holes mine reviewer dep lean; do e $P profiles $p; e $P prompt --profile $p; done; $P profiles lean > $HOME/.bloodcode/profiles/copy.md; e $P prompt --profile copy; for m in gpt-5 review-1 x; do e $P config model $m; e $P prompt; done""",
 )
 case(
     "docs: a tool of one's own",
@@ -394,7 +394,7 @@ case(
 case(
     "docs: looking through sessions",
     E1
-    + """$P -p "where is the deploy key" --yolo >/dev/null; $P -p "tap water" --yolo > /dev/null; e $P sessions find '"deploy key" in:work after:2w'; e $P sessions find '"deploy key" in:shop after:2w'; e $P sessions find 'tap -n 50' ; e $P sessions find tap -n 1 before:2w title:tap from:cheaphand; id=$($P sessions | tail -1 | cut -c1-8); e $P sessions read $id#2; e $P sessions read $id --all; e $P sessions read tap; e $P sessions read $id#17""",
+    + """$P -p "where is the deploy key" --yolo >/dev/null; $P -p "tap water" --yolo > /dev/null; e $P sessions find '"deploy key" in:work after:2w'; e $P sessions find '"deploy key" in:shop after:2w'; e $P sessions find 'tap -n 50' ; e $P sessions find tap -n 1 before:2w title:tap from:bloodcode; id=$($P sessions | tail -1 | cut -c1-8); e $P sessions read $id#2; e $P sessions read $id --all; e $P sessions read tap; e $P sessions read $id#17""",
     model=[bash("echo in the safe"), say("In the safe, the deploy key."), say("From the tap.")],
 )
 case(
@@ -404,9 +404,9 @@ case(
 )
 case(
     "docs: rpc",
-    """$P serve > /dev/null 2>&1 & for i in $(seq 100); do [ -S $HOME/.cheaphand/server.sock ] && break; sleep 0.05; done; python3 - <<'X'
+    """$P serve > /dev/null 2>&1 & for i in $(seq 100); do [ -S $HOME/.bloodcode/server.sock ] && break; sleep 0.05; done; python3 - <<'X'
 import socket,os,json,time
-s=socket.socket(socket.AF_UNIX); s.connect(os.environ["HOME"]+"/.cheaphand/server.sock"); f=s.makefile("rw")
+s=socket.socket(socket.AF_UNIX); s.connect(os.environ["HOME"]+"/.bloodcode/server.sock"); f=s.makefile("rw")
 def w(l): f.write(l+"\\n"); f.flush()
 w('{"jsonrpc":"2.0","id":1,"method":"session.open","params":{"cwd":"%s"}}'%os.getcwd())
 sid=None; end=time.time()+20
@@ -422,7 +422,7 @@ $P stop""",
 )
 case(
     "docs: cache.toml",
-    E1 + """cat > $HOME/.cheaphand/cache.toml <<'X'
+    E1 + """cat > $HOME/.bloodcode/cache.toml <<'X'
 before = "1m"        # how long before the end one goes out; else a fifth of the time, at most 2m
 most = 20            # how many in a row; else until they cost what the cache is worth
 min_tokens = 10000   # none for a smaller conversation; else 4096
@@ -438,7 +438,7 @@ lasts = "10m"
 [models."gpt-6-luna"]
 on = false
 X
-e $P -p "do it"; e $P doctor; sed -i s/10000/x/ $HOME/.cheaphand/cache.toml; e $P -p "do it"; e $P doctor; e $P config""",
+e $P -p "do it"; e $P doctor; sed -i s/10000/x/ $HOME/.bloodcode/cache.toml; e $P -p "do it"; e $P doctor; e $P config""",
     model=[say("a"), say("b")],
 )
 case(
@@ -704,7 +704,7 @@ def ours_running(home):
     out = []
     for p in glob.glob("/proc/[0-9]*/environ"):
         try:
-            if ("CHEAPHAND_HOME=" + home).encode() in open(p, "rb").read():
+            if ("BLOODCODE_HOME=" + home).encode() in open(p, "rb").read():
                 out.append(open(p.replace("environ", "cmdline"), "rb").read().replace(b"\0", b" ").decode()[:80])
         except OSError:
             pass
@@ -730,7 +730,7 @@ def one(who, seed):
         if what == "runtime":
             for p in glob.glob("/proc/[0-9]*/environ"):
                 try:
-                    if ("CHEAPHAND_HOME=" + s.home).encode() in open(p, "rb").read() and b"copilot-runtime" in open(p.replace("environ", "cmdline"), "rb").read():
+                    if ("BLOODCODE_HOME=" + s.home).encode() in open(p, "rb").read() and b"copilot-runtime" in open(p.replace("environ", "cmdline"), "rb").read():
                         os.kill(int(p.split("/")[2]), 9)
                 except OSError:
                     pass

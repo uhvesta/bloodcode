@@ -5,7 +5,7 @@ both, and stops where they don't want the same done or don't stand the same.
     python3 scripts/cores.py build/cores-rust build/cores FOLDER [SESSIONS [FIRST SEED [STEPS]]]
 
 FOLDER is for what they write. `build/cores` is `blood build testkit.cores.main -o build/cores`. The
-other is the crate `cheaphand-core` with `scripts/cores.rs` put into it as `core/cores.rs`: a copy of
+other is the crate `bloodcode-core` with `scripts/cores.rs` put into it as `core/cores.rs`: a copy of
 its `src`, a line `pub(crate) mod cores;` at the end of `core.rs`, and a `main.rs` that is `lib.rs`
 with `fn main() { crate::core::cores::main() }` behind it.
 """
@@ -188,7 +188,7 @@ class Session:
         if r.random() < 0.7:
             names = r.sample(list(TOOLS), r.randrange(4))
             self.all = {n: dict(type="local", command="x", args=[], tools=r.choice([["*"], ["*"], ["add", "find"]]),
-                                cheaphand=dict(runs=r.choice(["on_use", "shared", "session"]), about=r.choice(["", "Does. "]), key=n, tools=["*"])) for n in names}
+                                bloodcode=dict(runs=r.choice(["on_use", "shared", "session"]), about=r.choice(["", "Does. "]), key=n, tools=["*"])) for n in names}
         elif not resuming:
             self.all = {}
         self.do(dict(op="start"))

@@ -317,7 +317,7 @@ def folder():
                 "skills": [
                     {"name": "tidy", "description": "Tidies up the shop", "path": "/s/tidy/SKILL.md"},
                     {"name": "intent", "path": "/s/i", "description": "x"},
-                    {"name": "own", "description": "Of cheaphand"},
+                    {"name": "own", "description": "Of bloodcode"},
                 ],
                 "commands": [{"name": "ship", "description": "Ship it"}, {"name": "notifications"}],
                 "agents": [{"name": "bug", "description": "Finds bugs"}],
@@ -335,7 +335,7 @@ def setting(k, v):
 
 def settings():
     return {
-        "path": "/home/me/.cheaphand/config.json",
+        "path": "/home/me/.bloodcode/config.json",
         "settings": [
             setting("model", R.choice(["", "m2"])),
             setting("details", R.choice(["", "", "some", "all"])),
@@ -398,7 +398,7 @@ def answer_for(m):
     if m == "skill.list":
         return {"skills": [{"name": "tidy", "description": "Tidies", "path": "/s", "on": True}]}
     if m == "kinds.get":
-        return {"dir": "/home/me/.cheaphand/profiles", "kinds": [{"name": "side", "kind": "side", "given": True, "description": "s"}], "tools": [{"name": "bash", "about": "runs"}]}
+        return {"dir": "/home/me/.bloodcode/profiles", "kinds": [{"name": "side", "kind": "side", "given": True, "description": "s"}], "tools": [{"name": "bash", "about": "runs"}]}
     return R.choice([{}, "No.", 7])
 
 

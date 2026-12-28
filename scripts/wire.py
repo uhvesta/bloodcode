@@ -5,9 +5,9 @@ It starts both in fresh homes, with the real Copilot runtime and a scripted mode
 clients say the same things to each over its socket, and compares every line that comes back. Ids,
 times and the folder that all is in are masked first; nothing else is.
 
-    blood build cli.main --release -o build/cheaphand
-    export CHEAPHAND_TEST_RUNTIME=.../copilot-runtime
-    scripts/wire.py RUST_CHEAPHAND build/cheaphand [NAME...]
+    blood build cli.main --release -o build/bloodcode
+    export BLOODCODE_TEST_RUNTIME=.../copilot-runtime
+    scripts/wire.py RUST_BLOODCODE build/bloodcode [NAME...]
 
 Each scene below is run on both. With names only those scenes run. `-v` shows all lines.
 """
@@ -17,9 +17,9 @@ from sessions import Web
 
 VERBOSE = "-v" in sys.argv
 ARGS = [a for a in sys.argv[1:] if not a.startswith("-")]
-RUNTIME = os.environ.get("CHEAPHAND_TEST_RUNTIME", "")
+RUNTIME = os.environ.get("BLOODCODE_TEST_RUNTIME", "")
 PATIENCE = 40
-# `build/server` has no `cheaphand names`; the whole program has.
+# `build/server` has no `bloodcode names`; the whole program has.
 NO_NAMES = "-n" in sys.argv
 
 
@@ -159,9 +159,9 @@ class Side:
         }
         self.write("home/config.json", json.dumps(self.config))
         self.env = {
-            "HOME": self.dir, "CHEAPHAND_HOME": self.home, "COPILOT_HOME": self.dir + "/copilot", "SCRIPTED_KEY": "none",
+            "HOME": self.dir, "BLOODCODE_HOME": self.home, "COPILOT_HOME": self.dir + "/copilot", "SCRIPTED_KEY": "none",
             "PATH": os.environ["PATH"], "LANG": "C.UTF-8", "SHELL": "/bin/sh", "PS1": "$ ", "ENV": "", "USER": os.environ.get("USER", "root"),
-            "CHEAPHAND_RESTS_AFTER": "600",
+            "BLOODCODE_RESTS_AFTER": "600",
         }
         self.program = program
         self.clients = []
@@ -235,7 +235,7 @@ class Other:
     def __init__(self, side):
         self.side, self.home, self.dir = side, side.dir + "/two/home", side.dir
         side.write("two/home/config.json", json.dumps(side.config))
-        env = {**side.env, "HOME": side.dir + "/two", "CHEAPHAND_HOME": self.home, "COPILOT_HOME": side.dir + "/two/copilot"}
+        env = {**side.env, "HOME": side.dir + "/two", "BLOODCODE_HOME": self.home, "COPILOT_HOME": side.dir + "/two/copilot"}
         self.process = subprocess.Popen([side.program, "serve"], env=env, cwd=side.dir, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(1000):
             if os.path.exists(self.home + "/server.sock"):
@@ -1374,7 +1374,7 @@ def reviews(s):
     s.write("work/a.py", "def begin():\n    return 1\n\n\nprint(begin())\n")
     c = s.client()
     a = c.new()
-    left = "mkdir -p $CHEAPHAND_SENDS && echo '{\"root\": \"'$PWD'\", \"branch\": \"b\", \"base\": \"main\", \"title\": \"Count on\", \"body\": \"Why: more\", \"files\": 1, \"add\": 1, \"del\": 0}' > $CHEAPHAND_SENDS/1.json"
+    left = "mkdir -p $BLOODCODE_SENDS && echo '{\"root\": \"'$PWD'\", \"branch\": \"b\", \"base\": \"main\", \"title\": \"Count on\", \"body\": \"Why: more\", \"files\": 1, \"add\": 1, \"del\": 0}' > $BLOODCODE_SENDS/1.json"
     c.turn(a, {"bash": "rm -rf .git; git init -qb main && git add . && git -c user.name=a -c user.email=a@b.c commit -qm begin && git switch -qc b && echo 'x = begin()' >> a.py"},
            {"bash": left}, "Sent.")
     w, got = s.watcher(), []
@@ -1741,7 +1741,7 @@ def thought_and_broken_off(s):
     c.quiet()
     c.turn(a, {"say": "one two three four five six seven eight nine ten", "cut": 6})
     c.quiet(1)
-    f = '"$CHEAPHAND_HOME/sessions/$CHEAPHAND_SESSION/context.jsonl"'
+    f = '"$BLOODCODE_HOME/sessions/$BLOODCODE_SESSION/context.jsonl"'
     c.turn(a, {"bash": "seq 1 2000"}, {"bash": "f=%s; sed -i.old 's/1\\\\n2\\\\n3[^\"]*/counted/' $f; echo trimmed" % f}, {"bash": "echo oops > %s" % f}, "Edited.")
     c.quiet()
 

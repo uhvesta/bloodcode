@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Takes the joined letters out of the fonts in boxes/fonts.
 
-CheapHand shows code by the letters that are in it: `->` is two of them, not an arrow. GPUI is told
+Bloodcode shows code by the letters that are in it: `->` is two of them, not an arrow. GPUI is told
 so by a feature of its text (`calt: 0`). Blood's ui has no such thing on every platform, so the
 fonts themselves come without what `calt`, `liga` and `clig` do. JetBrains Mono is given slanted
 letters of its own, as GPUI slants those of a font that has none. Needs fonttools.

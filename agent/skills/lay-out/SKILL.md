@@ -6,7 +6,7 @@ Only do this when the user asks for it. The goal of this session becomes a tree 
 
 1. **The goal.** Settle with the user what this session is for. Look into the code first where that answers something. Then ask what only they can decide, what matters most first, a question or two at a time. Once it holds what will be there, why, and how anybody can check that it is done, and nothing that matters is open, show it to them in a few lines. When they agree, write it down:
 
-        cheaphand intents lay - <<'EOF'
+        bloodcode intents lay - <<'EOF'
         {"id": "this", "title": "...", "intent": "What: ...\nWhy: ...\nDone when: ..."}
         EOF
 
@@ -32,6 +32,6 @@ If you learn something in one that changes the goal or another one, say so and w
 
 ## Instructions for one agent alone
 
-A piece may bring its own: `"prompt": "..."` beside its title. Its agent has them behind cheaphand's prompt, and those under it don't. With `"prompt_alone": true` they stand in place of cheaphand's prompt. Give some only where the intent doesn't say it: how that agent is to work, not what is to be done. An empty prompt takes them out. The user sees them and may change them. From then on they are the user's. They allow nothing that would be asked about otherwise.
+A piece may bring its own: `"prompt": "..."` beside its title. Its agent has them behind bloodcode's prompt, and those under it don't. With `"prompt_alone": true` they stand in place of bloodcode's prompt. Give some only where the intent doesn't say it: how that agent is to work, not what is to be done. An empty prompt takes them out. The user sees them and may change them. From then on they are the user's. They allow nothing that would be asked about otherwise.
 
 For an agent that you hand a task to at once, begin the task with them: `<prompt>...</prompt>`, or `<prompt alone>...</prompt>`.

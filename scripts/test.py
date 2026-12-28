@@ -50,20 +50,20 @@ MEASURES = ('cli.speed.tests.', 'cli.many.tests.')
 WHOLE, HEADLESS, HELPER = 'whole', 'headless', 'helper'
 STARTS = {
     WHOLE: re.compile(r'\bcli\.(pty\.|kit\.(whole|released)\()'),
-    HEADLESS: re.compile(r'\bcli\.kit\.(program|cheaphand|shell)\('),
+    HEADLESS: re.compile(r'\bcli\.kit\.(program|bloodcode|shell)\('),
     HELPER: re.compile(r'\b(program\("|with_sums\(|noting\()'),
 }
-GIVES = {WHOLE: 'CHEAPHAND_TEST_PROGRAM', HEADLESS: 'CHEAPHAND_TEST_HEADLESS', HELPER: 'CHEAPHAND_TEST_PROGRAMS'}
+GIVES = {WHOLE: 'BLOODCODE_TEST_PROGRAM', HEADLESS: 'BLOODCODE_TEST_HEADLESS', HELPER: 'BLOODCODE_TEST_PROGRAMS'}
 NONE = '/this/test/is/not/said/to/start/a/program'
 # No tests need `pictures`, and easel's need clang 19 with scripts/cc.
 WITHOUT = {'easel'}
 # The variables that tests are given. They see no others, so a run can't hang on one that nobody knows of.
 GIVEN = re.compile(
     r'^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TERM|COLORTERM|LANG|LC_\w+|TZ|DISPLAY|WAYLAND_DISPLAY|XDG_\w+|SSL_\w+|\w+_PROXY|\w+_proxy|CI|CC|CXX'
-    r'|BLOOD_\w+|CHEAPHAND_\w+|SIMILAR_GOLD|UPDATE_\w+|SHOW|FIRST|SLOWER|TURNS|ROUNDS|SESSIONS)$'
+    r'|BLOOD_\w+|BLOODCODE_\w+|SIMILAR_GOLD|UPDATE_\w+|SHOW|FIRST|SLOWER|TURNS|ROUNDS|SESSIONS)$'
 )
 # These stand for programs whose own hash counts, or say only where numbers go.
-COUNTED = ('CHEAPHAND_TEST_PROGRAM', 'CHEAPHAND_TEST_HEADLESS', 'CHEAPHAND_TEST_PROGRAMS', 'CHEAPHAND_TEST_NUMBERS', 'SLOWER')
+COUNTED = ('BLOODCODE_TEST_PROGRAM', 'BLOODCODE_TEST_HEADLESS', 'BLOODCODE_TEST_PROGRAMS', 'BLOODCODE_TEST_NUMBERS', 'SLOWER')
 # What the programs that tests start read of a user.
 READ = ('~/.gitconfig', '~/.config/git/config', '~/.config/git/ignore', '~/.ssh/config', '/etc/gitconfig', '/etc/ssh/ssh_config')
 # One `blood test` runs as many tests at once as there are processors. These packages mostly wait for
@@ -205,7 +205,7 @@ class Programs:
     def also(self, wanted):
         wanted, compiler, dev, root = wanted - self.made.keys(), self.compiler, self.dev, self.root
         pool = concurrent.futures.ThreadPoolExecutor()
-        for of, main, name in ((WHOLE, 'cli.main', 'cheaphand'), (HEADLESS, 'cli.headless.main', 'headless/cheaphand')):
+        for of, main, name in ((WHOLE, 'cli.main', 'bloodcode'), (HEADLESS, 'cli.headless.main', 'headless/bloodcode')):
             if of in wanted:
                 given = self.env.get(GIVES[of])
                 self.made[of] = [pool.submit(file_hash, given) if given else pool.submit(build, main, root / name, lambda: [compiler, *code_of('cli')], dev)]
@@ -253,7 +253,7 @@ def around():
     """What tests can tell of the machine: their variables, the programs they may start, and the runtime."""
     env = {k: v for k, v in variables().items() if k not in COUNTED}
     programs = [seen(d) for d in env['PATH'].split(':')]
-    runtime = env.get('CHEAPHAND_TEST_RUNTIME', '')
+    runtime = env.get('BLOODCODE_TEST_RUNTIME', '')
     beside = seen(os.path.dirname(runtime), all=True) if runtime else ''
     read = [file_hash(os.path.expanduser(f)) for f in READ]
     return hash_of(json.dumps(env, sort_keys=True), HERE, *programs, *read, file_hash(runtime), beside, *os.uname())

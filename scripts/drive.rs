@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead as _, Write as _};
 use std::time::Duration;
 
-use cheaphand_core::{Agent, Runtimes, Start, Want, Word, start};
-use cheaphand_protocol::{Command, Event, Happened};
+use bloodcode_core::{Agent, Runtimes, Start, Want, Word, start};
+use bloodcode_protocol::{Command, Event, Happened};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Stands between cheaphand and the Copilot runtime, and writes down what goes each way, and when.
+"""Stands between bloodcode and the Copilot runtime, and writes down what goes each way, and when.
 
-    export CHEAPHAND_TEST_RUNTIME=scripts/wiretap.py WIRETAP_RUNTIME=...the real one WIRETAP_LOGS=FOLDER
+    export BLOODCODE_TEST_RUNTIME=scripts/wiretap.py WIRETAP_RUNTIME=...the real one WIRETAP_LOGS=FOLDER
 
 Each runtime gets a file of its own in that folder: a line for each piece, `>` for what it was told
 and `<` for what it said, with the time in milliseconds.

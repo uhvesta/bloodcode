@@ -6,7 +6,7 @@ It opens in review-base on the user's machine: the commits of the branch and wha
 
 In the checkout that you changed:
 
-    cheaphand review --title "TITLE" --body - <<'EOF'
+    bloodcode review --title "TITLE" --body - <<'EOF'
     DESCRIPTION
     EOF
 
@@ -42,6 +42,6 @@ If you don't know why, say so. Don't make up a reason.
 Put changes that don't belong to this one under Approach, starting "Also:".
 Stay under 150 words, or 200 with When it fails. If you can't, say whether to split it.
 
-`--base BRANCH` if it isn't to go into the main branch. After more work, `cheaphand review` alone brings the same review up to date. Give a title and a description again once they no longer fit.
+`--base BRANCH` if it isn't to go into the main branch. After more work, `bloodcode review` alone brings the same review up to date. Give a title and a description again once they no longer fit.
 
 Then say in one line that it is there. Don't repeat the change. The user's comments on lines come to you as a message.

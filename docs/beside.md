@@ -33,7 +33,7 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Folder trust | Yes | Nothing a project brings is loaded before `/trust` |
 | Sandbox | Yes | `sandbox`, `sandbox_network`: bubblewrap or `sandbox-exec` |
 | Rules for single web addresses, masks for secrets, a proxy | No | The sandbox takes the network away whole; more needs a proxy of its own |
-| An organization's managed settings | Partly | The runtime applies GitHub's, and cheaphand obeys when they forbid running without asking |
+| An organization's managed settings | Partly | The runtime applies GitHub's, and bloodcode obeys when they forbid running without asking |
 
 ## Sessions
 
@@ -42,7 +42,7 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Resume, continue, name, search | Yes | `/resume`, `-c`, `-r`, `/rename`; every folder in one table, this one first, by source, sorted, searched by name and by what was said. Sessions of Copilot CLI are in it and go on in a copy. The agent finds what was said in all of them |
 | A fresh start | Yes | `/clear` or `/new`: the same folder, model and mode; the session before stays |
 | Fork, rewind, undo, diff | Yes | The conversation, the files or both, and a rewind can be taken back |
-| Delete, clean up | Yes | `cheaphand sessions remove ID`, `--older DAYS` |
+| Delete, clean up | Yes | `bloodcode sessions remove ID`, `--older DAYS` |
 | Export | Yes | `/export` to Markdown. A page, a gist or a link is for you to make from it |
 | Worktrees | Yes | `-w BRANCH`, with `.worktreeinclude` |
 | Several sessions, detached ones | Yes | Each window has its own, `/detach` leaves one at work, and any front end can join it |
@@ -80,8 +80,8 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Sub-agents that start their own | Yes | Three levels, or up to 5 with `agent_depth`; they share the six places |
 | Named agents | Yes | As sub-agents, or for the whole session with `--agent` or `/agents NAME` |
 | Hooks | Yes | Run by the Copilot runtime, in its format and in Claude Code's |
-| MCP servers | Yes | Local and over HTTP, sign-in, on and off, which holds in every session. They start on first use, or are shared between sessions, or start with each (`mcp_runs`); `cheaphand mcp import` copies yours from the other two |
-| Plugins and marketplaces | Yes | `/plugins` and `cheaphand plugin`: add, `NAME@MARKETPLACE`, update, on, off, remove. [What of them isn't used](#plugins-of-the-other-two) |
+| MCP servers | Yes | Local and over HTTP, sign-in, on and off, which holds in every session. They start on first use, or are shared between sessions, or start with each (`mcp_runs`); `bloodcode mcp import` copies yours from the other two |
+| Plugins and marketplaces | Yes | `/plugins` and `bloodcode plugin`: add, `NAME@MARKETPLACE`, update, on, off, remove. [What of them isn't used](#plugins-of-the-other-two) |
 | Instructions | Yes | `AGENTS.md`, `CLAUDE.md`, `copilot-instructions.md`, lines of `@FILE`, and rules for some files, of which the model gets the pattern and the path |
 | The setup of another program | Yes | `/use-config copilot`, `claude` or `agy`: servers, plugins, hooks, rules and instructions, live, after a look at all of it. [What is used of each](#the-setup-of-the-other-three) |
 | Your own system prompt and tools | Yes | In the settings, `/kinds`, or [profiles](profiles.md): a file with the prompt, the tools and the models they are for. A tool is a file with a schema and a command |
@@ -99,21 +99,21 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Status line of your own | Yes | `status_command` |
 | Notifications | Yes | In the terminal, in cmux, by a command of yours |
 | Themes to edit, keys to rebind, banners, mascots, tips, voice | No | They make a program bigger and a task no better |
-| Screen reader mode | No | Not yet; `cheaphand -p` prints plain text |
+| Screen reader mode | No | Not yet; `bloodcode -p` prints plain text |
 
 ## Around it
 
 | | Here | How, or why not |
 |---|---|---|
 | One task from a script | Yes | `-p`, `--output json` or `stream`, exit codes |
-| Sessions on another machine | Yes | `cheaphand --host me@box`: the window here, the session there, over `ssh`; a cut wire loses nothing |
+| Sessions on another machine | Yes | `bloodcode --host me@box`: the window here, the session there, over `ssh`; a cut wire loses nothing |
 | Several machines at once | Yes | `/machine me@box`: their sessions in one list with those here |
 | Moving a session to another machine | Yes | `/move box`: the conversation and the code as it stands, over `ssh`, with nothing pushed anywhere. Off until you turn it on |
 | A server for other front ends | Yes | [docs/rpc.md](rpc.md) |
 | Agent Client Protocol, SDKs in other languages, editor plugins | No | The server is a few JSON lines over a socket |
 | Output that fits a JSON schema | No | Ask for JSON in the message and check it in the script |
 | Sign-in | Yes | What is on the machine already, or `/login` |
-| Doctor, completions | Yes | `cheaphand doctor`, `cheaphand completions` |
+| Doctor, completions | Yes | `bloodcode doctor`, `bloodcode completions` |
 | Updating itself, telemetry, feedback forms, release notes in the program | No | It sends nothing about you anywhere |
 | Web search and fetching | Partly | `curl` in `bash`, `"tools": ["web_fetch"]`, or an MCP server |
 | Driving a browser or the desktop | No | An MCP server does it for those who need it |
@@ -153,7 +153,7 @@ What isn't used, and `/use-config NAME` names it with the reason:
 - **Modes that run things unasked** (`acceptEdits`, `allow-all`, `always-proceed`): pick yours with `/allow`.
 - **Hooks that are prompts or agents**, that run in the background, or only for some calls (`if`), and those for the tools of MCP servers by name, which are called through one tool here. One that looks at all calls hears of a server's tool by another name, so then no rule lets those run unasked. What a hook that refuses writes for the model isn't passed on. One that is an address with a key in it is left out, as the runtime would need that in a file; what the others run is handed to it in its environment.
 - **Servers whose key only the program itself can open**: Copilot CLI's keychain (`${secret:…}`), Claude Code's `headersHelper`, Google's own credentials.
-- **Rules that say more there than their words**: Copilot CLI and Claude Code ask about a path outside the project whatever a rule says. So a rule that is taken over holds here only for what stays in the project, and not for `git -c`, `find -exec`, redirections, links that lead out, `.git`, `.claude` and the like, cheaphand itself, or what only the shell knows, such as `$X`.
+- **Rules that say more there than their words**: Copilot CLI and Claude Code ask about a path outside the project whatever a rule says. So a rule that is taken over holds here only for what stays in the project, and not for `git -c`, `find -exec`, redirections, links that lead out, `.git`, `.claude` and the like, bloodcode itself, or what only the shell knows, such as `$X`.
 - **Patterns of hooks and older answers** mean here what they mean there: `Bash|Edit`, `Bash,Edit`, `^(?!Read).*`, `{"decision": "block"}` and exit code 2 all hold a call back.
 - **Hooks that are only known there**: those of `PermissionRequest`, and those in the front matter of a skill or agent. A hook that asks an address may say no in a way that isn't known here, so what it looks at isn't let run unasked.
 - **Settings of Claude Code that hold something back**: `disableAllHooks`, the lists of allowed and denied MCP servers, what an organization leaves to plugins (`strictPluginOnlyCustomization`), and in a worktree what you forbade in the first checkout all count here. With its `sandbox` on and the setting `sandbox` off here, none of its rules lets a command run. A plugin that is on for you and off for a project, or the other way round, isn't used, and holds back what it looks at.

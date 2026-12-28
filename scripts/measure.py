@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """How long both apps take and how much memory, on the same machine and with the same work.
 
-    blood build cli.main --release -o build/cheaphand
-    export CHEAPHAND_TEST_RUNTIME=.../copilot-runtime
-    scripts/measure.py RUST_CHEAPHAND build/cheaphand [NAME...]
+    blood build cli.main --release -o build/bloodcode
+    export BLOODCODE_TEST_RUNTIME=.../copilot-runtime
+    scripts/measure.py RUST_BLOODCODE build/bloodcode [NAME...]
 
 It goes through the list of measurements below several times (`-n 5`), each time with both programs,
 one after the other, and in the other order the next time. Each measurement has a home, a project and
@@ -22,7 +22,7 @@ how often a thread of the process began to run again by itself (voluntary contex
 import argparse, fcntl, http.server, json, os, platform, pty, re, select, shutil, signal, socket, statistics, struct, subprocess, sys, tempfile, termios, threading, time
 import urllib.request
 
-RUNTIME = os.environ.get("CHEAPHAND_TEST_RUNTIME", "")
+RUNTIME = os.environ.get("BLOODCODE_TEST_RUNTIME", "")
 PATIENCE = 180
 
 # ---------------------------------------------------------------- the model
@@ -172,8 +172,8 @@ class Place:
             json.dump({"model": "scripted", "runtime": RUNTIME, "permissions": "all", "details": "folded",
                        "provider": {"type": "openai", "base_url": "http://127.0.0.1:%d/v1" % port, "wire_api": "completions", "api_key_env": "SCRIPTED_KEY"}}, f)
         self.env = {
-            "HOME": self.dir, "CHEAPHAND_HOME": self.home, "COPILOT_HOME": self.dir + "/copilot", "SCRIPTED_KEY": "none", "PATH": os.environ["PATH"],
-            "LANG": "C.UTF-8", "SHELL": "/bin/sh", "USER": "someone", "TERM": "xterm-256color", "COLORTERM": "truecolor", "CHEAPHAND_RESTS_AFTER": "600",
+            "HOME": self.dir, "BLOODCODE_HOME": self.home, "COPILOT_HOME": self.dir + "/copilot", "SCRIPTED_KEY": "none", "PATH": os.environ["PATH"],
+            "LANG": "C.UTF-8", "SHELL": "/bin/sh", "USER": "someone", "TERM": "xterm-256color", "COLORTERM": "truecolor", "BLOODCODE_RESTS_AFTER": "600",
             # As the front ends start their server. The last is ours alone, and nothing to the Rust app.
             "MALLOC_ARENA_MAX": "2", "MALLOC_TRIM_THRESHOLD_": "262144", "BLOOD_RT_NOCACHE": "1",
         }
@@ -429,11 +429,11 @@ def middle(xs):
 @measured
 def start(p, o):
     """The program by itself."""
-    yield "`cheaphand --version`", "ms", middle([p.run("--version")[0] for _ in range(20)])
-    yield "`cheaphand --help`", "ms", middle([p.run("--help")[0] for _ in range(20)])
+    yield "`bloodcode --version`", "ms", middle([p.run("--version")[0] for _ in range(20)])
+    yield "`bloodcode --help`", "ms", middle([p.run("--help")[0] for _ in range(20)])
     c, took = p.serve()
     yield "the server, until its first answer", "ms", took * 1000
-    yield "`cheaphand sessions` with none", "ms", middle([p.run("sessions")[0] for _ in range(10)])
+    yield "`bloodcode sessions` with none", "ms", middle([p.run("sessions")[0] for _ in range(10)])
 
 
 @measured
@@ -473,7 +473,7 @@ def window(p, o):
     first, ready = [], []
     for _ in range(5):
         t = Screen(p)
-        first.append(t.sees("cheaphand 0."))
+        first.append(t.sees("bloodcode 0."))
         ready.append(t.sees("scripted"))
         t.close()
     yield "window, the first picture", "ms", middle(first)
@@ -585,7 +585,7 @@ def change(p, o):
 def many(p, o):
     """Many sessions at once, and those again after the server was killed in the middle."""
     n = o.many
-    p.env["CHEAPHAND_RESTS_AFTER"] = "1"
+    p.env["BLOODCODE_RESTS_AFTER"] = "1"
     c, _ = p.serve()
     pid = p.server.pid
     from_ = time.perf_counter()
@@ -630,7 +630,7 @@ def many(p, o):
 @measured
 def rounds(p, o):
     """20 sessions that work and rest, again and again."""
-    p.env["CHEAPHAND_RESTS_AFTER"] = "0.2"
+    p.env["BLOODCODE_RESTS_AFTER"] = "0.2"
     c, _ = p.serve()
     pid = p.server.pid
     ids = c.open(p, [""] * 20)
@@ -718,7 +718,7 @@ def listing(p, o):
         c.ask("session.list")
         took.append((time.perf_counter() - from_) * 1000)
     yield "that list again", "ms", middle(took)
-    yield "`cheaphand sessions` with 1,000", "ms", middle([p.run("sessions")[0] for _ in range(5)])
+    yield "`bloodcode sessions` with 1,000", "ms", middle([p.run("sessions")[0] for _ in range(5)])
     yield "words looked for in 1,000 sessions", "ms", middle([p.run("sessions", "find", "heard")[0] for _ in range(3)])
 
 
@@ -762,7 +762,7 @@ def main():
     a.add_argument("--json")
     o = a.parse_args()
     if not os.access(RUNTIME, os.X_OK):
-        raise SystemExit("CHEAPHAND_TEST_RUNTIME doesn't name the Copilot runtime")
+        raise SystemExit("BLOODCODE_TEST_RUNTIME doesn't name the Copilot runtime")
     names = o.names or list(LIST)
     for n in names:
         if n not in LIST:

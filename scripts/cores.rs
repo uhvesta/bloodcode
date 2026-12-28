@@ -5,7 +5,7 @@
 use std::io::{BufRead as _, Write as _};
 use std::path::Path;
 
-use cheaphand_protocol::{AgentMode, OwnPrompt};
+use bloodcode_protocol::{AgentMode, OwnPrompt};
 use serde_json::{Value, json};
 
 use super::*;

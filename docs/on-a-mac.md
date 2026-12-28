@@ -2,7 +2,7 @@
 
 The workflow `app` goes through the window on a runner of GitHub, by [scripts/mac/try.sh](../scripts/mac/try.sh): keys, the menu bar, the pointer, the clipboard, files that are let go of, scrolling, dark and light, the full screen, a terminal, a review, `/app` and a start by the Finder. A runner has one small screen, nobody's sign-in, no hands and no ears. What is left needs a person and a Mac, and about a quarter of an hour. Each step says what should happen; whatever else does is a fault.
 
-Get the app with `brew install --cask uhvesta/tap/bloodcode-desktop`, or from the last run of [app](https://github.com/uhvesta/bloodcode/actions/workflows/app.yml), whose app is called CheapHand and works in `~/.cheaphand`.
+Get the app with `brew install --cask uhvesta/tap/bloodcode-desktop`, or from the last run of [app](https://github.com/uhvesta/bloodcode/actions/workflows/app.yml), whose app is called Bloodcode and works in `~/.bloodcode`.
 
 ## Sign-in
 

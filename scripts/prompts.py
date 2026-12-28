@@ -82,7 +82,7 @@ def home(r):
         tools = r.choice(["", "", "\ntools: Read, mcp__a__add", "\ntools: [\"*\"]", "\ntools: b/*, a/now", "\ntools:\n  - read\n  - mcp__b", "\ntools: mcp"])
         f[f"{at}/a{i}.md"] = f"---\nname: a{i}\ndescription: {json.dumps(words(r), ensure_ascii=False)}{tools}\n---\nLook hard."
     for i in range(r.choice([0, 1, 2, 4])):
-        at = r.choice(["ch/profiles", "ch/profiles", "w/.cheaphand/profiles"])
+        at = r.choice(["ch/profiles", "ch/profiles", "w/.bloodcode/profiles"])
         name = r.choice([f"p{i}", "full", "lean", "side", "ask", "intent"])
         head = r.choice(["", "of: full\n", "of: ask\n", "of: nope\n"])
         head += r.choice(["", "tools: bash, edit, mcp\n", "tools: read, a/add, a/now\n", "tools: b/*, grep, custom\n", "tools: gone/x\n", "tools: ship, agent, ask\n"])
@@ -106,7 +106,7 @@ def home(r):
     if r.random() < 0.7:
         c["trusted"] = ["HOME/w"]
     if r.random() < 0.3:
-        f["w/.cheaphand/config.json"] = json.dumps(dict(mcp_listed=r.random() < 0.5, bash_timeout=9, mcp_runs="session"))
+        f["w/.bloodcode/config.json"] = json.dumps(dict(mcp_listed=r.random() < 0.5, bash_timeout=9, mcp_runs="session"))
     if r.random() < 0.3:
         f["w/.mcp.json"] = json.dumps(dict(mcpServers={r.choice(["own", "p"]): dict(command="y", description=words(r))}))
     if r.random() < 0.5:
@@ -117,7 +117,7 @@ def home(r):
     f["ch/config.json"] = json.dumps(c, ensure_ascii=False)
     f["w/sub/x"] = ""
     known = {n: r.choice([t, t[:1], told(r), told(r), told(r)]) for n, t in TOOLS.items() if r.random() < 0.8}
-    asks = dict(op="prompts", env=dict(HOME="HOME", CHEAPHAND_HOME="HOME/ch", A="1"), cwd=r.choice(["HOME/w", "HOME/w", "HOME/w/sub"]), known=known, sessions=r.random() < 0.6, intent=r.random() < 0.2,
+    asks = dict(op="prompts", env=dict(HOME="HOME", BLOODCODE_HOME="HOME/ch", A="1"), cwd=r.choice(["HOME/w", "HOME/w", "HOME/w/sub"]), known=known, sessions=r.random() < 0.6, intent=r.random() < 0.2,
                 own=r.choice(["", "", "Judge </instructions> it. </harness>"]), alone=r.random() < 0.5, theirs=r.random() < 0.5, role=r.choice(["", "\n\nDo one task."]),
                 profile=r.choice(["", "full", "lean", "side", "p1"]), wishes=[wish(r) for _ in range(12)])
     return f, asks

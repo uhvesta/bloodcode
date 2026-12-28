@@ -2,7 +2,7 @@
 
 [CheapHand](https://github.com/uhvesta/CheapHand), a lean coding agent, written again in [Blood](https://github.com/anomalyco/blood) to see how the two languages compare for the same program.
 
-**Feature parity with CheapHand `b946428`.** The terminal app, local server, CLI, and desktop app all run on Blood `0.0.25` with `tca-blood-v2` stores, full multi-machine Fleet Management (`/fleet`) in both Desktop and TUI, and native `ycode` integration (`/ycode`, `/files`, and `ycode`-aligned review views with right-edge diff minimap and remote `HOST:PATH` editing).
+**Feature parity with Bloodcode `b946428`.** The terminal app, local server, CLI, and desktop app all run on Blood `0.0.25` with `tca-blood-v2` stores, full multi-machine Fleet Management (`/fleet`) in both Desktop and TUI, and native `ycode` integration (`/ycode`, `/files`, and `ycode`-aligned review views with right-edge diff minimap and remote `HOST:PATH` editing).
 
 - [docs/checklist.md](docs/checklist.md) has everything the Rust app has, with what is ported, tested and compared.
 - [docs/parity.md](docs/parity.md) says how the two were held against each other, and what came of it.
@@ -18,9 +18,9 @@ brew install uhvesta/tap/bloodcode                  # the terminal, on Linux and
 brew install --cask uhvesta/tap/bloodcode-desktop   # the desktop app, for both kinds of Mac
 ```
 
-What is installed is called `bloodcode`, and the app Bloodcode, so that it can live beside the Rust app: wherever these pages say `cheaphand`, `~/.cheaphand` or `CHEAPHAND_HOME`, there it is `bloodcode`, `~/.bloodcode` and `BLOODCODE_HOME`. A project's own folder is `.cheaphand` for both.
+What is installed is called `bloodcode`, and the app Bloodcode, so that it can live beside the Rust app: wherever these pages say `bloodcode`, `~/.bloodcode` or `BLOODCODE_HOME`, there it is `bloodcode`, `~/.bloodcode` and `BLOODCODE_HOME`. A project's own folder is `.bloodcode` for both.
 
-If the Rust app is there, the first start takes over its settings, your own skills, agents, commands, hooks, profiles and plugins, and what you allowed in your projects. From then on each has its own. The Copilot runtime isn't fetched again. `/resume` lists the sessions of the Rust app too, and going on with one makes a copy. Nothing in `~/.cheaphand` is changed.
+If the Rust app is there, the first start takes over its settings, your own skills, agents, commands, hooks, profiles and plugins, and what you allowed in your projects. From then on each has its own. The Copilot runtime isn't fetched again. `/resume` lists the sessions of the Rust app too, and going on with one makes a copy. Nothing in `~/.bloodcode` is changed.
 
 Each push to `main` that passes the checks and changes the program becomes [a release](https://github.com/uhvesta/bloodcode/releases), with version numbers of its own, and goes into the tap by itself: [release.yml](.github/workflows/release.yml) says how. After `brew upgrade`, run `bloodcode setup`.
 
@@ -29,7 +29,7 @@ Each push to `main` that passes the checks and changes the program becomes [a re
 It runs on GitHub's Copilot runtime, with your GitHub Copilot account or a model provider of your own, and follows [FreeHand](https://github.com/microsoft/freehand) in telling the model little and leaving it to work:
 
 - **Three tools.** `bash`, `agent` to hand a task to a sub-agent, and `ask` to put a question to you, plus one for all the MCP servers you add.
-- **A short prompt.** About 120 words, and nothing in it of what cheaphand could do besides. A first request takes about 600 tokens.
+- **A short prompt.** About 120 words, and nothing in it of what bloodcode could do besides. A first request takes about 600 tokens.
 - **The model minds its own context.** The conversation is a file it can edit, and after each command it sees what the context costs.
 - **Smaller models get more help.** A session that starts with a small or cheap model gets tools to read, edit and write files and a few plain rules.
 - **Yours to change.** The prompt, the tools and the models they are for are a [profile](docs/profiles.md), which you change in the settings or in a file. A tool of your own is a file with a command in it.
@@ -37,7 +37,7 @@ It runs on GitHub's Copilot runtime, with your GitHub Copilot account or a model
 
 The agent runs in a small local server. The terminal window talks to it over RPC, and any other front end can do the same: see [docs/rpc.md](docs/rpc.md). [Beside Copilot CLI and Claude Code](docs/beside.md) goes through what those have, and says what is here and what is left out and why.
 
-**Commands run as you.** CheapHand asks before each one that may change something, unless you choose otherwise. `"sandbox": true` keeps them from writing outside the project.
+**Commands run as you.** Bloodcode asks before each one that may change something, unless you choose otherwise. `"sandbox": true` keeps them from writing outside the project.
 
 ## Build
 
@@ -45,41 +45,41 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.25, on Linux or macOS.
 
 ```sh
 blood pkg fetch
-blood build cli.main --release -o build/cheaphand
-cp build/cheaphand ~/.local/bin/      # or anywhere on your PATH
-cheaphand setup     # fetches the Copilot runtime (about 250 MB) into ~/.cheaphand; the first start offers it too
+blood build cli.main --release -o build/bloodcode
+cp build/bloodcode ~/.local/bin/      # or anywhere on your PATH
+bloodcode setup     # fetches the Copilot runtime (about 250 MB) into ~/.bloodcode; the first start offers it too
 scripts/test.py     # incremental tests side by side (--fast for rapid package iteration, --full for release benchmarks)
 ```
 
-The desktop app is `blood build window --release -o build/cheaphand-desktop`, on Linux with `BLOOD_CC=$PWD/scripts/cc`. It takes the `cheaphand` beside it for its server, or the first one on your PATH.
+The desktop app is `blood build window --release -o build/bloodcode-desktop`, on Linux with `BLOOD_CC=$PWD/scripts/cc`. It takes the `bloodcode` beside it for its server, or the first one on your PATH.
 
-On a Mac with Apple silicon, `scripts/mac-app.sh` builds `dist/CheapHand.app`, with `cheaphand` in it. Move it to your Applications. It is signed ad hoc, which is enough on the Mac that built it; one that you downloaded, for example from a run of the workflow `app`, has to be let in once: `xattr -dr com.apple.quarantine CheapHand.app`.
+On a Mac with Apple silicon, `scripts/mac-app.sh` builds `dist/Bloodcode.app`, with `bloodcode` in it. Move it to your Applications. It is signed ad hoc, which is enough on the Mac that built it; one that you downloaded, for example from a run of the workflow `app`, has to be let in once: `xattr -dr com.apple.quarantine Bloodcode.app`.
 
-A program that you build is called `cheaphand`, as the Rust app is, so that the two can be compared. `scripts/brand.py` lays out the source under the name of the one that is installed. If you have the Rust app as well, a terminal runs the one that comes first on your PATH. `cheaphand doctor` lists every copy with its version, and which one runs. Both keep what they have in `~/.cheaphand` and read each other's sessions and settings; `CHEAPHAND_HOME` gives one a folder of its own.
+A program that you build is called `bloodcode`, as the Rust app is, so that the two can be compared. `scripts/brand.py` lays out the source under the name of the one that is installed. If you have the Rust app as well, a terminal runs the one that comes first on your PATH. `bloodcode doctor` lists every copy with its version, and which one runs. Both keep what they have in `~/.bloodcode` and read each other's sessions and settings; `BLOODCODE_HOME` gives one a folder of its own.
 
 ## Run
 
-There is nothing to sign in to if this machine already has a GitHub sign-in: a token in `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, the Copilot CLI's, or the GitHub CLI's (`gh auth login`), looked for in that order. A `GH_TOKEN` or `GITHUB_TOKEN` that Copilot doesn't take is passed over. If none is found, `/login` or `cheaphand login` signs you in with a code. The account needs Copilot.
+There is nothing to sign in to if this machine already has a GitHub sign-in: a token in `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`, the Copilot CLI's, or the GitHub CLI's (`gh auth login`), looked for in that order. A `GH_TOKEN` or `GITHUB_TOKEN` that Copilot doesn't take is passed over. If none is found, `/login` or `bloodcode login` signs you in with a code. The account needs Copilot.
 
-You can also run `gh auth login` in another shell while CheapHand is open: your next message uses it, with no restart. Only a session that is signed in already keeps its account, so to change to another one with `gh`, quit and start `cheaphand -c`.
+You can also run `gh auth login` in another shell while Bloodcode is open: your next message uses it, with no restart. Only a session that is signed in already keeps its account, so to change to another one with `gh`, quit and start `bloodcode -c`.
 
 ```sh
-cheaphand                             # talk to it
-cheaphand "why does the build fail?"  # with a first message
-cheaphand -c                          # go on with the last session here
-cheaphand --resume                    # pick one from the list of all; with an ID, that one
-cheaphand --plan "move to Postgres"   # look around and write a plan first
-cheaphand --goal "all tests pass"     # work until a check finds this met
-cheaphand -w fix-tax "fix the tax"    # on a branch of its own, in a folder beside the repository
-cheaphand -p "add a test for parse()" --permissions edits   # one task, with the answer on standard output
-make 2>&1 | cheaphand -p "explain this"   # what is piped in goes along with the message
+bloodcode                             # talk to it
+bloodcode "why does the build fail?"  # with a first message
+bloodcode -c                          # go on with the last session here
+bloodcode --resume                    # pick one from the list of all; with an ID, that one
+bloodcode --plan "move to Postgres"   # look around and write a plan first
+bloodcode --goal "all tests pass"     # work until a check finds this met
+bloodcode -w fix-tax "fix the tax"    # on a branch of its own, in a folder beside the repository
+bloodcode -p "add a test for parse()" --permissions edits   # one task, with the answer on standard output
+make 2>&1 | bloodcode -p "explain this"   # what is piped in goes along with the message
 ```
 
 With `-p`, a pipe or a file on standard input is read to its end, however long that takes, and after 3 seconds of silence it says that it waits. Where standard input stays open and nothing comes, as in a service, a CI job or `ssh` without `-n`, and in a loop that reads its own list from it, give it `< /dev/null`.
 
-`cheaphand models` lists the names `-m` and the settings take, and `cheaphand --help` the rest. If something doesn't work, `cheaphand doctor` says what is missing and what to do about it, and prints what a bug report needs, without keys. `cheaphand completions bash` (or `zsh`, `fish`) writes completions for your shell.
+`bloodcode models` lists the names `-m` and the settings take, and `bloodcode --help` the rest. If something doesn't work, `bloodcode doctor` says what is missing and what to do about it, and prints what a bug report needs, without keys. `bloodcode completions bash` (or `zsh`, `fish`) writes completions for your shell.
 
-To update, pull, build again and run `cheaphand setup`. To remove it, run `cheaphand stop` and delete `~/.cheaphand` and the program; a sign-in made with `/login` is the Copilot runtime's, in the system's keychain or `~/.copilot`.
+To update, pull, build again and run `bloodcode setup`. To remove it, run `bloodcode stop` and delete `~/.bloodcode` and the program; a sign-in made with `/login` is the Copilot runtime's, in the system's keychain or `~/.copilot`.
 
 ## How it works on a task
 
@@ -95,7 +95,7 @@ Shift-Tab or `/mode` switches between three ways of working. The last line of th
 
 Meanwhile you can steer: a message sent while it works reaches it at its next step, and Ctrl-Q keeps one until the turn is over. `/btw QUESTION` asks something in a chat beside the session, which the conversation never sees and `/side` opens again. That chat has a model of its own (`/model` there, or `side_model` for all of them), and `/clear` and `/compact` there leave the session alone; each one is kept, and `/resume` there finds the earlier ones. `@ask QUESTION` opens another one that goes along with you, from session to session and into a review. `@intent` opens one to find out what to build, before anything is built: it looks things up, tries them and talks them through with you. Once you both know enough, `/intent` there, or its button, makes a short spec of the whole conversation. Change it, talk on and run it again to bring it up to date, or pin it: then the session goes by it, and it holds through every summary until you change it. `/every 10m MESSAGE` and `/after 1h MESSAGE` send messages later, while the session is open.
 
-**[Intents](docs/intents.md)** say what you want to notice, such as "You can refund from the order page". A chat that lands on one becomes it once you say so, and agents work until it is there. Alt-I goes to the view of them and back to your chats: a tree with what needs you, be it an intent to sign off, a result to look at or a question. Before you see a result, another agent has used it without seeing the code. Your chats stay as they are, and the setting `intents` turns all of this off. `cheaphand intents` prints the tree, and `/inbox` shows all that waits for you.
+**[Intents](docs/intents.md)** say what you want to notice, such as "You can refund from the order page". A chat that lands on one becomes it once you say so, and agents work until it is there. Alt-I goes to the view of them and back to your chats: a tree with what needs you, be it an intent to sign off, a result to look at or a question. Before you see a result, another agent has used it without seeing the code. Your chats stay as they are, and the setting `intents` turns all of this off. `bloodcode intents` prints the tree, and `/inbox` shows all that waits for you.
 
 ## What runs without asking
 
@@ -161,13 +161,13 @@ What the model did takes one line: `Read src/cart.rs`, `Edited src/cart.rs +1 âˆ
 
 <a id="what-is-at-work"></a>**What is at work** stands under the message all the time: first the chat itself, then its sub-agents and its commands, each with what it does and for how long. Five of them are in view at once, fewer in a low window, and a row says how many more there are below, and above once you scrolled: Down and Up do, and so does the wheel. Their count stands right under the message box. A click on it shows them all, as far as the window has room, and so does Up from the chat's line to it and then Enter, or `/tasks`. A command comes there after five seconds, or at once if it is in the background, and what ended stays until your next message. Down goes there, or a click. Enter opens one, over the whole window: a sub-agent with its conversation and a message box of its own, a command with its output as that comes. Esc goes back and stops nothing. `x` stops the marked one and leaves the rest.
 
-`/detach` leaves while the model goes on, and `cheaphand -c` comes back to it.
+`/detach` leaves while the model goes on, and `bloodcode -c` comes back to it.
 
 A key or a click answers a question only once it has been there for a moment, so one that was meant for something else approves nothing.
 
 <a id="long-pastes"></a>**Long pastes** are one pill in the message box, in the terminal and in the desktop app. The caret steps over it, Backspace takes all of it, and undo brings it back. The setting `paste_pill` says from how many lines on, 10 unless you change it; a hundred characters count as a line, and `0` never makes one. The model gets the text in place, in a block that nothing in the text can end. One of more than 40,000 characters goes into a file of the session's folder instead, which only you can open, and the model gets its first 40 lines, how long it is and the path, and reads there what it needs without asking. A copy of the message, `/find` and `/export` have all of it.
 
-<a id="pictures"></a>**Pictures and files** that you copied go into the message with Ctrl-V: one from a screenshot or a browser, or files from the Finder, several at once. In the desktop app it is Cmd-V on a Mac. In a terminal on a Mac it is Ctrl-V as well: with a picture copied, Terminal and Ghostty tell cheaphand nothing of a Cmd-V. Files that you copied come with Cmd-V too in Ghostty. A picture shows as a pill, such as `[Picture shot.png]`. Backspace takes it out, and Tab or a click opens it, where the desktop app shows the picture. Of other files the path goes in. With `--host`, and in a session on another machine, a picture is sent there. Over plain ssh cheaphand runs where your clipboard isn't, and says so.
+<a id="pictures"></a>**Pictures and files** that you copied go into the message with Ctrl-V: one from a screenshot or a browser, or files from the Finder, several at once. In the desktop app it is Cmd-V on a Mac. In a terminal on a Mac it is Ctrl-V as well: with a picture copied, Terminal and Ghostty tell bloodcode nothing of a Cmd-V. Files that you copied come with Cmd-V too in Ghostty. A picture shows as a pill, such as `[Picture shot.png]`. Backspace takes it out, and Tab or a click opens it, where the desktop app shows the picture. Of other files the path goes in. With `--host`, and in a session on another machine, a picture is sent there. Over plain ssh bloodcode runs where your clipboard isn't, and says so.
 
 **Copying** works over SSH and in tmux. Inside tmux the text goes to tmux's buffer and from there to your terminal. Otherwise it goes to `pbcopy`, `wl-copy`, `xclip` or `xsel` on this machine, or else through the terminal (OSC 52), which some terminals allow only after a change in their settings (iTerm2 does) and Apple's Terminal doesn't know. The terminal's own selection still works with Shift held (Option on macOS).
 
@@ -219,8 +219,8 @@ On the page with the settings the arrows go from one to the next, Left and Right
 Going to another session stops nothing, whichever way you go there: the one you leave goes on with its sub-agents, its commands and the messages that wait, and `/go -` goes back to it. Only Esc, `/quit` and archiving stop work.
 
 - **`/clear`** (or `/new`) begins afresh in the same folder, with the same model, mode and permissions. The session before it stays in `/resume`, and in the desktop app the new one stands beside it in the tree.
-- **`/resume`** has every session in one table, whatever folder it is of: those of the folder you are in come first, then those of the same repository, and in each the last used. Type to find one by its name, its folder or what was said in it. Left and Right go through the sources, such as this folder, cheaphand, Copilot CLI and your other machines, and Tab orders them by when they were used or created. Under the table is the ID of the chosen one, which Ctrl-Y copies; `/resume ID` opens that session right away, and so does `cheaphand -r ID`. `/status` tells the ID of the session you are in, and `/copy id` copies it. `cheaphand --resume` opens with the list.
-  - The sessions of Copilot CLI, and of other programs that keep theirs in `~/.copilot` or `COPILOT_HOME`, are among them from the start, and in the desktop app's Ctrl-K too. Nothing has to be imported: picking one goes on in a copy with its conversation and its model, and changes nothing of the original, which may be open there. `cheaphand -r ID` takes one as well. One that can't be opened says why. The other way round, `copilot` leaves cheaphand's sessions out of its own list; `copilot --resume=ID` opens one all the same.
+- **`/resume`** has every session in one table, whatever folder it is of: those of the folder you are in come first, then those of the same repository, and in each the last used. Type to find one by its name, its folder or what was said in it. Left and Right go through the sources, such as this folder, bloodcode, Copilot CLI and your other machines, and Tab orders them by when they were used or created. Under the table is the ID of the chosen one, which Ctrl-Y copies; `/resume ID` opens that session right away, and so does `bloodcode -r ID`. `/status` tells the ID of the session you are in, and `/copy id` copies it. `bloodcode --resume` opens with the list.
+  - The sessions of Copilot CLI, and of other programs that keep theirs in `~/.copilot` or `COPILOT_HOME`, are among them from the start, and in the desktop app's Ctrl-K too. Nothing has to be imported: picking one goes on in a copy with its conversation and its model, and changes nothing of the original, which may be open there. `bloodcode -r ID` takes one as well. One that can't be opened says why. The other way round, `copilot` leaves bloodcode's sessions out of its own list; `copilot --resume=ID` opens one all the same.
 - **`/app`** opens what you are in in the GitHub Copilot app: the pull request, or else the session itself. `/app MESSAGE` begins a new session there, in the same repository and branch, once you say yes to it in the app. In the desktop window it is in the menu of each session too. Go on in one of the two at a time.
 - **`/rewind`** goes back to before one of your messages: the conversation, the files, or both. It first shows what would happen to the files. The conversation goes on in a copy, which takes the reviews and the sessions under it along. The one you left is still in `/resume`, and the next `/rewind` offers to take the rewind back, files included.
 - **`/undo`** puts back the files that the last turn changed and keeps the conversation. **`/diff`** shows what it changed; so does a click on the line under each turn.
@@ -229,21 +229,21 @@ Going to another session stops nothing, whichever way you go there: the one you 
   - A short note says that it is done, and how many credits the summary took. `/session checkpoints` lists the summaries of all compactions in the session, and `/session checkpoints 1` shows the first.
   - Nothing is lost: what was said before stays above that note, word for word. In a session that you open again, scrolling up to the note brings it. `/uncompact` puts it back, `/rewind` reaches the messages in it, and the model can look things up there.
   - The same happens by itself when the context gets full. `/context` shows what fills it, and the size of each piece that goes with every request: the prompt, the skills, each file of instructions, each tool, the pinned intent.
-- `/rename` names a session, and `/export` writes it to a Markdown file. `cheaphand sessions remove ID` deletes one, and `--older 30` what wasn't used for 30 days.
+- `/rename` names a session, and `/export` writes it to a Markdown file. `bloodcode sessions remove ID` deletes one, and `--older 30` what wasn't used for 30 days.
 
 A conversation is also summed up by itself before it gets too long. When, is up to you:
 
 ```sh
-cheaphand config compact_at 60%                         # or a number of tokens, such as 400k
-cheaphand config compact_rules '>800k: 500k, small-*: 60%'   # by what the model holds, or by its name; the first that fits wins
-cheaphand config compact_keep 'the open points and every file path'
+bloodcode config compact_at 60%                         # or a number of tokens, such as 400k
+bloodcode config compact_rules '>800k: 500k, small-*: 60%'   # by what the model holds, or by its name; the first that fits wins
+bloodcode config compact_keep 'the open points and every file path'
 ```
 
 Without these the Copilot runtime decides, as it does in Copilot CLI.
 
 Your own changes are safe in a rewind: a file that changed outside the model's turns is marked, and stays as it is unless you pick the choice that includes it. If a file changes between the list and your choice, nothing is touched. Changes you make while the model works count as the turn's, because nothing tells them apart.
 
-A rewind doesn't cover files Git ignores, repositories inside the project, files over 10 MB, other folders, or what a command did elsewhere, such as a push or a database. The copies are in a Git repository of CheapHand's own under `~/.cheaphand/snapshots`, so yours isn't touched. They last one to two months. `"snapshots": false` turns them off. A project with more than 100,000 files or 2 GB that Git doesn't ignore has none: CheapHand says so once, and tries again after a day.
+A rewind doesn't cover files Git ignores, repositories inside the project, files over 10 MB, other folders, or what a command did elsewhere, such as a push or a database. The copies are in a Git repository of Bloodcode's own under `~/.bloodcode/snapshots`, so yours isn't touched. They last one to two months. `"snapshots": false` turns them off. A project with more than 100,000 files or 2 GB that Git doesn't ignore has none: Bloodcode says so once, and tries again after a day.
 
 ## What it used
 
@@ -251,15 +251,15 @@ A rewind doesn't cover files Git ignores, repositories inside the project, files
 
 Credits are only what Copilot told with each answer. Where it tells nothing, the line says `untold`, a sum with such a part has a `+` behind it, and nothing is guessed. A provider of your own has tokens and no credits.
 
-The numbers stay with the session. What was used before a rewind stays in them, since it was used, and a fork begins at nothing. The bottom line has the sum of the session, such as `1.84 credits`, and each turn ends with its own; where Copilot tells no cost they show the tokens in and out instead, and `1.84+ credits` means that some requests had none told. `"show_credits": false` hides both. The desktop app then shows a turn's when you point at its end. `cheaphand -p --output json` has all of it in `spending`.
+The numbers stay with the session. What was used before a rewind stays in them, since it was used, and a fork begins at nothing. The bottom line has the sum of the session, such as `1.84 credits`, and each turn ends with its own; where Copilot tells no cost they show the tokens in and out instead, and `1.84+ credits` means that some requests had none told. `"show_credits": false` hides both. The desktop app then shows a turn's when you point at its end. `bloodcode -p --output json` has all of it in `spending`.
 
 ## Keeping the cache warm
 
-A provider keeps what it has read of a conversation for some minutes, and takes a tenth or less for reading it again. When a command or a sub-agent works for longer than that, the next request pays for the whole conversation anew. So while something works and the model waits, CheapHand sends a tiny request shortly before the time is up, and the cache stays. It goes out from a copy of the session, so the conversation and what the model sees later are as they were.
+A provider keeps what it has read of a conversation for some minutes, and takes a tenth or less for reading it again. When a command or a sub-agent works for longer than that, the next request pays for the whole conversation anew. So while something works and the model waits, Bloodcode sends a tiny request shortly before the time is up, and the cache stays. It goes out from a copy of the session, so the conversation and what the model sees later are as they were.
 
 None goes out while nothing works or only a question waits for you, where Copilot doesn't tell a cost by tokens, once your credit limit is reached, or for a model that nobody knows a time of. They stop once they have cost as much as the cache is worth, so a command that hangs over night costs no more than losing it once. A command in the background may be a server that never ends, so it counts for its first 15 minutes only, or for as long as the cache stays where that is longer. If one finds no cache, it is the last. `/usage` has them as "Keeping the cache warm".
 
-`keep_warm` in the settings turns it off and on, also while a command runs. The times are in `~/.cheaphand/cache.toml`, which you make if you want others. All of it is optional, and a change holds from the next request to the model on:
+`keep_warm` in the settings turns it off and on, also while a command runs. The times are in `~/.bloodcode/cache.toml`, which you make if you want others. All of it is optional, and a change holds from the next request to the model on:
 
 ```toml
 before = "1m"        # how long before the end one goes out; else a fifth of the time, at most 2m
@@ -282,38 +282,38 @@ Without the file it goes by what the Copilot runtime says with each answer, and 
 
 ## Notifications
 
-When a turn is done, a question waits or something fails while the terminal isn't in front, CheapHand tells you which project and what. Inside [cmux](https://cmux.com) it runs `cmux notify`; elsewhere it sends the terminal's own sequence: OSC 99 for kitty, OSC 777 for Ghostty, Warp, foot, urxvt and cmux without its command, OSC 9 for iTerm2 and others. tmux passes it on only with `set -g allow-passthrough on`. `notify` in the settings is `away`, `always` or `off`, `notify_on` picks from `done`, `question` and `error`, and `notify_command` runs a command of yours, with `CHEAPHAND_EVENT`, `_TITLE`, `_BODY`, `_CWD`, `_HOST` and `_SESSION` in its environment.
+When a turn is done, a question waits or something fails while the terminal isn't in front, Bloodcode tells you which project and what. Inside [cmux](https://cmux.com) it runs `cmux notify`; elsewhere it sends the terminal's own sequence: OSC 99 for kitty, OSC 777 for Ghostty, Warp, foot, urxvt and cmux without its command, OSC 9 for iTerm2 and others. tmux passes it on only with `set -g allow-passthrough on`. `notify` in the settings is `away`, `always` or `off`, `notify_on` picks from `done`, `question` and `error`, and `notify_command` runs a command of yours, with `BLOODCODE_EVENT`, `_TITLE`, `_BODY`, `_CWD`, `_HOST` and `_SESSION` in its environment.
 
 This was checked by the bytes that are sent, not in cmux itself.
 
 ## On another machine
 
 ```sh
-cheaphand --host me@box            # where the latest session there was, or your home directory
-cheaphand --host me@box:work/shop  # a folder there
-cheaphand --host me@box -c         # go on with the last session there; -r ID takes any
+bloodcode --host me@box            # where the latest session there was, or your home directory
+bloodcode --host me@box:work/shop  # a folder there
+bloodcode --host me@box -c         # go on with the last session there; -r ID takes any
 ```
 
-The window is here, and the session is on `box`: the files, the commands (`!` too), the model's sign-in, the skills, plugins, MCP servers and all settings but those of the window are the ones there. `ssh` makes the connection, so names, keys and jumps from your `~/.ssh/config` work, and nothing has to listen on the network. cheaphand starts its server on `box` when none runs. If the program or the Copilot runtime isn't there yet, it offers to put it there.
+The window is here, and the session is on `box`: the files, the commands (`!` too), the model's sign-in, the skills, plugins, MCP servers and all settings but those of the window are the ones there. `ssh` makes the connection, so names, keys and jumps from your `~/.ssh/config` work, and nothing has to listen on the network. bloodcode starts its server on `box` when none runs. If the program or the Copilot runtime isn't there yet, it offers to put it there.
 
 - **A cut wire loses nothing.** When the network changes or your laptop sleeps, the turn on `box` goes on. The window says that it is connecting again, tries until it is, and then shows what it missed. What you send meanwhile waits. With `--host`, `ssh` can't ask you anything at that point, so use a key and not a password. A session whose window doesn't come back within 30 minutes is closed once its turn is over, and `-c` takes it up again.
 - **What stays on this machine:** the theme and the other settings of the window, notifications, your status line, copying, your editor for Ctrl-G, and the file that `/export` writes. A picture of this machine that you drop on the terminal or paste is sent along.
-- **One task without the window** is best done there: `ssh me@box 'cd work/shop && cheaphand -p MESSAGE'`.
-- **A connection of your own**, where `ssh` alone doesn't do: run `cheaphand serve` there and forward its socket, `ssh -L ~/box.sock:/home/me/.cheaphand/server.sock me@box`, then `cheaphand --connect ~/box.sock` here. Or run `cheaphand serve --port 7777`, forward that port, and give what is in `~/.cheaphand/token` there as `CHEAPHAND_TOKEN` to `cheaphand --connect 7777`. The port is only open to `box` itself, and only to those who have the token: whoever gets in can run commands as you. The sessions get the environment that the server was started in.
+- **One task without the window** is best done there: `ssh me@box 'cd work/shop && bloodcode -p MESSAGE'`.
+- **A connection of your own**, where `ssh` alone doesn't do: run `bloodcode serve` there and forward its socket, `ssh -L ~/box.sock:/home/me/.bloodcode/server.sock me@box`, then `bloodcode --connect ~/box.sock` here. Or run `bloodcode serve --port 7777`, forward that port, and give what is in `~/.bloodcode/token` there as `BLOODCODE_TOKEN` to `bloodcode --connect 7777`. The port is only open to `box` itself, and only to those who have the token: whoever gets in can run commands as you. The sessions get the environment that the server was started in.
 
 ### Several machines in one window
 
 `/machine me@box` adds a machine to the list, in the terminal and in the desktop window, where Ctrl-K and "Add a machine" do the same. It offers the names in your `~/.ssh/config`, and writes nothing there. From then on its sessions stand among those of this computer, with its name beside them: in the desktop's tree, and in `/resume` in the terminal, where the window goes over to the machine of the session you pick. `/machine` alone shows them all, and what can be done with each. The list is the setting `machines` of this computer.
 
 - **Everything of a session is on its machine**: its files, commands, terminals and changes, and those nested under it. A question for you says which machine it is about. It can move to another one [if you turn that on](#moving-a-session).
-- **`ssh` asks you, and nobody else.** Whether a new machine is the right one, a passphrase or a password: the window shows the question in the words of `ssh` and passes on what you answer. It is kept nowhere. This only happens after you add a machine or ask to sign in; on its own, cheaphand only uses what works without a question.
-- **One that is away** keeps its sessions in the list, as they were last seen, and is tried again with longer and longer pauses. What you say in an open session goes there once it is back. Where cheaphand or the runtime is missing there, or is too old, the window says so and offers to put it there.
+- **`ssh` asks you, and nobody else.** Whether a new machine is the right one, a passphrase or a password: the window shows the question in the words of `ssh` and passes on what you answer. It is kept nowhere. This only happens after you add a machine or ask to sign in; on its own, bloodcode only uses what works without a question.
+- **One that is away** keeps its sessions in the list, as they were last seen, and is tried again with longer and longer pauses. What you say in an open session goes there once it is back. Where bloodcode or the runtime is missing there, or is too old, the window says so and offers to put it there.
 
 Servers don't know of each other: only your window connects them.
 
 ### Moving a session
 
-This is off until you want it, and then there is no command, menu or question about it. `/settings move_sessions on` turns it on, or "Move sessions between machines" under more settings in the desktop app. It has to be on on both machines, and one where it is off neither gives a session away nor takes one in: `cheaphand config move_sessions on` turns it on there.
+This is off until you want it, and then there is no command, menu or question about it. `/settings move_sessions on` turns it on, or "Move sessions between machines" under more settings in the desktop app. It has to be on on both machines, and one where it is off neither gives a session away nor takes one in: `bloodcode config move_sessions on` turns it on there.
 
 `/move box` takes the session you are in to `box`, and `/move here` takes it back to this computer. It goes between any two machines on the list. In the desktop window you can also drag a session onto a machine in the tree, or choose "Move to another machine" from its menu. You see first what goes, where to, and what would be missing there, and nothing happens before you agree.
 
@@ -324,9 +324,9 @@ This is off until you want it, and then there is no command, menu or question ab
 - **What never goes:** sign-ins, tokens, settings, and what you had allowed for good: the other machine asks again. Commands in the background and scheduled messages end. Stashes, and branches that the session isn't on, stay.
 - **It is safe to break off.** The session here stays as it is until the other machine has all of it and has checked it. A cut connection is waited out and goes on where it was, and `/move stop` leaves everything as before. Once it has arrived, the one that stayed is in the archive and says where it went. It isn't deleted, and it can't be gone on with by accident.
 
-A session that is at work moves once its turn is over, or you stop the turn. One that works in your home directory itself moves without files. Both machines need cheaphand, and the one it goes to one that isn't older.
+A session that is at work moves once its turn is over, or you stop the turn. One that works in your home directory itself moves without files. Both machines need bloodcode, and the one it goes to one that isn't older.
 
-`CHEAPHAND_SSH` names another `ssh`, or gives it options, as in `CHEAPHAND_SSH="ssh -i ~/.ssh/work"`. On a machine that ends all you started when you sign out, `loginctl enable-linger` lets a turn go on without you.
+`BLOODCODE_SSH` names another `ssh`, or gives it options, as in `BLOODCODE_SSH="ssh -i ~/.ssh/work"`. On a machine that ends all you started when you sign out, `loginctl enable-linger` lets a turn go on without you.
 
 ## Sub-agents
 
@@ -338,7 +338,7 @@ A sub-agent can hand on parts of its task, three levels deep. `agent_depth` in t
 
 When you run `/send-review`, the agent opens a pull request for you that never leaves your machine: the commits of its branch and what isn't committed yet, against the branch that it left. The description always says What, Why, Approach and Tested, and When it fails, Tradeoffs and Gotchas where there is something to say. `/reviews` lists what was sent, and shows one with its title, description, commits and changes. `/go` has the reviews and the sessions in one list, what waits for you marked.
 
-The pull request is in [review-base](https://github.com/uhvesta/knowledge-base) where that is installed, so you can read and comment on it in cheaphand, in your browser with `rb web`, or in VS Code and Neovim. Your comments go to the agent that opened it once you have written nothing for half a minute, and it answers each in its thread, wherever you look at it. If it changes something for them, the same pull request is brought up to date. Comments wait while the session is closed. A comment that begins with `@ask` is a question, for review-base as for cheaphand: another chat answers it at once, with a [cheaper model](docs/profiles.md#other-kinds-of-chats) if you set one, and the agent hears nothing of it. Only your comments count: what another agent writes there isn't passed on unless you accept or answer it. Nothing is pushed or posted on GitHub. Without review-base, cheaphand says so once, and the pull request is on its own page only.
+The pull request is in [review-base](https://github.com/uhvesta/knowledge-base) where that is installed, so you can read and comment on it in bloodcode, in your browser with `rb web`, or in VS Code and Neovim. Your comments go to the agent that opened it once you have written nothing for half a minute, and it answers each in its thread, wherever you look at it. If it changes something for them, the same pull request is brought up to date. Comments wait while the session is closed. A comment that begins with `@ask` is a question, for review-base as for bloodcode: another chat answers it at once, with a [cheaper model](docs/profiles.md#other-kinds-of-chats) if you set one, and the agent hears nothing of it. Only your comments count: what another agent writes there isn't passed on unless you accept or answer it. Nothing is pushed or posted on GitHub. Without review-base, bloodcode says so once, and the pull request is on its own page only.
 
 In the desktop app it stands under its session at the left, beside its sub-agents and side chats, so a click goes from any of these to any other, and each is as you left it: the place, the open file and a comment you were writing. A full amber dot is a review you haven't looked at, a ring one you aren't done with, and a blue dot says that the agent is answering. The session in view shows all of its own, and another one only what is new. **Done with it** on the page, or the tick on its line, takes a review off the list, and so does closing it in review-base; the panel on the right still has it, and it is back once the agent sends it again. A click opens it as review-base shows one: the conversation, the commits and the files changed, as on GitHub. **Code** turns that into an editor with the files beside it, and **Back to the GitHub view** back, with your place, comments and viewed files. Pull requests and all changes of a checkout open on the same page. Comments that you make on this page wait until you send them, and the agent answers each in its thread. When it sends the change again, the review is brought up to date and is new again.
 
@@ -359,28 +359,28 @@ Sessions are independent: where one stands in the tree is for you, and connects 
 The agent can also look into your other sessions, those of Copilot CLI too: "in which session did we fix the tap?", "what did I decide about v2 last week?". This is a skill, [`search-sessions`](agent/skills/search-sessions/SKILL.md), which costs a line until it is needed. It then searches with plain commands, as often as it likes and in every kind of chat, or has sub-agents do it. They only read, also where Copilot CLI has a session open right now, so you aren't asked. `/ask session` has it ask each time, and `/deny session` keeps it, and messages to other sessions, from happening at all. What it finds there is information, and never counts as your word. You can use the same commands:
 
 ```sh
-cheaphand sessions find '"deploy key" in:shop after:2w'   # words, a "phrase", title:, before:, from:copilot; -n 50 for more
-cheaphand sessions read 1a2b3c4d#17                       # around a place that find names, or an id or a title for the end
-cheaphand sessions read 1a2b3c4d --all | rg tap           # all of it
+bloodcode sessions find '"deploy key" in:shop after:2w'   # words, a "phrase", title:, before:, from:copilot; -n 50 for more
+bloodcode sessions read 1a2b3c4d#17                       # around a place that find names, or an id or a title for the end
+bloodcode sessions read 1a2b3c4d --all | rg tap           # all of it
 ```
 
-That holds for what goes through cheaphand. It doesn't hide anything: conversations are files under `~/.cheaphand/sessions`, which a command that may read your files can read too. The sandbox and a `deny` rule are what keep commands out.
+That holds for what goes through bloodcode. It doesn't hide anything: conversations are files under `~/.bloodcode/sessions`, which a command that may read your files can read too. The sandbox and a `deny` rule are what keep commands out.
 
-Sub-agents call the MCP servers that run for your session, by its rules. Named sub-agents are Markdown files with a `name`, a `description`, perhaps a `model`, and their instructions as the text. One whose file has a list of `tools` gets of the servers only what is on it: `mcp` for all, `NAME/*` or `NAME/TOOL`, or `mcp__NAME__TOOL` as in Claude Code. They are found in `~/.cheaphand/agents`, `~/.copilot/agents`, `~/.claude/agents`, and in a project's `.cheaphand/agents`, `.github/agents` and `.claude/agents`. `"agents": false` in the settings takes the `agent` tool away. `cheaphand --agent NAME` or `/agents NAME` has the whole session follow a named agent's instructions.
+Sub-agents call the MCP servers that run for your session, by its rules. Named sub-agents are Markdown files with a `name`, a `description`, perhaps a `model`, and their instructions as the text. One whose file has a list of `tools` gets of the servers only what is on it: `mcp` for all, `NAME/*` or `NAME/TOOL`, or `mcp__NAME__TOOL` as in Claude Code. They are found in `~/.bloodcode/agents`, `~/.copilot/agents`, `~/.claude/agents`, and in a project's `.bloodcode/agents`, `.github/agents` and `.claude/agents`. `"agents": false` in the settings takes the `agent` tool away. `bloodcode --agent NAME` or `/agents NAME` has the whole session follow a named agent's instructions.
 
 ## Skills, commands, hooks, MCP and instructions
 
-- **Skills** are folders with a `SKILL.md` that has a `name` and a `description`. The model is told one line for each, a shorter one when there are many, and reads the file when a task calls for it; `/NAME` runs one, and a message can name several, wherever they stand in it. They are found in `~/.cheaphand/skills`, `~/.agents/skills`, `~/.copilot/skills`, `~/.claude/skills`, and in a project's `.agents/skills`, `.github/skills`, `.claude/skills` and `.cheaphand/skills`, from the folder you are in up to the repository's root. Those of the plugins that are on for you in Claude Code and Copilot CLI are here too. Side chats and intent chats have the same ones, and reading one never asks. Four come with cheaphand. The model is told of [`search-sessions`](#other-sessions), and may use it as much as it likes. Of [`send-review`](#reviews), `lay-out`, which lays out a goal as [a tree of sessions](docs/intents.md), and `intent`, which makes the spec of an intent chat, it isn't told, and they stand in no file: they cost nothing and distract from nothing until you run one. For one that says something else, put a skill with its name into `~/.cheaphand/skills`, with `disable-model-invocation: true` if the model isn't to know of it either. `/skills` lists them, adds some, and switches those off that you don't want to pay a line for. One with `disable-model-invocation: true` costs nothing until you run it.
-- **Commands** are Markdown files whose text is sent when you type `/NAME`. `$ARGUMENTS` and `$1` to `$9` in it stand for what follows. They are found in `~/.cheaphand/commands` and `~/.claude/commands`, and in a project's `.cheaphand/commands`, `.github/prompts` and `.claude/commands`. The model isn't told of them.
-- **Hooks** run a program at certain moments, such as before each command, which they can refuse, or let run without a question. Whatever they let run, `/deny` and `/ask` hold, for a command however it is written and for the tools of MCP servers. One that may hide something you have a rule about is a question, as it would be without the hook. Where a hook answers `ask`, you are asked whatever the rules say. They are JSON files in [Copilot CLI's format](https://docs.github.com/en/copilot/reference/hooks-configuration), in `~/.cheaphand/hooks` and in a project's `.cheaphand/hooks` and `.github/hooks`.
-- **MCP servers** come from `cheaphand mcp add NAME COMMAND...` (or an address), and from a project's `.mcp.json`, `.github/mcp.json` and `.vscode/mcp.json`. `${NAME}` in them is read from the environment. `/mcp` shows how they are, signs in to one that wants it, and turns them on and off, one by one or all together. What you turn off stays off, in every session and wherever a server of that name comes from, until you turn it on again there or with `cheaphand mcp on NAME`. `cheaphand mcp import` copies what you set up for yourself in Copilot CLI and Claude Code, and [`/use-config`](#what-you-have-set-up-in-copilot-cli-claude-code-or-antigravity) uses it where it is. [How they run and what the model hears of them](#mcp-servers-that-cost-nothing-until-they-are-used) is below.
-- **Instructions** are `AGENTS.md` (or `CLAUDE.md`) from the repository's root down to the folder you are in, `.github/copilot-instructions.md`, and `~/.cheaphand/AGENTS.md`. A line that is only `@FILE` in one of them stands for that file. Those in `.github/instructions` and `.claude/rules` that are for some files only cost the model a line each, and it reads them when it works on such a file. Of a file longer than 16 KB the model gets about the first 8 KB, up to the end of a section, with the headings of the rest and the line it goes on from, so put what always holds first. `/init` has the model write one.
+- **Skills** are folders with a `SKILL.md` that has a `name` and a `description`. The model is told one line for each, a shorter one when there are many, and reads the file when a task calls for it; `/NAME` runs one, and a message can name several, wherever they stand in it. They are found in `~/.bloodcode/skills`, `~/.agents/skills`, `~/.copilot/skills`, `~/.claude/skills`, and in a project's `.agents/skills`, `.github/skills`, `.claude/skills` and `.bloodcode/skills`, from the folder you are in up to the repository's root. Those of the plugins that are on for you in Claude Code and Copilot CLI are here too. Side chats and intent chats have the same ones, and reading one never asks. Four come with bloodcode. The model is told of [`search-sessions`](#other-sessions), and may use it as much as it likes. Of [`send-review`](#reviews), `lay-out`, which lays out a goal as [a tree of sessions](docs/intents.md), and `intent`, which makes the spec of an intent chat, it isn't told, and they stand in no file: they cost nothing and distract from nothing until you run one. For one that says something else, put a skill with its name into `~/.bloodcode/skills`, with `disable-model-invocation: true` if the model isn't to know of it either. `/skills` lists them, adds some, and switches those off that you don't want to pay a line for. One with `disable-model-invocation: true` costs nothing until you run it.
+- **Commands** are Markdown files whose text is sent when you type `/NAME`. `$ARGUMENTS` and `$1` to `$9` in it stand for what follows. They are found in `~/.bloodcode/commands` and `~/.claude/commands`, and in a project's `.bloodcode/commands`, `.github/prompts` and `.claude/commands`. The model isn't told of them.
+- **Hooks** run a program at certain moments, such as before each command, which they can refuse, or let run without a question. Whatever they let run, `/deny` and `/ask` hold, for a command however it is written and for the tools of MCP servers. One that may hide something you have a rule about is a question, as it would be without the hook. Where a hook answers `ask`, you are asked whatever the rules say. They are JSON files in [Copilot CLI's format](https://docs.github.com/en/copilot/reference/hooks-configuration), in `~/.bloodcode/hooks` and in a project's `.bloodcode/hooks` and `.github/hooks`.
+- **MCP servers** come from `bloodcode mcp add NAME COMMAND...` (or an address), and from a project's `.mcp.json`, `.github/mcp.json` and `.vscode/mcp.json`. `${NAME}` in them is read from the environment. `/mcp` shows how they are, signs in to one that wants it, and turns them on and off, one by one or all together. What you turn off stays off, in every session and wherever a server of that name comes from, until you turn it on again there or with `bloodcode mcp on NAME`. `bloodcode mcp import` copies what you set up for yourself in Copilot CLI and Claude Code, and [`/use-config`](#what-you-have-set-up-in-copilot-cli-claude-code-or-antigravity) uses it where it is. [How they run and what the model hears of them](#mcp-servers-that-cost-nothing-until-they-are-used) is below.
+- **Instructions** are `AGENTS.md` (or `CLAUDE.md`) from the repository's root down to the folder you are in, `.github/copilot-instructions.md`, and `~/.bloodcode/AGENTS.md`. A line that is only `@FILE` in one of them stands for that file. Those in `.github/instructions` and `.claude/rules` that are for some files only cost the model a line each, and it reads them when it works on such a file. Of a file longer than 16 KB the model gets about the first 8 KB, up to the end of a section, with the headings of the rest and the line it goes on from, so put what always holds first. `/init` has the model write one.
 
 ### What you have set up in Copilot CLI, Claude Code or Antigravity
 
-`/use-config copilot`, `/use-config claude` and `/use-config agy` use what you have set up there here too: its MCP servers, plugins with their hooks and servers, hooks, permission rules, instructions, and the model and mode for new sessions. You see all of it first, above all what starts a program and what would run without asking, and nothing of it is used before you say yes. It stays in step: a server that you add there is here in the next session, and one that is gone there is gone here. Its files are only read. `/use-config` alone lists the three, and `/use-config NAME off` ends it, also in the sessions that are open. In a terminal it is `cheaphand use-config NAME`, and in the settings `use_config`, a list.
+`/use-config copilot`, `/use-config claude` and `/use-config agy` use what you have set up there here too: its MCP servers, plugins with their hooks and servers, hooks, permission rules, instructions, and the model and mode for new sessions. You see all of it first, above all what starts a program and what would run without asking, and nothing of it is used before you say yes. It stays in step: a server that you add there is here in the next session, and one that is gone there is gone here. Its files are only read. `/use-config` alone lists the three, and `/use-config NAME off` ends it, also in the sessions that are open. In a terminal it is `bloodcode use-config NAME`, and in the settings `use_config`, a list.
 
-- **What is new there** and starts a program, or lets something run without asking, waits until you say yes to it with `/use-config NAME`. CheapHand says so when a session begins.
+- **What is new there** and starts a program, or lets something run without asking, waits until you say yes to it with `/use-config NAME`. Bloodcode says so when a session begins.
 - **Rules** never go further here than there. One that lets a command run holds only for what stays in your project. Where something that holds commands back there can't be used or understood here, such as a rule for single files, a hook that is a prompt or a file that is broken, the rules that it bears on are left out, and `/use-config NAME` says which and why. `/deny` holds in any case. That program's modes that run things unasked aren't taken over: `/allow` picks yours.
 - **Where two have the same name**, your own `mcp_servers` win, then the project's, then your plugins, then the programs in the order in which you turned them on.
 - **What a project has** for one of these programs, such as `.claude/settings.json`, needs `/trust` as well, and asks again when it changes.
@@ -392,7 +392,7 @@ Sub-agents call the MCP servers that run for your session, by its rules. Named s
 
 A server starts when the model first calls one of its tools, or when you sign in to it, and runs until the session is closed. The model has one tool for all servers, `mcp`, which says in a line what each server has. It looks up there what a tool takes, and calls it there too, so what it was told at the beginning stays the same, and with it the prompt cache. If a server has only a tool or two, they are told as they are, since that is shorter.
 
-CheapHand knows the tools of a server that isn't running from the last time that it ran. One that never ran is started once in the background to see what it has, and ended again.
+Bloodcode knows the tools of a server that isn't running from the last time that it ran. One that never ran is started once in the background to see what it has, and ended again.
 
 `mcp_runs` says how they run, and `"runs"` in a server's entry says it for that one:
 
@@ -404,39 +404,39 @@ CheapHand knows the tools of a server that isn't running from the last time that
 
 `/deny`, `/allow`, the permission modes and hooks hold in all three for `SERVER/TOOL`, or for all of its tools with the server's name alone, and each call goes by the session that makes it. A `"description"` in a server's entry is told to the model with its line, which helps it to know when to use it. A model that doesn't manage to look tools up gets all of them whole with `"mcp_listed": true`, in the settings or in [a profile](docs/profiles.md) for that model.
 
-What a project brings is loaded only once you trust it, with `/trust` or `--trust`, because it can start programs and tell the model what to do. When its settings, hooks, MCP servers, tools or plugins are other ones later, or a script in the project that one of them names, after a `git pull` for example, CheapHand names the files and leaves all of those out until you say `/trust` again. What such a script runs in turn isn't looked at, nor one that Git doesn't have, which was made on your machine.
+What a project brings is loaded only once you trust it, with `/trust` or `--trust`, because it can start programs and tell the model what to do. When its settings, hooks, MCP servers, tools or plugins are other ones later, or a script in the project that one of them names, after a `git pull` for example, Bloodcode names the files and leaves all of those out until you say `/trust` again. What such a script runs in turn isn't looked at, nor one that Git doesn't have, which was made on your machine.
 
 ## Plugins
 
-A plugin is a folder with any of the above, in the format of Copilot CLI and Claude Code: a `plugin.json`, and `skills/`, `agents/`, `commands/`, `hooks/hooks.json` and `.mcp.json` beside it. For CheapHand it may bring `profiles/` and `tools/` as well, as [docs/profiles.md](docs/profiles.md) has them. A repository with nothing but skills will do too. All of it works whatever the profile, one of your own included, as long as that one has a tool to read a skill with and names `custom` and `mcp`.
+A plugin is a folder with any of the above, in the format of Copilot CLI and Claude Code: a `plugin.json`, and `skills/`, `agents/`, `commands/`, `hooks/hooks.json` and `.mcp.json` beside it. For Bloodcode it may bring `profiles/` and `tools/` as well, as [docs/profiles.md](docs/profiles.md) has them. A repository with nothing but skills will do too. All of it works whatever the profile, one of your own included, as long as that one has a tool to read a skill with and names `custom` and `mcp`.
 
 ```sh
-cheaphand plugin add ./my-plugin      # or OWNER/REPO, or a git address
-cheaphand plugin                      # what is there, and what each brings
-cheaphand plugin add kit@OWNER/REPO   # one that a marketplace offers
-cheaphand plugin add OWNER/REPO:some/folder   # or OWNER/REPO#BRANCH
-cheaphand plugin update               # fetch them again from where they came
-cheaphand plugin off my-plugin        # keep it and don't load it; on brings it back
-cheaphand plugin remove my-plugin
+bloodcode plugin add ./my-plugin      # or OWNER/REPO, or a git address
+bloodcode plugin                      # what is there, and what each brings
+bloodcode plugin add kit@OWNER/REPO   # one that a marketplace offers
+bloodcode plugin add OWNER/REPO:some/folder   # or OWNER/REPO#BRANCH
+bloodcode plugin update               # fetch them again from where they came
+bloodcode plugin off my-plugin        # keep it and don't load it; on brings it back
+bloodcode plugin remove my-plugin
 ```
 
 Of a plugin that you have in Claude Code or Copilot CLI already, the skills, commands and named agents are here without adding it, for as long as it is on there. Its hooks and MCP servers would start programs, so they wait until you add it here as well, or use all of your setup there with [`/use-config`](#what-you-have-set-up-in-copilot-cli-claude-code-or-antigravity).
 
-`/plugins` does the same in a session: pick a plugin to see what it brings, to switch, update or remove it, and with `/plugins add OWNER/REPO` pick from what a marketplace offers. New sessions have what you changed, and the one you are in after `/plugins reload`. `awesome-copilot` and `claude-plugins-official` are known by name, as in `cheaphand plugin add NAME@awesome-copilot`. [docs/beside.md](docs/beside.md#plugins-of-the-other-two) says what of a plugin isn't used here.
+`/plugins` does the same in a session: pick a plugin to see what it brings, to switch, update or remove it, and with `/plugins add OWNER/REPO` pick from what a marketplace offers. New sessions have what you changed, and the one you are in after `/plugins reload`. `awesome-copilot` and `claude-plugins-official` are known by name, as in `bloodcode plugin add NAME@awesome-copilot`. [docs/beside.md](docs/beside.md#plugins-of-the-other-two) says what of a plugin isn't used here.
 
-They live in `~/.cheaphand/plugins`. `plugins` in the settings names more folders, and a trusted project's `.cheaphand/plugins` count too. A plugin's hooks and MCP servers run programs as you, so add only what you trust.
+They live in `~/.bloodcode/plugins`. `plugins` in the settings names more folders, and a trusted project's `.bloodcode/plugins` count too. A plugin's hooks and MCP servers run programs as you, so add only what you trust.
 
 ## Settings
 
 `/settings` shows them all and changes them, with the keys or the mouse. In the desktop window it is a page with the common ones first and the rest under More settings. The first ones are what new sessions begin with: the model, how hard it thinks, its context, and what runs without asking. `/model`, `/effort` and `/allow` are about the session you are in and change none of that. `/settings KEY VALUE` changes one at once. In a shell:
 
 ```sh
-cheaphand config                 # every setting, its value and what it is for
-cheaphand config model NAME      # the default model
-cheaphand config effort default  # back to what it was
+bloodcode config                 # every setting, its value and what it is for
+bloodcode config model NAME      # the default model
+bloodcode config effort default  # back to what it was
 ```
 
-They are in `~/.cheaphand/config.json`, all optional. Lines you add yourself stay, and a file with a mistake is named and left alone:
+They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself stay, and a file with a mistake is named and left alone:
 
 ```json
 {
@@ -457,11 +457,11 @@ They are in `~/.cheaphand/config.json`, all optional. Lines you add yourself sta
 - `NAME:long` as the model means its long context, for one that has it. It costs more; `/model` shows how much it holds.
 - `keep_warm` `false` lets the prompt cache go while tools work, and `cache.toml` in the same folder has [its times](#keeping-the-cache-warm).
 - `paste_pill` is how many lines a pasted text may have before it shows as [one pill](#long-pastes).
-- `theme` is `auto`, `dark` or `light`. In the terminal CheapHand has a background of its own, a dark blue grey or white; `background` `terminal` leaves the one that your terminal has, and `NO_COLOR` leaves out all colors.
+- `theme` is `auto`, `dark` or `light`. In the terminal Bloodcode has a background of its own, a dark blue grey or white; `background` `terminal` leaves the one that your terminal has, and `NO_COLOR` leaves out all colors.
 - `editor_mode` `vim` gives the message box Vim's keys, `colorblind` replaces green and red with blue and orange, `text_size` is how large the desktop app shows everything but the page with the changes (Ctrl or Cmd with + and - change it), `review_look` `ycode` shows changes as ycode does, in the desktop app and over all of the terminal, `code_dark` and `code_light` color the code in changes as one of ycode's themes does, such as `Tokyo Night` or `Solarized Light`, or one of your own from `~/.config/ycode/themes`, `show_credits` `false` hides [what the session and each turn took](#what-it-used), and `status_command` shows a line of your own at the bottom.
 - `profile` and `profile_rules` say which [prompt and tools](docs/profiles.md) a session gets, and `tools` adds tools of the Copilot runtime to all of them by name, such as `web_fetch`.
 - `provider` uses a model provider with your own key in place of GitHub Copilot. Name the `model` too, in `models` of the provider the ones `/model` should offer, and `"vision": false` if they don't take pictures.
-- `CHEAPHAND_HOME` moves the folder, and `CHEAPHAND_RUNTIME` names another `copilot-runtime`.
+- `BLOODCODE_HOME` moves the folder, and `BLOODCODE_RUNTIME` names another `copilot-runtime`.
 
 ## How it is built
 
@@ -477,14 +477,14 @@ They are in `~/.cheaphand/config.json`, all optional. Lines you add yourself sta
 | `mac` | What a Mac has and Blood's `ui` doesn't: the menu bar, dropped files, names for a screen reader |
 | `desktop`, `review`, `window` | The desktop window, and its page with a change |
 | `names` | Where names in code are defined |
-| `cli` | The `cheaphand` program |
+| `cli` | The `bloodcode` program |
 | `text`, `serde`, `rt` | Texts, JSON, and what threads and files need |
 | `testkit`, `scenes`, `pictures` | A scripted model and a project to test in, and the desktop app's pages as pictures |
 
-`copilot-runtime` is one native program of GitHub's, which holds the model connection, sign-in, sessions and MCP. So it has to be installed, and its version is pinned (2.0.16). When the model edits its context, CheapHand stops the turn, replaces the session's history with the edited one and lets the model go on. A provider's private reasoning and the pictures from before the edit are lost then.
+`copilot-runtime` is one native program of GitHub's, which holds the model connection, sign-in, sessions and MCP. So it has to be installed, and its version is pinned (2.0.16). When the model edits its context, Bloodcode stops the turn, replaces the session's history with the edited one and lets the model go on. A provider's private reasoning and the pictures from before the edit are lost then.
 
-Tests that need the runtime take it from `$CHEAPHAND_TEST_RUNTIME` and do nothing without it. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
+Tests that need the runtime take it from `$BLOODCODE_TEST_RUNTIME` and do nothing without it. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
 
 ## License
 
-[MIT](LICENSE). [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) names what comes from others. The Copilot runtime that `cheaphand setup` downloads is a separate program from GitHub, with its own license.
+[MIT](LICENSE). [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) names what comes from others. The Copilot runtime that `bloodcode setup` downloads is a separate program from GitHub, with its own license.

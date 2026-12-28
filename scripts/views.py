@@ -101,7 +101,7 @@ def session(i=None):
 
 
 TOOLS = [("bash", "npm test"), ("bash", "cat a.rs"), ("read", "a.rs"), ("read", "src/b.rs, lines 3-9"), ("edit", "a.rs"), ("write", "new.rs"), ("agent", "Look at it\nall"),
-         ("agent", "Read"), ("ask", "Which?"), ("!", "make watch"), ("web_fetch", "https://x.y"), ("db-run", "{\"q\":1}"), ("db/run", "{\"q\":1}"), ("db/run", "x"), ("!", "cheaphand doctor"), ("intents", "[]"), ("bash", "cheaphand intents lay - <<'EOF'\n[{\"title\": \"Pay\", \"open\": \"Which?\"}]\nEOF")]
+         ("agent", "Read"), ("ask", "Which?"), ("!", "make watch"), ("web_fetch", "https://x.y"), ("db-run", "{\"q\":1}"), ("db/run", "{\"q\":1}"), ("db/run", "x"), ("!", "bloodcode doctor"), ("intents", "[]"), ("bash", "bloodcode intents lay - <<'EOF'\n[{\"title\": \"Pay\", \"open\": \"Which?\"}]\nEOF")]
 OUTS = ["", "ok", "exit 0", "a\nb\nexit 1", "@@ -1 +1 @@\n-a\n+b\n", "agent done, 3 steps", "diff --git a/x b/x\n+++ b/x\n@@ -1 +1 @@\n+a\n",
         "at work as agent-1; you are told when it is done", "Started the session \"Look\" (s-7). It works by itself, and its answers don't come back here.",
         "[exit 0, 0.1s; context 993 of 128k tokens; model call 1, 0.0s]", "The user answered: yes", "not run", "db is starting\n", "It is closed\n\nWhat it takes: run(a: string)\nFails on an error", "db has no tool \"x\". It has:\n- stop: error", "There are: a, b\nThere is no model \"c\".\nnothing was started",
@@ -239,7 +239,7 @@ def settings(some=.85):
             if k in VALUE:
                 s["value"] = R.choice(VALUE[k])
             out.append(s)
-    return {"path": "/home/me/.cheaphand/config.json", "settings": out}
+    return {"path": "/home/me/.bloodcode/config.json", "settings": out}
 
 
 def kind():
@@ -247,7 +247,7 @@ def kind():
     return {"name": n, "description": words(), "kind": n.split("-")[0], "models": R.choice([["small"], ["gpt-5*", "x"]]) if "-" in n else [], "offered": pick("", "review", "chat", "both"), "model": pick("", "m2"), "effort": pick("", "high"),
             "tools": R.sample(["read", "bash", "edit", "db/run", "custom", "mcp"], R.randrange(6)), "sent": text(),
             "sizes": [["the prompt of profile \"ask\"", R.randrange(9000)], ["12 skills", pick(0, 700, 60)], ["AGENTS.md", 200], ["the tool read", 60], ["the tool bash", pick(240, 200)], ["tools", 1200]][:R.randrange(7)], "given": n in ("full", "side", "intent", "ask"),
-            "path": pick("", "/home/me/.cheaphand/k.md"), "own": R.choice([[], ["model"], ["effort"], ["tools", "prompt"]]), "wrong": pick("", "", "", "It has no prompt.")}
+            "path": pick("", "/home/me/.bloodcode/k.md"), "own": R.choice([[], ["model"], ["effort"], ["tools", "prompt"]]), "wrong": pick("", "", "", "It has no prompt.")}
 
 
 def plugin(n):
@@ -256,10 +256,10 @@ def plugin(n):
 
 
 def skill(n):
-    return {"name": n, "description": text(), "path": pick("", "/home/me/s/SKILL.md"), "on": R.random() < .6, "told": R.random() < .7, "named": R.random() < .7, "from": pick("", "user", "project", "plugin", "cheaphand", "claude"), "plugin": pick("", "p1")}
+    return {"name": n, "description": text(), "path": pick("", "/home/me/s/SKILL.md"), "on": R.random() < .6, "told": R.random() < .7, "named": R.random() < .7, "from": pick("", "user", "project", "plugin", "bloodcode", "claude"), "plugin": pick("", "p1")}
 
 
-NO_RUNTIME = "The Copilot runtime isn't installed. Run `cheaphand setup` in a terminal."
+NO_RUNTIME = "The Copilot runtime isn't installed. Run `bloodcode setup` in a terminal."
 
 
 def answer(method):
@@ -300,7 +300,7 @@ def answer(method):
             if k["name"] not in seen:
                 seen.add(k["name"])
                 ks.append(k)
-        return {"dir": "/home/me/.cheaphand/agents", "kinds": ks, "tools": [{"name": "read", "about": "reads"}, {"name": "bash", "about": "runs"}, {"name": "kb/*", "about": ""}][:R.randrange(1, 4)]}
+        return {"dir": "/home/me/.bloodcode/agents", "kinds": ks, "tools": [{"name": "read", "about": "reads"}, {"name": "bash", "about": "runs"}, {"name": "kb/*", "about": ""}][:R.randrange(1, 4)]}
     return f.get(method, lambda: {})()
 
 
@@ -493,7 +493,7 @@ FLOWS = [
     lambda: some(["command", "kinds"], ["answer", "kinds.get", answer("kinds.get")], *moves(), pick(["choose"], ["take"]), ["menu", "leap", R.randrange(6), False], pick(["choose"], ["take"]), *moves(), ["choose"], ["answer", "kinds.set", answer("kinds.set")], of("models"), ["escape"], ["back"], ["escape"], ["escape"]),
     lambda: some(["command", pick("settings", "settings model", "settings size", "settings credit")], ["answer", "settings.get", settings()], ["menu", "leap", R.randrange(40), False], pick(["choose"], ["take"]), of("models"), ["choose"], of("models"), ["escape"], ["back"], ["answer", "settings.set", settings()], ["escape"], ["escape"]),
     lambda: some(["answer", "folder.info", answer("folder.info")], ["type", *mid()], *moves(), pick(["choose"], ["complete"], ["take"]), ["type", *mid()], pick(["choose"], ["complete"]), ["say", mid()[0], False]),
-    lambda: some(["say", words(4) or "x", False], tell("busy"), of("queue"), pick(tell("error", text="It can't be reached.", way="retry"), ["escape"]), tell("idle", aborted=R.random() < .5), of("queue"), ["say", "/doctor", False], tell("tool_start", id="own-1", tool="!", args="cheaphand doctor"), of("queue"), ["command", "rename"], tell("title", text="The parser"), ["command", "rename"]),
+    lambda: some(["say", words(4) or "x", False], tell("busy"), of("queue"), pick(tell("error", text="It can't be reached.", way="retry"), ["escape"]), tell("idle", aborted=R.random() < .5), of("queue"), ["say", "/doctor", False], tell("tool_start", id="own-1", tool="!", args="bloodcode doctor"), of("queue"), ["command", "rename"], tell("title", text="The parser"), ["command", "rename"]),
     lambda: some(["say", "/plan do it", False], tell("mode", mode="plan", permissions="ask"), tell("busy"), tell("answer", text="# Plan"), tell("idle", aborted=False), of("landed"), *moves(), ["choose"]),
 ]
 

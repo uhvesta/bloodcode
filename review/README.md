@@ -1,6 +1,6 @@
 # The page with a review
 
-Our version of what CheapHand's desktop window shows of [review-base](https://github.com/uhvesta/knowledge-base): a pull request as GitHub shows it, and its files as Visual Studio Code does. It takes its data and says its wishes in plain Blood types, and knows nothing of CheapHand.
+Our version of what Bloodcode's desktop window shows of [review-base](https://github.com/uhvesta/knowledge-base): a pull request as GitHub shows it, and its files as Visual Studio Code does. It takes its data and says its wishes in plain Blood types, and knows nothing of Bloodcode.
 
 ## Three packages
 
@@ -29,7 +29,7 @@ A review has one state and one set of actions, and more than one look: `State.lo
 - does what it asks for: each `piece.asks()` is a `Request`, whose answer is an `Action`, and `piece.wishes` are for the clipboard,
 - draws it by `piece.draw(w, h, now)` whenever `piece.stale` says so, and puts `piece.frame` on the window by `easel`,
 - calls `piece.rested()` when `REST` milliseconds have gone by since `piece.hovers` last changed, for the card of a name,
-- has its own keys for `piece.define(peek)`, `piece.send(.GoBack)` and `piece.close_peek()`: F12, Alt+F12, Alt+Left and Escape in CheapHand.
+- has its own keys for `piece.define(peek)`, `piece.send(.GoBack)` and `piece.close_peek()`: F12, Alt+F12, Alt+Left and Escape in Bloodcode.
 
 The rows of a terminal are drawn by `boxes.Page.grid`, of cells that whoever reads the shell fills in.
 
@@ -44,4 +44,4 @@ The rows of a terminal are drawn by `boxes.Page.grid`, of cells that whoever rea
 
 ## What is there, and what isn't
 
-CheapHand shows one review in a piece of its window. What can't be reached from there isn't here: the lists of reviews and of comments, searches in them, stacks, tags and archives of reviews, the finishing of pull requests by hand, chips and cards of agents' sessions, the Calls panel, verdicts of an agent on its own work, and review-base's own terminal, which CheapHand hides.
+Bloodcode shows one review in a piece of its window. What can't be reached from there isn't here: the lists of reviews and of comments, searches in them, stacks, tags and archives of reviews, the finishing of pull requests by hand, chips and cards of agents' sessions, the Calls panel, verdicts of an agent on its own work, and review-base's own terminal, which Bloodcode hides.
