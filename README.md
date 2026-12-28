@@ -124,8 +124,9 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | | |
 |---|---|
 | Enter, Shift-Enter or Ctrl-J | Send, new line |
-| Esc | Closes what you opened, while nothing runs. A click anywhere in it closes it too. In a list that was opened from another one it goes back to that one. |
-| Esc, Ctrl-C | Close the chat beside the session, or stop the model or a command that you run with `!`. What waits is held, and goes along with your next message; only your own stop holds it. Esc twice with nothing typed: go back to an earlier message; with something typed: empty the box, and Up brings it back |
+| Esc | Closes what you opened. A click anywhere in it closes it too. In a list that was opened from another one it goes back to that one, and from a sub-agent or a command to the chat, while that works on. |
+| Down | At the end of the message: goes to [what is at work](#what-is-at-work). Enter opens one, x stops it, Esc goes back to typing |
+| Esc twice, Ctrl-C | Close the chat beside the session, or stop the model or a command that you run with `!`. The first Esc only says what the second one stops. What waits is held, and goes along with your next message; only your own stop holds it. With nothing at work Esc twice goes back to an earlier message, or empties the box if something is typed, and Up brings that back |
 | `1`, `2`, `3`, or Up, Down and Enter | Answer a question. No letter does: what you type goes to the model with a no, or as your own answer. Only the word yes or ok by itself is a yes |
 | Tab, Left and Right in a question | Add words to the answer, such as what else to do; for how long it holds |
 | Tab, Space and Ctrl-D where the agent asks you something | The next question, with Shift-Tab back; tick an answer; decline. Escape cancels |
@@ -139,7 +140,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Up, Ctrl-R | Take back what waits, then earlier messages of this folder, one by one; or search them |
 | `@` | Pick one of the project's files. A picture named this way is sent along; so is one that is dropped on the terminal or on the desktop's window, or that [Ctrl-V takes from the clipboard](#pictures). The model looks at one by itself when a command it runs prints `image:PATH` |
 | Drag | Select text and copy it. Hold the pointer at the top or bottom, or use the wheel, to go on past the edge. Two clicks take a word and three a line |
-| Click | Open a command, a change or a thought, and close it with a click anywhere in it; open a sub-agent, to follow it and talk to it, until Esc; pick from a list; answer a question |
+| Click | Open a command, a change or a thought, and close it with a click anywhere in it; open a sub-agent, to follow it and talk to it, or a command that runs, until Esc; pick from a list; answer a question |
 | Tab | Go from block to block. Enter opens or folds the block, Ctrl-Y copies it |
 | Ctrl-Y, `/copy` | Copy the last answer. `/copy code`, `/copy output` and `/copy command` take a part, and `/copy 2` the answer before. While you write, Ctrl-Y puts back what Ctrl-U, Ctrl-K or Ctrl-W cut |
 | Ctrl-F, `/find WORDS` | Go to where the conversation says it, the last place first. What you were writing comes back after it |
@@ -157,6 +158,8 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | `/` | Commands: [all of them](docs/commands.md) |
 
 What the model did takes one line: `Read src/cart.rs`, `Edited src/cart.rs +1 −2`, or the command and how it ended, with the reason when it failed. Under a command stands what it printed: up to five lines of that whole, and of more the first four and how many there are besides. A click or Enter on it shows all of it right there, and nothing else moves; one on a change shows that. A question always shows the whole command. The setting `details` has it `folded` to the one line, or shows `some` of any other output and change too, or `all`, from the start.
+
+<a id="what-is-at-work"></a>**What is at work** stands under the message for as long as there is any: first the chat itself, then its sub-agents and its commands, each with what it does and for how long. A command comes there after five seconds, or at once if it is in the background, and what ended stays until your next message. Down goes there, or `/tasks`, or a click. Enter opens one, over the whole window: a sub-agent with its conversation and a message box of its own, a command with its output as that comes. Esc goes back and stops nothing. `x` stops the marked one and leaves the rest.
 
 `/detach` leaves while the model goes on, and `cheaphand -c` comes back to it.
 

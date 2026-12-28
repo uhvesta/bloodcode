@@ -57,7 +57,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/delete` | Delete this session for good |
 | `/rename NAME` | Name this session. Alone it gives you the name it has, to change |
 | `/export [FILE]` | Write the conversation to a Markdown file |
-| `/tasks` | What is at work: sub-agents, tool calls, commands in the background and what is scheduled, each with what it does and for how long. `x` stops one and leaves the rest, Enter opens it: a sub-agent as a conversation of its own, in which you can talk to it, and a command with its output as that comes. Left and Right, or Ctrl-[ and Ctrl-] in the desktop app, go to the others, and Esc goes back while it works on |
+| `/tasks` | What is at work: sub-agents, tool calls, commands in the background and what is scheduled, each with what it does and for how long. `x` stops one and leaves the rest, Enter opens it: a sub-agent as a conversation of its own, in which you can talk to it, and a command with its output as that comes. Left and Right, or Ctrl-[ and Ctrl-] in the desktop app, go to the others, and Esc goes back while it works on. In the terminal it goes to [the list under the message](../README.md#what-is-at-work), which is there all the time but for what is scheduled |
 | `/every TIME MESSAGE` | Send a message again and again, such as /every 10m |
 | `/after TIME MESSAGE` | Send a message once, later |
 | `/schedules` | Messages that are sent later |
@@ -103,7 +103,7 @@ What you send while the model works, or while it writes a summary, stands over t
 
 - **Up** in the empty box brings the last of it back to edit: a message with all that joined it, a command, or the choice of another model. When the model got it at that moment, it says so.
 - **Alt-M** sends what is typed and what waits right now, without waiting for the turn, which stops where it is. A command that runs is stopped with it. A sub-agent isn't: it goes on in the background, and the model hears of it once it is done. A summary is given up, and the conversation stays as it was. The line under what waits says which of these it is. In the window, `Send now` beside that line sends only what waits, and leaves alone what you are writing. In the terminal Ctrl-Enter does it too, where the terminal tells it from Enter, and so does Ctrl-X Ctrl-S. A question that waits for your yes counts as not answered, and what it was about isn't done.
-- **Esc** stops the turn and sends nothing: what waits is held, and goes with your next message. Where something else ended the turn, such as a crash or `/quit`, what waits goes by itself once the session is open again.
+- **Esc**, in the terminal pressed twice, stops the turn and sends nothing: what waits is held, and goes with your next message. Where something else ended the turn, such as a crash or `/quit`, what waits goes by itself once the session is open again.
 - **Another model** shows as `old → new, queued` at the bottom until it is there, and a line in the conversation says when it is. Picking the one that is there drops the change, and a third one takes its place.
 
 In the desktop app `/clear` waits for nothing: it opens a new session, and the one before works on.
