@@ -185,7 +185,7 @@ impl D {
         let t = &self.tree;
         let mut out = vec![json!(["tree", t.at, t.sum(), intents::run_line(&t.all), t.is_used()])];
         for r in t.rows() {
-            out.push(json!(["row", r.id, r.deep, r.title, r.mark.word(), r.open, r.next, r.needs, r.settle, r.unread, r.says, r.through]));
+            out.push(json!(["row", r.id, r.deep, r.title, r.mark.word(), r.open, r.next, r.unread, r.says, r.through]));
         }
         for w in &t.all.inbox {
             out.push(json!(["inbox", intents::why_line(&w.why), intents::path_of(&t.all, w)]));
