@@ -48,7 +48,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - The view of intents, the chat that goes along (`@ask`), due dates, what an agent shows, the agent that tries it, chains of pull requests and what agents begin by themselves are only here. With the setting `intents` off there are no intents at all, and with it on the sessions, their tree and the inbox are as in the Rust app.
 - `/intent` makes the chat itself an intent. In the Rust app it opens the chat beside it that finds out what to build, which is `@intent` here. `/intents` opens the view of intents, and `/tree` the tree of sessions.
 - `@ask` in the message box opens a chat. In the Rust app it only answers comments on a change, which it does here as well.
-- An intent can be written as Markdown, with a title and headings, and is read like one with lines such as `Done when:`.
+- An intent is a page of Markdown with versions, and nothing has to stand in it. One with lines such as `Done when:`, as the Rust app and earlier versions kept them, becomes a page with headings when the server starts. Its first version is what it was, and the file stays as `intents.json.before-pages`.
 - An agent begins with an intent that was signed off without Run, and has shown something of it before it says that it is done.
 
 ## Going back

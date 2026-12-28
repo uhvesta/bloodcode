@@ -128,6 +128,9 @@ Each line has three marks:
 | `sessions/` · the conversations of the runtime, with their events; the runtime writes them, so only which there are is compared, not what is in them | x | x | ~ |
 | `trust.json` · what was trusted, file by file | x | x | x |
 | `intents.json` · with `todo.json` taken over | x | x | x |
+| `intents.json.before-pages` · ours alone: the file as an earlier version kept it, before its intents became pages | x | x |  |
+| `sessions/ID/versions.json` · ours alone: the versions of the page of an intent | x | x |  |
+| `sessions/ID/started.md` · ours alone: the page as its user stands behind it, for the model that judges a piece | x | x |  |
 | `snapshots/` · copies of a project's files, in Git | x | x | x |
 | `moves/` · sessions under way to another machine | x | x | x |
 | `spaces/` · folders that were made for sessions | x | x | x |
@@ -596,6 +599,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.add` · `session`. It is a draft, and nothing starts for it before it is opened or taken up | x | x | x |
 | `intents.make` · ours alone: makes an ordinary session one with an intent, signed off | x | x |  |
 | `intents.chat` · ours alone: a new session that belongs to an intent | x | x |  |
+| `intents.history` · ours alone: the versions of a page, without their texts | x | x |  |
+| `intents.version` · ours alone: one of them, and what is different to the one before, word by word | x | x |  |
 | `intents.look` · ours alone: how the pull requests of all intents are now | x | x |  |
 | `intents.change` · `session`, `change`: `{"do": ...}` with `title` (`text`), `text` (`text`), `ready` (`under`: with all under it that say … | x | x | x |
 | `intents.get` · `intents`, `run` (whether agents take what is next), `at_once` (how many may work at the same time), `paused` (why it … | x | x | x |
@@ -807,13 +812,17 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `about.change: prompt` · Instructions for its agent alone, or none any more without a text. | x | x | x |
 | `intents.change: title` | x | x | x |
 | `intents.change: text` · Without any text it is a draft again. | x | x | x |
-| `intents.change: ready` · An agent may begin. It has to say what done means. With `under`, all under it that say so are ready as well. | x | x | x |
+| `intents.change: ready` · An agent may begin. With `under`, all under it that have a page are ready as well. Ours asks only about an empty one, and takes `anyway`. | x | x | x |
 | `intents.change: draft` | x | x | x |
 | `intents.change: move` · Under another session, or to the top without `parent`; before another one there, or to the end. | x | x | x |
 | `intents.change: agree` · Yes, it is done. | x | x | x |
 | `intents.change: not_yet` · No, and what is missing. The agent goes on. | x | x | x |
 | `intents.change: reopen` · One that was done is open again. | x | x | x |
 | `intents.change: sign_off` · ours alone: its user signs off what it says, so an agent begins | x | x |  |
+| `intents.change: undone` · ours alone: the yes to it is taken back | x | x |  |
+| `intents.change: back` · ours alone: an earlier version of its page is the newest again | x | x |  |
+| `intents.change: take` · ours alone: what its agent suggested goes into the page | x | x |  |
+| `intents.change: leave` · ours alone: what its agent suggested doesn't | x | x |  |
 | `intents.change: send_back` · ours alone: what an agent proposed isn't right yet, and why | x | x |  |
 | `intents.change: land` · ours alone: it is done, and its pull requests land in their order | x | x |  |
 | `intents.change: due` · ours alone: the day it is due, or none | x | x |  |
