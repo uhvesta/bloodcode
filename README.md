@@ -145,7 +145,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Ctrl-Y, `/copy` | Copy the last answer. `/copy code`, `/copy output` and `/copy command` take a part, and `/copy 2` the answer before. While you write, Ctrl-Y puts back what Ctrl-U, Ctrl-K or Ctrl-W cut |
 | Ctrl-F, `/find WORDS` | Go to where the conversation says it, the last place first. What you were writing comes back after it |
 | Ctrl-O, Ctrl-T | Show all that was done in full, or fold it again; the same for thoughts |
-| Wheel, PgUp, PgDn, Home, End | Scroll. The line above the message says when there is new text below |
+| Wheel, PgUp, PgDn, Home, End | Scroll. Above the message stands how many lines are left to the end, and whether new text came there. A click on it goes there, as End does |
 | Ctrl-G | Write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Ctrl-X P, `/pair` | See what the agent writes beside the conversation, letter by letter, in a window that is 110 columns wide or more. A click on a file shows that one, the wheel leaves the agent, and Ctrl-X F goes along with it again. The setting `pair` opens it from the start |
 | Ctrl-X G, `/go` | Go to a review or another session, from one list. Ctrl-X L, or `/go -`, goes back to the session before, and there again |
