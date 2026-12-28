@@ -58,10 +58,35 @@ priv fn run(program: str, args: Vec<str>, env: Map<str, str>, input: str) -> rt.
     rt.Program { args: argv, env: .Some(all), input: input.clone() }.run()?
 }
 
-/// What GitHub answers, by the sign-in that `gh` has.
+/// The hosts that `gh` is signed in to, or none where it doesn't say, as one before 2.81.
+fn hosts(env: Map<str, str>) -> Vec<str> needs { rt.World } {
+    let .Ok(out) = try run("gh", ["auth", "status", "--json", "hosts"], env, "") else { return [] }
+    let v = (try serde.parse(out.out)).ok() ?? return []
+    let .Object { keys, .. } = v.under("hosts") else { return [] }
+    let all: Vec<str> = []
+    for i in 0..keys.len() { all.push(keys[i].clone()) }
+    all
+}
+
+/// What says to `gh` at which host something is.
+fn at_host(host: str) -> Vec<str> { if host == "" || host == protocol.GITHUB { [] } else { ["--hostname", host[0..].clone()] } }
+
+/// What GitHub answers, by the sign-in that `gh` has. In `repos/…` a repository stands by its whole
+/// name, with its host.
 priv fn gh(env: Map<str, str>, args: Vec<str>, input: str, what: str) -> str needs { rt.World } fails { protocol.RpcError } {
     let all: Vec<str> = ["api"]
-    all.append_cloned(args)
+    let far = ""
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if i > 0 && args[i - 1] == "--hostname" { far = a.clone() }
+        if text.strip_prefix(a, "repos/") is .Some(rest) {
+            let (host, there) = protocol.host_of(rest.to_owned())
+            if host != protocol.GITHUB { far = host.clone(); all.append_move(at_host(host)); a = "repos/$there" }
+        }
+        all.push(a)
+    }
+    // The address may be anybody's, and what `gh` signs in with goes to no host that its user didn't.
+    if far != "" && !hosts(env).contains(far) { fail failed("You aren't signed in to $far here. Run gh auth login --hostname $far, then try again.") }
     let out = run("gh", all, env, input) catch { _ =>
         fail failed("GitHub's program gh isn't installed. Get it from cli.github.com and run gh auth login, then try again.")
     }
@@ -138,57 +163,14 @@ priv fn commit(c: std.json.Value) -> protocol.Commit {
     protocol.Commit { sha: c.text("sha").to_owned(), by, at: agent.time_of(text_in(c, "commit/author/date")), subject: if lines.is_empty() { "" } else { text.one_line(lines[0]) } }
 }
 
-/// What makes a pull request one of the list, in the words that GitHub searches by. `review-requested`
-/// also finds those that a team was asked for.
-priv const LISTED: [(str, protocol.PullWhy); 4] = [("author", .Asked), ("user-review-requested", .Asked), ("assignee", .Assigned), ("review-requested", .Team)]
-
-/// The user's own pull requests that are open, and those of others that wait for them. None is there
-/// twice.
+/// The user's own pull requests that are open, and those of others that wait for them.
 fn list(env: Map<str, str>) -> protocol.PullList needs { rt.World } fails { protocol.RpcError } {
     let out = protocol.PullList {}
-    let seen: Set<str> = Set.new()
-    let all = found(env, 0)
-    for i in 0..all.len() {
-        for p in all[i].clone()? {
-            if !seen.insert(p.name.clone()) { continue }
-            if i == 0 { out.mine.push(p.clone()) } else { out.reviews.push(protocol.PullEntry { why: LISTED[i].1, ..p.clone() }) }
-        }
-    }
-    out
-}
-
-/// What each of `LISTED` finds, from this one on, all asked at the same time.
-priv fn found(env: Map<str, str>, from: u64) -> Vec<Result<Vec<protocol.PullEntry>, protocol.RpcError>> needs { rt.World } {
-    if from == LISTED.len() { return [] }
-    let of = LISTED[from].0.clone()
-    match std.sys.Thread.spawn((env.clone(), of.clone()), rt.named("pulls"), { move at => try find(at.0, at.1) }) {
-        .Ok(t) => {
-            let rest = found(env, from + 1)
-            let out = [std.sys.Thread.join(move t)]
-            out.append_move(move rest)
-            out
-        }
-        .Err(_) => {
-            let out = [try find(env, of)]
-            out.append_move(found(env, from + 1))
-            out
-        }
-    }
-}
-
-priv fn find(env: Map<str, str>, of: str) -> Vec<protocol.PullEntry> needs { rt.World } fails { protocol.RpcError } {
-    let args: Vec<str> = ["-X", "GET", "search/issues", "-f", "q=is:pr is:open archived:false $of:@me", "-f", "sort=updated", "-f", "per_page=50"]
-    let v = gh_json(env, args, "", "list of them")?
-    let out: Vec<protocol.PullEntry> = []
-    for one in v.list("items") {
-        let .Some((_, repo)) = text.split_once(one.text("repository_url"), "/repos/") else { continue }
-        // Only what is before a third one counts.
-        let repo = if text.split_once(repo, "/repos/") is .Some((a, _)) { a.to_owned() } else { repo.to_owned() }
-        let .Some(number) = one.get_view("number") else { continue }
-        let .Some(n) = number.as_u64() else { continue }
-        let at = agent.time_of(one.text("updated_at"))
-        let now = agent.now_ms()
-        out.push(protocol.PullEntry { name: "$repo#$n", title: text.one_line(one.text("title")), by: text_in(one, "user/login"), draft: one.flag("draft"), ago: if now > at { now - at } else { 0 } })
+    let (all, trouble) = server.waiting.ask(env, [], ["asked", "assigned", "team"], [])?
+    if all.is_empty() && trouble != "" { fail failed(trouble) }
+    for w in all {
+        let p = protocol.PullEntry { name: w.pull.name.clone(), title: w.pull.title.clone(), by: w.pull.by.clone(), draft: w.pull.state is .Draft, ago: w.ago, why: w.why }
+        if w.own { out.mine.push(p) } else { out.reviews.push(p) }
     }
     out
 }
@@ -284,7 +266,7 @@ priv fn clone_into(space: str, env: Map<str, str>, repo: str, n: u64, base: str,
     // All files, but of two commits: the rest is most of a large repository. One without old files
     // would fetch them over the network whenever something looks at them, which has to be asked about.
     let _ = git_or(env, space, ["init", "--quiet", at.clone()])?
-    let _ = git_or(env, at, ["remote", "add", "--no-tags", "-t", base.clone(), "origin", "https://github.com/$repo.git"])?
+    let _ = git_or(env, at, ["remote", "add", "--no-tags", "-t", base.clone(), "origin", "${protocol.repo_url(repo)}.git"])?
     fetch(env, at, n, base, from, true)?
     let _ = git_or(env, at, ["checkout", "--quiet", "--no-track", "-B", "pull-$n", branch_of(n)])?
     let head = git_or(env, at, ["rev-parse", "HEAD"])?
