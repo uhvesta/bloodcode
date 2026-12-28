@@ -1,0 +1,120 @@
+/// How local pull requests land, and how those that stand on one follow it.
+namespace server.prs
+
+priv fn why(e: agent.CantLand) -> protocol.RpcError { protocol.RpcError.failed(match e { .Because(w) => w.clone(), .Conflicts(all) => "These files were changed on both sides: ${std.text.join(all, ", ")}." }) }
+
+priv fn at_shelf(r: Result<(), agent.Why>) fails { protocol.RpcError } { if r is .Err(e) { fail protocol.RpcError.failed("${e.text}.") } }
+
+/// The open ones on a shelf that go into this branch.
+priv fn above(dir: str, on: str, branch: str) -> Vec<Entry> needs { std.sys.Fs } {
+    if branch == "" { return [] }
+    (read_shelf(dir, on) ?? []).filter({ e => e.is_live() && e.base == branch && e.head != branch })
+}
+
+/// The commits of those that go into `branch` are to go on top of `onto`, but for what came before
+/// `from`.
+priv fn above_follow(shelf: server.Shelf, home: str, dir: str, on: str, branch: str, from: str, onto: str) needs { rt.World } {
+    for e in above(dir, on, branch) {
+        if e.head == "" { continue }
+        let _ = try change_kept(shelf, home, protocol.local_name(on, e.number), { mut k =>
+            // One that didn't follow the last time still stands on what was there before that.
+            k.follows = .Some(Follows { from: if k.follows is .Some(f) { f.from.clone() } else { from.clone() }, onto: onto.clone() })
+        })
+    }
+}
+
+/// Lands a local one on the branch that it goes into. With `anyway` it goes without what isn't
+/// committed yet.
+fn land(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, anyway: bool) -> protocol.Landing needs { rt.World } fails { protocol.RpcError } {
+    let e = entry_of(env, name)?
+    let k = load(home, name)
+    let (on, _) = protocol.local_of(name) ?? ("", 0)
+    let dir = shelves(env)
+    if !e.is_live() { fail protocol.RpcError.failed("It is ${e.state} already.") }
+    if e.patch { fail protocol.RpcError.failed("It is a diff without a branch. Apply it where you want it.") }
+    if e.head == "" { fail protocol.RpcError.failed("Nothing of it is committed yet.") }
+    if e.base == "" || e.base == "HEAD" { fail protocol.RpcError.failed("It has no branch to land on.") }
+    let known = all(shelf, home, env)
+    if known.find({ p => p.name == name }) is .Some(p) && protocol.needs_first(protocol.grouped(known), p) is .Some(first) {
+        fail protocol.RpcError.failed("It stands on ${protocol.Pull { name: first }.number()}, which has to land first.")
+    }
+    let at = if there(k.git) != "" { k.git.clone() } else if there(k.root) != "" { k.root.clone() } else { fail protocol.RpcError.failed("Its repository isn't here any more.") }
+    let w = agent.worktree_of(at, e.head) ?? ""
+    let n: u64 = if anyway || w == "" { 0 } else { agent.uncommitted_in(w) }
+    if n > 0 {
+        fail protocol.RpcError.failed("${text.plural(n, "file")} in $w ${if n == 1 { "isn't" } else { "aren't" }} committed, so ${if n == 1 { "it" } else { "they" }} would stay behind.")
+    }
+    let tip = agent.commit_of(at, e.head) ?? ""
+    let done = agent.land(at, e.base, e.head, e.title, e.body) catch { no => {
+        if no is .Conflicts(files) { return protocol.Landing { into: e.base.clone(), conflicts: files.clone() } }
+        fail why(no)
+    } }
+    let up = above(dir, on, e.head)
+    let names = up.map({ u => protocol.local_name(on, u.number) })
+    at_shelf(try change_shelf(dir, on, { mut b =>
+        if b.find(e.number) is .Some(now) { b.put(Entry { state: "merged", range: done.range.clone(), ..now }) }
+        for u in up { if b.find(u.number) is .Some(now) { b.put(Entry { base: e.base.clone(), ..now }) } }
+    }))?
+    change_kept(shelf, home, name, { mut k => k.landed = .Some(Landed { into: e.base.clone(), before: done.before.clone(), after: done.after.clone(), at: agent.now_ms(), above: names.clone() }); k.follows = .None })?
+    for u in names { change_kept(shelf, home, u, { mut k =>
+        k.against = e.base.clone()
+        // Its commits are in there as they were, unless they became one.
+        if done.squashed { k.follows = .Some(Follows { from: if k.follows is .Some(f) { f.from.clone() } else { tip.clone() }, onto: e.base.clone() }) }
+        else if k.follows is .Some(f) { k.follows = .Some(Follows { from: f.from.clone(), onto: e.base.clone() }) }
+    })? }
+    server.tree.pull_is(shelf, home, name, e.title, e.body, .Some(true))
+    protocol.Landing { into: e.base.clone(), above: names }
+}
+
+/// Takes that back while nothing else is on the branch.
+fn unland(shelf: server.Shelf, home: str, env: Map<str, str>, name: str) needs { rt.World } fails { protocol.RpcError } {
+    let e = entry_of(env, name)?
+    let k = load(home, name)
+    let (on, _) = protocol.local_of(name) ?? ("", 0)
+    let l = k.landed ?? fail protocol.RpcError.failed("It didn't land from here.")
+    agent.unland(k.git, l.into, l.before, l.after) catch { e => fail why(e) }
+    at_shelf(try change_shelf(shelves(env), on, { mut b =>
+        if b.find(e.number) is .Some(now) { b.put(Entry { state: "open", range: "", ..now }) }
+        for u in l.above { if protocol.local_of(u) is .Some((_, n)) && b.find(n) is .Some(now) && now.is_live() { b.put(Entry { base: e.head.clone(), ..now }) } }
+    }))?
+    change_kept(shelf, home, name, { mut k => k.landed = .None })?
+    for u in l.above { change_kept(shelf, home, u, { mut k => k.against = e.head.clone() })? }
+    server.tree.pull_is(shelf, home, name, e.title, e.body, .Some(false))
+}
+
+/// One that followed what it stands on, or can't.
+@derive(Eq, Show)
+struct Followed { session: str, title: str, branch: str, onto: str, files: Vec<str>, why: str }
+
+/// Has those follow whose turn it is, the lowest first. In `busy` are the sessions that are at work: a
+/// branch isn't moved under them.
+fn follow(shelf: server.Shelf, home: str, env: Map<str, str>, busy: Vec<str>) -> Vec<Followed> needs { rt.World } {
+    let out: Vec<Followed> = []
+    let done: Set<str> = Set.new()
+    while true {
+        let all = all_kept(home).filter({ k => k.follows is .Some(_) && !done.contains(k.name) })
+        // What it goes on top of has to stand still first.
+        let next = all.find({ k => !(k.follows is .Some(f) && all.any({ o => o.name != k.name && o.git == k.git && o.branch == f.onto })) })
+        let k = next ?? return out
+        let _ = done.insert(k.name.clone())
+        let .Some(f) = k.follows else { continue }
+        let .Ok(e) = try entry_of(env, k.name) else { continue }
+        if !e.is_live() || e.head == "" { let _ = try change_kept(shelf, home, k.name, { mut k => k.follows = .None }); continue }
+        let to = owner_now(shelf, home, k, Now.read(shelf, home))
+        if busy.contains(to) { continue }
+        let (on, _) = protocol.local_of(k.name) ?? continue
+        let was = agent.commit_of(k.git, e.head) ?? continue
+        let came = try agent.restack(k.git, e.head, f.from, f.onto)
+        let (files, why): (Vec<str>, str) = match came { .Err(.Conflicts(all)) => (all.clone(), ""), .Err(.Because(w)) => ([], w.clone()), .Ok(_) => ([], "") }
+        let moved = came == .Ok(true)
+        let _ = try change_kept(shelf, home, k.name, { mut k =>
+            if came is .Ok(_) { k.follows = .None }
+            k.tip = agent.commit_of(k.git, e.head) ?? k.tip.clone()
+            k.stuck = files.clone()
+        })
+        if moved { above_follow(shelf, home, shelves(env), on, e.head, was, e.head) }
+        // They hear of the same files once.
+        if moved || !files.is_empty() && files != k.stuck { out.push(Followed { session: to, title: e.title.clone(), branch: e.head.clone(), onto: f.onto.clone(), files, why }) }
+    }
+    out
+}

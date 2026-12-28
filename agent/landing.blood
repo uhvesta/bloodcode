@@ -1,0 +1,119 @@
+/// How a branch lands on another one, here and without GitHub: the way the repository does it, and
+/// without ever touching what isn't committed.
+namespace agent.landing
+
+/// Why it didn't.
+@derive(Eq, Show)
+pub enum agent.CantLand {
+    /// These files were changed on both sides.
+    Conflicts(Vec<str>)
+    Because(str)
+}
+
+/// The branch that something landed on, before and after, and the commits that did.
+@derive(Eq, Show)
+pub struct agent.HasLanded { pub before: str, pub after: str, pub range: str, pub squashed: bool }
+
+/// So many commits of a branch say how things land there.
+priv const LAST: str = "-60"
+
+priv fn run(at: str, args: Vec<str>) -> rt.Ran needs { rt.World } fails { agent.CantLand } {
+    let p = agent.spaces.git_in(at)
+    p.args.append_cloned(args)
+    p.run() catch { e => fail .Because("Git can't be started: ${rt.io_told(e)}.") }
+}
+
+/// What it says, or what is wrong.
+priv fn told(at: str, args: Vec<str>) -> str needs { rt.World } fails { agent.CantLand } {
+    let r = run(at, args)?
+    if r.ok { return text.trim(r.out).to_owned() }
+    let why = "it doesn't say why"
+    for l in text.lines(r.err) { if !text.is_blank(l) { why = text.trim(l).to_owned(); break } }
+    for front in ["fatal: ", "error: "] { if text.strip_prefix(why, front) is .Some(w) { why = w.to_owned() } }
+    fail .Because("Git doesn't do it: $why.")
+}
+
+/// The worktree that has the branch checked out, if one does.
+pub fn agent.worktree_of(at: str, branch: str) -> Option<str> needs { rt.World } {
+    let all = agent.spaces.git(at, ["worktree", "list", "--porcelain"])?
+    let now = ""
+    for l in text.lines(all) {
+        if text.strip_prefix(l, "worktree ") is .Some(w) { now = w.to_owned() }
+        if l == "branch refs/heads/$branch" { return .Some(now) }
+    }
+    .None
+}
+
+/// How many files of a checkout are changed and not committed.
+pub fn agent.uncommitted_in(at: str) -> u64 needs { rt.World } { text.lines(agent.spaces.git(at, ["status", "--porcelain", "--ignore-submodules=dirty"]) ?? "").len() }
+
+/// Has a branch stand at another commit. Where it is checked out its files follow, and Git refuses if
+/// one of those isn't committed.
+priv fn move_branch(at: str, branch: str, from: str, to: str, forward: bool) needs { rt.World } fails { agent.CantLand } {
+    if from == to { return }
+    let .Some(w) = agent.worktree_of(at, branch) else { let _ = told(at, ["update-ref", "refs/heads/$branch", to.clone(), from.clone()])?; return }
+    let args: Vec<str> = if forward { ["-c", "core.hooksPath=/dev/null", "merge", "--ff-only", "--quiet", to.clone()] } else { ["reset", "--keep", "--quiet", to.clone()] }
+    if run(w, args)?.ok { return }
+    fail .Because("$branch is checked out in $w, where a file that this changes isn't committed. Commit or stash it there first.")
+}
+
+/// The tree of both, or the files that were changed on both sides.
+priv fn joined(at: str, base: str, head: str) -> str needs { rt.World } fails { agent.CantLand } {
+    let r = run(at, ["merge-tree", "--write-tree", "--name-only", "--no-messages", base.clone(), head.clone()])?
+    let lines = [text.trim(l).to_owned() for l in text.lines(r.out) if !text.is_blank(l)]
+    if r.ok && !lines.is_empty() { return lines[0].clone() }
+    if lines.len() < 2 { fail .Because("Git here can't merge without a checkout. It takes version 2.38 or later.") }
+    lines.drop_front(1)
+    lines.sort()
+    lines.dedup()
+    fail .Conflicts(lines)
+}
+
+/// Lands `head` on the branch `base`, with a title and what there is to say: by a merge where that is
+/// how the branch grew, and else in a line with it. `at` is the repository.
+pub fn agent.land(at: str, base: str, head: str, title: str, body: str) -> agent.HasLanded needs { rt.World } fails { agent.CantLand } {
+    let before = agent.commit_of(at, "refs/heads/$base") ?? fail .Because("There is no branch $base to land on.")
+    let tip = agent.commit_of(at, "refs/heads/$head") ?? fail .Because("There is no branch $head any more.")
+    let from = told(at, ["merge-base", before.clone(), tip.clone()])?
+    if from == tip { fail .Because("All of $head is in $base already.") }
+    let said = "$title${if text.is_blank(body) { "" } else { "\n\n${text.trim(body)}" }}"
+    let merges = told(at, ["log", "--merges", "--first-parent", LAST.clone(), "--format=%H", before.clone(), "--"])? != ""
+    let ahead = from == before
+    let (after, squashed) = if merges {
+        (told(at, ["commit-tree", joined(at, before, tip)?, "-p", before.clone(), "-p", tip.clone(), "-m", "Merge branch '$head': $said"])?, false)
+    } else if ahead { (tip.clone(), false) } else {
+        (told(at, ["commit-tree", joined(at, before, tip)?, "-p", before.clone(), "-m", said])?, true)
+    }
+    move_branch(at, base, before, after, true)?
+    agent.HasLanded { before, after, range: "$from..$tip", squashed }
+}
+
+/// Takes back what landed, while the branch still stands there.
+pub fn agent.unland(at: str, base: str, before: str, after: str) needs { rt.World } fails { agent.CantLand } {
+    if agent.commit_of(at, "refs/heads/$base") != .Some(after.clone()) { fail .Because("Something else is on $base since then.") }
+    move_branch(at, base, after, before, false)?
+}
+
+/// Puts the commits that `branch` has since `from` on top of `onto`, in a worktree that nobody sees.
+/// Whether there was anything to do.
+pub fn agent.restack(at: str, branch: str, from: str, onto: str) -> bool needs { rt.World } fails { agent.CantLand } {
+    let was = agent.commit_of(at, "refs/heads/$branch") ?? fail .Because("There is no branch $branch any more.")
+    let to = agent.commit_of(at, onto) ?? fail .Because("There is no $onto any more.")
+    if run(at, ["merge-base", "--is-ancestor", to.clone(), was.clone()])?.ok { return false }
+    let tmp = rt.Own.env().lookup("TMPDIR") ?? "/tmp"
+    let id = std.Uuid.v4() catch { _ => fail .Because("There is no name for a folder.") }
+    let apart = std.path.join(tmp, "bloodcode-${id.text().replace("-", "")}")
+    let _ = told(at, ["worktree", "add", "--quiet", "--detach", apart.clone(), was.clone()])?
+    defer { let _ = agent.spaces.git(at, ["worktree", "remove", "--force", apart.clone()]) }
+    let since = if agent.commit_of(at, from) is .Some(c) && (run(at, ["merge-base", "--is-ancestor", c.clone(), was.clone()])?.ok) { c } else { told(at, ["merge-base", to.clone(), was.clone()])? }
+    let r = run(apart, ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "rebase", "--quiet", "--onto", to, since])?
+    if !r.ok {
+        let files = [l.to_owned() for l in text.lines(agent.spaces.git(apart, ["diff", "--name-only", "--diff-filter=U"]) ?? "")]
+        let _ = agent.spaces.git(apart, ["rebase", "--abort"])
+        if files.is_empty() { let _ = told(apart, ["status"])?; fail .Because("Git can't put $branch on $onto: ${text.trim(r.err)}") }
+        fail .Conflicts(files)
+    }
+    let now = agent.commit_of(apart, "HEAD") ?? fail .Because("Git lost what it did.")
+    move_branch(at, branch, was, now, false)?
+    true
+}

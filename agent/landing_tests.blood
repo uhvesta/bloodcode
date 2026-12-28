@@ -1,0 +1,111 @@
+namespace agent.landing_tests
+
+priv struct Repo { at: str }
+
+priv fn Repo.git(r: Repo, args: Vec<str>) -> str needs { rt.World } {
+    let all: Vec<str> = ["git", "-C", r.at.clone()]
+    all.append_cloned(args)
+    let git = rt.Program { args: all }
+    let out = git.run() ?? rt.Ran { ok: false, out: "", err: "Git is missing" }
+    if !out.ok { assert out.err == "" }
+    text.trim(out.out).to_owned()
+}
+
+priv fn Repo.commit(r: Repo, name: str, whole: str) needs { rt.World } {
+    let _ = try rt.write_into(std.path.join(r.at, name), whole)
+    let _ = r.git(["add", "."])
+    let _ = r.git(["commit", "-qm", "Change $name"])
+}
+
+priv fn repo(t: std.r#test.TempDir) -> Repo needs { rt.World } {
+    let r = Repo { at: t.path() }
+    let _ = r.git(["init", "-qb", "main"])
+    let _ = r.git(["config", "user.name", "Ada"])
+    let _ = r.git(["config", "user.email", "a@b.c"])
+    r.commit("a.txt", "one\n")
+    r
+}
+
+priv fn none() -> agent.HasLanded { agent.HasLanded { before: "", after: "", range: "", squashed: false } }
+
+test "a branch lands as the repository does it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        let r = repo(t)
+        let _ = r.git(["switch", "-qc", "mail"])
+        r.commit("mail.txt", "mail\n")
+        // A line stays a line.
+        let done = agent.land(r.at, "main", "mail", "Mail", "Why.") catch { _ => none() }
+        assert !done.squashed && r.git(["rev-parse", "main"]) == r.git(["rev-parse", "mail"]) && done.range == "${done.before}..${done.after}"
+        // Once there is something else on it, it is one commit.
+        let _ = r.git(["switch", "-qc", "total", done.before.clone()])
+        r.commit("total.txt", "1\n")
+        r.commit("total.txt", "2\n")
+        let _ = r.git(["switch", "-q", "main"])
+        // What isn't committed there stays.
+        let _ = try rt.write_into(std.path.join(r.at, "a.txt"), "mine\n")
+        let two = agent.land(r.at, "main", "total", "Total", "Why.") catch { _ => none() }
+        assert two.squashed && r.git(["log", "-1", "--format=%s|%b|%P", "main"]).replace("\n", "") == "Total|Why.|${done.after}" && r.git(["status", "--porcelain"]) == "M a.txt"
+        assert agent.text_of_file(std.path.join(r.at, "total.txt")) == .Some("2\n")
+        // It can be taken back, until something else is there.
+        assert (try agent.unland(r.at, "main", two.before, two.after)) is .Ok(_)
+        assert r.git(["rev-parse", "main"]) == done.after && r.git(["status", "--porcelain"]) == "M a.txt"
+        assert (try agent.unland(r.at, "main", two.before, two.after)) is .Err(_)
+        // A file that isn't committed is never written over.
+        let _ = r.git(["checkout", "-q", "a.txt"])
+        let _ = r.git(["switch", "-qc", "loud"])
+        r.commit("a.txt", "ONE\n")
+        let _ = r.git(["switch", "-q", "main"])
+        let _ = try rt.write_into(std.path.join(r.at, "a.txt"), "mine\n")
+        assert (try agent.land(r.at, "main", "loud", "Loud", "")) is .Err(.Because(why)) && why.contains("isn't committed")
+        assert agent.text_of_file(std.path.join(r.at, "a.txt")) == .Some("mine\n") && r.git(["rev-parse", "main"]) == done.after
+        // Where there are merges it is one, also while something else is checked out.
+        let _ = r.git(["checkout", "-q", "a.txt"])
+        let _ = r.git(["merge", "-q", "--no-ff", "-m", "Merge total", "total"])
+        let _ = r.git(["switch", "-q", "total"])
+        let three = agent.land(r.at, "main", "loud", "Loud", "") catch { _ => none() }
+        assert r.git(["log", "-1", "--format=%s", "main"]) == "Merge branch 'loud': Loud" && r.git(["show", "main:a.txt"]) == "ONE"
+        assert (try agent.land(r.at, "main", "loud", "Loud", "")) is .Err(.Because(why)) && why.contains("already")
+        let _ = r.git(["switch", "-qc", "quiet", three.before])
+        r.commit("a.txt", "1\n")
+        assert (try agent.land(r.at, "main", "quiet", "Quiet", "")) == .Err(.Conflicts(["a.txt"]))
+        t.close()?
+    }
+}
+
+test "what stands on a branch follows it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        let r = repo(t)
+        let _ = r.git(["switch", "-qc", "mail"])
+        r.commit("mail.txt", "mail\n")
+        let from = r.git(["rev-parse", "HEAD"])
+        let _ = r.git(["switch", "-qc", "total"])
+        r.commit("total.txt", "1\n")
+        // The lower one is written anew.
+        let _ = r.git(["switch", "-q", "mail"])
+        let _ = try rt.write_into(std.path.join(r.at, "mail.txt"), "mail for all\n")
+        let _ = r.git(["commit", "-qa", "--amend", "-m", "Mail"])
+        assert (try agent.restack(r.at, "total", from, "mail")) == .Ok(true)
+        assert (try agent.restack(r.at, "total", from, "mail")) == .Ok(false)
+        assert r.git(["log", "--format=%s", "main..total"]) == "Change total.txt\nMail" && r.git(["show", "total:mail.txt"]) == "mail for all"
+        assert r.git(["branch", "--show-current"]) == "mail" && text.lines(r.git(["worktree", "list"])).len() == 1
+        // Checked out, with something that isn't committed, it follows and that stays.
+        let was = r.git(["rev-parse", "mail"])
+        r.commit("a.txt", "two\n")
+        let _ = r.git(["switch", "-q", "total"])
+        let _ = try rt.write_into(std.path.join(r.at, "total.txt"), "mine\n")
+        assert (try agent.restack(r.at, "total", was, "mail")) == .Ok(true)
+        assert agent.text_of_file(std.path.join(r.at, "a.txt")) == .Some("two\n") && agent.text_of_file(std.path.join(r.at, "total.txt")) == .Some("mine\n")
+        // One that was changed on both sides is left as it is.
+        let _ = r.git(["checkout", "-q", "total.txt"])
+        r.commit("a.txt", "three\n")
+        let now = r.git(["rev-parse", "total"])
+        let was = r.git(["rev-parse", "mail"])
+        let _ = r.git(["switch", "-q", "mail"])
+        r.commit("a.txt", "four\n")
+        assert (try agent.restack(r.at, "total", was, "mail")) == .Err(.Conflicts(["a.txt"]))
+        assert r.git(["rev-parse", "total"]) == now && text.lines(r.git(["worktree", "list"])).len() == 1
+        t.close()?
+    }
+}
