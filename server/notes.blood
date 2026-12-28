@@ -7,6 +7,8 @@ struct Notes {
     session: str = ""
     /// Where the files are that no checkout is named for.
     root: str = ""
+    /// The page of its intent, as it is now.
+    page: str = ""
     threads: Vec<protocol.Thread> = []
     /// The files of those that were sent, as they were then, and how much had been said.
     were: Map<u64, (str, u64)> = Map.new()
@@ -35,6 +37,7 @@ fn Notes.load(home: str, session: str, root: str) -> Notes needs { rt.World } {
 }
 
 fn Notes.text_of(n: Notes, t: protocol.Thread) -> Option<str> needs { rt.World } {
+    if t.at.page { return .Some(n.page.clone()) }
     let f = files.read(if t.root == "" { n.root } else { t.root }, t.at.file) catch { _ => return .None }
     if f.gone { .None } else { .Some(f.text.clone()) }
 }
@@ -43,8 +46,14 @@ fn Notes.text_of(n: Notes, t: protocol.Thread) -> Option<str> needs { rt.World }
 fn Notes.follow(mut n: Notes) -> bool needs { rt.World } {
     let texts: Map<str, str> = Map.new()
     let moved = false
+    let page: Option<protocol.Reading> = if n.threads.any({ t => t.at.page }) { .Some(protocol.read_page(n.page)) } else { .None }
     for i in 0..n.threads.len() {
         let t = n.threads[i].clone()
+        if t.at.page {
+            if page is .Some(r) { on_page(n.page, r, mut t) }
+            if t != n.threads[i] { moved = true; n.threads[i] = t }
+            continue
+        }
         if t.at.side is .Old || t.stands is .Resolved || t.at.file == "" { continue }
         // Without a checkout there is no other version of it to look at.
         if n.root == "" && t.root == "" { continue }
@@ -75,6 +84,17 @@ fn Notes.follow(mut n: Notes) -> bool needs { rt.World } {
     moved
 }
 
+/// Has a comment be where its words are on the page now, and learns what stands around them there.
+fn on_page(page: str, r: protocol.Reading, mut t: protocol.Thread) {
+    let at = (protocol.Anchor { words: t.code.clone(), before: t.before.clone(), after: t.after.clone() }).find(r.words)
+    t.gone = at is .None
+    let .Some(from) = at else { return }
+    let a = protocol.Anchor.at(r.words, from, from + t.code.len())
+    t.before = a.before.clone()
+    t.after = a.after.clone()
+    if r.span(from, from + t.code.len()) is .Some((begins, _)) { t.at.line = text.lines("${page[0..begins]}x").len().to_u32() }
+}
+
 fn Notes.at(n: Notes, id: u64) -> Option<u64> {
     for i in 0..n.threads.len() { if n.threads[i].id == id { return .Some(i) } }
     .None
@@ -97,11 +117,14 @@ fn Notes.next_id(n: Notes) -> u64 {
 /// of chat that it is for, or nothing for the session's agent.
 fn Notes.change(mut n: Notes, c: protocol.NoteChange, to: str) -> Option<u64> needs { rt.World } fails { protocol.RpcError } {
     match c {
-        .Add { root, at, code, text } => {
-            let t = protocol.Thread { id: n.next_id(), root: root.clone(), at: at.clone(), code: code.clone(), said: [said_now(text)?] }
+        .Add { root, at, code, text, before, after } => {
+            let t = protocol.Thread { id: n.next_id(), root: root.clone(), at: at.clone(), code: code.clone(), before: before.clone(), after: after.clone(), said: [said_now(text)?] }
             turn_to(mut t, to)
             let id = t.id
-            if t.at.side is .New { if n.text_of(t) is .Some(whole) { put_at_line(whole, mut t) } }
+            if at.page {
+                on_page(n.page, protocol.read_page(n.page), mut t)
+                if t.gone { fail protocol.RpcError.failed("The page changed, and these words aren't there any more.") }
+            } else if t.at.side is .New { if n.text_of(t) is .Some(whole) { put_at_line(whole, mut t) } }
             n.threads.push(t)
             return .Some(id)
         }
@@ -201,7 +224,9 @@ fn Notes.heard(mut n: Notes, whole: str) -> bool needs { rt.World } {
     true
 }
 
-priv fn Notes.answer(mut n: Notes, id: u64, text: str) needs { rt.World } {
+priv fn Notes.answer(mut n: Notes, id: u64, said: str) needs { rt.World } {
+    let done = protocol.is_done_answer(said)
+    let text = done ?? said.clone()
     let changed = n.changed(id)
     let .Some((was, at)) = n.were.lookup(id) else { return }
     let .Some(i) = n.at(id) else { return }
@@ -209,6 +234,7 @@ priv fn Notes.answer(mut n: Notes, id: u64, text: str) needs { rt.World } {
     at = std.num.min(at, n.threads[i].said.len())
     n.were.insert(id, (was.clone(), at))
     if at > 0 && n.threads[i].said[at - 1].agent && n.threads[i].said[at - 1].text == text { return }
+    if text.is_empty() { text = "Done." }
     let said = std.mem.replace(mut n.threads[i].said, [])
     let now: Vec<protocol.Said> = []
     for j in 0..at { now.push(said[j].clone()) }
@@ -221,7 +247,16 @@ priv fn Notes.answer(mut n: Notes, id: u64, text: str) needs { rt.World } {
     // then is no business of the agent's.
     let last = true
     for j in at..n.threads[i].said.len() { if n.threads[i].said[j].by == "" { last = false } }
-    if last && n.threads[i].with == "" && n.threads[i].stands != .Resolved { n.threads[i].stands = .Answered }
+    if last && n.threads[i].with == "" && n.threads[i].stands != .Resolved { n.threads[i].stands = if done is .Some(_) && n.threads[i].at.page { .Resolved } else { .Answered } }
+}
+
+/// An agent says something about words of its page by itself. Nobody is asked to do anything about it.
+fn Notes.begun(mut n: Notes, words: str, says: str) needs { rt.World } fails { protocol.RpcError } {
+    let r = protocol.read_page(n.page)
+    let t = protocol.Thread { id: n.next_id(), at: protocol.Spot { page: true }, code: protocol.read_page(words).words, said: [protocol.Said { agent: true, ..said_now(says)? }], stands: .Answered }
+    on_page(n.page, r, mut t)
+    if t.gone { fail protocol.RpcError.failed("The page doesn't have these words. Give them just as they stand there.") }
+    n.threads.push(t)
 }
 
 /// The turn is over. What it left without a word is open again, or goes back to waiting if it
@@ -256,6 +291,8 @@ fn Notes.over(mut n: Notes, wrong: bool, ended: bool) -> bool needs { rt.World }
 /// Where the file of a comment differs from what it was when it was sent, next to its line.
 priv fn Notes.changed(n: Notes, id: u64) -> Option<protocol.Spot> needs { rt.World } {
     let i = n.at(id)?
+    // The versions of a page say that.
+    if n.threads[i].at.page { return .None }
     let (was, _) = n.were.lookup(id)?
     let now = n.text_of(n.threads[i])?
     if was == now { return .None }
@@ -338,6 +375,30 @@ priv fn is_better(had: Option<(u64, u64, u64)>, score: u64, away: u64) -> bool {
 
 /// The comments of a session, by their place in `reviews`. They are read when they are first wanted.
 fn Hub.notes_of(mut h: Hub, session: str) -> u64 needs { rt.World } fails { protocol.RpcError } {
+    let i = h.notes_at(session)?
+    h.reviews[i].page = if h.intents.all().of(session) is .Some(it) { it.text.clone() } else { "" }
+    i
+}
+
+/// The page of a session is another one now: the comments on it stay with their words.
+fn Hub.follow_page(mut h: Hub, session: str) needs { rt.World } {
+    if !h.reviews.any({ n => n.session == session }) && !rt.exists(agent.notes_path(h.s.home, session)) { return }
+    let .Ok(i) = try h.notes_of(session) else { return }
+    if !h.reviews[i].follow() { return }
+    // They are found again the same way if they can't be kept.
+    let _ = try h.save_notes(session)
+    h.tell_notes(session)
+}
+
+/// An agent comments on its own page.
+fn Hub.agent_comments(mut h: Hub, session: str, c: ToSay) needs { rt.World } fails { protocol.RpcError } {
+    let i = h.notes_of(session)?
+    h.reviews[i].begun(c.words, c.text)?
+    h.save_notes(session)?
+    h.tell_notes(session)
+}
+
+priv fn Hub.notes_at(mut h: Hub, session: str) -> u64 needs { rt.World } fails { protocol.RpcError } {
     if h.reviews.find_index({ n => n.session == session }) is .Some(i) { return i }
     if of_pull(session) is .Some(name) { return h.notes_without_chat(session, name)? }
     let cwd = ""
@@ -421,6 +482,8 @@ fn Hub.note(mut h: Hub, peer: u64, name: str, p: std.json.Value) -> std.json.Val
         "send" => {
             let only: Option<u64> = if p.get_view("only") is .Some(v) { v.as_u64() } else { .None }
             if !h.is_question(session, only) {
+                // The page of an intent can be read without its chat.
+                if h.reviews[h.notes_of(session)?].threads.any({ t => t.at.page && (only is .None && t.stands is .Unsent || only == .Some(t.id)) }) { h.wakes(session)? }
                 if !(h.at(session) is .Some(i) && h.live[i].open()) { fail protocol.RpcError.failed("The chat isn't open, so the comments weren't sent.") }
                 h.hand_over(peer, session, if only is .Some(id) { .Some([id]) } else { .None })?
             }
