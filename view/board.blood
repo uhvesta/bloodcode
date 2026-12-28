@@ -1,0 +1,414 @@
+/// The view of intents as both front ends show it: a tree of outcomes with their days, what needs the
+/// user in it and what waits for that, and the pull requests as chains.
+namespace view.board
+
+/// What stands before a line.
+@derive(Copy, Eq, Hash, Show)
+pub enum Sign {
+    /// An agent proposes it.
+    SignOff
+    Review
+    Question
+    /// It may only go on with a yes, or something went wrong.
+    Alarm
+    Open
+    Working
+    Done
+    Draft
+    /// A pull request, whose number stands there.
+    Pull
+    /// It shows somewhere else.
+    Elsewhere
+    /// Some that don't show.
+    More
+}
+
+pub fn Sign.mark(s: Sign) -> str {
+    match s {
+        .SignOff => "≡"
+        .Review => "±"
+        .Question => "?"
+        .Alarm => "!"
+        .Open => "○"
+        .Working => "●"
+        .Done => "✓"
+        .Draft => "·"
+        .Pull => ""
+        .Elsewhere => "↗"
+        .More => "…"
+    }
+}
+
+/// How words stand out.
+@derive(Copy, Eq, Hash, Show)
+pub enum Tone { Plain, Quiet, Accent, Good, Warn, Bad }
+
+/// The line that leads to one, at one place of how far in it stands.
+@derive(Copy, Eq, Hash, Show)
+pub enum Shape { None, Past, Fork, End }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Rail {
+    pub shape: Shape = .None
+    /// It leads from what is chosen to what waits for that.
+    pub waits: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Line {
+    /// The intent, also of a pull request.
+    pub id: str
+    /// The name of a pull request, or empty.
+    pub pull: str = ""
+    pub deep: u64 = 0
+    /// One for each step that it stands further in.
+    pub rails: Vec<Rail> = []
+    pub sign: Sign = .Open
+    pub title: str = ""
+    pub due: str = ""
+    pub near: protocol.Near = .Far
+    pub word: str = ""
+    pub tone: Tone = .Quiet
+    /// It needs its user.
+    pub needs: bool = false
+    /// Whether what stands under it shows, or nothing where there is none.
+    pub open: Option<bool> = .None
+}
+
+/// What the user chose in it and how they look at it. The intents themselves are the server's.
+pub struct Board {
+    /// The chosen intent, or empty, and the pull request of it that is, or empty.
+    pub at: str = ""
+    pub pull: str = ""
+    /// What the user folded or unfolded by hand.
+    priv folds: Map<str, bool> = Map.new()
+    /// All pull requests show, and not only those of the chosen one.
+    pub pulls: bool = false
+    /// Only what needs its user shows, and what stands above that.
+    pub only_needs: bool = false
+    /// Only those with these words in the title show.
+    pub finds: str = ""
+    pub today: i64 = 0
+    /// The chats of the chosen one show, and not what it is about, and which of them does.
+    pub chats: bool = false
+    pub chat: str = ""
+    /// An answer that can still be taken back, and the one whose need is over by it.
+    held: Option<Held> = .None
+    through: str = ""
+    /// What the server is asked.
+    pub out: Vec<view.intents.IntentAsk> = []
+}
+
+pub fn Board.new() -> Board { Board {} }
+
+/// Longest chain of pull requests that shows whole.
+priv const LONG: u64 = 6
+
+/// An intent with its place in this tree, in which sessions without one don't stand.
+struct Placed { n: u64, deep: u64, parent: str }
+
+/// The intents in their order. What stands under a session without one stands where that does.
+priv fn placed(t: protocol.Intents) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    // Those above the line that comes, with how deep they stand there and here.
+    let above: Vec<(u64, u64, str)> = []
+    let hidden = std.u64.MAX
+    for (i, deep) in t.rows() {
+        if deep > hidden { continue }
+        hidden = std.u64.MAX
+        if i.archived { hidden = deep; continue }
+        while !above.is_empty() && above[above.len() - 1].0 >= deep { let _ = try above.pop() }
+        if i.plain { continue }
+        let (here, parent): (u64, str) = if above.is_empty() { (0, "") } else { (above[above.len() - 1].1 + 1, above[above.len() - 1].2.clone()) }
+        let .Some(n) = t.find(i.id) else { continue }
+        out.push(Placed { n, deep: here, parent })
+        above.push((deep, here, i.id.clone()))
+    }
+    out
+}
+
+/// What an intent waits for its user with, unless they just answered that.
+fn Board.need(b: Board, t: protocol.Intents, id: str) -> Option<protocol.Waiting> { if b.through == id { .None } else { t.need_of(id) } }
+
+/// The intents that need their user, what matters most first.
+pub fn Board.needs(b: Board, t: protocol.Intents) -> Vec<str> {
+    let all = t.needs()
+    all.retain({ id => id != b.through })
+    all
+}
+
+/// The sign and the word of what needs its user.
+fn asked(k: protocol.WhyKind) -> (Sign, str, Tone) {
+    match k {
+        .SignOff => (.SignOff, "sign off", .Accent)
+        .SaysDone | .AllDone | .Review => (.Review, "review", .Accent)
+        .Question => (.Question, "question", .Warn)
+        .Stopped => (.Question, "stopped", .Warn)
+        .Permission => (.Alarm, "permission", .Bad)
+        .Failed => (.Alarm, "failed", .Bad)
+    }
+}
+
+/// How an intent is that needs nobody.
+priv fn how_it_is(t: protocol.Intents, i: protocol.Intent, over: (u64, u64), next: str) -> (Sign, str, Tone) {
+    match i.stage {
+        .Working | .NeedsYou => (.Working, if i.check != "" { "is tried" } else if i.agreed { "lands" } else { "at work" }, .Quiet)
+        .Done => (.Done, if i.part { "by agent" } else { "done" }, .Quiet)
+        .Open => {
+            if over.1 > 0 { return (if i.draft { .Draft } else { .Open }, "${over.0} of ${over.1}", .Quiet) }
+            if i.draft { return (.Draft, "draft", .Quiet) }
+            if !t.may_start(i.id) { return (.Open, "waits", .Quiet) }
+            if t.held { return (.Open, "paused", .Quiet) }
+            (.Open, if i.id == next { "next" } else if i.signed || t.run { "in line" } else { "ready" }, .Quiet)
+        }
+    }
+}
+
+/// Whether what stands under one shows: as its user has it, or else unless all of it is over.
+priv fn Board.is_open(b: Board, i: protocol.Intent) -> bool { b.folds.lookup(i.id) ?? !i.is_over() }
+
+pub fn Board.lines(b: Board, t: protocol.Intents) -> Vec<Line> {
+    let all = placed(t)
+    // How many of those under each are over, of how many.
+    let over: Map<str, (u64, u64)> = Map.new()
+    let keep: Set<str> = Set.new()
+    let words = text.lower(text.trim(b.finds).to_owned())
+    let sieved = b.only_needs || words != ""
+    for k in 0..all.len() {
+        let p = all[all.len() - 1 - k]
+        let i = t.intents[p.n]
+        let under = over.lookup(i.id) ?? (0, 0)
+        let sum = over.lookup(p.parent) ?? (0, 0)
+        over.insert(p.parent.clone(), (sum.0 + under.0 + if i.is_over() { 1 } else { 0 }, sum.1 + under.1 + 1))
+        let fits = (!b.only_needs || b.need(t, i.id) is .Some(_)) && (words == "" || text.lower(i.title).contains(words))
+        if fits || keep.contains(i.id) {
+            let _ = keep.insert(i.id.clone())
+            let _ = keep.insert(p.parent.clone())
+        }
+    }
+    let next = match t.next_to_go() { .Some(i) => i.id.clone(), .None => "" }
+    let waits: Set<str> = Set.new()
+    if b.pull == "" && b.need(t, b.at) is .Some(_) { for id in t.waits_for(b.at) { let _ = waits.insert(id.clone()) } }
+    let pulls = protocol.stacks(t.all_pulls())
+    let out: Vec<Line> = []
+    // The pull requests of those above, which come after what stands under each.
+    let open: Vec<(str, u64)> = []
+    let hidden = std.u64.MAX
+    for p in all {
+        let i = t.intents[p.n]
+        if p.deep > hidden || sieved && !keep.contains(i.id) { continue }
+        hidden = std.u64.MAX
+        while !open.is_empty() && open[open.len() - 1].1 >= p.deep { if (try open.pop()).ok() is .Some(o) { b.put_pulls(t, pulls, o, mut out) } }
+        let count = over.lookup(i.id) ?? (0, 0)
+        let (sign, word, tone) = how_it_is(t, i, count, next)
+        let need = b.need(t, i.id)
+        if need is .Some(w) {
+            let a = asked(w.why.kind)
+            sign = a.0
+            word = a.1.clone()
+            tone = a.2
+        } else if b.through == i.id { word = "sent" }
+        else if waits.contains(i.id) {
+            word = "waits"
+            tone = .Warn
+        }
+        let shows = sieved || b.is_open(i)
+        let has = count.1 > 0
+        if !shows { hidden = p.deep }
+        let due = i.due.clone()
+        out.push(Line {
+            id: i.id.clone(), deep: p.deep, sign, title: view.intents.title_of(i), word, tone, needs: need is .Some(_)
+            due: if due == "" { "" } else { protocol.day_line(due, b.today) }, near: if i.is_over() { .Far } else { protocol.near(due, b.today) }
+            open: if has { .Some(shows) } else { .None }
+        })
+        if (shows || !has) && !sieved && (b.pulls || b.at == i.id) { open.push((i.id.clone(), p.deep)) }
+    }
+    while (try open.pop()).ok() is .Some(o) { b.put_pulls(t, pulls, o, mut out) }
+    draw_rails(mut out, b.at, if b.pull == "" { waits } else { Set.new() }, all, t)
+    out
+}
+
+/// The pull requests of one, right under it and behind the intents there.
+priv fn Board.put_pulls(b: Board, t: protocol.Intents, pulls: Map<str, Vec<protocol.PullRow>>, of: (str, u64), mut out: Vec<Line>) {
+    let rows = pulls.lookup(of.0) ?? return
+    let all = t.all_pulls()
+    let long = rows.len() > LONG && !(b.folds.lookup("${of.0} pulls") ?? false)
+    for k in 0..rows.len() {
+        let r = rows[k]
+        let deep = of.1 + 1 + r.deep
+        if long && k >= 2 && k + 2 < rows.len() {
+            if k == 2 { out.push(Line { id: of.0.clone(), pull: "more", deep, sign: .More, title: "${rows.len() - 4} more" }) }
+            continue
+        }
+        // Without those between, the last ones stand right behind that line.
+        if long && k > 2 { deep = std.num.min(deep, of.1 + 4 + (k + 2 - rows.len())) }
+        let .Some(p) = pull_at(all, r) else { continue }
+        if r.elsewhere is .Some(up) {
+            out.push(Line { id: of.0.clone(), pull: p.name.clone(), deep, sign: .Elsewhere, title: "${p.number()}, in the chain ${if up { "above" } else { "below" }}" })
+            continue
+        }
+        let (word, tone): (str, Tone) = match p.state {
+            .Merged => ("landed", .Quiet)
+            .Closed => ("closed", .Quiet)
+            _ => if p.checks is .Fail { ("checks fail", .Bad) } else if p.add + p.del == 0 { (if p.state is .Draft { "draft" } else { "" }, .Quiet) } else { ("+${p.add} -${p.del}", .Quiet) }
+        }
+        out.push(Line { id: of.0.clone(), pull: p.name.clone(), deep, sign: .Pull, title: "${p.number()} ${p.title}", word, tone })
+    }
+}
+
+priv fn pull_at(all: Vec<(str, Vec<protocol.Pull>)>, r: protocol.PullRow) -> Option<protocol.Pull> {
+    for (id, pulls) in all { if id == r.of && r.at < pulls.len() { return .Some(pulls[r.at].clone()) } }
+    .None
+}
+
+/// Gives each line what leads to it. From the chosen one the lines to what waits for it stand out.
+priv fn draw_rails(mut out: Vec<Line>, at: str, waits: Set<str>, all: Vec<Placed>, t: protocol.Intents) {
+    let deepest: u64 = 0
+    for l in out { deepest = std.num.max(deepest, l.deep) }
+    let later: Vec<bool> = Vec.filled(deepest + 2, false)
+    let n = out.len()
+    while n > 0 {
+        n -= 1
+        let deep = out[n].deep
+        let rails: Vec<Rail> = []
+        for l in 1..deep + 1 {
+            let more = later[l]
+            rails.push(Rail { shape: if l == deep { if more { .Fork } else { .End } } else if more { .Past } else { .None } })
+        }
+        for l in deep + 1..later.len() { later[l] = false }
+        later[deep] = true
+        out[n].rails = rails
+    }
+    if waits.is_empty() { return }
+    let .Some(from) = out.find_index({ l => l.id == at && l.pull == "" }) else { return }
+    let parents: Map<str, str> = Map.new()
+    for p in all { parents.insert(t.intents[p.n].id.clone(), p.parent.clone()) }
+    let mine = parents.lookup(at) ?? ""
+    for n in from + 1..out.len() {
+        if out[n].pull != "" || !waits.contains(out[n].id) { continue }
+        let parent = parents.lookup(out[n].id) ?? ""
+        // One that stands elsewhere is only told of by its word.
+        if parent != at && (parent != mine || out[n].deep == 0) { continue }
+        let level = out[n].deep
+        for k in from + 1..n + 1 { if level <= out[k].rails.len() { out[k].rails[level - 1].waits = true } }
+    }
+}
+
+// ------------------------------------------------------------ going through it
+
+/// Where the chosen one is among the lines.
+pub fn Board.place(b: Board, lines: Vec<Line>) -> Option<u64> {
+    let own = lines.find_index({ l => l.id == b.at && l.pull == b.pull && !(l.sign is .Elsewhere) })
+    if own is .Some(_) { own } else { lines.find_index({ l => l.id == b.at && l.pull == b.pull }) }
+}
+
+/// Chooses a line. One that only points somewhere is left for what it points to once it is opened.
+pub fn Board.choose_line(mut b: Board, l: Line) {
+    if l.id != b.at { b.leave_chats() }
+    b.at = l.id.clone()
+    b.pull = l.pull.clone()
+}
+
+pub fn Board.choose(mut b: Board, t: protocol.Intents, id: str) {
+    let id = id[0..].clone()
+    for i in t.above(id) { if !b.is_open(i) { b.folds.insert(i.id.clone(), true) } }
+    if id != b.at { b.leave_chats() }
+    b.at = id
+    b.pull = ""
+    b.only_needs = false
+    b.finds = ""
+}
+
+fn Board.leave_chats(mut b: Board) {
+    b.chats = false
+    b.chat = ""
+}
+
+/// Goes so many lines down, or up.
+pub fn Board.step(mut b: Board, t: protocol.Intents, by: i64) {
+    let lines = b.lines(t)
+    if lines.is_empty() { return }
+    let to: u64 = match b.place(lines) {
+        .None => if by < 0 { lines.len() - 1 } else { 0 }
+        .Some(n) => if by < 0 { n.saturating_sub((0 - by).to_u64()) } else { std.num.min(n + by.to_u64(), lines.len() - 1) }
+    }
+    b.choose_line(lines[to])
+}
+
+/// To what stands under it, or shows that.
+pub fn Board.go_in(mut b: Board, t: protocol.Intents) {
+    let lines = b.lines(t)
+    let .Some(n) = b.place(lines) else { return }
+    if lines[n].open == .Some(false) { b.folds.insert(lines[n].id.clone(), true) }
+    else if n + 1 < lines.len() && lines[n + 1].deep > lines[n].deep { b.choose_line(lines[n + 1]) }
+}
+
+/// Hides what stands under it, or goes to what it stands under.
+pub fn Board.go_out(mut b: Board, t: protocol.Intents) {
+    let lines = b.lines(t)
+    let .Some(n) = b.place(lines) else { return }
+    if lines[n].open == .Some(true) && b.pull == "" { b.folds.insert(lines[n].id.clone(), false); return }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if lines[i].deep < lines[n].deep { return b.choose_line(lines[i]) }
+    }
+}
+
+pub fn Board.fold(mut b: Board, l: Line) { if l.open is .Some(open) { b.folds.insert(l.id.clone(), !open) } }
+
+/// To the next one that needs its user, after the chosen one. Whether there is one.
+pub fn Board.go_next(mut b: Board, t: protocol.Intents) -> bool {
+    let all = b.needs(t)
+    if all.is_empty() { return false }
+    let to: u64 = match all.find_index({ id => id == b.at }) { .Some(n) => (n + 1) % all.len(), .None => 0 }
+    b.choose(t, all[to])
+    true
+}
+
+/// Has something chosen as long as there is anything: what is most in need of its user, or the first.
+pub fn Board.settle(mut b: Board, t: protocol.Intents) {
+    // An answer that arrived shows in the tree itself.
+    if b.held is .None { b.through = "" }
+    if t.of(b.at) is .Some(i) && !i.archived {
+        if b.pull != "" && b.pull != "more" && !i.pulls.any({ p => p.name == b.pull }) { b.pull = "" }
+        return
+    }
+    b.leave_chats()
+    b.at = ""
+    b.pull = ""
+    if !b.go_next(t) { if b.lines(t).get_view(0) is .Some(l) { b.at = l.id.clone() } }
+}
+
+/// The chosen pull request.
+pub fn Board.chosen_pull(b: Board, t: protocol.Intents) -> Option<protocol.Pull> {
+    if b.pull == "" { return .None }
+    for (_, pulls) in t.all_pulls() { for p in pulls { if p.name == b.pull { return .Some(p.clone()) } } }
+    .None
+}
+
+/// Whether there is anything to look at in this view.
+pub fn is_used(t: protocol.Intents) -> bool { !t.off && t.intents.any({ i => !i.plain && !i.archived }) }
+
+// ------------------------------------------------------------ its chats
+
+/// A chat of an intent, as the list of them has it.
+@derive(Eq, Show)
+pub struct ChatLine { pub session: str, pub title: str, pub about: str, pub work: bool }
+
+pub fn chats_of(tree: view.intents.Tree, id: str) -> Vec<ChatLine> {
+    let .Some(i) = tree.all.of(id) else { return [] }
+    let out: Vec<ChatLine> = [ChatLine { session: id.clone(), title: "The work", about: "its agent", work: true }]
+    for c in i.chats {
+        let (title, about) = ("Chat", "")
+        if tree.session(c) is .Some(s) {
+            if s.title != "" { title = s.title.clone() }
+            about = if s.asks { "asks you something" } else if s.working { "at work" } else { "" }
+        }
+        out.push(ChatLine { session: c.clone(), title, about, work: false })
+    }
+    out
+}
+
+/// Which chat shows: the one that was chosen, or else the work.
+pub fn Board.shown_chat(b: Board) -> str { if b.chat == "" { b.at.clone() } else { b.chat.clone() } }
