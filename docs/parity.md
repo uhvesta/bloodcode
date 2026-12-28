@@ -41,7 +41,7 @@ It was done with a checkout with changes of every kind, a repository in it and f
 
 What both said was the same to the byte: the answers to `move.look` and `move.room`, the list at the end of the parcel with all ids of trees and commits and all lengths, `left.json`, the notes and the refusals. So were all files in the home directory that received them, their modes, and what Git says of each repository: status, index, branches, tags and settings. `agent/carry/from_rust` keeps a parcel of the Rust app, which `agent/carry/rust_tests.blood` lays out.
 
-Lines are compared as the crate `similar` does it: 20,000 pairs of random texts gave the same diffs, of which `text/similar_tests.txt` keeps 400.
+Lines are compared by Blood's `diff`, no longer as the crate `similar` does it. Of 1,062 changes to files of ycode and Bloodcode 928 have the same steps. Nearly all of the others mark another one of two equal lines as the changed one.
 
 ## What a command may do
 
