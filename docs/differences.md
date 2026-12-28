@@ -175,6 +175,8 @@ These are on purpose, and apart from the Rust app:
 - A task has a screen of its own (`view/chat/tasks.blood`, `term/agents.blood`, `desktop/shell/beside.blood`), also a command: one of the turn while it runs, and one in the background, whose output is read with `file.end`. Escape leaves it and stops nothing.
 - The terminal lists what is at work under the message box all the time (`term/tasks.blood`), five at once and the others by scrolling, with keys of its own, and a task takes the whole window above that. It takes two Escapes to stop a turn there, of which the first only says so. The desktop app keeps its list and the pane beside the chat.
 - With nothing at work `/tasks` says so and leaves no line in the conversation.
+- While the conversation is summarized, a line at its end says so and for how long (`Body.Compacting`), and what came of it takes its place. The line under the message box stays as it is. How full the context is afterwards shows at once.
+- How many lines are left to the end stands in the middle over the message box, and no line stands over what is new.
 - In the terminal a message has the half of a row under it as over it, also where it is the last thing said.
 
 ## `ycode`, multi-machine Fleet Management, and `tca-blood-v2`
