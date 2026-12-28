@@ -196,6 +196,7 @@ What it shows and does is the same as in the terminal, with the sessions as a tr
 | Ctrl-0 | To the tree of sessions: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. With an intent, R is ready and D draft, and Alt with the arrows moves it |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the sessions, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
+| Alt-I | The view of intents, and back to the chats: Up and Down go through the tree, Left and Right fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and what else there is to do stands there with its key |
 | Ctrl +, Ctrl - | Everything larger, or smaller |
 | Ctrl-W, Ctrl-Q | Close the window, and leave |
 | **Beside the conversation** |  |

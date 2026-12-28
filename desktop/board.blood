@@ -1,0 +1,359 @@
+/// The view of intents in place of the chats: which of the two shows, what is chosen in the tree, and
+/// what is done there. What there is to do, and what comes of it, is told by [[view.board.Board]], as in
+/// the terminal.
+namespace desktop
+
+/// How much longer than it can be taken back an answer is kept here, in nanoseconds. Clocks don't
+/// all go alike.
+priv const LATE: u64 = 20_000_000
+
+/// Something done in the view of intents.
+@derive(Eq, Show)
+pub enum OnBoard {
+    /// The other of the two views, or this one.
+    Turn
+    Open
+    Does(view.board.Act)
+    /// Chooses a line of the tree, or shows what stands under it.
+    Line { id: str, pull: str }
+    Fold { id: str, pull: str }
+    /// So many lines down or up, to what stands under it, and out again.
+    Step(i64)
+    In
+    Out
+    /// What was typed, once it is all there.
+    Wrote(str)
+    /// Nothing is typed after all, or the smallest thing that is open there closes.
+    Leaves
+    /// What is looked for changes with each letter.
+    Finds(str)
+    /// A place in the code that is worth a look.
+    Place(str)
+    /// Everything that can be done there shows, or only what is done often.
+    More
+    /// An answer may be too old to take back.
+    Tick
+    /// The window closes, so no answer waits any longer.
+    End
+}
+
+/// The view that doesn't show, as it was left.
+struct Aside { talk: u64 = 0, session: str = "", page: Option<Page> = .None, inbox: bool = false }
+
+/// What tells whether what is asked is still the same.
+@derive(Eq)
+priv struct Sees { at: str, pull: str, need: Option<(protocol.WhyKind, str)> }
+
+/// Whether there are intents here at all.
+pub fn Desk.has_intents(d: Desk) -> bool { !d.plan.all.off && d.looks("intents") != "false" }
+
+/// Whether the switch between the two views shows.
+pub fn Desk.has_switch(d: Desk) -> bool { d.has_intents() && (d.plan.shows || view.board.is_used(d.plan.all)) }
+
+/// Whether the user is in the view of intents, also while a page lies over it. Until there is an
+/// intent only who asked for it is.
+pub fn Desk.at_board(d: Desk) -> bool { d.plan.shows && d.has_intents() && (d.plan.by_hand || view.board.is_used(d.plan.all)) }
+
+/// Whether it is in view.
+pub fn Desk.on_board(d: Desk) -> bool { d.at_board() && d.page is .None && d.settings is .None && d.archive is .None && !d.fleet_view && !d.plan.inbox }
+
+/// Whether it hides the conversation in front.
+pub fn Desk.board_covers(d: Desk) -> bool { d.on_board() && !d.plan.board.chats }
+
+/// How many wait for their user.
+pub fn Desk.calls(d: Desk) -> u64 { d.plan.board.needs(d.plan.all).len() }
+
+priv fn Desk.sees_on_board(d: Desk) -> Sees {
+    let b = d.plan.board
+    let need: Option<(protocol.WhyKind, str)> = if d.plan.all.need_of(b.at) is .Some(w) { .Some((w.why.kind, w.why.id.clone())) } else { .None }
+    Sees { at: b.at.clone(), pull: b.pull.clone(), need }
+}
+
+/// What the server told is taken over. What is chosen stays, and what is new there isn't answered by a
+/// key that was meant for what was there.
+fn Desk.take_intents(mut d: Desk, move all: protocol.Intents) {
+    let was = d.sees_on_board()
+    d.plan.take(all)
+    d.plan.board.settle(d.plan.all)
+    if d.sees_on_board() != was { d.plan.board_turned = .Some(d.now) }
+    d.look()
+}
+
+/// Does what is done there.
+fn Desk.with_board(mut d: Desk, move it: OnBoard, mut fx: tca.Effect<Action, Request, Slot>) {
+    if !d.has_intents() { return }
+    let was = d.plan.board.at.clone()
+    match move it {
+        .Turn => d.to_view(!d.at_board(), mut fx)
+        .Open => d.to_view(true, mut fx)
+        .Does(act) => d.does_on_board(act, mut fx)
+        .Line { id, pull } => if d.line_of(id, pull) is .Some(l) {
+            d.plan.board.choose_line(l)
+            d.plan.board_turned = .None
+            // The code of another one gives way to what that is about.
+            if d.page is .Some(_) { d.close_page() }
+        }
+        .Fold { id, pull } => if d.line_of(id, pull) is .Some(l) { d.plan.board.fold(l) }
+        .Step(by) => { d.plan.board.step(d.plan.all, by); d.plan.board_turned = .None }
+        .In => { d.plan.board.go_in(d.plan.all); d.plan.board_turned = .None }
+        .Out => { d.plan.board.go_out(d.plan.all); d.plan.board_turned = .None }
+        .Wrote(words) => d.wrote_on_board(words)
+        .Leaves => d.leaves_on_board()
+        .Finds(words) => if d.plan.writes is .Some(.Find) { let _ = try d.plan.board.wrote(d.plan.all, .Find, words, d.now) }
+        .Place(place) => d.show_code(d.plan.board.at.clone(), place, mut fx)
+        .More => d.plan.more = !d.plan.more
+        .Tick => { let _ = d.plan.board.tick(d.now) }
+        .End => d.plan.board.flush()
+    }
+    // Who looks elsewhere is through with asking about it.
+    if d.plan.asks && d.plan.board.at != was { d.ends_asking() }
+    d.after_board(mut fx)
+}
+
+/// Sends what is to be sent, and has the chat in view be the one that is chosen there.
+priv fn Desk.after_board(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
+    let out = std.mem.take(mut d.plan.board.out)
+    if !out.is_empty() { d.save_words(mut fx) }
+    for a in move out { ask_intents(mut fx, a) }
+    if d.plan.board.due_at() is .Some(at) { fx.debounce(.Answer, at.saturating_sub(d.now) * 1_000_000 + LATE, .Now(.Intents(.Board(.Tick)))) }
+    if !d.on_board() || !d.plan.board.chats { return d.look() }
+    let to = d.plan.board.shown_chat()
+    if d.in_view().chat.session != to { d.to_chat_there(to, mut fx) }
+    d.look()
+}
+
+/// Goes to a session, and stays in the view of intents.
+priv fn Desk.to_chat_there(mut d: Desk, session: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    if session.is_empty() || d.in_view().chat.is_or_opens(session) { return }
+    d.plan.stays = true
+    d.to_session(session, mut fx)
+    d.plan.stays = false
+}
+
+priv fn Desk.line_of(d: Desk, id: str, pull: str) -> Option<view.board.Line> {
+    for l in d.plan.board.lines(d.plan.all) { if l.id == id && l.pull == pull { return .Some(l.clone()) } }
+    .None
+}
+
+/// Shows the view of intents, or the chats, each as it was left.
+fn Desk.to_view(mut d: Desk, board: bool, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.palette = .None
+    d.archive = .None
+    d.fleet_view = false
+    d.settings = .None
+    d.plan.by_hand = d.plan.by_hand || board
+    if d.at_board() == board && d.plan.shows == board { return if board && d.page is .Some(_) { d.close_page() } }
+    let here = Aside { talk: d.front, session: d.in_view().chat.session.clone(), inbox: d.plan.inbox }
+    here.page = std.mem.replace(mut d.page, .None)
+    let Aside { talk, session, page, inbox } = move std.mem.replace(mut d.plan.aside, here)
+    d.plan.shows = board
+    d.plan.inbox = false
+    d.plan.stays = true
+    if d.at(talk) is .Some(_) { if d.front != talk { d.show(talk) } } else if !session.is_empty() { d.to_session(session, mut fx) }
+    d.plan.stays = false
+    d.page = page
+    d.plan.inbox = inbox
+    if board {
+        d.plan.board.settle(d.plan.all)
+        d.plan.board_turned = .Some(d.now)
+    }
+    if d.drafts.at_intents != board { d.drafts.at_intents = board; d.jotted = true }
+    d.look()
+}
+
+/// The chats show, since one was asked for that isn't of what is chosen among the intents.
+fn Desk.leaves_board(mut d: Desk) {
+    if d.plan.stays || !d.plan.shows { return }
+    d.plan.aside = Aside { talk: d.plan.aside.talk }
+    d.plan.shows = false
+    if d.drafts.at_intents { d.drafts.at_intents = false; d.jotted = true }
+}
+
+/// Goes to an intent, whatever is in view.
+fn Desk.to_intent(mut d: Desk, id: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    if !d.has_intents() || d.plan.of(id) is .None { return }
+    d.to_view(true, mut fx)
+    d.plan.inbox = false
+    if d.page is .Some(_) { d.turn_to(.None) }
+    d.plan.board.choose(d.plan.all, id)
+    d.after_board(mut fx)
+}
+
+/// Does something with the chosen one, unless that only just came there and it would answer it.
+priv fn Desk.does_on_board(mut d: Desk, act: view.board.Act, mut fx: tca.Effect<Action, Request, Slot>) {
+    let early = if d.plan.board_turned is .Some(t) { d.now < t + SETTLED } else { false }
+    // Among its chats a number only chooses one.
+    let chooses = act is .Nth(_) && d.plan.board.chats
+    if early && !chooses && view.board.answers(act) { return }
+    let env = d.opening.env.clone()
+    if act is .Pulls || act is .OnlyNeeds { d.plan.writes = .None }
+    let was = d.sees_on_board()
+    match d.plan.board.does(d.plan.all, act, env, d.now) {
+        .Nothing => {}
+        .Write(w) => d.plan.writes = .Some(w)
+        .Show(s) => match s.kind {
+            .File => d.plan.wishes.push(.Open(s.target.clone()))
+            .Link => d.plan.wishes.push(.Page(s.target.clone()))
+            // It stands there already.
+            .Text => {}
+        }
+        .Page(url) => d.plan.wishes.push(.Page(url))
+        .Code { session, place } => d.show_code(session, place, mut fx)
+        .AskAbout(words) => d.ask_about_it(words, mut fx)
+        .PickChat(id) => d.palette = .Some(Palette { purpose: .Chat, of: id })
+        .Archive(id) => d.act(.Away { session: id, on: true }, mut fx)
+        .Say(words) => d.flash(words)
+    }
+    // It went to another one by itself, or to the next.
+    if act is .Next && d.sees_on_board() != was { d.plan.board_turned = .Some(d.now) }
+}
+
+priv fn Desk.wrote_on_board(mut d: Desk, words: str) {
+    let .Some(of) = std.mem.replace(mut d.plan.writes, .None) else { return }
+    let no: Option<str> = try { d.plan.board.wrote(d.plan.all, of, words, d.now)?; .None } catch { e => .Some(e.why) }
+    // What can't be so stays, to be put right.
+    if no is .Some(why) { d.plan.writes = .Some(of); d.flash(why) }
+}
+
+priv fn Desk.leaves_on_board(mut d: Desk) {
+    if d.plan.writes is .Some(w) {
+        if w is .Find { d.plan.board.finds = "" }
+        d.plan.writes = .None
+        return
+    }
+    if d.plan.asks { return d.ends_asking() }
+    if d.plan.board.chats { let _ = d.plan.board.does(d.plan.all, .About, d.opening.env.clone(), d.now); return }
+    if !d.plan.board.finds.is_empty() { d.plan.board.finds = ""; return }
+    if d.plan.board.only_needs { d.plan.board.only_needs = false; return }
+    d.plan.more = false
+}
+
+// ------------------------------------------------------------ asking about it
+
+/// The kind of chat that answers about anything beside it.
+const ASK: str = "ask"
+
+/// Opens the chat beside the intent that answers questions about it.
+priv fn Desk.ask_about_it(mut d: Desk, words: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    let session = d.plan.board.at.clone()
+    d.to_chat_there(session, mut fx)
+    d.plan.asks = true
+    d.plan.asked = "$words "
+    let what: What = .Kind(.Kind(ASK))
+    if d.in_view().chat.session.is_empty() { let i = d.front_at(); d.talks[i].wants = .Some(.Beside(what)) } else { d.put_beside(.Some(what)) }
+}
+
+priv fn Desk.ends_asking(mut d: Desk) {
+    d.plan.asks = false
+    d.plan.asked = ""
+    if d.in_view().beside is .Some(_) { d.put_beside(.None) }
+}
+
+/// Whether that chat shows beside what the intent is about.
+pub fn Desk.asks_there(d: Desk) -> bool { d.plan.asks && d.board_covers() && d.in_view().beside is .Some(_) }
+
+/// Puts what it is about before what the user types, once the chat is there, and sees when it was
+/// closed.
+fn Desk.mind_asking(mut d: Desk) {
+    if !d.plan.asks { return }
+    let i = d.front_at()
+    let waits = d.talks[i].wants is .Some(_) || d.talks[i].chat.session.is_empty()
+    if d.talks[i].beside is .None {
+        if !waits { d.plan.asks = false }
+        return
+    }
+    let words = std.mem.take(mut d.plan.asked)
+    if words.is_empty() { return }
+    let _ = d.talks[i].change_beside({ mut b => if b.chat.draft().is_empty() {
+        b.chat.fill(words)
+        b.refill += 1
+    } })
+}
+
+// ------------------------------------------------------------ its code
+
+/// `src/invoice.rs` and 21 of `src/invoice.rs:21, a failed lookup`.
+fn place_in_code(place: str) -> (str, u32) {
+    let end = place.len()
+    for i in 0..place.len() { let b = place.byte(i); if b == ',' || b == ' ' { end = i; break } }
+    let bare = text.trim(place[0..end].clone()).to_owned()
+    let at = bare.find(":") catch { _ => return (bare, 0) }
+    let rest = bare[at + 1..].clone()
+    let n: u64 = 0
+    for i in 0..rest.len() { let b = rest.byte(i); if b < '0' || b > '9' { break }; n = n * 10 + (b - '0').to_u64() }
+    (bare[0..at].clone(), n.to_u32())
+}
+
+/// Shows the changes of an intent, or of the pull request that is chosen: what its agent sent for
+/// review, or else its pull request, or all that is changed in its checkout.
+fn Desk.show_code(mut d: Desk, session: str, place: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    let url = ""
+    if d.plan.board.chosen_pull(d.plan.all) is .Some(p) { url = p.url() }
+    else if d.plan.of(session) is .Some(i) { let open = [p.url() for p in i.pulls if p.is_open()]; if open.len() == 1 { url = open[0].clone() } }
+    let sent: Option<u64> = if d.plan.board.pull.is_empty() && d.review_of(session, 0) is .Some(a) { .Some(a.id) } else { .None }
+    d.to_chat_there(session, mut fx)
+    if !place.is_empty() {
+        let (path, line) = place_in_code(place)
+        d.line = .Some(LineThere { at: (if d.line is .Some(l) { l.at } else { 0 }) + 1, path, line: std.num.max(line, 1) })
+    }
+    let i = d.front_at()
+    d.talks[i].wants = .Some(if sent is .Some(id) { .Review(id) } else { .Changes(url) })
+}
+
+/// The review page of an intent says what the view of intents does.
+fn Desk.judge_there(mut d: Desk, id: str, done: bool, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.close_page()
+    d.plan.board.choose(d.plan.all, id)
+    d.plan.board_turned = .None
+    d.does_on_board(if done { .Yes } else { .No }, mut fx)
+    d.after_board(mut fx)
+}
+
+// ------------------------------------------------------------ its chats
+
+/// The chats of the chosen one.
+pub fn Desk.chats_there(d: Desk) -> Vec<view.board.ChatLine> {
+    let .Some(i) = d.plan.of(d.plan.board.at) else { return [] }
+    let t = view.intents.Tree {}
+    let own: Vec<protocol.SessionEntry> = [s.clone() for s in d.sessions if s.host.is_empty() && i.chats.contains(s.id)]
+    t.all = protocol.Intents { intents: [i.to_owned()] }
+    t.with(own)
+    view.board.chats_of(t, i.id)
+}
+
+/// What can be a chat of an intent: a new one, and those that are nothing else yet.
+fn Desk.chat_offers(d: Desk, of: str, want: str) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    if "a new chat".contains(want) { out.push(Offer { label: "A new chat", hint: "in the folder of its work", icon: "plus", go: [.Intents(.Ask(.AddChat { session: of.clone() }))] }) }
+    let taken: Vec<str> = []
+    for i in d.plan.all.intents { if !i.plain { taken.push(i.id.clone()) }; for c in i.chats { taken.push(c.clone()) } }
+    for s in d.sessions { if !s.host.is_empty() || !s.kept_by.is_empty() || s.about.standing == .Archived { taken.push(s.id.clone()) } }
+    out.append_move(d.session_offers(.Link, want, taken, { s => .Intents(.Ask(.Change { session: of.clone(), change: .Chat { session: s.id.clone(), on: true } })) }))
+    out
+}
+
+/// A chat was made for an intent, or belongs to it now: it is the one that shows.
+fn Desk.has_chat(mut d: Desk, of: str, chat: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    if !d.at_board() || d.plan.board.at != of { return }
+    // The rest of what the server knows of it comes in a moment.
+    for i in mut d.plan.all.intents { if i.id == of && !i.chats.contains(chat) { i.chats.push(chat.clone()) } }
+    d.plan.board.chats = true
+    d.plan.board.chat = chat.clone()
+    d.after_board(mut fx)
+}
+
+// ------------------------------------------------------------ being reminded
+
+/// An intent is due and waits for its user, who is told so as of anything else that waits.
+fn Desk.reminds(mut d: Desk, session: str, title: str, due: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    if !d.has_intents() { return }
+    let when = d.looks("notify")
+    if when == "off" || when != "always" && d.active { return }
+    if !d.looks("notify_on").contains(view.NoticeKind.Question.name()) { return }
+    let day = protocol.day_line(due, d.plan.board.today)
+    d.last += 1
+    d.plan.reminded.push((d.last, session.clone()))
+    let past = protocol.near(due, d.plan.board.today) is .Past
+    let body = if past { "Was due $day, and waits for you." } else { "Due $day, and waits for you." }
+    fx.run(.Notify { talk: d.last, notice: view.Notice { kind: .Question, title: "cheaphand: ${text.cut(text.one_line(title), 60)}", body } })
+}
