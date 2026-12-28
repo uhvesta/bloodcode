@@ -1,0 +1,200 @@
+/// The pages of intents as clients and agents meet them: their versions, two hands at one page, what
+/// waits for a word of its user, and how each step is taken back.
+namespace server.tests
+
+priv fn change_of(id: str, c: protocol.IntentChange) -> std.json.Value { serde.obj([("session", serde.string(id)), ("change", serde.to_value(c))]) }
+
+priv fn Front.history(mut f: Front, id: str) -> protocol.History needs { rt.World } { serde.from_value<protocol.History>(f.ok("intents.history", of_session(id))) ?? protocol.History {} }
+
+priv fn Front.version(mut f: Front, id: str, n: u64) -> protocol.OneVersion needs { rt.World } {
+    serde.from_value<protocol.OneVersion>(f.ok("intents.version", serde.obj([("session", serde.string(id)), ("n", serde.num(n))]))) ?? protocol.OneVersion {}
+}
+
+priv fn Front.page(mut f: Front, id: str) -> protocol.Intent needs { rt.World } {
+    let t = f.tree()
+    if t.of(id) is .Some(i) { return i.to_owned() }
+    testkit.stop("it is gone")
+}
+
+/// Why a change isn't made.
+priv fn Front.refused(mut f: Front, id: str, c: protocol.IntentChange) -> protocol.RpcError needs { rt.World } {
+    if (try f.call("intents.change", change_of(id, c))) is .Err(e) { return e.clone() }
+    testkit.stop("it was changed")
+}
+
+@timeout(ms: 120000)
+test "each step with a page is a version, and an earlier one comes back" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([])) else { return }
+        let f = r.front()
+        let id = f.add("Pay", "Pay by card", "")
+        assert f.page(id).version == 1
+        assert f.ok("intents.change", change_of(id, .Text { text: "Pay by card\n\nor by invoice", was: 1 })).as_u64() is .None
+        f.changes(id, READY)
+        // Within a minute these are one.
+        f.changes(id, .Text { text: "Pay by phone", was: 3 })
+        f.changes(id, .Text { text: "Pay by phone\n\n| a | b |\n|---|---|", was: 4 })
+        f.changes(id, .Draft)
+        let h = f.history(id)
+        check(h.versions.map({ v => (v.n, v.did) }) == [(1, .Written), (2, .Written), (3, .Started), (5, .Written), (6, .Stopped)], "$h")
+        assert h.versions.all({ v => v.by == .You && v.text is .None && v.title == "Pay" && v.at > 0 }) && h.started == 0
+        assert h.versions[1].add == 3 && h.versions[1].del == 0
+
+        let two = f.version(id, 2)
+        assert two.version.text == .Some("Pay by card\n\nor by invoice")
+        assert two.change.map({ c => (c.kind, c.text.clone()) }) == [(.Same, "Pay by card"), (.Came, "\n\nor by invoice")]
+        f.changes(id, .Back { to: 2 })
+        let i = f.page(id)
+        assert i.text == "Pay by card\n\nor by invoice" && i.version == 7
+        let h = f.history(id)
+        assert h.versions.len() == 6 && h.versions[5].did == .Back && h.versions[5].to == 2
+        assert f.no("intents.version", serde.obj([("session", serde.string(id)), ("n", serde.num(4))])).contains("isn't there any more")
+        assert f.refused(id, .Back { to: 99 }).message.contains("isn't there any more")
+        // They are with the files of its session.
+        assert rt.exists(r.w.path("home/sessions/$id/versions.json"))
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "of two at one page the later one gets what the other made of it" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([])) else { return }
+        let f = r.front()
+        let other = r.front()
+        let id = f.add("Pay", "Pay by card", "")
+        let _ = other.ok("intents.change", change_of(id, .Text { text: "# Pay at once\n\nPay by phone", was: 1 }))
+        let e = f.refused(id, .Text { text: "Pay by cheque", was: 1 })
+        assert e.code == protocol.RpcError.CLASH && e.message == "Somebody else changed the page since. Nothing was written."
+        assert e.data.text("title") == "Pay at once" && e.data.text("text") == "Pay by phone" && e.data.under("version").as_u64() == .Some(2) && e.data.text("by") == "you"
+        assert f.page(id).text == "Pay by phone"
+        // Steps that leave the page alone are in nobody's way, and nor is a client that says no version.
+        f.changes(id, READY)
+        f.changes(id, .Text { text: "Pay by cheque", was: 2 })
+        f.changes(id, .Text { text: "Pay by hand" })
+        assert f.page(id).text == "Pay by hand"
+        other.drop()
+        r.end(f)
+    }
+}
+
+@timeout(ms: 120000)
+test "only an empty page is asked about, and only once" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("Hello."), says("What is it?"), says("Bye.")])) else { return }
+        let f = r.front()
+        let id = f.add("Something", "", "")
+        for c in [protocol.IntentChange.SignOff { under: false }, READY] {
+            let e = f.refused(id, c)
+            assert e.code == protocol.RpcError.EMPTY && e.message == "It's empty. Start it all the same?"
+        }
+        assert f.page(id).draft
+        f.changes(id, .Ready { under: false, anyway: true })
+        assert !f.page(id).draft
+        // A single word is enough, and so is what an earlier version held back.
+        let one = f.add("Pay", "Card", "")
+        f.changes(one, READY)
+        let open = f.add("Ship", "## Open\n\nWhich van?", "")
+        f.changes(open, .SignOff { under: false })
+        assert !f.page(one).draft && f.page(open).signed
+
+        let chat = f.open(r.new_session())
+        f.takes_turn(chat, "Hello")
+        let e = try f.call("intents.make", of_session(chat))
+        assert e is .Err(e) && e.code == protocol.RpcError.EMPTY
+        let _ = f.ok("intents.make", serde.obj([("session", serde.string(chat)), ("anyway", serde.flag(true))]))
+        assert f.page(chat).signed && f.page(chat).text == ""
+        r.end(f)
+    }
+}
+
+/// The agent writes the page anew.
+priv fn writes_page(page: str) -> testkit.Say { testkit.call("progress", serde.obj([("page", serde.string(page))])) }
+
+priv const LIST: str = "Cards work.\n\n- [ ] The bank is asked\n- [ ] The receipt has it"
+
+@timeout(ms: 240000)
+test "an agent ticks and adds by itself, and what its user started with waits for them" {
+    provide { rt.Real } {
+        let ticked = LIST.replace("[ ] The bank", "[x] The bank")
+        let s = script([])
+            .when("The piece that the agent wants to begin", [says("ASK: nobody spoke of coupons")])
+            .when("Title: Pay", [
+                writes_page("$ticked\n\n## Found\n\n- Coupons need the same form"),
+                testkit.call("progress", j("{'part': {'title': 'Coupons', 'intent': 'Coupons work'}}")),
+                writes_page("$ticked\n- [ ] By phone too\n\n## Found\n\n- Coupons need the same form".replace("Cards work.", "Cards and phones work.")),
+                says("Bye."), says("Bye."),
+                writes_page("Nothing of it."), says("I see."), says("I see."),
+            ])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let id = f.add("Pay", LIST, "")
+        f.changes(id, READY)
+        let _ = f.ok("intents.start", of_session(id))
+        let t = f.until_tree("something is suggested") { t => t.of(id) is .Some(i) && i.suggested is .Some(_) && i.stage == .NeedsYou }
+        let i = titled(t, "Pay")
+        assert i.text == "$ticked\n\n## Found\n\n- Coupons need the same form"
+        check(i.suggested is .Some(s) && s.text.starts_with("Cards and phones work.") && s.was == i.version, "$i")
+        let h = f.history(id)
+        check(h.versions.map({ v => (v.by, v.did) }) == [(.You, .Written), (.You, .Started), (.Agent, .Written)], "$h")
+        // The one that judges the piece knows what the user started, and nothing that the agent wrote since.
+        let judged = serde.encode(r.asked_of("The piece that the agent wants to begin").under("messages"))
+        check(judged.contains("- [ ] The bank is asked") && !judged.contains("Coupons need the same form"), judged)
+        let told = serde.encode(r.asked_of("Title: Pay").under("messages"))
+        assert r.w.model.asked().any({ v => serde.encode(v).contains("waits for their word as a suggestion") })
+        assert told != ""
+
+        // What the user changed meanwhile stays.
+        f.changes(id, .Text { text: i.text.replace("the same form", "a form of their own") })
+        f.changes(id, .Take)
+        let i = f.page(id)
+        assert i.suggested is .None && i.text.starts_with("Cards and phones work.") && i.text.contains("By phone too") && i.text.contains("a form of their own")
+        assert f.history(id).versions.map({ v => v.did })[4] == .Taken
+        assert f.refused(id, .Take).message == "Nothing is suggested any more."
+
+        f.changes(id, .NotYet { text: "Go on" })
+        let _ = f.until_tree("it is suggested") { t => t.of(id) is .Some(i) && i.suggested is .Some(_) }
+        f.changes(id, .Leave)
+        assert f.page(id).suggested is .None && f.page(id).text == i.text
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "what is done with an intent is taken back" {
+    provide { rt.Real } {
+        let .Some(r) = rig(script([says("Hello."), says("Bye."), says("Bye."), says("Bye."), says("Bye.")])) else { return }
+        let f = r.front()
+        let shop = f.add("Shop", "It sells", "")
+        let chat = f.open(r.new_session())
+        f.takes_turn(chat, "Say hello")
+        let was = f.entry(chat)
+        // Make Intent, under another one and with pieces.
+        let _ = f.ok("intents.make", serde.obj([("session", serde.string(chat)), ("title", serde.string("Pay")), ("text", serde.string("Pay by card\n\n## Falls into\n\n- Form\n- Receipt")), ("parent", serde.string(shop))]))
+        let t = f.tree()
+        assert t.of(chat) is .Some(i) && i.parent == shop && i.title == "Pay"
+        assert t.intents.len() == 4 && titled(t, "Form").parent == chat
+        f.changes(chat, .Out { undo: true })
+        let t = f.tree()
+        assert t.of(chat) is .None && t.intents.len() == 1
+        wait_for("it is called as it was", { || f.entry(chat).title == was.title })
+        assert f.entry(chat).about.parent == "-"
+        assert !rt.exists(r.w.path("home/sessions/$chat/versions.json"))
+
+        // Start, and done.
+        let id = f.add("Imprint", "There is a page", "")
+        f.changes(id, .Due { day: "2030-01-02" })
+        f.changes(id, .Due { day: "" })
+        assert f.page(id).due == ""
+        f.changes(id, READY)
+        f.changes(id, .Draft)
+        assert f.page(id).draft && f.page(id).started == 0
+        f.changes(id, READY)
+        f.changes(id, .Agree)
+        assert f.page(id).stage == .Done
+        f.changes(id, .Undone)
+        assert f.page(id).stage != .Done
+        assert f.history(id).versions.map({ v => v.did }) == [.Written, .Started, .Stopped, .Started, .Done, .Reopened]
+        r.end(f)
+    }
+}

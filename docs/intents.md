@@ -36,15 +36,18 @@ It has the tree, and beside it what is chosen, with what there is to do about th
 
 **Due dates** are optional, and only you set them. The day shows amber from two days before, and red once it has passed. If the intent waits for you the day before, you get one notice.
 
-**What an agent may begin by itself** is a part of an intent that you signed off: something that its "Done when" needs, that touches nothing under "Leave alone", and that you would notice nothing else of. A second model looks at that. It shows as **by agent**. Anything else that it comes across waits for you as **sign off**.
+**What an agent may begin by itself** is a part of an intent that you signed off: something that its page can't be there without, that touches nothing the page leaves out, and that you would notice nothing else of. A second model looks at that, and goes by the page as you started it, never by what an agent added since. So no agent can make its own job larger. It shows as **by agent**. Anything else that it comes across waits for you as **sign off**.
 
-**A review** has the outcome first: how it was and how it is, then what the agent shows, as many files, links and texts as it takes. `1` to `9` opens one: a file with what your system has for it, a link in your browser. Files are copies, kept with the intent. Then comes "Done when", point by point, with what another agent saw that used the thing and never saw the code (the setting `check_intents` turns that off), then the pull requests and the places in the code that are worth a look. Your yes lands the pull requests that it names, one after the other, and then it is looked at once more. If something is in the way, it comes back to you.
+**A review** has the outcome first: how it was and how it is, then what the agent shows, as many files, links and texts as it takes. `1` to `9` opens one: a file with what your system has for it, a link in your browser. Files are copies, kept with the intent. Then comes what another agent tried, that used the thing and never saw the code (the setting `check_intents` turns that off), with what it saw: point by point where the page has a checklist or a "Done when", and otherwise what it chose to try after it read all of the page. Then come the pull requests and the places in the code that are worth a look. Your yes lands the pull requests that it names, one after the other, and then it is looked at once more. If something is in the way, it comes back to you.
 
 ## Intents
 
-- An intent says what is to be done, why, and what done means ("Done when").
-- One that you write by hand is called by its `What:`, or else by when it is done, until you name it.
-- A new one is a **draft**. Once it says what done means you can mark it as **ready**. Nothing starts in a draft, however deep.
+An intent is a page: a title of its own, and any Markdown. Headings, tables, checklists, code. Nothing has to be there, and nothing is refused.
+
+- What you put under `Done when`, or in a checklist, is tried point by point. Without either, all of the page counts.
+- Until you give it a title, it is called by its first heading or line.
+- A new one is a **draft**. Your start is enough for an agent to begin. Only an empty page is asked about, and only once. Nothing starts in a draft, however deep.
+- What is still open on the page holds nothing back. The agent asks when it needs to know.
 - One that has others with intents under it is done by doing those.
 - They can be moved at any time, and `Draft` takes one back, which stops its agent and those of all under it.
 
@@ -57,11 +60,28 @@ It has the tree, and beside it what is chosen, with what there is to do about th
 3. **Each of them in turn.** The tree says which one is next. You settle it there or in its own chat, where `/lay-out` does the same.
 4. What is too large for one agent falls into pieces only once its own intent holds. All of a level come first.
 
-bloodcode holds to that: an agent can't lay out anything under an intent that doesn't say yet what done means, or where something is still open. Tell it to go on by itself, for a level or for all, and it may. What you add by hand goes anywhere at any time. Nothing starts by itself, `/intents undo` takes back what was laid out last, and what you have changed since stays.
+bloodcode holds to that: an agent can't lay out anything under an intent whose page is still empty. Tell it to go on by itself, for a level or for all, and it may. What you add by hand goes anywhere at any time. Nothing starts by itself, `/intents undo` takes back what was laid out last, and what you have changed since stays.
 
 **Instructions for one session alone.** The agent of a session can give one under it instructions of its own, when you ask for that: how that agent is to work. They go behind bloodcode's prompt, or in place of it where the agent says so, and hold for that session and none under it. You see them beside its intent, where you can change them or take them out. Then they are yours, and no agent writes over them. A change counts from the next message. They loosen nothing: what you set yourself, `AGENTS.md` and your prompts go on holding, and the same is asked about. What stands in place of bloodcode's prompt does so from when the session is opened next.
 
 A session that was never opened costs nothing: it has no process and asks no model.
+
+## What becomes of a page
+
+**Every edit is a version:** when it was, whether you, an agent or bloodcode made it, and what changed, word by word. Starting, stopping, finishing and opening again stand in the same list. What the same hand writes within a minute is one version. An earlier one can be brought back as the newest, and nothing in between is lost. The latest 200 are kept, and the first and the one that you started always stay.
+
+**Two at one page.** Who saves a page that somebody else changed meanwhile writes over nothing: they get the newer one, and decide.
+
+**What an agent may change** once you have started it:
+
+| It wants to | What happens |
+|---|---|
+| tick a point that it saw hold, or add what it found | It does, and that is a version |
+| change or take out words that were there at your start, or that you wrote since | It waits as a suggestion, which you take or leave. What you changed meanwhile stays |
+
+An agent that is at work hears of what you change at its next step.
+
+**Each step can be taken back.** Out of an intent that was just made from a chat comes the chat as it was: its title, its place, and without the pieces that came with it, of which those with something said in them go to the archive. What was started is stopped, what is done is open again, and a day, a place or a text goes back to the one before.
 
 ## The tree in the terminal
 
@@ -98,4 +118,4 @@ All that waits for you, the latest first, from every session:
 
 ## Where it is kept
 
-In `~/.bloodcode/intents.json`. If that file can't be read, it is kept under another name, the server says so, and nothing is written over it. The items of the todo tree that there was before become sessions with intents by themselves, and their file stays as `todo.json.old`. `bloodcode intents` prints the tree, and with `--json` all that is known of it. [rpc.md](rpc.md) has what a front end asks for.
+In `~/.bloodcode/intents.json`, and the versions of each page in `versions.json` with the files of its session, so they go wherever that goes. If that file can't be read, it is kept under another name, the server says so, and nothing is written over it. The items of the todo tree that there was before become sessions with intents by themselves, and their file stays as `todo.json.old`. Intents of an earlier version, with lines such as `Done when:`, become pages with headings by themselves. The text as it was is their first version, word for word, and the file as it was stays as `intents.json.before-pages`. `bloodcode intents` prints the tree, and with `--json` all that is known of it. [rpc.md](rpc.md) has what a front end asks for.

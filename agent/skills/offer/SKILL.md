@@ -11,7 +11,7 @@ End the answer with a block that begins with ```intent and ends with ```. The us
     How it is today, in a line.
 
     ## Done when
-    - What anybody can see then, a line for each point
+    - [ ] What anybody can see then, a line for each point
 
     ## Leave alone
     - What mustn't change
@@ -21,6 +21,6 @@ End the answer with a block that begins with ```intent and ends with ```. The us
 
     Due: the day that the user named
 
-- Leave out what there is nothing to say of. Only Done when has to be there.
+- It is a page of Markdown, and nothing but the title has to be there. Leave out what there is nothing to say of, and use other headings where they fit better. Only `## Falls into` and `Due:` are read by bloodcode.
 - Never write how it is built, that tests pass or that a pull request lands. If the user only said how, ask what they would notice instead.
 - If they keep talking, don't offer it again by yourself.
