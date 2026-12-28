@@ -552,7 +552,7 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Alt-P` · the model | x | x |  |
 | `Ctrl--` · back from a definition | x | x |  |
 | `X` · stops one in the list of what is at work | x | x | ~ |
-| `Shift-F10` and the right button · the menu of a session | x | x | ~ |
+| `Shift-F10` and the right button · a small menu at the pointer, for sessions, intents, pull requests, machines, files, what the panel keeps, texts and boxes | x | x | ~ |
 | Arrows, `PgUp`, `PgDn`, `Home`, `End` on the page with the settings | x | x | ~ |
 | Arrows and `Enter` in the box over the window | x | x | ~ |
 | `Enter`, `Shift-Enter` in an answer in the inbox | x | x |  |

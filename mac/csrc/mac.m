@@ -283,50 +283,110 @@ void ch_mac_names(const uint8_t *b, size_t n) {
 
 // ------------------------------------------------------------ the menu bar
 
-// `ui` gives the keys with Cmd to the menu first. Here they are only shown: the program has them all,
-// with what they mean where the keys are. Other windows, such as the panel for a folder, have none of
-// their own for copying, so those get them from here.
+// What the system does by itself when an item is picked. The program knows nothing of these.
+static BOOL of_system(SEL does) {
+    static NSSet<NSString *> *all;
+    if (!all) all = [NSSet setWithObjects:@"hide:", @"hideOtherApplications:", @"unhideAllApplications:", @"performMiniaturize:", @"performZoom:", @"toggleFullScreen:", @"arrangeInFront:", @"orderFrontStandardAboutPanel:", nil];
+    return does && [all containsObject:NSStringFromSelector(does)];
+}
+
+// `ui` gives the keys with Cmd to the menu first. Those of what the program does are only shown here: it
+// has them all, with what they mean where the keys are. What the system does it does by its key too.
+// Other windows, such as the panel for a folder, have none of their own for copying, so those get them
+// from here.
 @interface ChMenu : NSMenu
 @end
 @implementation ChMenu
-- (BOOL)performKeyEquivalent:(NSEvent *)e { return e.window && e.window == window_now() ? NO : [super performKeyEquivalent:e]; }
+- (BOOL)performKeyEquivalent:(NSEvent *)e {
+    if (!e.window || e.window != window_now()) return [super performKeyEquivalent:e];
+    NSEventModifierFlags held = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+    for (NSMenuItem *i in self.itemArray) {
+        if (i.submenu) { if ([i.submenu isKindOfClass:ChMenu.class] && [i.submenu performKeyEquivalent:e]) return YES; continue; }
+        if (!of_system(i.action) || !i.keyEquivalent.length || held != i.keyEquivalentModifierMask) continue;
+        if ([i.keyEquivalent isEqualToString:e.charactersIgnoringModifiers.lowercaseString]) return [NSApp sendAction:i.action to:i.target from:i];
+    }
+    return NO;
+}
 @end
 
-@interface ChPicked : NSObject
+@interface ChPicked : NSObject <NSMenuItemValidation>
 @end
 @implementation ChPicked
 - (void)picked:(NSMenuItem *)i { tell(TOLD_MENU, (uint32_t)i.tag, NSZeroPoint, nil); }
+// What can't be done now says so in what it holds.
+- (BOOL)validateMenuItem:(NSMenuItem *)i { return ![i.representedObject isEqual:@"off"]; }
 @end
 static ChPicked *picker;
+// The items as they were put there, by the lines that made them. The system adds some of its own.
+static NSMutableArray<NSMenuItem *> *placed;
+static NSArray<NSString *> *placed_as;
+
+// What an item is, whatever it is called now.
+static NSString *sort_of(NSArray<NSString *> *p) {
+    if (p.count == 7) return [NSString stringWithFormat:@"%@ %@ %@", p[0], p[4], p[5]];
+    return p.count > 1 ? [NSString stringWithFormat:@"%@ %@", p[0], p[1]] : p[0];
+}
+
+static void call_it(NSMenuItem *i, NSArray<NSString *> *p) {
+    NSInteger with = p[3].integerValue;
+    if (![i.title isEqualToString:p[1]]) i.title = p[1];
+    i.keyEquivalent = p[2];
+    i.keyEquivalentModifierMask = ((with & 1) ? NSEventModifierFlagCommand : 0) | ((with & 2) ? NSEventModifierFlagShift : 0) | ((with & 4) ? NSEventModifierFlagOption : 0) | ((with & 8) ? NSEventModifierFlagControl : 0);
+    i.representedObject = [p[6] isEqualToString:@"1"] ? nil : @"off";
+}
 
 // The menus, a line each: `menu`, `line`, `item` or `edit`, then the title, the key and what is held
-// with it (1 Cmd, 2 Shift, 4 Option, 8 Control), the number that is told, and the action of AppKit.
+// with it (1 Cmd, 2 Shift, 4 Option, 8 Control), the number that is told, the action of AppKit, and
+// whether it can be done now.
 void ch_mac_menus(const uint8_t *b, size_t n) {
     @autoreleasepool {
         if (!picker) picker = [[ChPicked alloc] init];
-        NSMenu *bar = [[ChMenu alloc] initWithTitle:@""];
-        NSMenu *menu = nil;
+        NSMutableArray<NSArray<NSString *> *> *lines = [NSMutableArray array];
+        NSMutableArray<NSString *> *sorts = [NSMutableArray array];
         for (NSString *one in [text_of(b, n) componentsSeparatedByString:@"\n"]) {
+            if (!one.length) continue;
             NSArray<NSString *> *p = [one componentsSeparatedByString:@"\t"];
+            [lines addObject:p];
+            [sorts addObject:sort_of(p)];
+        }
+        if (NSApp.mainMenu && placed && [placed_as isEqualToArray:sorts]) {
+            for (NSUInteger k = 0; k < lines.count; k++) if (lines[k].count == 7) call_it(placed[k], lines[k]);
+            return;
+        }
+        placed = [NSMutableArray array];
+        placed_as = sorts;
+        NSMenu *bar = [[ChMenu alloc] initWithTitle:@""];
+        NSMenu *menu = nil, *window = nil, *help = nil, *services = nil;
+        for (NSArray<NSString *> *p in lines) {
+            NSMenuItem *i = nil;
             if ([p[0] isEqualToString:@"menu"] && p.count > 1) {
                 menu = [[ChMenu alloc] initWithTitle:p[1]];
-                NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:p[1] action:nil keyEquivalent:@""];
-                top.submenu = menu;
-                [bar addItem:top];
+                i = [[NSMenuItem alloc] initWithTitle:p[1] action:nil keyEquivalent:@""];
+                i.submenu = menu;
+                [bar addItem:i];
+                if ([p[1] isEqualToString:@"Window"]) window = menu;
+                if ([p[1] isEqualToString:@"Help"]) help = menu;
             } else if ([p[0] isEqualToString:@"line"]) {
-                [menu addItem:NSMenuItem.separatorItem];
-            } else if (p.count == 6) {
-                SEL does = p[5].length ? NSSelectorFromString(p[5]) : @selector(picked:);
-                NSMenuItem *i = [[NSMenuItem alloc] initWithTitle:p[1] action:does keyEquivalent:p[2]];
-                NSInteger with = p[3].integerValue;
-                i.keyEquivalentModifierMask = ((with & 1) ? NSEventModifierFlagCommand : 0) | ((with & 2) ? NSEventModifierFlagShift : 0) | ((with & 4) ? NSEventModifierFlagOption : 0) | ((with & 8) ? NSEventModifierFlagControl : 0);
+                i = NSMenuItem.separatorItem;
+                [menu addItem:i];
+            } else if (p.count == 7) {
+                BOOL serves = [p[5] isEqualToString:@"services:"];
+                SEL does = serves ? nil : p[5].length ? NSSelectorFromString(p[5]) : @selector(picked:);
+                i = [[NSMenuItem alloc] initWithTitle:p[1] action:does keyEquivalent:@""];
+                call_it(i, p);
                 i.tag = p[4].integerValue;
                 // What a text takes goes to whatever has the keys, also in a panel.
                 if (!p[5].length) i.target = picker;
+                if (serves) i.submenu = services = [[NSMenu alloc] initWithTitle:p[1]];
                 [menu addItem:i];
             }
+            [placed addObject:i ?: NSMenuItem.separatorItem];
         }
         NSApp.mainMenu = bar;
+        // The system adds the windows, the search in the menus and the services of other programs.
+        NSApp.servicesMenu = services;
+        NSApp.windowsMenu = window;
+        NSApp.helpMenu = help;
     }
 }
 

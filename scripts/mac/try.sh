@@ -91,12 +91,20 @@ hand key cmd+a backspace
 
 # The menu bar.
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to get name of every menu item of menu 1 of every menu bar item of menu bar 1'
-menu View "Sessions"; sleep 1; see 6-no-sessions; menu View "Sessions"
-menu View "Go to Session…"; holds "the menu opens the list" until_reads 'Search' 6; see 7-go-to; hand key escape
+menu View "Hide the List"; sleep 1; see 6-no-sessions; holds "the menu says how to bring the list back" menu View "Show the List"
+menu View "Go to…"; holds "the menu opens the list" until_reads 'Search' 6; see 7-go-to; hand key escape
 hand type "abc"; menu Edit "Select All"; menu Edit "Cut"; holds "the menu cuts" gone '"abc"'
 menu Edit "Paste"; holds "the menu pastes" until_reads '= "abc"' 6
 menu Edit "Undo"; holds "the menu takes back" gone '= "abc"'
 hand key cmd+a backspace
+can() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to get enabled of menu item "'"$2"'" of menu 1 of menu bar item "'"$1"'" of menu bar 1' | grep -qx "$3"; }
+holds "what can't be done now is grey" can Chat "Stop" false
+holds "what can be done isn't" can Chat "Rename…" true
+menu Chat "Rename…"; holds "a menu asks for the new name" until_reads 'A new name' 6; hand key escape
+open_menu() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to click menu bar item "'"$1"'" of menu bar 1' > /dev/null 2>&1 & sleep 1.5; screencapture -x "$pictures/menu-$1.png"; hand key escape; sleep 0.5; }
+for m in Bloodcode File View Chat Intent Window Help; do open_menu "$m"; done
+hand key cmd+m; sleep 2; holds "Cmd-M puts the window into the Dock" eval '! hand window > /dev/null 2>&1'
+osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set value of attribute "AXMinimized" of window 1 to false'; sleep 2; holds "and it comes back" hand window
 
 # Files that are let go of.
 echo notes > "$work/notes.txt"
@@ -149,7 +157,7 @@ hand key cmd+b; holds "cmd+b hides the sessions" gone 'Filter sessions'; hand ke
 brings cmd+shift+r "all changes" 'All changes'; sleep 2; see 18-changes; hand key escape; sleep 0.5
 clean; hand key cmd+0 f2; sleep 0.5; hand key cmd+a; hand type "Shop"; hand key enter
 holds "F2 renames a session" until_reads 'AXButton "Shop"' 12
-hand other $(middle Shop); holds "the right button brings what can be done with it" until_reads 'Archive' 6; see 19-row; hand key escape
+hand other $(middle Shop); holds "the right button opens a small menu" until_reads 'New Chat Under It' 6; see 19-row; hand key escape; holds "which Escape closes" gone 'New Chat Under It'
 clean; hand key cmd+k; sleep 0.5; hand type "archive"; sleep 0.5; see 20-go; hand key escape
 
 # Everything larger, and back.
