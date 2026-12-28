@@ -213,7 +213,7 @@ Commands all take `session`:
 | `session.rule` | `verdict` (`allow`, `ask`, `deny`), `rule`, `keep`, `remove` | Adds a rule, or takes one away |
 | `session.rules` | | Asks for a `rules` event |
 | `session.goal` | `text` | Works toward it until a check finds it met. Without `text`, gives the goal up |
-| `session.intent` | `to` (`pin`, `unpin`, `clear`, `back`, `draft`), `text` | What the user wants of the session. `pin`: the agent hears it once, has it put back word for word after a summary, and gives it to sub-agents; without `text` the draft is pinned. `unpin`: it stays where it stands, and nothing more is done with it. `clear`: the agent hears that it no longer holds. `back` takes the last change back. `draft` keeps `text` to be pinned later |
+| `session.intent` | `to` (`pin`, `unpin`, `clear`, `back`, `draft`, `offer`), `text` | What the user wants of the session. `pin`: the agent hears it once, has it put back word for word after a summary, and gives it to sub-agents; without `text` the draft is pinned. `unpin`: it stays where it stands, and nothing more is done with it. `clear`: the agent hears that it no longer holds. `back` takes the last change back. `draft` keeps `text` to be pinned later. `offer` has it wait for its user to make an intent of the session, as if the agent had just written it down |
 | `session.resume` | | Goes on with a goal that is paused |
 | `session.retry` | | Goes on from where the model failed. A message that never reached the model is sent again, and nothing that was done is done twice |
 | `session.btw` | `text` | Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the answer |
