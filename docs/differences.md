@@ -107,7 +107,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 ## Where names are defined
 
-- Java and Starlark are read name by name here, by [langserve](https://github.com/uhvesta/langserve) where `uh` isn't installed. There they are only searched for what looks like a definition.
+- What follows names exactly is called langserve in the review and its editor, on the switch and in all that it says.
+- Java and Starlark are read name by name here, by [langserve](https://github.com/uhvesta/langserve) where review-base's `rb` isn't installed. There they are only searched for what looks like a definition.
 - (From the Rust app) In a checkout with some hundred `impl`s of Rust and more, the Rust app gives up on what later ones are of, and names of their methods lead nowhere or to a guess. Here every `impl` is looked at.
 - (From the Rust app) In `typeof a.b.c` of TypeScript, `c` isn't a name there, and the type is that of `a.b`: its library has the wrong part of the tree. Here it is a name like any other.
 - langserve makes the program about 1.7 MB larger.
@@ -163,7 +164,7 @@ These are on purpose, and apart from the Rust app:
 
 ## `ycode`, multi-machine Fleet Management, and `tca-blood-v2`
 
-- Instead of an embedded IDE or `uh` integration, bloodcode integrates natively with `ycode` (`client/ycode.blood`): `/ycode [FILE[:LINE]]` and `/files [QUERY]` work across local and remote (`HOST:PATH`) sessions, knock on a running `ycode` door socket (`$XDG_STATE_HOME/ycode/*.sock`) when present, and reuse `~/.cache/ycode/far/HOST` mirrors for remote sessions.
+- Instead of an embedded IDE, bloodcode integrates natively with `ycode` (`client/ycode.blood`): `/ycode [FILE[:LINE]]` and `/files [QUERY]` work across local and remote (`HOST:PATH`) sessions, knock on a running `ycode` door socket (`$XDG_STATE_HOME/ycode/*.sock`) when present, and reuse `~/.cache/ycode/far/HOST` mirrors for remote sessions.
 - Review views in `review/` include `ycode`-aligned diff navigation shortcuts (`y` open in `ycode`, `s` split/unified, `f` hunks/full, `j`/`k` scroll, `n`/`p` next/prev file, `v` viewed), a `Hunks`/`Full` toggle, and a strip at the right edge that shows where lines went and came (`change_strip`).
 - `/fleet` lists all machines in both apps (`desktop/shell/fleet.blood`, `term/fleet.blood`): what runs on each, what is wrong with one, a session there, `ycode`, its files, and the machines that `~/.ssh/config` knows besides.
 - `desktop` and `review` use `tca-blood-v2` (0.2.0) with typed `Key`/`Slot` effect management, zero-allocation steady-state reducer stepping, and deterministic `tca.Probe` / `tca.explore` verification.
