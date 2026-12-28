@@ -76,6 +76,8 @@ PARTS = {'testkit': 3, 'server': 2}
 # it takes this many seconds the other one is made new in the background, for the runs after that.
 SLOW = 12
 SLOT = HERE / 'build' / 'list-slot'
+# Says which grammars there are, which scripts/colors.sh builds. The tests of `dye` read code with them.
+GRAMMARS = HERE / 'build' / 'grammars' / 'made'
 
 
 def blood(*args, **more):
@@ -166,7 +168,7 @@ def code_of(package):
             if not at.name.endswith('_tests.blood'):
                 out += [str(at.relative_to(HERE)), at.read_bytes()]
         says = (HERE / one / 'package.blood').read_text()
-        deps = re.search(r'\bdeps: \[(.*?)\]\s*(?:,\s*test_deps|,?\s*\})', says, re.S)
+        deps = re.search(r'\bdeps: \[(.*?)(?:\btest_deps|\Z)', says, re.S)
         todo += [d for d in re.findall(r'name: "([a-z]+)"', deps[1] if deps else '') if (HERE / d).is_dir()]
     return out
 
@@ -258,7 +260,7 @@ def around():
     runtime = env.get('BLOODCODE_TEST_RUNTIME', '')
     beside = seen(os.path.dirname(runtime), all=True) if runtime else ''
     read = [file_hash(os.path.expanduser(f)) for f in READ]
-    return hash_of(json.dumps(env, sort_keys=True), HERE, *programs, *read, file_hash(runtime), beside, *os.uname())
+    return hash_of(json.dumps(env, sort_keys=True), HERE, *programs, *read, file_hash(runtime), beside, file_hash(GRAMMARS), *os.uname())
 
 
 def state():
@@ -404,6 +406,8 @@ def main():
         return renew(known)
     scoped = bool(a.packages)
     chosen = [x.strip('/') for x in a.packages] or known
+    if 'dye' in chosen:
+        subprocess.run([HERE / 'scripts' / 'colors.sh'], check=True, stdout=sys.stderr)
     for x in chosen:
         if x not in known:
             sys.exit(f'No tests in {x}')

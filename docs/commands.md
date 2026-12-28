@@ -29,6 +29,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/machine [USER@BOX]` | Sessions on other computers, over ssh: see, add, sign in, remove |
 | `/move [MACHINE\|stop]` | Move this session to another machine, with those under it, its whole conversation and its code. It says first what goes and what stays. Only there with the setting `move_sessions`. [How that works](../README.md#moving-a-session) |
 | `/rewind` | Go back to an earlier message, with or without the files |
+| `/unrewind` | Go back to where you were before a rewind, with or without the files. It lists every place that you rewound from |
 | `/retry` | Go on from where the model failed |
 | `/undo` | Put back the files the last turn changed |
 | `/fork` | Go on in a copy, from here or an earlier message |
@@ -39,7 +40,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/review [WHAT]` | Look for bugs in the changes here |
 | `/reviews` | The changes the agent sent you to review: title, description, commits and diff. `/send-review` asks it for one. Those in review-base have their address |
 | `/init` | Write an AGENTS.md for this project |
-| `/side [new] [QUESTION]` | A chat beside this one, which reads it and which it doesn't see. In there, `/model`, `/clear`, `/compact`, `/rewind`, `/fork` and `/delete` are about that chat alone, as in every chat beside a session, and `/resume` has the earlier ones |
+| `/side [new] [QUESTION]` | A chat beside this one, which reads it and which it doesn't see. In there, `/model`, `/clear`, `/compact`, `/rewind`, `/unrewind`, `/fork` and `/delete` are about that chat alone, as in every chat beside a session, and `/resume` has the earlier ones |
 | `/btw QUESTION` | Ask something there right away |
 | `/compact [WHAT TO KEEP\|with TEXT\|show\|part]` | Put the conversation aside, with a summary or your own words in its place |
 | `/session checkpoints [NUMBER]` | The checkpoints of this session, one for each time that it was compacted. A number shows that summary. `/session WORDS` is `/resume WORDS` |
@@ -99,7 +100,7 @@ What you send while the model works, or while it writes a summary, stands over t
 |---|---|
 | A message | Waits for the model's next step. Another one joins it, unless the model has it already or a command stands between them |
 | A message with Ctrl-Q, Ctrl-Enter in the desktop app | Waits for the end of the turn, and another of these joins it |
-| `/compact`, `/uncompact`, `/clear`, `/new`, `/rewind`, `/undo`, `/init`, `/review`, `/plan TASK`, `/autopilot TASK`, a skill or a message that you keep as a command, another model or effort | Waits until the turn is over, or the summary written, and what was said before it is done |
+| `/compact`, `/uncompact`, `/clear`, `/new`, `/rewind`, `/unrewind`, `/undo`, `/init`, `/review`, `/plan TASK`, `/autopilot TASK`, a skill or a message that you keep as a command, another model or effort | Waits until the turn is over, or the summary written, and what was said before it is done |
 | `/goal GOAL`, `/goal intent` | Holds at once. A command that waits is done first |
 | Everything else: what only shows something (`/usage`, `/context`, `/diff`, `/help`), what is allowed, the mode, `/btw`, `/side`, `/fork`, and going to another session | Is done at once, and the turn goes on |
 

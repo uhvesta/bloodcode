@@ -24,10 +24,37 @@ pub struct Back {
     pub files: Option<agent.snapshot.TurnFiles> = .None
 }
 
+/// A conversation that was left for another one: by a rewind, or by going back to where one was
+/// before a rewind.
+@derive(serde.Json, Eq, Show)
+pub struct Left {
+    pub session: str = ""
+    /// The last message there, or as much of it as a list shows.
+    pub text: str = ""
+    /// How many messages it has that the one it was left for hasn't. None where all that was said
+    /// there is in another one of them, too.
+    pub count: u64 = 0
+    /// When it was left, in milliseconds of Unix time.
+    pub at: u64 = 0
+    /// Where in [[Turns.steps]] that begins which was done to the files since.
+    pub step: u64 = 0
+    /// Nobody wrote down what was done to the files since.
+    pub bare: bool = false
+}
+
 @derive(serde.Json, Eq, Show)
 pub struct Turns {
     pub turns: Vec<Turn> = []
     pub back: Option<Back> = .None
+    /// The conversations that were left on the way to this one, the last one at the end. They go
+    /// along from one to the next.
+    @serde.Json(skip: true) pub left: Vec<Left> = []
+    /// What was done to the files since the first of them was left, but for this one's own turns
+    /// since it is the one that goes on, which begin at `came`.
+    @serde.Json(skip: true) pub steps: Vec<agent.snapshot.TurnFiles> = []
+    @serde.Json(skip: true) pub came: u64 = 0
+    /// How many turns it was given when it was made.
+    @serde.Json(skip: true) pub began: u64 = 0
 }
 
 pub fn path(home: str, id: str) -> str { std.path.join(agent.session_dir(home, id), "turns.json") }
@@ -38,7 +65,10 @@ pub fn Turns.load(home: str, id: str) -> (Turns, Option<str>) needs { std.sys.Fs
     let at = path(home, id)
     match try std.sys.Fs.read(at) {
         .Err(e) => if e.kind is .NotFound { return (Turns {}, .None) }
-        .Ok(t) => if (try serde.decode_bytes<Turns>(t)) is .Ok(t) { return (t, .None) }
+        .Ok(t) => if (try serde.decode_bytes<Turns>(t)) is .Ok(t) {
+            t.know_back()
+            return (t, .None)
+        }
     }
     let old = "$at.damaged"
     std.sys.Fs.rename(at, old) ?? ()
@@ -52,9 +82,78 @@ pub fn Turns.save(t: Turns, home: str, id: str) needs { rt.Disk } {
     agent.write_whole(path(home, id), serde.encode(t)) ?? ()
 }
 
+/// The last rewind may be from before what was left was kept in a list.
+priv fn Turns.know_back(mut t: Turns) {
+    let .Some(b) = t.back else { return }
+    if b.session == "" || !t.left.is_empty() { return }
+    t.left.push(Left { session: b.session.clone() })
+    if b.files is .Some(f) { t.steps.push(f.clone()) }
+    t.came = t.turns.len()
+}
+
+pub fn Turns.left_at(t: Turns, session: str) -> Option<u64> { t.left.find_index({ l => l.session == session }) }
+
+/// What its own turns did to the files since it is the one that goes on.
+priv fn Turns.own_steps(t: Turns) -> Vec<agent.snapshot.TurnFiles> { t.steps_from(t.came) }
+
+/// What the turns from there on did to the files. One whose copies are missing has nothing to give.
+priv fn Turns.steps_from(t: Turns, first: u64) -> Vec<agent.snapshot.TurnFiles> {
+    let out: Vec<agent.snapshot.TurnFiles> = []
+    for i in std.num.min(first, t.turns.len())..t.turns.len() {
+        let x = t.turns[i]
+        if x.before.tree == "" || x.after.tree == "" { continue }
+        out.push(agent.snapshot.TurnFiles { before: x.before.clone(), after: x.after.clone(), loose: x.loose })
+    }
+    out
+}
+
+/// What was done to the files since that conversation was left, where that is known.
+pub fn Turns.steps_since(t: Turns, session: str) -> Option<Vec<agent.snapshot.TurnFiles>> {
+    let l = t.left[t.left_at(session)?].clone()
+    if l.bare { return .None }
+    let out = t.steps.slice(std.num.min(l.step, t.steps.len()), t.steps.len())
+    out.append_move(t.own_steps())
+    .Some(out)
+}
+
+/// What the conversation `to` is to know of those that were left, once this one is left for it.
+/// `me` tells of this one, and `done` is what was done to the files on the way.
+pub fn Turns.leave(t: Turns, me: Left, to: str, done: Option<agent.snapshot.TurnFiles>) -> (Vec<Left>, Vec<agent.snapshot.TurnFiles>) {
+    let steps = t.steps.clone()
+    steps.append_move(t.own_steps())
+    let left = t.left.clone()
+    left.retain { l => l.session != me.session && l.session != to }
+    left.push(Left { step: steps.len(), ..me.clone() })
+    if done is .Some(f) { steps.push(f.clone()) }
+    // What was before all of them is of no use to anybody.
+    let first = steps.len()
+    for l in left { if !l.bare { first = std.num.min(first, l.step) } }
+    for l in mut left { l.step = l.step.saturating_sub(first) }
+    (left, steps.slice(first, steps.len()))
+}
+
+/// Whether something was said in it that it wasn't given when it was made.
+pub fn Turns.has_own(t: Turns) -> bool {
+    for i in std.num.min(t.began, t.turns.len())..t.turns.len() { if t.turns[i].event != "" { return true } }
+    false
+}
+
+/// Which of these messages, the oldest first, come after all that this conversation has too.
+pub fn Turns.lacks(t: Turns, ids: Vec<str>) -> u64 {
+    let known: Set<str> = Set.new()
+    for x in t.turns { let _ = known.insert(x.event.clone()) }
+    let n: u64 = 0
+    for i in 0..ids.len() {
+        if known.contains(ids[ids.len() - 1 - i]) { break }
+        n += 1
+    }
+    n
+}
+
 /// The copies that it needs.
 pub fn Turns.trees(t: Turns) -> Vec<str> {
     let all: Vec<str> = []
+    for f in t.steps { all.push(f.before.tree.clone()); all.push(f.after.tree.clone()) }
     for x in t.turns { all.push(x.before.tree.clone()); all.push(x.after.tree.clone()) }
     if t.back is .Some(b) && b.files is .Some(f) { all.push(f.before.tree.clone()); all.push(f.after.tree.clone()) }
     let out: Vec<str> = []
@@ -72,11 +171,13 @@ pub fn Turns.renamed(t: Turns, new: Map<str, Other>) -> Turns {
         out.turns[i].before = swapped(out.turns[i].before, new)
         out.turns[i].after = swapped(out.turns[i].after, new)
     }
-    if t.back is .Some(b) && b.files is .Some(f) {
-        let files = agent.snapshot.TurnFiles { before: swapped(f.before, new), after: swapped(f.after, new), loose: f.loose }
-        out.back = .Some(Back { session: b.session.clone(), files: .Some(files) })
-    }
+    if t.back is .Some(b) && b.files is .Some(f) { out.back = .Some(Back { session: b.session.clone(), files: .Some(both_swapped(f, new)) }) }
+    out.steps = t.steps.map { f => both_swapped(f, new) }
     out
+}
+
+priv fn both_swapped(f: agent.snapshot.TurnFiles, new: Map<str, Other>) -> agent.snapshot.TurnFiles {
+    agent.snapshot.TurnFiles { before: swapped(f.before, new), after: swapped(f.after, new), loose: f.loose }
 }
 
 priv fn swapped(s: agent.snapshot.Snap, new: Map<str, Other>) -> agent.snapshot.Snap {
@@ -112,19 +213,14 @@ pub fn Turns.back_kind(t: Turns) -> str {
     if b.session == "" { "files" } else if b.files is .Some(_) { "both" } else { "talk" }
 }
 
-/// The turns that going back to `at` takes back. One whose copies are missing has nothing to give.
+/// The turns that going back to `at` takes back, which is a message or a conversation that was left.
 pub fn Turns.taken_back(t: Turns, at: str) -> Vec<agent.snapshot.TurnFiles> {
     let out: Vec<agent.snapshot.TurnFiles> = []
     if at == BACK {
         if t.back is .Some(b) && b.files is .Some(f) { out.push(f.clone()) }
         return out
     }
-    for i in (t.find(at) ?? t.turns.len())..t.turns.len() {
-        let x = t.turns[i]
-        if x.before.tree == "" || x.after.tree == "" { continue }
-        out.push(agent.snapshot.TurnFiles { before: x.before.clone(), after: x.after.clone(), loose: x.loose })
-    }
-    out
+    t.steps_since(at) ?? t.steps_from(t.find(at) ?? t.turns.len())
 }
 
 /// The tree before the turn `at`, or before the first one, and the one after the last turn since
@@ -155,6 +251,7 @@ pub fn Turns.target(t: Turns, at: str) -> str {
     if at == BACK {
         return if t.back is .Some(b) && b.files is .Some(f) { f.before.tree.clone() } else { "" }
     }
+    if t.steps_since(at) is .Some(s) { return if s.is_empty() { "" } else { s[0].before.tree.clone() } }
     if t.find(at) is .Some(i) { t.turns[i].before.tree.clone() } else { "" }
 }
 
@@ -167,6 +264,8 @@ pub enum Task {
     Restore { to: str, seen: str, paths: Vec<str> }
     /// What differs between two trees, of these files only if there are any.
     Diff { a: str, b: str, of: Vec<str> }
+    /// Which of these trees there are no copies of any more.
+    Look { trees: Vec<str> }
 }
 
 @derive(Show)
@@ -175,6 +274,7 @@ pub enum Outcome {
     Planned { now: agent.snapshot.Snap, files: Vec<protocol.FileChange>, left: Vec<str> }
     Restored { files: agent.snapshot.TurnFiles, count: u64, failed: Vec<str> }
     Diffed(str)
+    Lacks(Vec<str>)
 }
 
 priv struct Taken { r: Result<agent.snapshot.Snap, agent.snapshot.SnapError> }
@@ -278,5 +378,6 @@ pub fn work(t: Takers, home: str, root: str, task: Task) -> Outcome needs { rt.W
             .Restored { files: agent.snapshot.TurnFiles { before: r.now, after: r.after }, count: r.count, failed: r.failed }
         }
         .Diff { a, b, of } => .Diffed(s.diff(a, b, of)?)
+        .Look { trees } => .Lacks(s.lacks(trees)?)
     }
 }

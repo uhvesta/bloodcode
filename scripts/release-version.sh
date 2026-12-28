@@ -34,7 +34,7 @@ rust=$(git show "$commit:docs/porting.md" | sed -n 's/^The reference is .* at co
 # stand in agent/embedded.blood as well.
 not_shipped='(_tests\.blood$|\.md$|\.txt$|^(docs|testkit|scenes|pictures|\.github)/|^agent/carry/from_rust/|^desktop/scene/|^\.gitignore$)'
 # Of the scripts only those that build it do.
-builds='^scripts/(pack\.sh|mac-app\.sh)$'
+builds='^scripts/(pack\.sh|mac-app\.sh|colors\.sh)$'
 
 tell() {
   echo "release-version: $1"

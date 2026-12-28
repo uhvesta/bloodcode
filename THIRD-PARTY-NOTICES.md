@@ -42,6 +42,8 @@ The page with a review (`review`) is that of [review-base](https://github.com/uh
 
 ## tree-sitter
 
+The colors of code are worked out with the C library [tree-sitter](https://github.com/tree-sitter/tree-sitter), Copyright (c) 2018 Max Brunsfeld, under the MIT License below, which is in the programs, and with the grammars in the folder `grammars` beside them. Each of these has its license in `grammars/licenses`.
+
 `trees` is written after the C library [tree-sitter](https://github.com/tree-sitter/tree-sitter) 0.27.3, Copyright (c) 2018 Max Brunsfeld. Its tables (`trees/tables`) are those of the grammars [tree-sitter-go](https://github.com/tree-sitter/tree-sitter-go) 0.25.0, Copyright (c) 2014 Max Brunsfeld, [tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust) 0.24.2, Copyright (c) 2017 Maxim Sokolov, [tree-sitter-python](https://github.com/tree-sitter/tree-sitter-python) 0.25.0, Copyright (c) 2016 Max Brunsfeld, and [tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript) 0.23.2, Copyright (c) 2017 Max Brunsfeld, and `trees/scan.blood` is written after their scanners. All are under the MIT License:
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
