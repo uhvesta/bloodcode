@@ -138,6 +138,12 @@ see 12-sent
 click_on 'Take the coupon off once'; sleep 3
 holds "the review opens" gone 'send me a review'
 see 13-review
+holds "it is on this Mac" reads 'On this Mac'
+click_on 'VS Code'; holds "the switch shows it as VS Code does" until_reads 'files viewed' 12; sleep 1; see 35-vscode
+click_on 'ycode'; holds "and as ycode does" until_reads 'Commits' 12; sleep 1; see 36-ycode
+click_on 'GitHub'; holds "and as GitHub does again" until_reads 'Files changed' 12
+click_on 'Merge'; holds "Merge says first what lands" until_reads 'Nothing is pushed' 12; sleep 0.5; see 37-merge
+hand key escape; holds "which Escape calls off" gone 'Nothing is pushed'
 hand key escape
 
 # What the keys bring, each told by what is there then.
