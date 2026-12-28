@@ -1,0 +1,171 @@
+/// What is known here of the pull requests that wait for the user, and when GitHub is asked for them
+/// again: the same for the window and for the terminal, which only draw it and send what it asks.
+namespace view.waiting
+
+/// GitHub is asked again after so many milliseconds: while the list shows, and otherwise.
+priv const SOON: u64 = 300_000
+priv const LATER: u64 = 900_000
+/// Whoever comes back to it sees what is new within this.
+priv const RETURNED: u64 = 60_000
+
+/// What the server is asked.
+@derive(Eq, Show)
+pub enum Ask {
+    /// The list as it was kept, or with `again` as GitHub has it now.
+    List { again: bool }
+    /// Writes down what was done with one. With `again` the list lacks it until it is read anew.
+    Mark { name: str, how: str, again: bool }
+    /// Looks up one that is to be added.
+    Look(str)
+}
+
+/// The method and its parameters.
+pub fn Ask.request(a: Ask) -> (str, std.json.Value) {
+    match a {
+        .List { again } => ("pull.waiting", serde.obj([("again", serde.flag(again))]))
+        .Mark { name, how, .. } => ("pull.mark", serde.obj([("pull", serde.string(name)), ("how", serde.string(how))]))
+        .Look(name) => ("pull.page", serde.obj([("pull", serde.string(name)), ("again", serde.flag(true))]))
+    }
+}
+
+pub struct Shelf {
+    pub list: protocol.ReviewList = protocol.ReviewList {}
+    /// The server has such a list, and why there is none yet.
+    pub known: bool = false
+    pub why: str = ""
+    flying: bool = false
+    /// When GitHub was asked last.
+    asked: Option<u64> = .None
+    /// The groups that were folded, or unfolded where they are folded by themselves.
+    pub turned: Set<str> = Set.new()
+    /// Changes with the list and what is folded.
+    pub rev: u64 = 0
+    /// The one that was put aside last, to bring it back.
+    pub aside: str = ""
+    /// What the server is to be asked.
+    pub out: Vec<Ask> = []
+}
+
+pub fn Shelf.one(s: Shelf, name: str) -> Option<protocol.ReviewEntry> { for w in s.list.all { if w.pull.name == name { return .Some(w.clone()) } }; .None }
+
+/// Whether it is in the list to be put aside.
+pub fn Shelf.has(s: Shelf, name: str) -> bool { if s.one(name) is .Some(w) { !w.own || w.why is .Added } else { false } }
+
+/// Asks GitHub again, or for what is kept.
+pub fn Shelf.ask(mut s: Shelf, again: bool, now: u64) {
+    if s.flying { return }
+    s.flying = true
+    s.asked = .Some(now)
+    s.out.push(.List { again })
+}
+
+/// Its user wants it asked, whatever is on its way.
+pub fn Shelf.ask_now(mut s: Shelf, now: u64) { s.flying = false; s.ask(true, now) }
+
+/// The milliseconds until it is time to ask. `shows` says whether the list does, and `comes` that
+/// somebody has just come to look.
+pub fn Shelf.due(s: Shelf, now: u64, shows: bool, comes: bool = false) -> u64 {
+    let .Some(at) = s.asked else { return 0 }
+    (at + if !shows { LATER } else if comes { RETURNED } else { SOON }).saturating_sub(now)
+}
+
+pub fn Shelf.look(mut s: Shelf, now: u64, shows: bool, comes: bool = false) {
+    // What was kept shows at once.
+    if s.due(now, shows, comes) == 0 { s.ask(s.known && s.asked is .Some(_), now) }
+}
+
+/// The server is another one.
+pub fn Shelf.renew(mut s: Shelf) { s.flying = false; s.asked = .None; s.out.clear() }
+
+/// One of them was opened, so it isn't new any more.
+pub fn Shelf.sees(mut s: Shelf, name: str) {
+    let i = s.list.all.find_index({ w => w.pull.name == name }) ?? return
+    if s.list.all[i].opened { return }
+    s.list.all[i].opened = true
+    s.rev += 1
+    s.out.push(.Mark { name: name[0..].clone(), how: "opened", again: false })
+}
+
+pub fn Shelf.fold(mut s: Shelf, why: protocol.PullWhy) {
+    let key = key_of(why)
+    if !s.turned.remove(key) { let _ = s.turned.insert(key) }
+    s.rev += 1
+}
+
+/// What is said once one was put aside.
+pub const ASIDE: str = "It is out of the list until somebody asks you again."
+
+pub fn Shelf.put_aside(mut s: Shelf, name: str) {
+    let name = name[0..].clone()
+    s.list.all.retain({ w => w.pull.name != name })
+    s.aside = name.clone()
+    s.rev += 1
+    s.out.push(.Mark { name, how: "aside", again: false })
+}
+
+/// Brings back what was put aside last.
+pub fn Shelf.back(mut s: Shelf) {
+    let name = std.mem.take(mut s.aside)
+    if name != "" { s.out.push(.Mark { name, how: "back", again: false }) }
+}
+
+pub fn Shelf.add(mut s: Shelf, name: str) { s.out.push(.Mark { name: name[0..].clone(), how: "added", again: true }) }
+
+/// Takes in what the server says to one of the first two, and gives what to tell its user.
+pub fn Shelf.answered(mut s: Shelf, a: Ask, answer: Result<std.json.Value, str>, now: u64) -> str {
+    match a {
+        .List { again } => {
+            s.flying = false
+            s.rev += 1
+            match answer {
+                .Err(why) => {
+                    // An older server has no such thing.
+                    if why.contains("There is no method") { return "" }
+                    s.known = true
+                    s.why = why.clone()
+                }
+                .Ok(v) => {
+                    s.list = (try serde.from_value<protocol.ReviewList>(v)).ok() ?? return ""
+                    s.known = true
+                    s.why = ""
+                    // That was what is kept. What is new comes after it.
+                    if !again { s.ask(true, now) }
+                }
+            }
+        }
+        .Mark { again, .. } => {
+            if answer is .Err(why) { return why.clone() }
+            if again { s.ask_now(now); return "" }
+            if answer is .Ok(v) && (try serde.from_value<protocol.ReviewList>(v)).ok() is .Some(l) {
+                s.list = protocol.ReviewList { trouble: s.list.trouble.clone(), ..l }
+                s.rev += 1
+            }
+        }
+        .Look(_) => {}
+    }
+    ""
+}
+
+/// The page of one that was looked up, or why it can't be added.
+pub fn looked(answer: Result<std.json.Value, str>) -> Result<protocol.PullPage, str> {
+    let v = match answer { .Ok(v) => v.clone(), .Err(why) => return .Err(why.clone()) }
+    let page = serde.from_value<protocol.PullPage>(v) ?? protocol.PullPage {}
+    if page.talk.me == "" { .Err("GitHub didn't say whose it is. Try again.") } else { .Ok(page) }
+}
+
+/// The command that signs in to GitHub, and whether that is what is missing.
+pub const LOGIN: str = "gh auth login"
+pub fn says_sign_in(why: str) -> bool { why.contains(LOGIN) }
+
+/// What stands where the list or the open one would: a title, and what to do about it.
+pub fn Shelf.says(s: Shelf) -> (str, str) {
+    let n = s.list.count()
+    if s.list.read == 0 && s.why != "" { return (if says_sign_in(s.why) { "Sign in to GitHub" } else { "GitHub can't be read" }, s.why.clone()) }
+    if s.list.read == 0 { return ("Reading what waits for you…", "") }
+    if s.list.all.is_empty() { return ("Nobody waits for you", "What you're asked to review comes here.") }
+    if n == 0 { return ("Nothing new waits for you", "Pick one at the left, or add another.") }
+    ("${text.plural(n, "pull request")} ${if n == 1 { "waits" } else { "wait" }} for you", "Pick one at the left.")
+}
+
+/// Why the list isn't as GitHub has it now, if so.
+pub fn Shelf.old(s: Shelf, clock: view.Wall) -> str { if s.list.read == 0 || s.list.trouble == "" { "" } else { "As of ${view.time_here(s.list.read, clock)}. ${s.list.trouble}" } }
