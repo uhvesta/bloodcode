@@ -138,6 +138,7 @@ Each line has three marks:
 | `intents.json.before-pages` · ours alone: the file as an earlier version kept it, before its intents became pages | x | x |  |
 | `prs/NAME.json`, `prs/NAME.sent`, `sessions/ID/prs.json` · ours alone: who has a pull request and what was said about it, the change as it was sent last, and those that go to another machine with their chat | x | x |  |
 | `$XDG_STATE_HOME/ycode/pulls/NAME/pulls.json` · ours alone: the local pull requests of a repository, which ycode has in the same file | x | x |  |
+| `sessions/ID/folds/*.md` · ours alone: what was folded away on the page of an intent | x | x |  |
 | `sessions/ID/versions.json` · ours alone: the versions of the page of an intent | x | x |  |
 | `sessions/ID/started.md` · ours alone: the page as its user stands behind it, for the model that judges a piece | x | x |  |
 | `snapshots/` · copies of a project's files, in Git | x | x | x |
@@ -592,6 +593,8 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Ctrl-N`, `Ctrl-O` · a new chat, or one in another folder | x | x |  |
 | `Ctrl-Tab`, `Ctrl-Shift-Tab` · the next chat and the one before | x | x |  |
 | `Ctrl-Alt-1`, `Ctrl-Alt-2`, `Ctrl-Alt-3` · ours alone: the page of a change as on GitHub, as in VS Code or as in ycode, at the same place | x | x |  |
+| `Ctrl-Alt-M`, `Ctrl-Alt-A`, `Ctrl-Alt-C`, `Ctrl-Alt-L` · ours alone: marked words of a page are commented on, asked about, folded away, or lead somewhere | x | x |  |
+| `Ctrl-Alt-N`, `Ctrl-Alt-P`, `Ctrl-Alt-R` · ours alone: the next comment on the page, the one before, and that one resolved or opened again | x | x |  |
 | `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: chats, and the reviews, sub-agents and chats under them | x | x | ~ |
 | `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
@@ -661,6 +664,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.add` · `session`. It is a draft, and nothing starts for it before it is opened or taken up | x | x | x |
 | `intents.make` · ours alone: makes an ordinary session one with an intent, signed off | x | x |  |
 | `intents.chat` · ours alone: a new session that belongs to an intent | x | x |  |
+| `intents.fold` · ours alone: what was folded away on a page | x | x |  |
+| `pointers.look` · ours alone: how what pages point to stands | x | x |  |
 | `intents.history` · ours alone: the versions of a page, without their texts | x | x |  |
 | `intents.version` · ours alone: one of them, and what is different to the one before, word by word | x | x |  |
 | `intents.look` · ours alone: how the pull requests of all intents are now | x | x |  |
@@ -898,6 +903,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.change: sign_off` · ours alone: its user signs off what it says, so an agent begins | x | x |  |
 | `intents.change: undone` · ours alone: the yes to it is taken back | x | x |  |
 | `intents.change: back` · ours alone: an earlier version of its page is the newest again | x | x |  |
+| `intents.change: fold` · ours alone: a part of its page is folded away behind one line | x | x |  |
+| `intents.change: unfold` · ours alone: it is in the text again | x | x |  |
 | `intents.change: take` · ours alone: what its agent suggested goes into the page | x | x |  |
 | `intents.change: leave` · ours alone: what its agent suggested doesn't | x | x |  |
 | `intents.change: send_back` · ours alone: what an agent proposed isn't right yet, and why | x | x |  |
@@ -1012,6 +1019,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | reviews none · ours alone | x | x |  |
 | page suggestion · ours alone, the page of an intent | x | x |  |
 | page history · ours alone, the page of an intent | x | x |  |
+| page with its marks · ours alone, with what it points to, a fold and a comment | x | x |  |
 | the tree in a small window · the tree | x | x | x |
 | the tree with all its keys · the tree | x | x | x |
 | what is known of an intent · the tree | x | x | x |
