@@ -491,7 +491,7 @@ They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself sta
 
 `copilot-runtime` is one native program of GitHub's, which holds the model connection, sign-in, sessions and MCP. So it has to be installed, and its version is pinned (2.0.16). When a conversation is summed up in the middle of a turn, or you approved an edit of it by the model, Bloodcode stops the turn, replaces the session's history with the new one and lets the model go on. A provider's private reasoning from before is lost then.
 
-Tests that need the runtime take it from `$BLOODCODE_TEST_RUNTIME` and do nothing without it. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
+Tests that need the runtime take it from `$BLOODCODE_TEST_RUNTIME`. Without it they do nothing, and `scripts/test.py` ends by saying how many it skipped. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
 
 ## License
 

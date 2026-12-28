@@ -36,7 +36,7 @@ HERE = Path(__file__).resolve().parent.parent
 KEPT = HERE / 'build' / 'passed-tests.json'
 BUILT = HERE / 'build' / 'for-tests'
 # Goes up when what is kept, or what goes into a hash, changes.
-VERSION = 4
+VERSION = 5
 # So many of what a test passed with are kept, so that nothing runs again when a change is taken back.
 KEEP = 8
 BLOOD = shutil.which('blood') or os.path.expanduser('~/.blood/bin/blood')
@@ -62,6 +62,8 @@ GIVEN = re.compile(
     r'^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TERM|COLORTERM|LANG|LC_\w+|TZ|DISPLAY|WAYLAND_DISPLAY|XDG_\w+|SSL_\w+|\w+_PROXY|\w+_proxy|CI|CC|CXX'
     r'|BLOOD_\w+|BLOODCODE_\w+|SIMILAR_GOLD|UPDATE_\w+|SHOW|FIRST|SLOWER|TURNS|ROUNDS|SESSIONS)$'
 )
+# What a test says that can't do here what it is for, see `untested` in testkit/world.blood.
+UNTESTED = re.compile(r'^Not tested: (.+)$', re.M)
 # These stand for programs whose own hash counts, or say only where numbers go.
 COUNTED = ('BLOODCODE_TEST_PROGRAM', 'BLOODCODE_TEST_HEADLESS', 'BLOODCODE_TEST_PROGRAMS', 'BLOODCODE_TEST_NUMBERS', 'SLOWER')
 # What the programs that tests start read of a user.
@@ -352,8 +354,9 @@ def lanes(tests, memory):
 
 
 def run(lane, tests, env):
-    """Gives what came of each test: whether it passed, what it said, and how long it took."""
-    args = [BLOOD, 'test', package_of(tests[0]) + '/', '--all-reaching', '--slot', f'test-{lane}'.replace(' ', '-'), '--json', '--exact', '--slowest', str(len(tests))]
+    """Gives what came of each test: whether it passed, what it said, and how long it took. One that did
+    nothing here has `None` in place of whether it passed, and why."""
+    args = [BLOOD, 'test', package_of(tests[0]) + '/', '--show-output', '--all-reaching', '--slot', f'test-{lane}'.replace(' ', '-'), '--json', '--exact', '--slowest', str(len(tests))]
     for t in tests:
         args += ['-k', t['name']]
     # All of a lane start the same.
@@ -375,6 +378,9 @@ def run(lane, tests, env):
         seen = c.get('observation') or {}
         good = c.get('cached') or seen.get('stop') == 'Complete'
         why = '\n'.join(x for x in (c.get('refusal'), seen.get('detail'), seen.get('stdout'), seen.get('stderr')) if x)
+        if good and (nothing := UNTESTED.search(seen.get('stderr') or '')):
+            out[t['name']] = (None, nothing[1], 0)
+            continue
         out[t['name']] = (bool(good), why or seen.get('stop', ''), took.get(t['name'], 0))
     return out
 
@@ -425,7 +431,7 @@ def main():
     memory = Memory()
     whole = (VERSION, told['compiler_hash'], told['target'], beside_the_code(), around())
     programs.also({of for t in tests for of in t['starts']})
-    keys, todo, bad = {}, [], []
+    keys, todo, bad, skipped = {}, [], [], {}
 
     def slower_of(test):
         return '1' if a.full and lane_of(test).startswith('measures') else slower if package_of(test) == 'cli' else ''
@@ -466,7 +472,9 @@ def main():
                     print(f'{time.monotonic() - began:7.1f} s: {lane} is through, {len(some)} tests', flush=True)
                 same = state() == now
                 for name, (good, why, ms) in job.result().items():
-                    if good and same:
+                    if good is None:
+                        skipped.setdefault(why, []).append(name)
+                    elif good and same:
                         memory.keep(name, keys[name], ms)
                     elif not good:
                         memory.forget(name, keys[name], ms)
@@ -485,9 +493,12 @@ def main():
         if checked is not None and checked.result().returncode:
             bad.append('blood check')
             print(f'\nFAILED blood check\n{(checked.result().stdout + checked.result().stderr).strip()}', flush=True)
-    print(f'\n{len(todo) - len(set(bad) & {t["name"] for t in todo})} passed, {len(bad)} failed, {len(tests) - len(todo)} unchanged since they passed, in {time.monotonic() - began:.1f} s')
+    nothing = sum(map(len, skipped.values()))
+    print(f'\n{len(todo) - nothing - len(set(bad) & {t["name"] for t in todo})} passed, {len(bad)} failed, {nothing} skipped, {len(tests) - len(todo)} unchanged since they passed, in {time.monotonic() - began:.1f} s')
     for name in sorted(bad):
         print('  blood check' if name == 'blood check' else f"  blood test '{name}' --engine native")
+    for why, names in sorted(skipped.items()):
+        print(f'{len(names)} {"test" if len(names) == 1 else "tests"} did nothing: {why}')
     return 1 if bad else 0
 
 
