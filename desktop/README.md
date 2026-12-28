@@ -32,7 +32,7 @@ window ──hear(boxes.Heard)──► Shell ──Action──► Desk ──R
 
 A click on a box gives an `Act`, a value that was put there when the box was drawn: `p.on_click(v.does(.Fold(key)))`. Most are `.Send(Action)`. The others are what Rust does in a closure on the view alone: put the keys somewhere, open a page in the browser, go to the end of a conversation. `Shell.did` is the one place that carries them out.
 
-`v.does(it)` is `Shell::does` of Rust: the same thing is done to the session in view, or to the conversation beside it when that is being drawn.
+`v.does(it)` is `Shell::does` of Rust: the same thing is done to the chat in view, or to the conversation beside it when that is being drawn.
 
 ### Where the keys are
 

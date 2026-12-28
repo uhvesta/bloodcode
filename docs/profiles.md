@@ -2,7 +2,7 @@
 
 Bloodcode is a harness around the Copilot runtime, and how it treats a model is a file you can replace. That file is a **profile**: the system prompt, the tools, who looks after the context, and the models it is for. A **tool** is a file too: a description, what it takes, and the command it runs.
 
-You need neither to start. Two profiles are built in for sessions:
+You need neither to start. Two profiles are built in for chats:
 
 | Profile | For | Tools | Context |
 |---|---|---|---|
@@ -13,9 +13,9 @@ A long conversation is summed up, and `/compact` and `/clear` do that when you s
 
 Both also get your own tools, and `mcp`, with which they use those of your MCP servers. What a first request takes is in [performance.md](performance.md).
 
-## Which one a session gets
+## Which one a chat gets
 
-The model that a session starts with decides, and the session keeps its profile: `/model` in the middle of a conversation changes neither the prompt nor the tools, and neither do a resume, a fork, a rewind or a summary. As long as nothing was said, another model still brings its own. A sub-agent is a new conversation, so it goes by the model it runs on. `/context` names the profile in use.
+The model that a chat starts with decides, and the chat keeps its profile: `/model` in the middle of a conversation changes neither the prompt nor the tools, and neither do a resume, a fork, a rewind or a summary. As long as nothing was said, another model still brings its own. A sub-agent is a new conversation, so it goes by the model it runs on. `/context` names the profile in use.
 
 A model counts as small when Copilot lists it as lightweight, else when its price is low or below the base rate. For one that Copilot doesn't list, such as a model of your own provider, its name has to say so (`mini`, `flash`, `30b` and the like); otherwise it isn't.
 
@@ -27,15 +27,15 @@ bloodcode config profile lean                           # every new session; aut
 bloodcode config profile_rules 'local-*: lean, big-mini: full'   # by the model's name, before anything else
 ```
 
-`/profile` lists them, and `/profile NAME` starts a new session with one. With `--profile`, a session that is resumed changes to it.
+`/profile` lists them, and `/profile NAME` starts a new chat with one. With `--profile`, a chat that is resumed changes to it.
 
 ## Other kinds of chats
 
-A chat beside a session and an answer to a comment are for something else than a session, so each has a profile of its own:
+A side chat and an answer to a comment are for something else, so each has a profile of its own:
 
 | Profile | What it is for | Where |
 |---|---|---|
-| `side` | `/side`: questions beside a session, which hears nothing of them | chats |
+| `side` | `/side`: questions beside a chat, which hears nothing of them | chats |
 | `intent` | `@intent`: finds out with you what there is to know, before anything is built | chats |
 | `ask` | `@ask`: explains the code or what came of it, and leaves it as it is; in front of a comment on a change, and as a chat that goes along with you | chats and reviews |
 | `check` | Tries what the agent of an intent made, as you would, and never sees the code | nowhere: it begins by itself |
@@ -52,7 +52,7 @@ effort: low
 ---
 ```
 
-This is one more kind. In a review `@security is this safe?` asks it, and in the message box the same line opens a chat with it beside the session:
+This is one more kind. In a review `@security is this safe?` asks it, and in the message box the same line opens a chat with it beside the chat:
 
 ```markdown
 ---
@@ -76,9 +76,9 @@ tools: [read, bash]
 ---
 ```
 
-Which one counts is decided in this order. For the model of a new chat: the one you name, else the `model` of its kind, else that of the session. For all the rest: your own files before a project's, those before a plugin's, and the built-in ones last; in each of them a model's name before a pattern, that before `small`, and that before `*`; and then the kind itself. What a file leaves out comes from the one that it changes, also when that gets better with an update.
+Which one counts is decided in this order. For the model of a new chat: the one you name, else the `model` of its kind, else that of the chat. For all the rest: your own files before a project's, those before a plugin's, and the built-in ones last; in each of them a model's name before a pattern, that before `small`, and that before `*`; and then the kind itself. What a file leaves out comes from the one that it changes, also when that gets better with an update.
 
-Whatever a profile says, the same is asked about before it runs as in the session: a prompt can't loosen that.
+Whatever a profile says, the same is asked about before it runs as in the chat: a prompt can't loosen that.
 
 ## A profile
 
@@ -105,7 +105,7 @@ Tools:
 |---|---|
 | `of` | The profile that this one only changes: what it leaves out, be it a key or the text, is as it is there. A file that leaves out its tools or its text changes the one with its own name. `main` stands for `full`. |
 | `tools` | `bash`, `read`, `edit`, `write`, `agent` and `ask` are Bloodcode's. `custom` stands for all tools of your own and `mcp` for all of your MCP servers; to pick from them, name a tool, `SERVER/*` or `SERVER/TOOL`. Any other name is a tool of the Copilot runtime, such as `grep` or `web_fetch`. |
-| `models` | The models it is picked for by itself: names, patterns with `*`, or `small`. Your own profiles come before a project's, and those before the built-in ones; the first that fits wins. With `of`, it is one for that kind of chat, and otherwise for sessions. Without it, a profile is a kind of its own, used where you name it. |
+| `models` | The models it is picked for by itself: names, patterns with `*`, or `small`. Your own profiles come before a project's, and those before the built-in ones; the first that fits wins. With `of`, it is one for that kind of chat, and otherwise for chats. Without it, a profile is a kind of its own, used where you name it. |
 | `model`, `effort` | What a new chat of this kind begins with. |
 | `offered` | Where a kind of your own is there to be picked: `chat`, `review` or `both` (the default). |
 | `without` | What the prompt leaves out after the text: `skills`, `instructions` or both. |
@@ -114,9 +114,9 @@ Tools:
 | `mcp_listed` | `true` tells the model every tool of your MCP servers whole, as `SERVER-TOOL`, for one that doesn't manage to look them up with `mcp`. |
 | `description` | One line for `/profile`. |
 
-In the text, `{tools}` becomes a line for each tool, for a model that does better with a list than with the descriptions alone, which it gets anyway. After it come the folder, the skills and the instructions of the project, whatever the profile. In a text of yours `{context}` becomes the path of the file, which is another one in each session. Commands also find it in `$BLOODCODE_CONTEXT`, which is only set with `context: edited`. A prompt that names the variable is the same in all chats and sub-agents of a folder, which then share what the provider has cached.
+In the text, `{tools}` becomes a line for each tool, for a model that does better with a list than with the descriptions alone, which it gets anyway. After it come the folder, the skills and the instructions of the project, whatever the profile. In a text of yours `{context}` becomes the path of the file, which is another one in each chat. Commands also find it in `$BLOODCODE_CONTEXT`, which is only set with `context: edited`. A prompt that names the variable is the same in all chats and sub-agents of a folder, which then share what the provider has cached.
 
-The setting `prompt_file` replaces the text of every profile for sessions and leaves their tools as they are.
+The setting `prompt_file` replaces the text of every profile for chats and leaves their tools as they are.
 
 ## A tool
 
@@ -134,7 +134,7 @@ Put a JSON file into `~/.bloodcode/tools`, or a project's `.bloodcode/tools`. It
 }
 ```
 
-`parameters` is a JSON schema. The command runs with `bash` in the session's folder, and finds each argument in a variable, `$arg_NAME`, and all of them as JSON on its standard input. They are data: nothing in them is run unless your command does that. `$BLOODCODE_TOOLS` is the folder of the file, for a script that lies beside it. What the command prints goes back to the model, up to `output_limit`. `timeout` is in seconds, and `bash_timeout` holds without it.
+`parameters` is a JSON schema. The command runs with `bash` in the chat's folder, and finds each argument in a variable, `$arg_NAME`, and all of them as JSON on its standard input. They are data: nothing in them is run unless your command does that. `$BLOODCODE_TOOLS` is the folder of the file, for a script that lies beside it. What the command prints goes back to the model, up to `output_limit`. `timeout` is in seconds, and `bash_timeout` holds without it.
 
 The built-in profiles offer it right away. One with the name of a built-in tool takes its place: `bash.json` whose command is `docker exec -i box bash -c "$arg_command"` has the model work in a container, and rules such as `bash(git push:*)` hold for it as before.
 
@@ -142,10 +142,10 @@ A tool of your own goes through the same as any other: Bloodcode asks before it 
 
 ## In a plugin
 
-A [plugin](../README.md#plugins) may have the folders `profiles/` and `tools/`, with the same files. Your own come before those of a project, those before a plugin's, and the built-in profiles come last; the first of a name wins, and so does the first profile that is for a model. `/plugins` says what each brings before a session loads it, and switches it off. A file in there that isn't meant for Bloodcode, such as a `tools/package.json`, is passed over.
+A [plugin](../README.md#plugins) may have the folders `profiles/` and `tools/`, with the same files. Your own come before those of a project, those before a plugin's, and the built-in profiles come last; the first of a name wins, and so does the first profile that is for a model. `/plugins` says what each brings before a chat loads it, and switches it off. A file in there that isn't meant for Bloodcode, such as a `tools/package.json`, is passed over.
 
 ## When something is wrong
 
-A profile that you picked and that can't be used stops the session with the reason: a mistake in the file, a tool that isn't there, an MCP server that isn't set up. Nothing else takes its place. A mistake in a file that wasn't picked is shown when a session starts. `bloodcode profiles` lists what there is, and `bloodcode prompt --profile NAME` shows the whole prompt that comes of it.
+A profile that you picked and that can't be used stops the chat with the reason: a mistake in the file, a tool that isn't there, an MCP server that isn't set up. Nothing else takes its place. A mistake in a file that wasn't picked is shown when a chat starts. `bloodcode profiles` lists what there is, and `bloodcode prompt --profile NAME` shows the whole prompt that comes of it.
 
 What a project brings is loaded only once you trust it, with `/trust` or `--trust`.
