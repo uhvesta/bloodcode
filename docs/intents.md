@@ -11,9 +11,11 @@ Nothing starts, stops or moves when you go over, and bloodcode opens with the on
 
 ## From a chat to an intent
 
-- You talk as in any chat. When it lands on something larger that you would notice, the agent offers once to make it an intent, with what falls under it. **Make it an intent** or **Keep talking**.
-- `/intent` has it written down at any time, with words of yours behind it if you like. `/intent yes` takes it.
-- The chat itself becomes the intent, with all that was said there. Taking it signs off what it showed you, so agents begin.
+- You talk as in any chat. When it lands on something larger that you would notice, the agent offers once to make it an intent, with what falls under it.
+- `/intent` has it written down at any time, with words of yours behind it if you like. In the terminal Ctrl-X I does too.
+- Either way it stands on a card over the message box, a draft that nothing starts with: its page, what stands under it, and **Start**, **Keep as Draft**, **Edit**, the day it is due, where it goes and **Close**. In the terminal Left and Right go along them and Enter presses, or a click does. What you type goes to the agent, which writes it anew. `/intent start` and `/intent draft` do the same in words, and a closed card comes back with `/intent`.
+- An empty page is asked about once.
+- The chat itself becomes the intent, with all that was said there. Starting it is your word for what the card showed you, so agents begin. Ctrl-X U, or `/intent undo`, makes it the chat again that it was.
 - `/intent due next friday` sets the day, `/intent out` makes it an ordinary chat again.
 - A text in `intent.md` in bloodcode's folder, or in `.bloodcode` of a project that you trust, is the template for yours.
 
@@ -50,6 +52,14 @@ An intent is a page: a title of its own, and any Markdown. Headings, tables, che
 - What is still open on the page holds nothing back. The agent asks when it needs to know.
 - One that has others with intents under it is done by doing those.
 - They can be moved at any time, and `Draft` takes one back, which stops its agent and those of all under it.
+
+**In the terminal** the page stands beside its chat, and at the right in the view of intents: under its title how it is, the day it is due and its pull requests, then the Markdown as it is meant to look.
+
+- **`e`** opens the whole page in your editor, the one that `VISUAL` or `EDITOR` names, with the title as `# ` in the first line. Without an editor there is a box. If somebody changed the page meanwhile, the newer one shows and yours is kept: `e` opens yours again, for you to bring both together.
+- **`v`** goes from point to point of its checklists, and Space ticks one. So does a click on the box.
+- What an agent would change shows over the page, what came underlined and what went struck out. **`T`** takes it, **`L`** leaves it.
+- **`h`** or `/intent history` opens the versions. Up and Down go from one to the next with what changed in each, word by word, and Enter brings one back.
+- **`s`** starts a draft. **`u`**, Ctrl-X U or `/intent undo` takes the last step back, whichever it was. What was called Ready before is Start now: `r` and `/intents ready` do the same.
 
 **Finding out.** A session with an intent is a chat like any other. You find out there with its agent what there is to know: it reads, tries and talks things through. Once you know enough, `/intent` has it write the intent. The same agent then does the work, in the same session, so it knows all that was said.
 
@@ -95,17 +105,17 @@ An agent that is at work hears of what you change at its next step.
 
 ## The tree in the terminal
 
-`/tree` opens it: all your sessions, those with an intent with a sign before them. `·` is a draft, `○` ready, `◐` at work, `?` needs you and `✓` done. `●` stands before an ordinary session that is at work. What a session handed off and got back is one line, which Enter unfolds.
+`/tree` opens it: all your sessions, those with an intent with a sign before them. `·` is a draft, `○` queued, `◐` at work, `?` needs you and `✓` done. `●` stands before an ordinary session that is at work. What a session handed off and got back is one line, which Enter unfolds.
 
 - The arrows go through it and fold, and `/` finds a session by its title.
 - Enter opens a session. One with an intent shows its chat with the intent beside it, and Esc goes back. What an agent handed off shows as a chat too, where you can talk to it, and `x` stops it. Any other session takes the place of the conversation, and the one before it goes on.
-- The line at the foot has the keys for what is chosen, such as `r` for ready, `e` to edit, `o` for its own instructions and `a` for a new one. Each can be clicked, and `?` shows the rest. `x` puts a session away, and asks first where others stand under it.
+- The line at the foot has the keys for what is chosen, such as `s` to start, `e` to edit, `o` for its own instructions and `a` for a new one. Each can be clicked, and `?` shows the rest. `x` puts a session away, and asks first where others stand under it.
 - `p` is Run or Pause, `+` and `-` say how many intents agents work on at the same time, `u` takes back what was laid out last, and Alt or Shift with an arrow moves an intent: up, down, under the one above it, or out from under its own. `u` right after a move takes that back instead.
 - In the chat of an intent, Ctrl-X O goes to the intent and back. `/intents ready`, `draft`, `start`, `stop`, `done`, `edit`, `instructions` and `archive` do there what the keys do.
 
 ## Agents
 
-Agents take up what you signed off without another word of yours, what is due first before the rest. With **Run**, they also take what you only marked as ready, from the top. **Pause** starts nothing new, and lets those at work finish.
+Agents take up what you signed off without another word of yours, what is due first before the rest. With **Run**, they also take what is queued without that, from the top. **Pause** starts nothing new, and lets those at work finish.
 
 - How many intents agents work on at the same time stands beside `Run`, and you change it there or with `/intents 3`. If more are at work than you allow, those finish first.
 - Each intent has a folder of its own under `~/.bloodcode/spaces`, and its agent fetches what it needs there.

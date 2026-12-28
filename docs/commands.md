@@ -10,7 +10,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/mode [chat\|plan\|autopilot]` | How it works; Shift-Tab goes through them |
 | `/plan [TASK]` | Look around and write a plan first |
 | `/autopilot [TASK]` | Go on until the task is done |
-| `/intent [WORDS\|yes\|due DAY\|add\|out\|pin [TEXT]\|unpin\|clear\|undo]` | Make this chat [an intent](intents.md), which agents work on until you notice what it says. By itself its agent writes down what you have landed on, and `yes` takes that; `due` sets the day, `add` has the chat belong to an intent that you have, `out` makes it an ordinary chat again. `pin` only has this session go by a text |
+| `/intent [WORDS\|start\|draft\|due DAY\|history\|undo\|add\|out\|pin [TEXT]\|unpin\|clear]` | Make this chat [an intent](intents.md), which agents work on until you notice what it says. By itself its agent writes down what you have landed on, on a card over the message box; `start` begins with it and `draft` keeps it as one. `due` sets the day, `history` shows the versions of its page, `undo` takes the last step back, `add` has the chat belong to an intent that you have, `out` makes it an ordinary chat again. `pin` only has this session go by a text |
 | `/intents [TITLE\|run\|pause\|N\|undo]` | What you want to notice, as a tree that agents work through, and what needs you in it (Alt-I goes there and back); with a title, a new one |
 | `/tree` | All sessions, each with those under it |
 | `/inbox` | What waits for you, from every session |
