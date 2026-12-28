@@ -153,11 +153,30 @@ clean; brings cmd+f "a search" '= "/find '
 clean; brings cmd+shift+m "the models" 'quick-2'; see 16-models
 clean; brings cmd+, "the settings" 'Search the settings'; see 17-settings; hand key escape
 brings cmd+shift+x "the archive" 'Search the archive'; hand key escape; sleep 0.5
-hand key cmd+b; holds "cmd+b hides the sessions" gone 'Filter sessions'; hand key cmd+b
+hand key cmd+b; holds "cmd+b hides the sessions" gone 'Filter chats'; hand key cmd+b
 brings cmd+shift+r "all changes" 'All changes'; sleep 2; see 18-changes; hand key escape; sleep 0.5
 clean; hand key cmd+0 f2; sleep 0.5; hand key cmd+a; hand type "Shop"; hand key enter
 holds "F2 renames a session" until_reads 'AXButton "Shop"' 12
 hand other $(middle Shop); holds "the right button opens a small menu" until_reads 'New Chat Under It' 6; see 19-row; hand key escape; holds "which Escape closes" gone 'New Chat Under It'
+
+# From a chat to an intent, its page, and where it stands.
+hand key cmd+n; sleep 2; hand click $(box); hand type "we count the till by hand"; hand key enter
+holds "a new chat answers" until_reads 'Somebody counts it each evening' 60
+click_on 'Make Intent'; holds "Make Intent has a page written" until_reads 'Keep as Draft' 60; sleep 1; see 28-card
+click_on 'Keep as Draft'; holds "it is an intent" until_reads 'AXButton "History' 20; sleep 1; see 29-page
+hand click $(middle 'Cash stays as it is.'); sleep 1; hand key end; hand type " For now."; see 30-writes; hand key cmd+enter
+holds "what is written in the page stays" until_reads 'Cash stays as it is. For now.' 12
+hand key cmd+z; holds "and is taken back" gone 'For now.'
+click_on 'History'; holds "its versions show" until_reads 'As It Was' 12; see 31-history; hand key escape; sleep 0.5
+left() { hand said 2>/dev/null | sed -n 's/.*AXButton "\('"$1"'\)[^"]*" \[\([0-9]*\) .*/\2/p' | sort -n | head -1; }
+till=$(middle 'The till counts itself'); shop=$(middle Shop); was=$(left 'The till')
+SHOT="$pictures/32-dragged.png" hand drag $till $shop; sleep 1; see 33-under
+holds "what is dragged onto a chat goes under it" [ "$(middle 'The till counts itself')" != "$till" ]
+hand key cmd+z; sleep 1; holds "and is taken back too ($was, $(left 'The till'))" [ "$(middle 'The till counts itself')" = "$till" ]
+hand key cmd+2; holds "Cmd-2 goes to the intents" gone 'Filter chats'; sleep 1; see 34-intents
+hand key cmd+1; holds "and Cmd-1 to the chats" until_reads 'Filter chats' 6
+hand click $(middle Shop); sleep 1
+
 clean; hand key cmd+k; sleep 0.5; hand type "archive"; sleep 0.5; see 20-go; hand key escape
 
 # Everything larger, and back.
