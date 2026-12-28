@@ -168,7 +168,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
 | `background` · text, by itself `bloodcode`. What is behind the text in the terminal: bloodcode (a dark blue grey, or white), or what your terminal has … | x | x | x |
 | `review_look` · text, by itself `github`. How changes show: github, or ycode.; how that is drawn is under the pages |  | x | x |
-| `code_dark` · text. The colors of the code in changes while the window is dark: a theme of ycode's, such as Tokyo Night, or one of yours from ~/.config/ycode/themes. Empty has those of how changes show. |  | x | x |
+| `code_dark` · text. The colors of code while the window is dark, in changes and in chats: a theme of ycode's, such as Tokyo Night, or one of yours from ~/.config/ycode/themes. Empty has those of how changes show, and in chats those of the window. |  | x | x |
 | `code_light` · text. The same while the window is light, such as Solarized Light. |  | x | x |
 | `langserve_problems` · text, by itself `new`. Problems that langserve finds in a change: new (those that the change brings; one click shows the others), all, or off. |  | x | x |
 | `langserve_errors` · text, by itself `functions`. Errors that a function can end with and doesn't say, in the review: functions (beside each function), calls (beside each call too), or off. |  | x | x |

@@ -41,7 +41,7 @@ The rows of a terminal are drawn by `boxes.Page.grid`, of cells that whoever rea
 | `review.pull` | The pull request as GitHub shows it: `page` over `head`, `talk` (the conversation), `files` with `lines` (Files changed) and `defs` (a definition under its line). `list` keeps only those rows that show, and stays where it is while files above it are read. |
 | `review.code` | The editor as Visual Studio Code shows it: `page` over `tree` (the folders), `panel` (the pull request), `sheet` (a file and its changes), `cards` (threads under a line), `bars`, `about` and `quick` (quick open). |
 | `review.ycode` | The same review as ycode shows it, one whole file at a time: `page`, `nav` (its navigator, with the places that changed) and `talk` (the conversation). The code and the threads are those of `review.code`. |
-| `review.markdown`, `review.syntax`, `review.diff`, `review.inline` | What both need: Markdown in blocks, colours of code, diffs, and which words of a line changed. |
+| `review.markdown`, `review.diff`, `review.inline` | What both need: Markdown in blocks, diffs, and which words of a line changed. The colours of code come from `codes`. |
 
 ## What is there, and what isn't
 

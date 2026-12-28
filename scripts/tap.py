@@ -67,6 +67,7 @@ class Bloodcode < Formula
 
   def install
     bin.install "bloodcode"
+    pkgshare.install "grammars"
     prefix.install "LICENSE-APACHE.txt", "LICENSES-OF-BLOOD.txt", "THIRD-PARTY-NOTICES.md"
     generate_completions_from_executable(bin/"bloodcode", "completions")
   end
