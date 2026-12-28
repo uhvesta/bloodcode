@@ -1,0 +1,316 @@
+/// All pull requests that are known here, with who has each, and the page of one. A local one stands
+/// on the shelf of its repository, see [[server.prs.shelves]]; one on GitHub is known by the chats that
+/// it goes with, or since somebody said something about it here.
+namespace server.prs
+
+/// Largest change that is kept as it was sent.
+priv const MOST_KEPT: u64 = 4_194_304
+
+/// A session that has to do with a pull request, as what is kept about it says.
+priv struct Tie { session: str, created: u64, visits: bool }
+
+/// The names of the pull requests that go with a session.
+fn of_about(a: protocol.About) -> Vec<str> {
+    let all: Vec<str> = []
+    for x in a.attachments {
+        if x.review is .Some(r) { all.push(r.pull.clone()) }
+        if x.kind is .Pull && protocol.pull_of(x.target) is .Some((repo, n)) { all.push("$repo#$n") }
+    }
+    if a.pull is .Some(p) { all.push(p.name.clone()) }
+    let out: Vec<str> = []
+    for n in all { if n != "" && !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+priv fn ties(shelf: server.Shelf, home: str, now: Now) -> Map<str, Vec<Tie>> needs { rt.World } {
+    let out: Map<str, Vec<Tie>> = Map.new()
+    for s in shelf.list(home) {
+        if now.of(s.id) != s.id { continue }
+        let a = shelf.about(home, s.id)
+        for name in of_about(a) {
+            let all = out.lookup(name) ?? []
+            all.push(Tie { session: s.id.clone(), created: s.created, visits: a.pull is .Some(p) && p.name == name })
+            out.insert(name.clone(), all)
+        }
+    }
+    out
+}
+
+/// The session that has it: the one that is written down, or else, on GitHub, the first that it was
+/// attached to. One that was opened only to look at it doesn't have it.
+priv fn owner_of(k: Kept, ties: Vec<Tie>, now: Now) -> str {
+    let own = now.of(k.owner)
+    if k.owner != "" && now.there.contains(own) { return own }
+    if k.nobodys || protocol.local_of(k.name) is .Some(_) { return "" }
+    let first: Option<(u64, str)> = .None
+    for t in ties { if !t.visits && (first is .None || first is .Some((at, _)) && t.created < at) { first = .Some((t.created, t.session.clone())) } }
+    if first is .Some((_, id)) { id.clone() } else { "" }
+}
+
+/// Says who has it, and who else works on it.
+priv fn held(mut p: protocol.Pull, k: Kept, ties: Vec<Tie>, now: Now) {
+    p.to = owner_of(k, ties, now)
+    p.owner = if p.to == "" { "" } else { now.chat(p.to) }
+    p.chat = now.title(p.owner)
+    p.agent = if p.owner == p.to { "" } else { now.title(p.to) }
+    p.works = []
+    for t in ties {
+        let of = now.chat(t.session)
+        if t.session != p.to && of != p.owner && !p.works.contains(of) { p.works.push(of) }
+    }
+}
+
+priv fn there(root: str) -> str needs { std.sys.Fs } { if root != "" && rt.is_dir(root) { root.clone() } else { "" } }
+
+/// The comments on it, with those that are new on its shelf.
+fn threads_of(k: Kept, e: Entry, to: str) -> Vec<protocol.Thread> {
+    let all = k.threads.clone()
+    take_in(mut all, e.comments, protocol.Thread { pull: k.name.clone(), to: to.clone() }, 1)
+    all
+}
+
+priv fn local(name: str, e: Entry, k: Kept, ties: Vec<Tie>, now: Now) -> protocol.Pull needs { std.sys.Fs } {
+    let p = protocol.Pull {
+        name: name.clone(), title: e.title.clone(), head: if e.head != "" { e.head.clone() } else { k.branch.clone() }, base: e.base.clone(), state: e.stands(),
+        add: k.add, del: k.del, repo: k.repo.clone(), root: there(if k.root != "" { k.root } else { e.folder }),
+    }
+    held(mut p, k, ties, now)
+    let all = threads_of(k, e, p.to)
+    p.at = std.num.max(k.sent, e.at)
+    p.talks = open_ones(all)
+    p.verdict = verdict_since(all, p.at)
+    for t in all { for s in t.said { p.at = std.num.max(p.at, s.at) } }
+    p
+}
+
+/// All of them, those that changed last first.
+fn all(shelf: server.Shelf, home: str, env: Map<str, str>) -> Vec<protocol.Pull> needs { rt.World } {
+    let now = Now.read(shelf, home)
+    let ties = ties(shelf, home, now)
+    let kept: Map<str, Kept> = Map.new()
+    for k in all_kept(home) { kept.insert(k.name.clone(), k.clone()) }
+    let out: Vec<protocol.Pull> = []
+    let dir = shelves(env)
+    for name in names(dir) {
+        for e in read_shelf(dir, name) ?? [] {
+            let of = protocol.local_name(name, e.number)
+            let k = kept.lookup(of) ?? Kept { name: of.clone() }
+            // It goes on on GitHub.
+            if k.became != "" { continue }
+            out.push(local(of, e, k, ties.lookup(of) ?? [], now))
+        }
+    }
+    let far: Vec<str> = []
+    for of in [ties.keys(), kept.keys()] { for n in of { if protocol.local_of(n) is .None && !far.contains(n) { far.push(n.clone()) } } }
+    for name in far {
+        let k = kept.lookup(name) ?? Kept { name: name.clone() }
+        let p = k.seen.clone() ?? protocol.Pull { name: name.clone() }
+        p.root = there(k.root)
+        held(mut p, k, ties.lookup(name) ?? [], now)
+        p.at = std.num.max(p.at, k.sent)
+        p.talks = open_ones(k.threads)
+        p.verdict = verdict_since(k.threads, p.at)
+        for t in k.threads { for s in t.said { p.at = std.num.max(p.at, s.at) } }
+        out.push(p)
+    }
+    out.sort_by { (a: protocol.Pull, b: protocol.Pull) -> std.Ordering => if a.at == b.at { a.name.cmp(b.name) } else { b.at.cmp(a.at) } }
+    out
+}
+
+/// What a local one is on its shelf.
+fn entry_of(env: Map<str, str>, name: str) -> Entry needs { std.sys.Fs } fails { protocol.RpcError } {
+    let (shelf, n) = protocol.local_of(name) ?? fail protocol.RpcError.bad("\"$name\" is no pull request.")
+    let all = read_shelf(shelves(env), shelf) catch { e => fail protocol.RpcError.failed("${e.text}.") }
+    all.find({ e => e.number == n }) ?? fail protocol.RpcError.failed("There is no Local $n any more.")
+}
+
+/// The change of a local one: as it is now, or as it was once nothing is left of it here.
+fn change_of(home: str, e: Entry, k: Kept) -> protocol.Reviewed needs { rt.World } fails { protocol.RpcError } {
+    let copy: Option<protocol.Reviewed> = if agent.text_of_file(copy_of(home, k.name)) is .Some(t) { (try serde.decode<protocol.Reviewed>(t)).ok() } else { .None }
+    let at = if there(k.root) != "" { k.root.clone() } else if there(k.git) != "" { k.git.clone() } else { e.folder.clone() }
+    let got: Result<protocol.Reviewed, agent.Why> = try {
+        if e.range != "" { agent.review_range(at, e.range, e.head, e.base)? }
+        else if at == k.root || k.root == "" && e.folder != "" { agent.review(at, if e.head != "" { e.head } else { k.branch }, if k.against != "" { k.against } else { e.base })? }
+        else { agent.review_range(at, agent.range_of(at, e.base, e.head), e.head, e.base)? }
+    }
+    match got {
+        .Ok(now) => now
+        .Err(why) => {
+            let .Some(was) = copy else { fail protocol.RpcError.failed(why.text.clone()) }
+            protocol.Reviewed { kept: true, since: "", ..was }
+        }
+    }
+}
+
+/// The page of one, with the whole stack that it is in. One on GitHub is read there, or from what is
+/// kept of it unless `again`.
+fn page(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, again: bool) -> protocol.PullPage needs { rt.World } fails { protocol.RpcError } {
+    let k = load(home, name)
+    let known = all(shelf, home, env)
+    let p = known.find({ p => p.name == name }) ?? protocol.Pull { name: name.clone() }
+    let out = protocol.PullPage {}
+    if p.is_local() {
+        let e = entry_of(env, name)?
+        let r = change_of(home, e, k)?
+        let (_, add, del) = agent.count_changes(r.diff)
+        p.add = add
+        p.del = del
+        out = protocol.PullPage { body: e.body.clone(), commits: r.commits, diff: r.diff, since: r.since, kept: r.kept, threads: threads_of(k, e, p.to) }
+    } else {
+        let r = server.pulls.read(shelf, home, env, name, again)?
+        let (_, add, del) = agent.count_changes(r.diff)
+        p = protocol.Pull { title: r.title.clone(), head: r.branch.clone(), base: r.base.clone(), by: r.by.clone(), add, del, ..p }
+        p.state = if r.about.starts_with("Draft") { .Draft } else if r.about.starts_with("Merged") { .Merged } else if r.about.starts_with("Closed") { .Closed } else { .Open }
+        out = protocol.PullPage { body: r.body, commits: r.commits, diff: r.diff, threads: k.threads.clone() }
+        if known.find_index({ o => o.name == name }) is .Some(i) { known[i] = p.clone() } else { known.push(p.clone()) }
+    }
+    out.stack = protocol.stack_of(known, name)
+    out.pull = p
+    out
+}
+
+/// What GitHub says of some of them is kept, so that they show at once the next time.
+fn saw(shelf: server.Shelf, home: str, all: Vec<protocol.Pull>) -> Vec<str> needs { rt.World } {
+    let out: Vec<str> = []
+    for p in all {
+        if p.is_local() || p.title == "" || load(home, p.name).seen == .Some(p.clone()) { continue }
+        if (try change_kept(shelf, home, p.name, { mut k => k.seen = .Some(p.clone()) })) is .Ok(_) { out.push(p.name.clone()) }
+    }
+    out
+}
+
+/// The session whose agent a comment goes to now, or nothing where nobody has it.
+fn home_of(t: protocol.Thread, owner: str, now: Now) -> str {
+    let to = now.of(t.to)
+    if t.to != "" && now.there.contains(to) { to } else { owner.clone() }
+}
+
+/// Who has it now, by its record alone.
+fn owner_now(shelf: server.Shelf, home: str, k: Kept, now: Now) -> str needs { rt.World } {
+    if k.owner != "" || k.nobodys || protocol.local_of(k.name) is .Some(_) { return owner_of(k, [], now) }
+    owner_of(k, ties(shelf, home, now).lookup(k.name) ?? [], now)
+}
+
+// ------------------------------------------------------------ what agents send
+
+/// Takes in a change that a session's agent sent: a new pull request, or more of one that is still
+/// open. Gives its name. `dir` is where the shelves are.
+fn take(shelf: server.Shelf, home: str, dir: str, session: str, s: protocol.Sent, change: Option<protocol.Reviewed>, at: u64) -> str needs { rt.World } fails { agent.Why } {
+    let git = agent.common_git(s.root) ?? fail agent.said("${s.root} is in no Git checkout any more")
+    let on = shelf_name(git)
+    let base = if s.base == "" { "HEAD" } else { agent.own_branch(s.root, s.base) }
+    // Until something is committed there it is what the checkout holds.
+    let head = if s.branch != "" && agent.ahead_of(s.root, if s.base == "" { "HEAD" } else { s.base }, s.branch) > 0 { s.branch.clone() } else { "" }
+    let same: Vec<str> = [k.name.clone() for k in all_kept(home) if k.git == git && k.root == s.root && k.branch == s.branch]
+    let n: u64 = 0
+    change_shelf(dir, on, { mut b =>
+        let old = b.all().find({ e => e.is_live() && (s.branch != "" && e.head == s.branch || same.contains(protocol.local_name(on, e.number))) })
+        if old is .Some(e) {
+            n = e.number
+            let e = Entry { base: base.clone(), head: head.clone(), folder: if head == "" { s.root.clone() } else { "" }, state: if s.draft { "draft" } else { "open" }, ..e.clone() }
+            if s.title != "" { e.title = s.title.clone() }
+            if s.body is .Some(t) { e.body = t.clone() }
+            b.put(e)
+        } else {
+            n = b.open(Entry {
+                title: if s.title != "" { s.title.clone() } else if s.branch != "" { s.branch.clone() } else { "Changes" }, body: s.body.clone() ?? "", by: .Some(AGENT.clone()), at,
+                state: if s.draft { "draft" } else { "open" }, base: base.clone(), head: head.clone(), folder: if head == "" { s.root.clone() } else { "" },
+            })
+        }
+    })?
+    let name = protocol.local_name(on, n)
+    let now = Now.read(shelf, home)
+    let (repo, _) = agent.on_github(s.root)
+    change_kept(shelf, home, name, { mut k =>
+        k.name = name.clone()
+        k.git = git.clone()
+        k.repo = repo.clone()
+        k.root = s.root.clone()
+        k.branch = s.branch.clone()
+        k.against = s.base.clone()
+        if !k.nobodys && !(k.owner != "" && now.there.contains(now.of(k.owner))) { k.owner = session.clone() }
+        if k.first == 0 { k.first = at }
+        k.sent = at
+        k.times += 1
+        k.files = s.files
+        k.add = s.add
+        k.del = s.del
+    }) catch { e => fail agent.said(server.without_dots(e.message)) }
+    if change is .Some(c) && c.diff.len() <= MOST_KEPT { let _ = try agent.write_whole(copy_of(home, name), serde.encode(c)) }
+    name
+}
+
+/// Makes local pull requests of the reviews that were open before there were any, the oldest first.
+/// They have their descriptions, and their comments come along when they are read. Whether there were any.
+fn carry_over(shelf: server.Shelf, home: str, env: Map<str, str>) -> bool needs { rt.World } {
+    let old: Vec<(u64, str, protocol.Attachment)> = []
+    let now = Now.read(shelf, home)
+    for s in shelf.list(home) {
+        if now.of(s.id) != s.id { continue }
+        for a in shelf.about(home, s.id).attachments { if a.review is .Some(r) && !r.done && r.pull == "" && there(a.target) != "" { old.push((r.first, s.id.clone(), a.clone())) } }
+    }
+    old.sort_by { (a: (u64, str, protocol.Attachment), b: (u64, str, protocol.Attachment)) -> std.Ordering => a.0.cmp(b.0) }
+    let any = false
+    for (_, session, a) in old {
+        let .Some(r) = a.review else { continue }
+        // Without its branch there is nothing to land. It stays what it was.
+        let .Ok(change) = try agent.review(a.target, r.branch, r.base) else { continue }
+        if change.diff == "" { continue }
+        let sent = protocol.Sent { root: a.target.clone(), branch: r.branch.clone(), base: r.base.clone(), title: a.name.clone(), body: .Some(r.body.clone()), files: r.files, add: r.add, del: r.del }
+        let .Ok(name) = try take(shelf, home, shelves(env), session, sent, .Some(change), if r.sent > 0 { r.sent } else { agent.now_ms() }) else { continue }
+        if server.tree.is_pull(shelf, home, session, a.id, name) { any = true }
+    }
+    any
+}
+
+// ------------------------------------------------------------ what is done with one
+
+/// Does it to a local one.
+fn do(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, c: protocol.PullChange) needs { rt.World } fails { protocol.RpcError } {
+    let e = entry_of(env, name)?
+    let k = load(home, name)
+    let (on, _) = protocol.local_of(name) ?? return
+    let over: Option<bool> = .None
+    match c {
+        .Describe { title, body } => {
+            if title != "" { e.title = text.one_line(title) }
+            if body is .Some(b) { e.body = b.clone() }
+        }
+        .Stand { state } => {
+            if state is .Merged { fail protocol.RpcError.bad("It lands with pull.merge.") }
+            if e.stands() is .Merged { fail protocol.RpcError.failed("It has landed already.") }
+            // Its branch may go once it is closed.
+            e.range = if state is .Closed { agent.range_of(if there(k.git) != "" { k.git } else { k.root }, e.base, e.head) } else { "" }
+            e.state = word_of(state)
+            over = .Some(state is .Closed)
+        }
+        _ => {}
+    }
+    change_shelf(shelves(env), on, { mut b => if b.find(e.number) is .Some(now) { b.put(Entry { comments: now.comments.clone(), viewed: now.viewed.clone(), ..e.clone() }) } }) catch { why => fail protocol.RpcError.failed("${why.text}.") }
+    server.tree.pull_is(shelf, home, name, e.title, e.body, over)
+}
+
+/// Has a pull request go with a session.
+fn tie(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, session: str) needs { rt.World } fails { protocol.RpcError } {
+    if of_about(shelf.about(home, session)).contains(name) { return }
+    if protocol.local_of(name) is .None {
+        let _ = server.tree.change(shelf, home, session, true, .Attach { target: protocol.Pull { name: name.clone() }.url() })?
+        return
+    }
+    let e = entry_of(env, name)?
+    let k = load(home, name)
+    let sent = protocol.Sent {
+        root: if k.root != "" { k.root.clone() } else { e.folder.clone() }, branch: if e.head != "" { e.head.clone() } else { k.branch.clone() }, base: if k.against != "" { k.against.clone() } else { e.base.clone() },
+        title: e.title.clone(), body: .Some(e.body.clone()), files: k.files, add: k.add, del: k.del, pull: name.clone(),
+    }
+    let id = server.tree.sent(shelf, home, session, sent, if k.sent > 0 { k.sent } else { e.at })?
+    let _ = try server.tree.change(shelf, home, session, true, .Looked { id })
+}
+
+/// And no longer with this one.
+fn untie(shelf: server.Shelf, home: str, name: str, session: str) needs { rt.World } {
+    for a in shelf.about(home, session).attachments {
+        let its = if a.review is .Some(r) { r.pull.clone() } else if a.kind is .Pull && protocol.pull_of(a.target) is .Some((repo, n)) { "$repo#$n" } else { "" }
+        if its == name { let _ = try server.tree.change(shelf, home, session, true, .Detach { id: a.id }) }
+    }
+}

@@ -1,0 +1,109 @@
+namespace server.prs_tests
+
+priv const THEIRS: str = r#"{"pulls":[{"number":3,"title":"Mail","body":"","by":null,"at":5,"state":"open","base":"main","head":"mail","folder":"","patch":false,"range":"","viewed":["a.txt"],"later":{"x":1},"comments":[{"id":7,"by":null,"at":6,"file":"a.txt","line":2,"side":"after","quoted":"two","text":"Why two?","mood":"kind","replies":[{"id":8,"by":"agent","at":7,"text":"Three was taken."}]},{"id":9,"by":null,"at":8,"text":"","verdict":"approve","replies":[]}]}],"reviews":[{"of":"main","comments":[]}],"more":2}"#
+
+priv fn shelf(t: std.r#test.TempDir) -> str needs { rt.World } {
+    let all = std.path.join(t.path(), "pulls")
+    let _ = try rt.make_dirs(std.path.join(all, "shop-8"), 0o700)
+    let _ = try rt.write_into(std.path.join(all, "shop-8/pulls.json"), THEIRS)
+    all
+}
+
+test "a shelf is where ycode has it" {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/home/ann")
+    assert server.prs.shelves(env) == "/home/ann/.local/state/ycode/pulls"
+    env.insert("XDG_STATE_HOME", "/state")
+    assert server.prs.shelves(env) == "/state/ycode/pulls"
+    // As `ycode.pull_folder` names it.
+    let h: u64 = std.hash.xxh64(std.bytes.of_str("/w/shop/.git"), 0)
+    assert server.prs.shelf_name("/w/shop/.git") == "shop-$h"
+    assert server.prs.shelf_name("/w/shop.git").starts_with("shop.git-")
+}
+
+test "what ycode keeps is changed and nothing of it is lost" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        let all = shelf(t)
+        let n: u64 = 0
+        server.prs.change_shelf(all, "shop-8", { mut b =>
+            n = b.open(server.prs.Entry { title: "Total", base: "main", head: "total", at: 9 })
+            let e = b.find(3) ?? server.prs.Entry {}
+            e.title = "Mail for each"
+            e.comments[0].resolved = true
+            e.comments.push(server.prs.Comment { id: 10, text: "New", at: 10 })
+            b.put(e)
+        }) catch { e => testkit.stop<()>(e.text) }
+        assert n == 4
+        let v = serde.parse(agent.text_of_file(std.path.join(all, "shop-8/pulls.json")) ?? "") ?? .Null
+        let one = serde.items_of(v.under("pulls"))[0].clone()
+        assert v.num("more") == 2 && one.under("later").num("x") == 1 && one.text("title") == "Mail for each"
+        let said = serde.items_of(one.under("comments"))
+        assert said.len() == 3 && said[0].text("mood") == "kind" && said[0].flag("resolved") && said[2].get_view("by") is .Some(.Null)
+        // The lock is gone, and so is one that somebody left behind.
+        assert !rt.exists(std.path.join(all, "shop-8/lock"))
+        let _ = try rt.make_dirs(std.path.join(all, "shop-8/lock"), 0o700)
+        server.prs.change_shelf(all, "shop-8", { mut b => let _ = b.open(server.prs.Entry { title: "Third" }) }) catch { e => testkit.stop<()>(e.text) }
+        assert (server.prs.read_shelf(all, "shop-8") ?? []).len() == 3
+        assert server.prs.names(all) == ["shop-8"]
+        // A damaged one is nobody's to write over.
+        let _ = try rt.write_into(std.path.join(all, "shop-8/pulls.json"), "{\"pulls\":[")
+        assert (try server.prs.change_shelf(all, "shop-8", { mut b => let _ = b.open(server.prs.Entry { title: "Fourth" }) })).is_err()
+        assert agent.text_of_file(std.path.join(all, "shop-8/pulls.json")) == .Some("{\"pulls\":[")
+        t.close()?
+    }
+}
+
+priv fn comments() -> Vec<server.prs.Comment> needs { std.sys.Fs } {
+    serde.from_value<Vec<server.prs.Comment>>(serde.items_of((serde.parse(THEIRS) ?? .Null).under("pulls"))[0].under("comments")) ?? testkit.stop("they can't be read")
+}
+
+test "comments are the same on both sides" {
+    provide { rt.Real } {
+        let there = comments()
+        let here: Vec<protocol.Thread> = []
+        let new = protocol.Thread { pull: "local:shop-8#3", to: "a" }
+        server.prs.take_in(mut here, there, new, 1)
+        assert here.len() == 2 && here[0].at == protocol.Spot { file: "a.txt", line: 2 } && here[0].code == "two" && here[0].to == "a"
+        assert here[0].stands is .Answered && here[0].said[1].agent && here[0].said[1].by == ""
+        assert here[1].verdict == .Some(.Approved) && here[1].stands is .Resolved && here[1].said[0].text == "Approved."
+        assert server.prs.verdict_since(here, 8) == .Some(.Approved) && server.prs.verdict_since(here, 9) is .None && server.prs.open_ones(here) == 1
+        // Once more is nothing new.
+        let was = here.clone()
+        server.prs.take_in(mut here, there, new, 1)
+        assert here == was
+
+        // What waits stays here until it is sent.
+        here[0].said.push(protocol.Said { text: "Use three.", at: 11 })
+        here[0].stands = .Unsent
+        here.push(protocol.Thread { id: 3, at: protocol.Spot { file: "b.txt", side: .Old, line: 4 }, code: "gone", said: [protocol.Said { text: "Keep it.", at: 12 }], stands: .Unsent })
+        server.prs.put_out(mut here, mut there)
+        assert there == comments()
+        for t in mut here { if t.stands is .Unsent { t.stands = .Sent } }
+        server.prs.put_out(mut here, mut there)
+        assert there.len() == 3 && there[0].replies.len() == 2 && there[0].replies[1].by is .None && there[0].replies[1].id == 10
+        assert there[2].id == 11 && there[2].side == "before" && there[2].line == 4 && here[2].shelved == .Some(protocol.OnShelf { id: 11 })
+        // And what was taken there doesn't come back as new.
+        let was = here.clone()
+        server.prs.take_in(mut here, there, new, 1)
+        assert here == was
+
+        // The user answers in ycode, settles one, and takes one away.
+        there[0].replies.push(server.prs.Reply { id: 12, text: "Use three.", at: 13 })
+        there[2].resolved = true
+        let _ = try there.remove(1)
+        server.prs.take_in(mut here, there, new, 1)
+        assert here.len() == 2 && here[0].said.len() == 4 && here[0].stands is .Unsent && here[1].stands is .Resolved
+        // It is open again here.
+        here[1].stands = .Open
+        server.prs.put_out(mut here, mut there)
+        assert !there[1].resolved
+        // One that is settled here is settled there, and one that is new has a number that is free.
+        here[1].stands = .Resolved
+        there.push(server.prs.Comment { id: 20, text: "And this", at: 20 })
+        server.prs.take_in(mut here, there, new, 9)
+        assert here[1].stands is .Resolved && here[2].id == 9
+        server.prs.put_out(mut here, mut there)
+        assert there[1].resolved
+    }
+}

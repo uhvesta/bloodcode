@@ -1,0 +1,133 @@
+/// Local pull requests from the agent that sends one to the clients that show it, and the comments and
+/// owners of all pull requests.
+namespace server.tests
+
+/// A session in a checkout, whose pull requests are asked for.
+priv linear struct Shop { r: Rig, f: Front, s: str }
+
+priv fn shop(s: testkit.Script) -> Option<Shop> needs { rt.World, std.sys.Env } {
+    let .Some(r) = rig_with(s, .None) { mut w => w.write("work/a.txt", "one\n") } else { return .None }
+    let f = r.front()
+    let s = f.begin(with(r.new_session(), .All))
+    .Some(Shop { r: move r, f: move f, s })
+}
+
+priv fn Shop.end(move d: Shop) needs { rt.World } { let Shop { r, f, s: _ } = move d; r.end(f) }
+
+priv fn asked<T: serde.Json>(v: std.json.Value) -> T needs { std.sys.Fs } { serde.from_value<T>(v) catch { e => testkit.stop(serde.text(e)) } }
+
+priv fn Shop.all(mut d: Shop) -> Vec<protocol.Pull> needs { rt.World } { asked<protocol.AllPulls>(d.f.ok("pull.all", serde.none())).pulls }
+
+/// All of them once they fit.
+priv fn Shop.once(mut d: Shop, fits: Vec<protocol.Pull> -> bool) -> Vec<protocol.Pull> needs { rt.World } {
+    for _ in 0..500 {
+        let all = d.all()
+        if fits(all) { return all }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    testkit.stop("they never were like that: ${serde.encode(protocol.AllPulls { pulls: d.all() })}")
+}
+
+priv fn Shop.page(mut d: Shop, name: str) -> protocol.PullPage needs { rt.World } { asked<protocol.PullPage>(d.f.ok("pull.page", params([("pull", name.clone())]))) }
+
+priv fn on(name: str, p: str) -> std.json.Value {
+    let v = j(p)
+    serde.put_key(mut v, "pull", serde.string(name))
+    v
+}
+
+priv fn Shop.notes(mut d: Shop, what: str, v: std.json.Value) -> Vec<protocol.Thread> needs { rt.World } { asked<Vec<protocol.Thread>>(testkit.at(d.f.ok(what, v), "threads")) }
+
+priv const AS_A: str = "git -c user.name=a -c user.email=a@b.c"
+
+/// What `bloodcode pr create` leaves, on the branch that is checked out here.
+priv fn sent(title: str, base: str, n: u64) -> str {
+    "mkdir -p $$BLOODCODE_SENDS && echo '{\"root\": \"'$$(git rev-parse --show-toplevel)'\", \"branch\": \"'$$(git branch --show-current)'\", \"base\": \"$base\", \"title\": \"$title\", \"body\": \"Why: **it**\", \"files\": 1, \"add\": $n, \"del\": 0}' > $$BLOODCODE_SENDS/$n.json"
+}
+
+priv fn first_branch() -> str { "git init -qb main && git add . && $AS_A commit -qm begin && git switch -qc mail && echo two >> a.txt && $AS_A commit -qam 'Send a mail'" }
+
+priv const ADD: str = "{'change': {'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': 2}, 'code': 'two', 'text': 'why two?'}}"
+
+@timeout(ms: 240000)
+test "local pull requests stand on one another across chats and outlive them" {
+    provide { rt.Real } {
+        let s = script([
+            bash("${first_branch()} && ${sent("Mail", "main", 2)}"),
+            says("There."),
+            // The second chat works in a worktree, on top of the first one's branch.
+            bash("git worktree add -q ../over -b total mail && cd ../over && echo three >> a.txt && $AS_A commit -qam Total && ${sent("Total", "mail", 3)}"),
+            says("Over it."),
+            says("[#1] It follows one."),
+            bash("echo four >> a.txt && $AS_A commit -qam More && ${sent("", "main", 4)}"),
+            says("More."),
+        ])
+        let .Some(d) = shop(s) else { return }
+        d.f.turn(d.s, "go")
+        let one = d.once({ a => a.len() == 1 })[0].clone()
+        assert one.number() == "Local 1" && one.title == "Mail" && one.head == "mail" && one.base == "main" && one.owner == d.s && one.to == d.s && one.state is .Open
+        let second = d.f.talked(with(d.r.new_session(), .All), "over it")
+        let all = d.once({ a => a.len() == 2 })
+        let two = has_it(all.find({ p => p.title == "Total" }), "there is no second one")
+        assert two.owner == second && two.base == "mail"
+
+        // The page of the lower one has the whole stack, with the chat of each.
+        let page = d.page(one.name)
+        check(page.diff.contains("+two\n") && !page.diff.contains("+three"), page.diff)
+        assert page.body == "Why: **it**" && page.commits.map({ c => c.subject.clone() }) == ["Send a mail"]
+        assert [(o.pull.number(), o.this, o.first, o.pull.owner == second) for o in page.stack] == [("Local 2", false, false, true), ("Local 1", true, true, false)]
+
+        // A comment on the page goes to the agent of the chat that has it, and stays with it.
+        let threads = d.notes("notes.change", on(one.name, ADD))
+        assert threads.len() == 1 && threads[0].stands is .Unsent && threads[0].to == d.s
+        let own = d.notes("notes.list", of_session(d.s))
+        assert own.len() == 1 && own[0].id == threads[0].id && own[0].pull == one.name
+        let _ = d.notes("notes.send", on(one.name, "{}"))
+        let _ = d.f.idle()
+        let threads = d.notes("notes.list", on(one.name, "{}"))
+        assert threads[0].stands is .Answered && threads[0].said[1].text == "It follows one."
+        // It isn't kept with the session, and it is on the shelf that ycode reads.
+        assert !rt.exists(agent.notes_path(d.r.w.path("home"), d.s))
+        let shelf = has_it(server.prs.names(d.r.w.path(".local/state/ycode/pulls")).get_cloned(0), "there is no shelf")
+        let there = d.r.w.read(".local/state/ycode/pulls/$shelf/pulls.json")
+        check(there.contains("why two?") && there.contains("It follows one."), there)
+
+        // More of the same is the same one.
+        d.f.turn(d.s, "more")
+        let now = has_it(d.once({ a => a.any({ p => p.add == 4 }) }).find({ p => p.name == one.name }), "it is gone")
+        assert now.title == "Mail" && now.talks == 1 && d.page(one.name).body == "Why: **it**"
+
+        // The user says yes, and it isn't one any more once something is new. A no waits to be sent.
+        let _ = d.f.ok("pull.change", on(one.name, "{'change': {'do': 'judge', 'verdict': 'approved'}}"))
+        assert has_it(d.all().find({ p => p.name == one.name }), "it is gone").verdict == .Some(.Approved)
+        let _ = d.f.ok("pull.change", on(two.name, "{'change': {'do': 'judge', 'verdict': 'changes', 'text': 'Not yet.'}}"))
+        let said = d.notes("notes.list", of_session(second))
+        assert said.len() == 1 && said[0].verdict == .Some(.Changes) && said[0].stands is .Unsent && said[0].said[0].text == "Not yet."
+
+        // Its chat is deleted. It stays, with all that was said.
+        d.f.close(d.s)
+        let _ = d.f.ok("session.delete", serde.obj([("sessions", serde.texts([d.s.clone()])), ("force", serde.flag(true))]))
+        let left = has_it(d.once({ a => a.any({ p => p.name == one.name && p.owner == "" }) }).find({ p => p.name == one.name }), "it is gone")
+        assert left.is_open() && left.title == "Mail"
+        let page = d.page(one.name)
+        assert page.threads.len() == 2 && page.threads[0].said.len() == 2 && page.diff.contains("+two")
+        // Without a chat a comment waits, and then stands there for whoever has it.
+        let id = d.notes("notes.change", on(one.name, ADD.replace("why two?", "and now?"))).len()
+        assert id == 3
+        let threads = d.notes("notes.send", on(one.name, "{}"))
+        assert threads[2].stands is .Open
+        check(d.r.w.read(".local/state/ycode/pulls/$shelf/pulls.json").contains("and now?"), "it isn't on the shelf")
+
+        // The other chat takes it.
+        let _ = d.f.ok("pull.change", on(one.name, "{'change': {'do': 'own', 'session': '$second'}}"))
+        let now = has_it(d.all().find({ p => p.name == one.name }), "it is gone")
+        assert now.owner == second
+        assert d.notes("notes.list", of_session(second)).len() == 4
+        // Closed, it holds up nothing, and its change can still be seen.
+        let _ = d.f.ok("pull.change", on(one.name, "{'change': {'do': 'stand', 'state': 'closed'}}"))
+        assert d.page(two.name).stack.is_empty() && d.page(one.name).diff.contains("+two")
+        assert d.f.no("pull.page", params([("pull", "local:$shelf#9")])).contains("no Local 9")
+        assert d.f.no("pull.change", on("acme/shop#1", "{'change': {'do': 'stand', 'state': 'closed'}}")).contains("on GitHub")
+        d.end()
+    }
+}
