@@ -7,11 +7,11 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/help` | Keys and commands |
 | `/model [NAME [EFFORT] [long]\|refresh]` | Pick or name a model for this chat. In the list Left and Right set the effort and Tab the context. It shows what is known at once, and puts it right in place if Copilot has other models by now. `/model refresh` asks first and shows it then |
 | `/effort [LEVEL]` | How hard the model thinks |
-| `/mode [chat\|plan\|autopilot]` | How it works; Shift-Tab goes through them |
+| `/mode [normal\|plan\|autopilot]` | How it works; Shift-Tab goes through them |
 | `/plan [TASK]` | Look around and write a plan first |
 | `/autopilot [TASK]` | Go on until the task is done |
 | `/intent [WORDS\|start\|draft\|due DAY\|history\|undo\|add\|out\|pin [TEXT]\|unpin\|clear]` | Make this chat [an intent](intents.md), which agents work on until you notice what it says. By itself its agent writes down what you have landed on, on a card over the message box; `start` begins with it and `draft` keeps it as one. `due` sets the day, `history` shows the versions of its page, `undo` takes the last step back, `add` has the chat belong to an intent that you have, `out` makes it an ordinary chat again. `pin` only has this chat go by a text |
-| `/intents [TITLE\|run\|pause\|N\|undo]` | What you want to notice, as a tree that agents work through, and what needs you in it (Alt-I goes there and back); with a title, a new one |
+| `/intents [TITLE\|run\|pause\|N\|history\|undo]` | What you want to notice, as a tree that agents work through, and what needs you in it (Alt-I goes there and back); with a title, a new one |
 | `/tree` | All chats, each with those under it |
 | `/inbox` | What waits for you, from every chat |
 | `/goal [GOAL\|intent\|resume\|off]` | Work until a check finds this met |
