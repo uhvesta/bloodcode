@@ -417,11 +417,11 @@ An agent can list and read them this way. The rest is refused to it.
 
 A line on top says when there are new commits, and `/pr update` gets them, unless that would lose something of yours. Nothing goes to GitHub by itself: `/pr comment TEXT` and `/pr post`, which takes your comments on lines, show you every word and ask, and in such a chat the agent has to ask before each `git push` and each thing that `gh` changes, also with `/yolo`. All of it goes by the sign-in of GitHub's program `gh`.
 
-### Reviews
+### Reviews that wait for you
 
 `Chats | Intents | Reviews` at the top, or Alt-R there and back, has the pull requests of others that wait for you on GitHub, each once and by why it is there: you added it, you were asked by name, it has commits that are new since your review, it is assigned to you, or a team of yours was asked. A stack stands together, whoever its parts are by, and one of yours in it leads to its chat. The number at the top counts those that you were asked for by name and haven't opened yet.
 
-Enter opens one from its changes. Nothing is cloned for that: the description, what was said, the checks and all changes are there in every look, a whole file is read from GitHub once you open it, and Ask knows what is on the page. **Get the Code** fetches all of its files, at its last commit alone. **Finish Review…**, in the terminal Approve, Request Changes and Comment, shows every word that goes to GitHub and sends nothing before you say so; on your own you can only comment, as on GitHub.
+Enter opens one from its changes. Nothing is cloned for that: the description, what was said, the checks and all changes are there in every look, a whole file is read from GitHub once you open it, and Ask knows what is on the page. **Get the Code** (`L` in the terminal) fetches all of its files, at its last commit alone, and **Get the History** the older commits after that. **Show the Whole Stack** (`V`) has the changes of all that it stands on with its own. **Finish Review…**, in the terminal Approve, Request Changes and Comment, shows every word that goes to GitHub and sends nothing before you say so; on your own you can only comment, as on GitHub.
 
 Ctrl-N adds any other by its link, `OWNER/REPO#12`, or `shop#12` for a repository that you had there before, and so does a link that you paste. Your own never come by themselves, and before you add one you are asked. Delete puts one aside until somebody asks you again.
 
