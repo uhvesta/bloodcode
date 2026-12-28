@@ -94,6 +94,8 @@ Each line has three marks:
 | `profiles` · also `profile`; `profiles NAME` prints the whole file | x | x | x |
 | `review` · for an agent: sends the change here; `--title TEXT`, `--body TEXT`, `--base BRANCH` | x | x | x |
 | `pr`, `create` · ours alone, `bloodcode pr create` is what `review` is called now: opens a local pull request; also `--draft`, `--to here` or `--to github` | x | x |  |
+| `pr`, `list`, `view` · ours alone: the pull requests that are known here, and one of them; `--all`, `--json`, `--diff` | x | x |  |
+| `pr` with `comment`, `merge`, `close`, `reopen`, `publish` · ours alone, and not for an agent: what a user does with a local one; `--anyway`, `--mark MARK` | x | x |  |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
 
 ## Environment and files
@@ -292,11 +294,12 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/undo` · put back the files the last turn changed | x | x | x |
 | `/fork` · go on in a copy, from here or an earlier message | x | x | x |
 | `/diff [turn]` · all changes in this folder; with turn, only those of the last turn | x | x | ~ |
-| `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · a chat about a pull request: open one, get what is new, comment on it | x | x | x |
+| `/pr [LINK\|diff\|look\|update\|comment TEXT\|post]` · pull requests: list them, open one, get what is new, comment on it | x | x | x |
+| `/pr N`, `/pr list` · ours alone: one by its number here, and those on this computer with those on GitHub | x | x |  |
 | `/pair` · see what the agent writes beside the conversation, as it writes it | x | x | x |
 | `/app [copilot] [MESSAGE]` · open this chat in the desktop app, or with a message a new one; `/app copilot` is the GitHub Copilot app | x | x | ~ |
 | `/review [WHAT]` · look for bugs in the changes here | x | x | x |
-| `/reviews` · the changes the agent sent you to review; /send-review asks it for one | x | x | x |
+| `/reviews` · the pull requests of this chat, to review them; /send-review asks the agent for one | x | x | x |
 | `/init` · write an AGENTS.md for this project | x | x | x |
 | `/side [new] [QUESTION]` · a chat beside this one, which reads it and which it doesn't see | x | x | x |
 | `/btw QUESTION` · ask something there right away | x | x | x |
@@ -508,6 +511,8 @@ Each does what the one behind it does, and is offered once it is typed.
 | `l` · ours alone: all by when they were used, with no order by hand | x | x |  |
 | `u` right after a move · ours alone: takes it back | x | x |  |
 | Drag · ours alone: a line goes between two others, or onto a title and under that one | x | x |  |
+| `Enter`, `g`, `d` on a pull request · ours alone: its page, the chat that has it, its changes; on a line under it, what it stands on | x | x |  |
+| `c`, `o` right after a chat was put away · ours alone: closes the pull requests that it left open, or opens one | x | x |  |
 | `Ctrl-X O` · from the chat to the intent and back | x | x | x |
 | `Ctrl-L`, `Ctrl-Z` · as in the conversation | x | x | x |
 | A line that is written · the keys of the message box, `Enter` keeps it, `Shift-Enter` or `Ctrl-J` a new line, `Esc` leaves it | x | x | x |
@@ -528,7 +533,22 @@ Ours alone. The desktop app has the same as buttons and keys.
 | `p`, `d`, `o` · all pull requests, the code, on GitHub | x | x |  |
 | `/`, `!`, `P`, `?` · find, only what needs you, pause, all keys | x | x |  |
 | `s`, `T`, `L`, `h`, `v`, `u` · as in the tree: start, take or leave, versions, tick, take back | x | x |  |
+| `Enter`, `g`, `d`, `@`, `o` on a pull request · its page, the chat that has it, its changes, a question about it, GitHub | x | x |  |
 | Click · on a line, a key at the foot, `Chats` or `Intents` at the top, a point, a version, a button of a suggestion | x | x |  |
+
+## Keys in the terminal: the page of a pull request
+
+Ours alone. Beside those of any review, and each is a button too.
+
+| Key | P | T | C |
+|---|---|---|---|
+| `A`, `R` · approve, request changes, with what you say to it | x | x |  |
+| `S` · sends the comments to the agent that has it | x | x |  |
+| `M`, `P` · merge a local one, and publish it or the comments; `d` as drafts | x | x |  |
+| `D`, `C`, `U` · ready for review, close or open again, undo the merge | x | x |  |
+| `W`, `O`, `T` · a chat that works on it, another owner, tell those that stand on it | x | x |  |
+| `g`, `G`, `<`, `>` · its chat, and through the stack | x | x |  |
+| What is asked · `Enter` reads on and then does it, `Esc` leaves it | x | x |  |
 
 ## Keys in the terminal: at a glance and for a machine
 
@@ -722,7 +742,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | x | x | x |
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
 | `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x | x | x |
-| `pull.all`, `pull.page`, `pull.change`, `pull.merge`, `pull.unmerge`, `pull.publish` · ours alone: all pull requests with who has them, the page of one, and what is done with a local one | x | x |  |
+| `pull.all`, `pull.page`, `pull.change`, `pull.merge`, `pull.unmerge`, `pull.publish`, `pull.tell` · ours alone: all pull requests with who has them, the page of one, and what is done with a local one | x | x |  |
 | `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | x | x | x |
 | `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | x | x | x |
 | `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x | x | x |
@@ -958,6 +978,8 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | board chats · ours alone, the view of intents | x | x |  |
 | page beside its chat · ours alone, the page of an intent | x | x |  |
 | page in the view of intents · ours alone, the page of an intent | x | x |  |
+| tree pulls · ours alone, the tree | x | x |  |
+| tree pulls narrow · ours alone, the tree | x | x |  |
 | page suggestion · ours alone, the page of an intent | x | x |  |
 | page history · ours alone, the page of an intent | x | x |  |
 | the tree in a small window · the tree | x | x | x |

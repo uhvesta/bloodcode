@@ -372,7 +372,7 @@ A sub-agent can hand on parts of its task, three levels deep. `agent_depth` in t
 
 ### Reviews
 
-When you run `/send-review`, the agent opens a pull request for you that never leaves your machine: the commits of its branch and what isn't committed yet, against the branch that it left. The description always says What, Why, Approach and Tested, and When it fails, Tradeoffs and Gotchas where there is something to say. `/reviews` lists what was sent, and shows one with its title, description, commits and changes. `/go` has the reviews and the chats in one list, what waits for you marked.
+When you run `/send-review`, the agent opens a pull request for you that never leaves your machine: the commits of its branch and what isn't committed yet, against the branch that it left. The description always says What, Why, Approach and Tested, and When it fails, Tradeoffs and Gotchas where there is something to say. `/reviews` opens what was sent, or lists it where there is more than one. `/go` has the reviews and the chats in one list, what waits for you marked.
 
 It is a pull request like any other but for that. It has a number in its repository, it may stand on another one that is still open, and it stays when its chat goes, with all that was said about it. It is in the file that [ycode](https://github.com/uhvesta/ycode) keeps for the repository, so ycode shows the same pull requests and the same comments, and `ycode pr` takes part. Agents open them with `bloodcode pr create`, and the setting `new_prs` has them go to GitHub in place of that, or has the agent ask you each time.
 
@@ -386,7 +386,23 @@ The model knows nothing of this until you run `/send-review`, which gives it the
 
 ### Pull requests
 
-`/pr` lists the pull requests that wait for you on GitHub, and why each does: you were asked for a review, it is assigned to you, or a team of yours was asked. Below them are those of yours that are open. `/pr LINK` or `/pr OWNER/REPO#12` opens any other; in the desktop app a link can also be pasted into Ctrl-K. It gets a chat of its own, in a fresh checkout that is made for it. That has all files, but of the history only the last commit and the one that the pull request began at, so a large repository is there in seconds. `git fetch --unshallow origin refs/pull/12/head` gets the rest where you need it. The agent hears in one line which one it is and where, and looks at the rest itself. Nothing that the pull request brings, such as an `AGENTS.md`, a hook or a server, is loaded before you say `/trust`.
+Each has one line wherever it stands: its number and title, whose it is, what it stands on and how many stand on it. `/pr` lists them, those on this computer first, and then those that wait for you on GitHub, and why each does: you were asked for a review, it is assigned to you, or a team of yours was asked. Below them are those of yours that are open. In the terminal's `/tree` and in the view of intents each stands under the chat that has it, and a line under it leads to what it stands on.
+
+In the terminal, Enter on one, or `/pr 4`, opens its page over the conversation: the description, its stack with the owners and which lands first, the commits, what was said, and the changes in the look you use for reviews. It needs no chat, so it opens for anybody's. `c` comments on a line, a selection or all of it, `a` asks about it, and the rest are buttons with their keys: Approve, Request Changes, Merge, Publish to GitHub, Close, another owner, or a chat that works on it. What lands or what others see is shown word for word first, and only done once you say so. Merging is on this computer alone and can be undone while nothing else came after it. What stands on it goes into the main branch then, and its agent hears of that.
+
+A pull request belongs to one chat. Put that away or delete it, and you are asked about those that are still open: leave them, close those on this computer, or give them to another chat. None is lost with a chat.
+
+```sh
+bloodcode pr                      # those that are open here; --all for every repository and what is over; --json
+bloodcode pr view 4               # its description, stack, commits and comments; --diff, --json
+bloodcode pr comment 4 'Why two?' # goes to the agent that has it
+bloodcode pr merge 4              # also close and reopen
+bloodcode pr publish 4            # says every word that would go to GitHub, and how to send exactly that
+```
+
+An agent can list and read them this way. The rest is refused to it.
+
+`/pr LINK` or `/pr OWNER/REPO#12` opens any other; in the desktop app a link can also be pasted into Ctrl-K. A chat that works on one, which `W` on its page starts, gets a fresh checkout that is made for it. That has all files, but of the history only the last commit and the one that the pull request began at, so a large repository is there in seconds. `git fetch --unshallow origin refs/pull/12/head` gets the rest where you need it. The agent hears in one line which one it is and where, and looks at the rest itself. Nothing that the pull request brings, such as an `AGENTS.md`, a hook or a server, is loaded before you say `/trust`.
 
 A line on top says when there are new commits, and `/pr update` gets them, unless that would lose something of yours. Nothing goes to GitHub by itself: `/pr comment TEXT` and `/pr post`, which takes your comments on lines, show you every word and ask, and in such a chat the agent has to ask before each `git push` and each thing that `gh` changes, also with `/yolo`. All of it goes by the sign-in of GitHub's program `gh`.
 
