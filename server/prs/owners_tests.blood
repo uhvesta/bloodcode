@@ -1,0 +1,162 @@
+/// Whose a pull request is, in every case there is, with real repositories and without agents.
+namespace server.prs_tests
+
+priv struct Place { at: str, env: Map<str, str> }
+
+priv fn Place.new(t: std.r#test.TempDir) -> Place needs { rt.World } {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", t.path())
+    let p = Place { at: t.path(), env }
+    let _ = try rt.make_dirs(std.path.join(p.at, "shop"), 0o700)
+    p.put("a.txt", "one\n")
+    p.git(["init", "-qb", "main"])
+    p.git(["add", "."])
+    p.git(["commit", "-qm", "begin"])
+    p
+}
+
+priv fn Place.root(p: Place) -> str { std.path.join(p.at, "shop") }
+priv fn Place.home(p: Place) -> str { std.path.join(p.at, "home") }
+priv fn Place.put(p: Place, name: str, text: str) needs { rt.World } { let _ = try rt.write_into(std.path.join(p.root(), name), text) }
+
+priv fn Place.git(p: Place, args: Vec<str>) needs { rt.World } {
+    let all: Vec<str> = ["git", "-C", p.root(), "-c", "user.name=a", "-c", "user.email=a@b.c"]
+    all.append_cloned(args)
+    let env = rt.Own.env()
+    env.insert("GIT_CONFIG_GLOBAL", "/dev/null")
+    let git = rt.Program { args: all, env: .Some(env) }
+    match try git.run() { .Ok(r) => testkit.check(r.ok, r.err), .Err(e) => testkit.stop<()>(rt.io_text(e)) }
+}
+
+priv fn did(r: Result<(), std.sys.IoError>) needs { std.sys.Fs } { if r is .Err(e) { testkit.stop<()>(rt.io_text(e)) } }
+
+/// A branch with one commit on what is checked out.
+priv fn Place.branch(p: Place, name: str) needs { rt.World } {
+    p.git(["switch", "-qc", name.clone()])
+    p.put("$name.txt", "$name\n")
+    p.git(["add", "."])
+    p.git(["commit", "-qm", "Add $name"])
+}
+
+priv fn Place.chat(p: Place, title: str, from: str, how: str) -> str needs { rt.World } {
+    let id = agent.write_session(p.home(), title, p.root(), "") catch { e => testkit.stop(rt.io_text(e)) }
+    if how == "" { return id }
+    let s = agent.load_session(p.home(), id) ?? testkit.stop("there is no session")
+    agent.save_session(p.home(), agent.SessionInfo { origin: agent.Origin { from: from.clone(), how: how.clone() }, ..s }) catch { e => testkit.stop<()>(rt.io_text(e)) }
+    id
+}
+
+/// An agent of that session sends the branch.
+priv fn Place.send(p: Place, shelf: server.Shelf, session: str, branch: str, base: str) -> str needs { rt.World } {
+    let s = protocol.Sent { root: p.root(), branch: branch.clone(), base: base.clone(), title: text.upper(branch), body: .Some("Why."), files: 1, add: 1 }
+    let change = agent.review(p.root(), branch, base) catch { e => testkit.stop(e.text) }
+    let name = server.prs.take(shelf, p.home(), server.prs.shelves(p.env), session, s, .Some(change), agent.now_ms()) catch { e => testkit.stop(e.text) }
+    let _ = server.tree.sent(shelf, p.home(), session, protocol.Sent { pull: name.clone(), ..s }, agent.now_ms()) catch { e => testkit.stop<u64>(e.message) }
+    name
+}
+
+priv fn Place.get(p: Place, shelf: server.Shelf, name: str) -> protocol.Pull needs { rt.World } {
+    server.prs.all(shelf, p.home(), p.env).find({ x => x.name == name }) ?? testkit.stop("there is no $name")
+}
+
+test "a pull request has one owner whatever happens to its chat" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        let p = Place.new(t)
+        let shelf = server.Shelf.new()
+        p.branch("mail")
+        let a = p.chat("Mail", "", "")
+        let name = p.send(shelf, a, "mail", "main")
+        // A second chat that sends more of it works on it, and it stays the first one's.
+        let b = p.chat("Look", "", "")
+        assert p.send(shelf, b, "mail", "main") == name
+        let one = p.get(shelf, name)
+        assert one.owner == a && one.chat == "Mail" && one.works == [b.clone()] && one.agent == "" && one.add == 1
+        // A rewind goes on as another session, which has it then.
+        let again = p.chat("Mail", a, "rewind")
+        did(try agent.save_about(p.home(), again, agent.load_about(p.home(), a)))
+        let one = p.get(shelf, name)
+        assert one.owner == again && one.works == [b.clone()]
+        // An agent that a chat handed something off to works for that chat.
+        p.branch("total")
+        let c = p.chat("Count", b, agent.HANDED)
+        let of = p.get(shelf, p.send(shelf, c, "total", "mail"))
+        assert of.owner == b && of.chat == "Look" && of.agent == "Count" && of.to == c && of.head == "total" && of.base == "mail"
+        assert protocol.stack_of(server.prs.all(shelf, p.home(), p.env), name).len() == 2
+        // Its session is gone, and the other one that is at it goes on without having it, until it sends more.
+        did(try std.sys.Fs.remove_tree(agent.session_dir(p.home(), a)))
+        did(try std.sys.Fs.remove_tree(agent.session_dir(p.home(), again)))
+        let one = p.get(shelf, name)
+        assert one.owner == "" && one.works == [b.clone()]
+        p.git(["switch", "-q", "mail"])
+        let _ = p.send(shelf, b, "mail", "main")
+        assert p.get(shelf, name).owner == b
+        // Nothing here depends on the checkout: without it the change is as it was sent.
+        let page = server.prs.page(shelf, p.home(), p.env, name, false) catch { e => testkit.stop(e.message) }
+        assert !page.kept && page.diff.contains("+mail") && page.stack.len() == 2 && page.body == "Why."
+        did(try std.sys.Fs.remove_tree(p.root()))
+        let page = server.prs.page(shelf, p.home(), p.env, name, false) catch { e => testkit.stop(e.message) }
+        assert page.kept && page.diff.contains("+mail") && page.pull.root == ""
+        server.Shelf.release(move shelf)
+        t.close()?
+    }
+}
+
+test "one on github is the first chats that it was attached to and nobodys that only looks" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        let p = Place.new(t)
+        let shelf = server.Shelf.new()
+        let a = p.chat("Mail", "", "")
+        let b = p.chat("Look", "", "")
+        let seen = protocol.Pull { name: "me/shop#41", title: "Mail", head: "mail", base: "main", by: "ann", at: 5 }
+        did(try agent.save_about(p.home(), b, protocol.About { pull: .Some(protocol.PullOf { name: "me/shop#41" }) }))
+        assert server.prs.saw(shelf, p.home(), [seen.clone()]) == ["me/shop#41"] && server.prs.saw(shelf, p.home(), [seen]).is_empty()
+        let one = p.get(shelf, "me/shop#41")
+        assert one.owner == "" && one.by == "ann" && one.works == [b.clone()] && one.title == "Mail" && one.holder() == "@ann"
+        // Whoever attaches it has it, until its user says otherwise.
+        server.prs.tie(shelf, p.home(), p.env, "me/shop#41", a) catch { e => testkit.stop<()>(e.message) }
+        assert p.get(shelf, "me/shop#41").owner == a
+        server.prs.change_kept(shelf, p.home(), "me/shop#41", { mut k => k.owner = b.clone() }) catch { e => testkit.stop<()>(e.message) }
+        assert p.get(shelf, "me/shop#41").owner == b
+        server.prs.change_kept(shelf, p.home(), "me/shop#41", { mut k => k.owner = ""; k.nobodys = true }) catch { e => testkit.stop<()>(e.message) }
+        assert p.get(shelf, "me/shop#41").owner == ""
+        server.prs.untie(shelf, p.home(), "me/shop#41", a)
+        assert p.get(shelf, "me/shop#41").works == [b]
+        server.Shelf.release(move shelf)
+        t.close()?
+    }
+}
+
+test "reviews of earlier versions become local pull requests" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        let p = Place.new(t)
+        let shelf = server.Shelf.new()
+        p.branch("mail")
+        p.branch("total")
+        let a = p.chat("Mail", "", "")
+        // As they were kept before.
+        let kept = r#"{"attachments":[{"id":2,"kind":"review","name":"Total","target":"ROOT","review":{"number":2,"body":"Why.","branch":"total","base":"mail","files":1,"add":1,"first":7,"sent":9,"times":1}},{"id":1,"kind":"review","name":"Mail","target":"ROOT","review":{"number":1,"branch":"mail","base":"main","files":1,"add":1,"first":5,"sent":6,"times":2}},{"id":3,"kind":"review","name":"Old","target":"ROOT","review":{"number":3,"branch":"mail","base":"main","first":1,"sent":2,"times":1,"done":true}}]}"#
+        did(try rt.write_into(std.path.join(agent.session_dir(p.home(), a), "about.json"), kept.replace("ROOT", p.root())))
+        assert server.prs.carry_over(shelf, p.home(), p.env)
+        // Once is enough.
+        assert !server.prs.carry_over(shelf, p.home(), p.env)
+        let all = server.prs.all(shelf, p.home(), p.env)
+        assert all.map({ x => (x.number(), x.title.clone(), x.at) }) == [("Local 2", "Total", 9), ("Local 1", "Mail", 6)]
+        assert all.all({ x => x.owner == a })
+        let about = shelf.about(p.home(), a)
+        assert about.attachments[0].review is .Some(r) && r.pull == all[0].name && r.body == "Why." && about.attachments[2].review is .Some(o) && o.pull == ""
+        // Closed, its commits are known when the branch is gone, and the chat is through with it.
+        server.prs.do(shelf, p.home(), p.env, all[0].name, .Stand { state: .Closed }) catch { e => testkit.stop<()>(e.message) }
+        p.git(["switch", "-q", "main"])
+        p.git(["branch", "-qD", "total"])
+        let page = server.prs.page(shelf, p.home(), p.env, all[0].name, false) catch { e => testkit.stop(e.message) }
+        assert page.pull.state is .Closed && page.diff.contains("+total") && !page.diff.contains("+mail") && page.commits.len() == 1
+        assert shelf.about(p.home(), a).attachments[0].review is .Some(r) && r.done
+        server.prs.do(shelf, p.home(), p.env, all[1].name, .Describe { title: "Mail for all", body: .None }) catch { e => testkit.stop<()>(e.message) }
+        assert shelf.about(p.home(), a).attachments[1].name == "Mail for all"
+        server.Shelf.release(move shelf)
+        t.close()?
+    }
+}
