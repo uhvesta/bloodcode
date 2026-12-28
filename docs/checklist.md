@@ -172,7 +172,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `side_model` · text. The model that a new side chat begins with, alone or with how hard it thinks, such as NAME high. Empty takes … | x | x | x |
 | `judge_model` · text. The model that checks commands under auto. Empty takes the chat's. | x | x | x |
 | `notify` · text, by itself `away`. When to tell you through the terminal: while it isn't in front, always, or never. | x | x | x |
-| `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error. | x | x | x |
+| `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error; `review` is ours alone. | x | x | x |
 | `notify_command` · text. A shell command to run as well for each notification. It gets BLOODCODE_EVENT, BLOODCODE_TITLE … | x | x | x |
 | `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | x | x |
 | `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
@@ -228,6 +228,8 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `mcp_listed` · flag, by itself `false`. Give the model all there is to know of every MCP tool with each request, in place of a line for each … | x | x | x |
 | `mcp_servers` · object. Programs that give the model more tools: a name for each, and what starts it. bloodcode mcp add writes one. | x | x | x |
 | `new_prs` · ours alone. Text, by itself `here`. Where agents open pull requests: here, github, or ask. | x | x |  |
+| `review_lists` · ours alone. List, by itself `asked, changed, assigned, team`. Which pull requests come into Reviews by themselves | x | x |  |
+| `review_machine` · ours alone. Text. The machine whose sign-in to GitHub the desktop app reads them with | x | x |  |
 | `copilot_list` · flag, by itself `false`. List Copilot CLI chats alongside Bloodcode chats and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no chat | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
@@ -250,7 +252,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Skills, plugins and servers | x | x | ~ |
 | This computer | x | x | ~ |
 | In the terminal | x | x | ~ |
-| Views · ours alone: `intents`, on the first page | x | x |  |
+| Views · ours alone: `intents`, `review_lists`, on the first page | x | x |  |
 | Intents · ours alone: `check_intents` | x | x |  |
 | Kinds of chats · the list of kinds: main, small, side, intent, ask and one's own | x | x | ~ |
 | A kind · its model, effort, prompt, tools, `offered`, what is really sent and its tokens | x | x | ~ |
@@ -438,6 +440,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-P` · what runs without asking | x | x | x |
 | `Alt-P` · picks the model | x | x | x |
 | `Alt-I` · ours alone: the view of intents, and back | x | x |  |
+| `Alt-R` · ours alone: the reviews that wait, and back, with the keys at their foot | x | x |  |
 | `1`, `2`, `3` · answer a question, and so do Up, Down and Enter; Left and Right say for how long, Tab adds words | x | x | x |
 | `Ctrl-B` · puts the command that runs into the background | x | x | x |
 | `Ctrl-O` · opens everything, or folds it | x | x | x |
@@ -582,7 +585,8 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
 | `Ctrl-0` · to the tree of chats: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
-| `Ctrl-1`, `Ctrl-2` · ours alone: the places at the top, each as it was left |  | x | x |
+| `Ctrl-1`, `Ctrl-2`, `Ctrl-3` · ours alone: the places at the top, each as it was left |  | x | x |
+| `Alt-R` · ours alone: the reviews that wait, and back; Ctrl-N there adds one | x | x |  |
 | `Ctrl-B`, `Ctrl-Shift-I` · show or hide the chats, and the panel of this one | x | x | ~ |
 | `Ctrl-I` · ours alone: makes an intent of this chat, and `Ctrl-Enter` in the empty message box starts it | x | x |  |
 | `Ctrl-E`, `Ctrl-Shift-H` · ours alone: writes in the whole page of an intent, and shows its versions | x | x |  |
@@ -744,10 +748,11 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
 | `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x | x | x |
 | `pull.all`, `pull.page`, `pull.change`, `pull.merge`, `pull.unmerge`, `pull.publish`, `pull.tell` · ours alone: all pull requests with who has them, the page of one, and what is done with a local one | x | x |  |
-| `pull.waiting` · ours alone: the pull requests of others that wait for the user, and why each does | x | ~ |  |
-| `pull.mark` · ours alone: one of those was opened, put aside, taken back or added | x | ~ |  |
-| `pull.talk` · ours alone: what others said about a pull request on GitHub, and its checks | x | ~ |  |
-| `pull.file` · ours alone: one file of a repository at a commit, without a checkout | x | ~ |  |
+| `pull.waiting` · ours alone: the pull requests of others that wait for the user, and why each does | x | x |  |
+| `pull.mark` · ours alone: one of those was opened, put aside, taken back or added | x | x |  |
+| `pull.talk` · ours alone: what others said about a pull request on GitHub, and its checks | x | x |  |
+| `pull.file` · ours alone: one file of a repository at a commit, without a checkout | x | x |  |
+| `pull.code` · ours alone: all files of one on GitHub, once somebody wants them | x | x |  |
 | `pull.look` · `pull`: the pull request that the session was opened for, as it is on GitHub now. `newer` is how many commits its … | x | x | x |
 | `pull.post` · Puts a comment on the whole on GitHub, a review with comments on lines, or both, and gives its `url`. Nothing else here … | x | x | x |
 | `pull.read` · A pull request on GitHub, read with the sign-in that `gh` has: `about`, `title`, `head`, `diff`, the description as … | x | x | x |
@@ -985,6 +990,11 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | page in the view of intents · ours alone, the page of an intent | x | x |  |
 | tree pulls · ours alone, the tree | x | x |  |
 | tree pulls narrow · ours alone, the tree | x | x |  |
+| reviews · ours alone, the reviews that wait | x | x |  |
+| reviews narrow · ours alone | x | x |  |
+| reviews at its narrowest · ours alone | x | x |  |
+| reviews own · ours alone, the question before one's own is added | x | x |  |
+| reviews none · ours alone | x | x |  |
 | page suggestion · ours alone, the page of an intent | x | x |  |
 | page history · ours alone, the page of an intent | x | x |  |
 | the tree in a small window · the tree | x | x | x |

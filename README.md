@@ -161,6 +161,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Ctrl-S | Set the message aside for another one, and bring it back |
 | Alt-P | Pick the model |
 | Alt-I | The view of intents, and back to your chats. There the arrows go through the tree and fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and the foot has the other keys |
+| Alt-R | The [reviews](#reviews) that wait for you, and back to your chats: Enter opens one, O shows it on GitHub, + begins a chat on it, Delete puts it aside, Ctrl-N adds another, and / finds one |
 | `?` | With nothing typed: the keys at a glance |
 | Ctrl-Z, Ctrl-C twice, Ctrl-D | Put it aside; leave, which ends the chat unless another window has it open |
 | `/` | Commands: [all of them](docs/commands.md) |
@@ -211,8 +212,9 @@ What it shows and does is the same as in the terminal, with the chats as a tree 
 | Ctrl-E, Ctrl-Shift-H | Writes in the whole page of the intent, and shows its versions |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the chats, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
-| Ctrl-1, Ctrl-2 | Your chats, and your intents: the places at the top, each as you left it |
+| Ctrl-1, Ctrl-2, Ctrl-3 | Your chats, your intents, and the [reviews](#reviews) that wait for you: the places at the top, each as you left it |
 | Alt-I | The view of intents, and back to the chats: Up and Down go through the tree, Left and Right fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and what else there is to do stands there with its key |
+| Alt-R | The reviews, and back to the chats. Ctrl-0 goes to their list, where Enter opens one, O shows it on GitHub and A or Delete puts it aside. Ctrl-N adds another |
 | Ctrl +, Ctrl - | Everything larger, or smaller |
 | Ctrl-W, Ctrl-Q | Close the window, and leave |
 | **Beside the conversation** |  |
@@ -319,7 +321,7 @@ A command that was filtered says so, as in `exit 1 · the model got 4.9 kB of 19
 
 ## Notifications
 
-When a turn is done, a question waits or something fails while the terminal isn't in front, Bloodcode tells you which project and what. Inside [cmux](https://cmux.com) it runs `cmux notify`; elsewhere it sends the terminal's own sequence: OSC 99 for kitty, OSC 777 for Ghostty, Warp, foot, urxvt and cmux without its command, OSC 9 for iTerm2 and others. tmux passes it on only with `set -g allow-passthrough on`. `notify` in the settings is `away`, `always` or `off`, `notify_on` picks from `done`, `question` and `error`, and `notify_command` runs a command of yours, with `BLOODCODE_EVENT`, `_TITLE`, `_BODY`, `_CWD`, `_HOST` and `_SESSION` in its environment.
+When a turn is done, a question waits or something fails while the terminal isn't in front, Bloodcode tells you which project and what. Inside [cmux](https://cmux.com) it runs `cmux notify`; elsewhere it sends the terminal's own sequence: OSC 99 for kitty, OSC 777 for Ghostty, Warp, foot, urxvt and cmux without its command, OSC 9 for iTerm2 and others. tmux passes it on only with `set -g allow-passthrough on`. `notify` in the settings is `away`, `always` or `off`, `notify_on` picks from `done`, `question`, `error` and `review`, and `notify_command` runs a command of yours, with `BLOODCODE_EVENT`, `_TITLE`, `_BODY`, `_CWD`, `_HOST` and `_SESSION` in its environment.
 
 This was checked by the bytes that are sent, not in cmux itself.
 
@@ -414,6 +416,16 @@ An agent can list and read them this way. The rest is refused to it.
 `/pr LINK` or `/pr OWNER/REPO#12` opens any other; in the desktop app a link can also be pasted into Ctrl-K. A chat that works on one, which `W` on its page starts, gets a fresh checkout that is made for it. That has all files, but of the history only the last commit and the one that the pull request began at, so a large repository is there in seconds. `git fetch --unshallow origin refs/pull/12/head` gets the rest where you need it. The agent hears in one line which one it is and where, and looks at the rest itself. Nothing that the pull request brings, such as an `AGENTS.md`, a hook or a server, is loaded before you say `/trust`.
 
 A line on top says when there are new commits, and `/pr update` gets them, unless that would lose something of yours. Nothing goes to GitHub by itself: `/pr comment TEXT` and `/pr post`, which takes your comments on lines, show you every word and ask, and in such a chat the agent has to ask before each `git push` and each thing that `gh` changes, also with `/yolo`. All of it goes by the sign-in of GitHub's program `gh`.
+
+### Reviews
+
+`Chats | Intents | Reviews` at the top, or Alt-R there and back, has the pull requests of others that wait for you on GitHub, each once and by why it is there: you added it, you were asked by name, it has commits that are new since your review, it is assigned to you, or a team of yours was asked. A stack stands together, whoever its parts are by, and one of yours in it leads to its chat. The number at the top counts those that you were asked for by name and haven't opened yet.
+
+Enter opens one from its changes. Nothing is cloned for that: the description, what was said, the checks and all changes are there in every look, a whole file is read from GitHub once you open it, and Ask knows what is on the page. **Get the Code** fetches all of its files, at its last commit alone. **Finish Review…**, in the terminal Approve, Request Changes and Comment, shows every word that goes to GitHub and sends nothing before you say so; on your own you can only comment, as on GitHub.
+
+Ctrl-N adds any other by its link, `OWNER/REPO#12`, or `shop#12` for a repository that you had there before, and so does a link that you paste. Your own never come by themselves, and before you add one you are asked. Delete puts one aside until somebody asks you again.
+
+The list is read with the sign-in of `gh`, from every GitHub that it is signed in to (for others than github.com that takes `gh` 2.81), when you come to it and every five minutes while it shows. `review_lists` in the settings says what comes by itself, `review` in `notify_on` tells you once you are asked by name, and `review_machine` has the desktop app ask with the sign-in of another machine.
 
 ### Other chats
 
