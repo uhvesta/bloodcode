@@ -3,7 +3,7 @@
 
     blood build cli.main --release -o build/bloodcode
     export BLOODCODE_TEST_RUNTIME=.../copilot-runtime
-    scripts/measure.py RUST_BLOODCODE build/bloodcode [NAME...]
+    scripts/measure.py RUST build/bloodcode [NAME...]
 
 It goes through the list of measurements below several times (`-n 5`), each time with both programs,
 one after the other, and in the other order the next time. Each measurement has a home, a project and

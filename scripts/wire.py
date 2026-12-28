@@ -7,7 +7,7 @@ times and the folder that all is in are masked first; nothing else is.
 
     blood build cli.main --release -o build/bloodcode
     export BLOODCODE_TEST_RUNTIME=.../copilot-runtime
-    scripts/wire.py RUST_BLOODCODE build/bloodcode [NAME...]
+    scripts/wire.py RUST build/bloodcode [NAME...]
 
 Each scene below is run on both. With names only those scenes run. `-v` shows all lines.
 """

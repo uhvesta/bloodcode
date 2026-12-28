@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Installs packed files with Homebrew, as a person would, and starts the program with nobody signed
-# in, beside the Rust app. A release is published only once this passes on Linux.
+# Installs packed files with Homebrew, as a person would, over the release that is out and beside a
+# folder of the Rust app, and starts the program with nobody signed in. A release is published only
+# once this passes on Linux.
 #
 #   scripts/try-release.sh FOLDER VERSION          with Homebrew, from a tap of its own, bloodcode/try
 #   scripts/try-release.sh FOLDER VERSION SYSTEM   without, from the archive for SYSTEM
 #
-# It installs bloodcode and bloodcode on this machine, and writes to ~/.bloodcode and ~/.bloodcode:
+# It installs bloodcode on this machine, and writes to ~/.bloodcode and ~/.cheaphand:
 # it is for a machine that nobody uses. It publishes nothing.
 set -euo pipefail
 folder=$(cd "${1:?}" && pwd)
@@ -13,7 +14,7 @@ version=${2:?}
 scripts=$(cd "$(dirname "$0")" && pwd)
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1
 # Whoever is signed in here isn't: it takes a sign-in from any of these.
-unset GH_TOKEN GITHUB_TOKEN COPILOT_GITHUB_TOKEN BLOODCODE_HOME BLOODCODE_HOME
+unset GH_TOKEN GITHUB_TOKEN COPILOT_GITHUB_TOKEN BLOODCODE_HOME CHEAPHAND_HOME
 
 step() { echo "== $*"; }
 
@@ -28,11 +29,29 @@ done
 
 home=$(mktemp -d)
 if [ -z "${3:-}" ]; then
-  step "Install it, beside the Rust app"
+  step "Install the one that is out, and use it"
   brew tap uhvesta/tap
   brew trust uhvesta/tap 2>/dev/null || true
   brew install uhvesta/tap/bloodcode
-  rust=$(bloodcode --version)
+  bloodcode --version
+  used=$home/used
+  export BLOODCODE_HOME=$used BLOODCODE_NEIGHBOUR=-
+  bloodcode setup
+  bloodcode config effort high
+  bloodcode config background bloodcode || bloodcode config background cheaphand
+  bloodcode mcp add notes echo hello
+  id=abc00000-0000-4000-8000-000000000000
+  mkdir -p "$used/sessions/$id" "$used/hooks" "$used/skills/own"
+  echo '{"cwd": "'"$PWD"'", "title": "Fix the tax", "model": "m", "used": 1700000000000, "created": 1700000000000}' > "$used/sessions/$id/session.json"
+  : > "$used/sessions/$id/transcript.jsonl"
+  echo '{"version": 1, "hooks": {}}' > "$used/hooks/a.json"
+  printf -- '---\nname: own\ndescription: d\n---\n' > "$used/skills/own/SKILL.md"
+  bloodcode sessions | grep -q "Fix the tax"
+  before=$(cat "$used/config.json"; ls -R "$used/sessions" "$used/hooks" "$used/skills")
+  bloodcode stop || true
+  brew uninstall uhvesta/tap/bloodcode
+
+  step "Install this one"
   brew tap-new --no-git bloodcode/try > /dev/null
   tap=$(brew --repository bloodcode/try)
   python3 "$scripts/tap.py" "$version" "$folder" "$tap" "file://$folder"
@@ -41,7 +60,18 @@ if [ -z "${3:-}" ]; then
   if [ "$(uname)" = Linux ]; then brew style bloodcode/try; fi
   brew install bloodcode/try/bloodcode
   brew test bloodcode/try/bloodcode
-  [ "$(bloodcode --version)" = "$rust" ]
+
+  step "All that was there is there"
+  [ "$(bloodcode --version)" = "bloodcode $version" ]
+  bloodcode config effort | grep -q high
+  bloodcode config background | grep -q bloodcode
+  bloodcode mcp | grep -q notes
+  bloodcode sessions | tee "$home/sessions"
+  grep -q "Fix the tax" "$home/sessions"
+  bloodcode setup
+  [ "$(cat "$used/config.json"; ls -R "$used/sessions" "$used/hooks" "$used/skills")" = "$before" ]
+  bloodcode stop || true
+  unset BLOODCODE_HOME BLOODCODE_NEIGHBOUR
 else
   step "Unpack it"
   tar -xzf "$folder/bloodcode-$version-$3.tar.gz" -C "$home" --strip-components=1
@@ -54,11 +84,13 @@ step "Set it up alone, without npm"
 BLOODCODE_NEIGHBOUR=- BLOODCODE_HOME="$home/alone" PATH="$(dirname "$(command -v bloodcode)"):/usr/bin:/bin" bloodcode setup
 
 if [ -z "${3:-}" ]; then
-  step "Set it up beside the Rust app, which goes on as it was"
-  bloodcode setup
-  bloodcode config effort high
-  (bloodcode serve > "$home/rust" 2>&1 &)
-  sums() { find ~/.bloodcode -type f ! -name '*.log' ! -path '*/runtime/*' -exec cksum {} + | sort; }
+  step "Set it up beside a folder of the Rust app, which stays as it was"
+  # That app had the same files in it.
+  rust() { BLOODCODE_HOME=$HOME/.cheaphand BLOODCODE_NEIGHBOUR=- bloodcode "$@"; }
+  rust setup
+  rust config effort high
+  (rust serve > "$home/rust" 2>&1 &)
+  sums() { find ~/.cheaphand -type f ! -name '*.log' ! -path '*/runtime/*' -exec cksum {} + | sort; }
   sleep 2
   before=$(sums)
   bloodcode setup | tee "$home/setup"
@@ -68,7 +100,7 @@ if [ -z "${3:-}" ]; then
   "$scripts/opens.py" 60 "No GitHub sign-in was found" bloodcode
   bloodcode stop
   # That stopped its own server alone, and wrote nothing there.
-  bloodcode stop 2>&1 | tee "$home/stopped"
+  rust stop 2>&1 | tee "$home/stopped"
   if grep -q "no server" "$home/stopped"; then exit 1; fi
   [ "$(sums)" = "$before" ]
 else

@@ -1,6 +1,6 @@
 # What was compared by running both
 
-Each part says how it was done, so that it can be done again.
+Each part says how it was done, so that it can be done again. The Rust app has another name, cheaphand. So that the two can be held against each other word for word, build it from a copy of its source with our name in it, which `scripts/rust.py` lays out.
 
 ## What the runtime is sent
 

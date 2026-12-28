@@ -109,7 +109,8 @@ Each line has three marks:
 | `BLOODCODE_EVENT`, `BLOODCODE_TITLE`, `BLOODCODE_BODY`, `BLOODCODE_CWD`, `BLOODCODE_HOST` · for `notify_command` | x | x | x |
 | `BLOODCODE_ASKS`, `BLOODCODE_SENDS` · between ssh and the window that asks for it, and between a session and its commands | x | x | x |
 | `BLOODCODE_RESTS_AFTER` · for tests: when a session lets go of its runtime | x | x | x |
-| `BLOODCODE_NEIGHBOUR` · ours alone, for the one that is installed: another folder of the Rust app beside it than `~/.bloodcode`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
+| `BLOODCODE_NEIGHBOUR` · ours alone: another folder of the Rust app than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
+| `CHEAPHAND`, `CHEAPHAND_TOOLS`, `CHEAPHAND_EVENT` and the others for `notify_command` · the same as those that begin with `BLOODCODE`, for commands from before the program had this name | x | x | x |
 | `BLOODCODE_YCODE` · ours alone: path to the `ycode` binary (or `ycode` on `PATH`) used for IDE editing and viewing remote files | x | x |  |
 | `BLOODCODE_TEST_RUNTIME`, `BLOODCODE_TEST_RB`, `BLOODCODE_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | x | x |
@@ -213,7 +214,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `copilot_list` · flag, by itself `false`. List Copilot CLI sessions alongside Bloodcode sessions and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no session | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
-| A project's own `.bloodcode/config.json` · adds to the user's, but may not loosen anything | x | x | x |
+| A project's own `.bloodcode/config.json`, or `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | x |
 
 ## Pages of the settings
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds what a release has for some systems and packs it into dist/, by the name that is installed:
+# Builds what a release has for some systems and packs it into dist/:
 #
 #   scripts/pack.sh VERSION linux    bloodcode for Linux on x86-64 and arm64, on Linux on x86-64.
 #                                    For arm64 it takes gcc-aarch64-linux-gnu
@@ -7,7 +7,7 @@
 #                                    a Mac with Apple silicon
 #
 # Blood's compiler runs on these two systems alone, and builds for the other kind of each. The source
-# is laid out in build/bloodcode, see scripts/brand.py. It publishes nothing.
+# is laid out in build/bloodcode, with VERSION in it. It publishes nothing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=${1:?} what=${2:?}
@@ -15,8 +15,14 @@ dist=$PWD/dist source=$PWD/build/bloodcode
 # Whatever processor there is: by itself it takes one with AVX2.
 export BLOOD_CPU=generic
 rm -rf "$source"
-mkdir -p "$dist"
-scripts/brand.py "$source" "$version"
+mkdir -p "$dist" "$source"
+git ls-files -z | COPYFILE_DISABLE=1 tar --null -T - -cf - | tar -xf - -C "$source"
+says='pub const VERSION: str = '
+sed "s/^$says\".*\"\$/$says\"$version\"/" protocol/protocol.blood > "$source/protocol/protocol.blood"
+if [ "$(grep "^$says" "$source/protocol/protocol.blood")" != "$says\"$version\"" ]; then
+  echo "pack: protocol/protocol.blood doesn't say the version as it did." >&2
+  exit 1
+fi
 toolchain=$(dirname "$(realpath "$(command -v blood)")")
 
 # pack SYSTEM PROGRAM: the program with the papers that go with it.

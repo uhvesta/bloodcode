@@ -7,7 +7,7 @@ Each case has the same folders at the same paths, made anew for each of the two.
 standard output, standard error, the exit code and every file that is left. What can't be the same
 is evened out first: ids, times, process numbers and ports.
 
-RUST is the program `bloodcode` of the Rust app at 95e387d, OURS is `blood build cli.main`. With
+RUST is the program of the Rust app at 95e387d, built as `rust.py` says, OURS is `blood build cli.main`. With
 `--runtime` whole tasks are run with `-p` as well, against the real runtime and a scripted model that
 says what the one of `testkit` does. What the model was asked is compared too.
 """

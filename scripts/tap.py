@@ -34,7 +34,7 @@ DESKTOP_VARIANTS = (
 
 FORMULA = """\
 class Bloodcode < Formula
-  desc "Blood version of the bloodcode coding agent for the terminal"
+  desc "Lean coding agent for the terminal, written in Blood"
   homepage "@HOME@"
   version "@VERSION@"
   license "MIT"
@@ -73,7 +73,7 @@ class Bloodcode < Formula
 
   def caveats
     <<~EOS
-      It keeps what it has in ~/.bloodcode, beside the Rust app's ~/.bloodcode. If you have that one,
+      It keeps what it has in ~/.bloodcode. If you have the Rust app it was ported from, cheaphand,
       the first start takes over its settings and its Copilot runtime, and changes nothing there.
       Otherwise it offers to fetch the runtime (about 250 MB).
       After an upgrade, run:
@@ -94,7 +94,7 @@ cask "bloodcode-desktop" do
 
   url "@CASK_URL@/@CASK_FILE@"
   name "Bloodcode"
-  desc "Desktop app of bloodcode, the Blood version of bloodcode"
+  desc "Desktop app of the coding agent bloodcode, written in Blood"
   homepage "@HOME@"
 
 @CASK_ARCH@  depends_on macos: :sequoia
@@ -108,7 +108,7 @@ cask "bloodcode-desktop" do
   end
 
   caveats <<~EOS
-    It keeps what it has in ~/.bloodcode, beside the Rust app's ~/.bloodcode. If you have that one,
+    It keeps what it has in ~/.bloodcode. If you have the Rust app it was ported from, cheaphand,
     the first start takes over its settings and its Copilot runtime, and changes nothing there.
     Otherwise it offers to fetch the runtime (about 250 MB).
   EOS
@@ -119,7 +119,7 @@ end
 README = """\
 ## bloodcode
 
-[bloodcode](https://github.com/uhvesta/bloodcode) is bloodcode written again in [Blood](https://github.com/anomalyco/blood). It has versions of its own, and lives beside bloodcode: another command, another app and a folder of its own, `~/.bloodcode`.
+[bloodcode](https://github.com/uhvesta/bloodcode) is a lean coding agent, written in [Blood](https://github.com/anomalyco/blood). It was ported from cheaphand and has versions, a command, an app and a folder of its own, `~/.bloodcode`.
 
 - **`bloodcode`** (formula, macOS 15 or later and Linux): the program for the terminal.
 - **`bloodcode-desktop`** (cask, macOS 15 or later): the desktop app, Bloodcode, for Apple silicon and Intel.
@@ -129,7 +129,7 @@ brew install uhvesta/tap/bloodcode                  # the terminal
 brew install --cask uhvesta/tap/bloodcode-desktop   # the desktop app
 ```
 
-If bloodcode is there, the first start takes over its settings and its Copilot runtime. Its sessions are listed too, and going on with one makes a copy. Nothing in `~/.bloodcode` is changed.
+If cheaphand is there, the first start takes over its settings and its Copilot runtime. Its sessions are listed too, and going on with one makes a copy. Nothing in `~/.cheaphand` is changed.
 
 """
 

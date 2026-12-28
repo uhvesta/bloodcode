@@ -1,15 +1,18 @@
 # bloodcode
 
-[CheapHand](https://github.com/uhvesta/CheapHand), a lean coding agent, written again in [Blood](https://github.com/anomalyco/blood) to see how the two languages compare for the same program.
+Bloodcode is a lean coding agent for the terminal and the desktop, written in [Blood](https://github.com/anomalyco/blood). It tells the model little and leaves it to work, asks before it changes something unless you choose otherwise, and shows you what it did as a diff that you can comment on.
 
-**Feature parity with Bloodcode `b946428`.** The terminal app, local server, CLI, and desktop app all run on Blood `0.0.25` with `tca-blood-v2` stores, full multi-machine Fleet Management (`/fleet`) in both Desktop and TUI, and native `ycode` integration (`/ycode`, `/files`, and `ycode`-aligned review views with right-edge diff minimap and remote `HOST:PATH` editing).
+- **One session, any window.** The terminal and the desktop app show the same sessions, and you can leave one while it works and come back to it.
+- **Your machines together.** Sessions on others are in the same list, over `ssh`.
+- **Your model.** It runs on your GitHub Copilot account or a model provider of your own.
 
-- [docs/checklist.md](docs/checklist.md) has everything the Rust app has, with what is ported, tested and compared.
-- [docs/parity.md](docs/parity.md) says how the two were held against each other, and what came of it.
-- [docs/differences.md](docs/differences.md) says what is different, and why.
-- [docs/performance.md](docs/performance.md) says how long things take here, and how much memory.
+[What it is](#what-it-is) has the rest. Beside this page:
 
-What this page and the ones beside it say of the program is what this one does.
+- [docs/checklist.md](docs/checklist.md) lists every command, setting and key, with what is tested.
+- [docs/performance.md](docs/performance.md) says how long things take, and how much memory.
+- [docs/differences.md](docs/differences.md) and [docs/parity.md](docs/parity.md) hold it against the app it came from.
+
+It began as a port of [CheapHand](https://github.com/uhvesta/CheapHand), which is written in Rust, and has gone its own way since.
 
 ## Install
 
@@ -18,9 +21,11 @@ brew install uhvesta/tap/bloodcode                  # the terminal, on Linux and
 brew install --cask uhvesta/tap/bloodcode-desktop   # the desktop app, for both kinds of Mac
 ```
 
-What is installed is called `bloodcode`, and the app Bloodcode, so that it can live beside the Rust app: wherever these pages say `bloodcode`, `~/.bloodcode` or `BLOODCODE_HOME`, there it is `bloodcode`, `~/.bloodcode` and `BLOODCODE_HOME`. A project's own folder is `.bloodcode` for both.
+The program is called `bloodcode` and the app Bloodcode, and what they keep is in `~/.bloodcode`.
 
-If the Rust app is there, the first start takes over its settings, your own skills, agents, commands, hooks, profiles and plugins, and what you allowed in your projects. From then on each has its own. The Copilot runtime isn't fetched again. `/resume` lists the sessions of the Rust app too, and going on with one makes a copy. Nothing in `~/.bloodcode` is changed.
+If the Rust app is there, the first start takes over its settings, your own skills, agents, commands, hooks, profiles and plugins, and what you allowed in your projects. From then on each has its own. The Copilot runtime isn't fetched again. `/resume` lists the sessions of the Rust app too, and going on with one makes a copy. Nothing in the Rust app's folder, `~/.cheaphand`, is changed.
+
+<a id="the-old-name"></a>**The old name.** Until December 2026 this source was called cheaphand, as the Rust app is. What you have by that name goes on: a project's own folder may be `.cheaphand` in place of `.bloodcode`, or both, and then the new one comes first. Commands for notices and tools of your own get their variables as `CHEAPHAND_...` too.
 
 Each push to `main` that passes the checks and changes the program becomes [a release](https://github.com/uhvesta/bloodcode/releases), with version numbers of its own, and goes into the tap by itself: [release.yml](.github/workflows/release.yml) says how. After `brew upgrade`, run `bloodcode setup`.
 
@@ -55,7 +60,7 @@ The desktop app is `blood build window --release -o build/bloodcode-desktop`, on
 
 On a Mac with Apple silicon, `scripts/mac-app.sh` builds `dist/Bloodcode.app`, with `bloodcode` in it. Move it to your Applications. It is signed ad hoc, which is enough on the Mac that built it; one that you downloaded, for example from a run of the workflow `app`, has to be let in once: `xattr -dr com.apple.quarantine Bloodcode.app`.
 
-A program that you build is called `bloodcode`, as the Rust app is, so that the two can be compared. `scripts/brand.py` lays out the source under the name of the one that is installed. If you have the Rust app as well, a terminal runs the one that comes first on your PATH. `bloodcode doctor` lists every copy with its version, and which one runs. Both keep what they have in `~/.bloodcode` and read each other's sessions and settings; `BLOODCODE_HOME` gives one a folder of its own.
+A program that you build and one that Homebrew installed share `~/.bloodcode`. `BLOODCODE_HOME` gives one a folder of its own. A terminal runs the one that comes first on your PATH, and `bloodcode doctor` lists every copy with its version, and which one runs.
 
 ## Run
 

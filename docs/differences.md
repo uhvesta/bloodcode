@@ -14,11 +14,11 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - A file that is written whole goes through a name with a random number beside it, where the Rust app counts.
 - The sandbox asks for the user that the program acts as, not for the one that started it. They are the same unless somebody makes the program setuid.
 
-## The one that is installed
+## Its name
 
-- What Homebrew installs is `bloodcode`, with `~/.bloodcode` and variables that begin with `BLOODCODE_`. `scripts/brand.py` changes the names in a copy of the source when a release is built, and says which stay and why: those by which both programs know something, such as a project's folder `.bloodcode`.
-- `agent/neighbour.blood` is only at work there. It takes the Rust app's settings over once, uses its Copilot runtime where that is of the same version, and lists its sessions, which are gone on with in a copy. `BLOODCODE_NEIGHBOUR` names another folder than `~/.bloodcode`, or none with `-`.
-- `.bloodcode` is among the folders with keys, and `bloodcode` among the programs that run anything if they are told to.
+- It is called `bloodcode`, with `~/.bloodcode` and variables that begin with `BLOODCODE_`. Until December 2026 the source had the Rust app's name, cheaphand, and only what was installed had this one. By the old name it still knows a project's folder `.cheaphand`, sessions in the runtime's records, `.cheaphand-source` in a plugin's folder and the value `cheaphand` of `background`; and it still gives `CHEAPHAND`, `CHEAPHAND_TOOLS` and those for `notify_command` to the user's commands, beside the new ones.
+- `agent/neighbour.blood` takes the Rust app's settings over once, uses its Copilot runtime where that is of the same version, and lists its sessions, which are gone on with in a copy. `BLOODCODE_NEIGHBOUR` names another folder than `~/.cheaphand`, or none with `-`.
+- `.bloodcode` and `.cheaphand` are among the folders with keys, and `bloodcode` and `cheaphand` among the programs that run anything if they are told to.
 
 ## Profiles, skills, plugins and trust
 
@@ -104,7 +104,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 - (From the Rust app) `/go` shows the box without the sessions of Copilot CLI and other programs, which Ctrl-K has: their list is asked for, and nobody waits for the answer. For the same reason `/go -` back to a page that wasn't kept shows it empty.
 - The place of the window and its size are kept however it is left. The Rust app keeps them only when the window is closed, and not when the program is told to quit.
 - On Linux files can't be let go of over the window, since `ui` tells of none there, and on Wayland the window stands where the system puts it. Files can be pasted.
-- The app on a Mac is called `Bloodcode.app`, and says so to the system by the same name as the Rust app's, `dev.bloodcode.desktop`: of the two only one should be in the folder with the applications.
+- The app on a Mac is called `Bloodcode.app`, and `dev.bloodcode.desktop` to the system, so it can be there beside the Rust app's.
 - HTML in an answer shows as the text in it, without its tags, and a picture in one by its words.
 - Text that is fainter because something lies over it is drawn in the mixed colour, and not seen through a layer. What shows is the same but for pictures, which stay as bright.
 - On Linux without D-Bus, or without a portal for settings, which colours the system has is asked for when the window comes to the front.
