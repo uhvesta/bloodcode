@@ -96,6 +96,8 @@ Each line has three marks:
 | `pr`, `create` · ours alone, `bloodcode pr create` is what `review` is called now: opens a local pull request; also `--draft`, `--to here` or `--to github` | x | x |  |
 | `pr`, `list`, `view` · ours alone: the pull requests that are known here, and one of them; `--all`, `--json`, `--diff` | x | x |  |
 | `pr` with `comment`, `merge`, `close`, `reopen`, `publish` · ours alone, and not for an agent: what a user does with a local one; `--anyway`, `--mark MARK` | x | x |  |
+| `storage` · ours alone: what is on this disk, by what can be done about it; `--json` | x | x |  |
+| `storage`, `clean` · ours alone, and not for an agent: takes away what comes back when it is needed, after it showed what goes and asked; `-y`, `--yes` | x | x |  |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
 
 ## Environment and files
@@ -230,6 +232,9 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `new_prs` · ours alone. Text, by itself `here`. Where agents open pull requests: here, github, or ask. | x | x |  |
 | `review_lists` · ours alone. List, by itself `asked, changed, assigned, team`. Which pull requests come into Reviews by themselves | x | x |  |
 | `review_machine` · ours alone. Text. The machine whose sign-in to GitHub the desktop app reads them with | x | x |  |
+| `clean_up` · ours alone: never, or what comes back when it is needed goes by itself after 30 days or over 5 GB | x | x |  |
+| `rewind_points` · ours alone: how long points to rewind to stay | x | x |  |
+| `archived_stay` · ours alone: whether archived chats go after a year, with a word a week before | x | x |  |
 | `copilot_list` · flag, by itself `false`. List Copilot CLI chats alongside Bloodcode chats and offer `/copilot` handoff. | x | x | x |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no chat | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
@@ -252,6 +257,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Skills, plugins and servers | x | x | ~ |
 | This computer | x | x | ~ |
 | In the terminal | x | x | ~ |
+| Storage · ours alone: `clean_up`, `rewind_points` and `archived_stay`, with the page of what is on the disk | x | x |  |
 | Views · ours alone: `intents`, `review_lists`, on the first page | x | x |  |
 | Intents · ours alone: `check_intents` | x | x |  |
 | Kinds of chats · the list of kinds: main, small, side, intent, ask and one's own | x | x | ~ |
@@ -338,6 +344,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/login` · sign in to GitHub Copilot. What it asks the server for is tested and compared, but not the code that GitHub gives | x | ~ | ~ |
 | `/detach` · leave while the model goes on | x | x | x |
 | `/quit` · leave, and end the chat unless another window has it open | x | x | x |
+| `/storage` · ours alone: what is on the disk, and what can go | x | x |  |
 | `/fleet` · ours alone: all machines in one list, with what runs on each; begins chats there, connects, adds and takes off | x | x |  |
 | `/ycode [FILE[:LINE]\|diff]` · ours alone: open the project or a local/remote file (at optional line) in `ycode`, or all changes or the pull request in its review | x | x |  |
 | `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
@@ -368,6 +375,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/checkpoint` · for `/rewind` | x | x | x |
 | `/cwd` · for `/cd` | x | x | x |
 | `/machines`, `/remote` · for `/machine` | x | x | x |
+| `/disk` · ours alone: for `/storage` | x | x |  |
 | `/hosts` · ours alone: for `/fleet` | x | x |  |
 | `/edit`, `/ide` · ours alone: for `/ycode` | x | x |  |
 | `/share` · for `/export` | x | x | x |
@@ -558,6 +566,9 @@ Ours alone. Beside those of any review, and each is a button too.
 | Key | P | T | C |
 |---|---|---|---|
 | `?` · the 25 of the glance: `/` commands, `@` name a file, `!` run a command, `Shift-Tab` chat, plan, autopilot, `Ctrl-P` what runs unasked, `Alt-P` pick a model, `Esc Esc` stop, or go back, `Down` to what is working, `Ctrl-C twice` leave, `Shift-Enter` new line, or Ctrl-J, `Ctrl-Q` send after this turn, `Alt-M` send it now, `Ctrl-S` set the message aside, `Up`, `Ctrl-R` take back, or earlier, `Ctrl-G` write in your editor, `Ctrl-V` paste a picture, `Ctrl-O` open or fold all, `Ctrl-T` open or fold thoughts, `Ctrl-F` look for words, `Tab` the block before, `Ctrl-Y` copy the last answer, `Ctrl-B` to the background, `PgUp`, `PgDn` scroll, `Ctrl-L` draw anew, `Ctrl-Z` put bloodcode aside | x | x | x |
+| The page of `/storage` · ours alone: `Up`, `Down`, `Enter` what is in a line, `c` cleans up after a question, with `Space` at each part of it, `Tab` another machine, `s` the setting, `r` measures again, `Esc` | x | x |  |
+| The things of a line there · ours alone: `Enter` its chat or pull request, `x` cleans it up, `a` archives, `d` deletes after a question, `o` another order, `Esc` back | x | x |  |
+| Click there · ours alone: on a machine, a line, a tick, an answer, a key at the foot; the wheel | x | x |  |
 | A question of `ssh` · words, a passphrase that isn't shown, `yes` and `no`, `Ctrl-U`, `Enter`, `Esc` | x | x | x |
 
 ## Keys in the desktop app
@@ -684,6 +695,9 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.place` · ours alone: puts sessions under another or beside one, in the order they are given in, and gives `undo` | x | x |  |
 | `session.unplace` · ours alone: takes back that move | x | x |  |
 | `session.unsort` · ours alone: forgets every order by hand | x | x |  |
+| `storage.get` · ours alone: what bloodcode has on the disk by kind, how it grew, and with `again` measured anew | x | x |  |
+| `storage.things` · ours alone: every thing of some kinds, with its size, when it was used, and what holds it | x | x |  |
+| `storage.clean` · ours alone: takes things away by their marks, and says what stayed and why | x | x |  |
 | `session.background` · Moves the command of this tool call into the background | x | x | x |
 | `session.btw` · Asks on the side: the model sees the conversation, and the conversation not the question. An `aside` event has the … | x | x | x |
 | `session.checkpoints` · Asks for a `checkpoints` event: the summary of each compaction | x | x | x |
@@ -854,6 +868,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents` · An intent or the inbox is different now. It comes to everybody who asked for them, with no session. | x | x | x |
 | `pulls` · ours alone: something about pull requests is different | x | x |  |
 | `reminds` · ours alone: an intent that waits for its user is due tomorrow, or was already | x | x |  |
+| `storage` · ours alone: what is on the disk was measured again, or some of it is gone | x | x |  |
 | `settings` · A setting was changed, here or in another window. It comes to the same people. | x | x | x |
 
 ## The server: what a change can be

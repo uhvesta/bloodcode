@@ -26,6 +26,8 @@ enum Job {
     Follow { busy: Vec<str> }
     /// Updates whether Copilot CLI lists the user's sessions.
     Settle
+    /// What is asked of the disk.
+    Disk { who: u64, id: std.json.Value, ask: storage.Ask }
 }
 
 /// Folders that go once their sessions are deleted.
@@ -40,12 +42,12 @@ struct Clear {
 struct Jobs { waiting: std.VecDeque<Job> = std.VecDeque.new(), at_work: u64 = 0 }
 
 /// The hub's end.
-linear struct Helpers { priv desk: folder.Desk, priv jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, priv notes: std.sync.Sink<Note>, priv crew: rt.Crew }
+linear struct Helpers { priv desk: folder.Desk, priv room: storage.Room, priv jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, priv notes: std.sync.Sink<Note>, priv crew: rt.Crew }
 
-priv linear struct Helper { desk: folder.Desk, jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, notes: std.sync.Sink<Note> }
+priv linear struct Helper { desk: folder.Desk, room: storage.Room, jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, notes: std.sync.Sink<Note> }
 
-fn Helpers.new(home: str, env: Map<str, str>, shelf: Shelf, names: Names, notes: std.sync.Sink<Note>) -> Helpers {
-    Helpers { desk: folder.Desk.new(home, env, shelf, names), jobs: std.sync.Shared.new_mutex(Jobs {}), notes: notes.share(), crew: rt.Crew.new() }
+fn Helpers.new(home: str, env: Map<str, str>, shelf: Shelf, names: Names, room: storage.Room, notes: std.sync.Sink<Note>) -> Helpers {
+    Helpers { room: room.share(), desk: folder.Desk.new(home, env, shelf, names), jobs: std.sync.Shared.new_mutex(Jobs {}), notes: notes.share(), crew: rt.Crew.new() }
 }
 
 fn Helpers.do(mut h: Helpers, move job: Job) needs { rt.World } {
@@ -57,7 +59,7 @@ fn Helpers.do(mut h: Helpers, move job: Job) needs { rt.World } {
         true
     }
     if !more { return }
-    let w = Helper { desk: h.desk.share(), jobs: h.jobs.share(), notes: h.notes.share() }
+    let w = Helper { desk: h.desk.share(), room: h.room.share(), jobs: h.jobs.share(), notes: h.notes.share() }
     match std.sys.Thread.spawn(move w, rt.named("helps"), { move w => Helper.run(move w) }) {
         .Ok(t) => h.crew.keep(move t)
         // No room for one: here and now.
@@ -65,32 +67,53 @@ fn Helpers.do(mut h: Helpers, move job: Job) needs { rt.World } {
     }
 }
 
+/// Has the disk looked through by a thread of its own, which everybody else goes before.
+fn Helpers.measure(mut h: Helpers) needs { rt.World } {
+    let w = Helper { desk: h.desk.share(), room: h.room.share(), jobs: h.jobs.share(), notes: h.notes.share() }
+    match std.sys.Thread.spawn(move w, rt.named("measures"), { move w => rt.Machine.last_in_line(); Helper.measures(move w) }) {
+        .Ok(t) => h.crew.keep(move t)
+        // Another time.
+        .Err(e) => Helper.drop(rt.arg_of(move e))
+    }
+}
+
+priv fn Helper.measures(move w: Helper) needs { rt.World } {
+    if storage.measure(w.desk, w.room, w.notes) { storage.by_itself(w.desk, w.room, w.notes) }
+    Helper.drop(move w)
+}
+
+priv fn Helper.drop(move w: Helper) needs { rt.World } {
+    let Helper { desk, room, jobs, notes } = move w
+    storage.Room.release(move room)
+    folder.Desk.release(move desk)
+    std.sync.Shared.release_mutex(move jobs)
+    std.sync.Sink.release(move notes)
+}
+
 /// Waits for all of them.
 fn Helpers.end(move h: Helpers) needs { rt.World } {
-    let Helpers { desk, jobs, notes, crew } = move h
+    let Helpers { desk, room, jobs, notes, crew } = move h
     rt.Crew.end(move crew)
+    storage.Room.release(move room)
     folder.Desk.release(move desk)
     std.sync.Shared.release_mutex(move jobs)
     std.sync.Sink.release(move notes)
 }
 
 priv fn Helper.run(move w: Helper) needs { rt.World } {
-    let Helper { desk, jobs, notes } = move w
     while true {
-        let job: Option<Job> = jobs.with_mutex { mut j =>
+        let job: Option<Job> = w.jobs.with_mutex { mut j =>
             let next = j.waiting.pop_front()
             if next is .None { j.at_work -= 1 }
             next
         }
         let .Some(job) = job else { break }
-        do_job(desk, notes, job)
+        do_job(w.desk, w.room, w.notes, job)
     }
-    folder.Desk.release(move desk)
-    std.sync.Shared.release_mutex(move jobs)
-    std.sync.Sink.release(move notes)
+    Helper.drop(move w)
 }
 
-priv fn do_job(d: folder.Desk, notes: std.sync.Sink<Note>, job: Job) needs { rt.World } {
+priv fn do_job(d: folder.Desk, room: storage.Room, notes: std.sync.Sink<Note>, job: Job) needs { rt.World } {
     match job {
         .Away { who, id, task } => away(d, notes, who, id, task)
         .Delete { who, id, ids, force, open } => delete(d, notes, who, id, ids, force, open)
@@ -117,12 +140,18 @@ priv fn do_job(d: folder.Desk, notes: std.sync.Sink<Note>, job: Job) needs { rt.
             agent.carry.sweep_moves(d.home)
             sweep_received(d.home)
             prs.sweep_code(d.shelf, d.home)
+            storage.finish(d.home)
         }
         .Follow { busy } => {
             let all = d.shelf.alone({ => prs.follow(d.shelf, d.home, d.env, busy) })
             if !all.is_empty() { let _ = notes.send(.Followed(all)) }
         }
         .Settle => agent.settle_all(d.env, d.home)
+        .Disk { who, id, ask } => {
+            let r = try ask.answer(d, room)
+            let _ = notes.send(.Say { who, line: match r { .Ok(t) => protocol.reply_text(id, t), .Err(e) => protocol.fault_line(id, e) } })
+            if ask is .Clean { let _ = notes.send(.Stored { says: "" }) }
+        }
     }
 }
 
@@ -204,7 +233,7 @@ priv fn delete_all(d: folder.Desk, ids: Vec<str>, force: bool, lost: protocol.Lo
 }
 
 /// Files that clients sent stay for this long, in nanoseconds.
-priv const RECEIVED_STAYS: u64 = 2_592_000 * rt.SECOND
+priv const RECEIVED_STAYS: u64 = agent.keeps.RECEIVED_DAYS * agent.keeps.DAY_MS * rt.MILLI
 
 priv fn sweep_received(home: str) needs { rt.World } {
     let dir = std.path.join(home, folder.RECEIVED)

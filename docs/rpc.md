@@ -45,6 +45,20 @@ A command such as `session.prompt` is answered with `{}` as soon as it is taken.
 | `folder.trust` | `cwd` | the same, after trusting the folder. Sessions opened from then on load its instructions, skills and MCP servers |
 | `runtime.install` | | Fetches the Copilot runtime, about 250 MB, from npm's registry into bloodcode's own folder, and checks that it is the one bloodcode is made for. With one there already nothing is done. The error of `session.open` begins with "The Copilot runtime isn't installed." where this helps |
 
+## Storage
+
+What bloodcode has on the disk of the machine that the server runs on. It is measured once a day while no chat works, on a thread that everything else goes before, and written down in `storage.json`, with the totals of 62 days in `storage-days.json`.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `storage.get` | `again` (optional) | The numbers as they were measured last: `at` (when that was, 0 for never), `kinds` (each with `kind`, `bytes`, `count`, `loose`, which is what could go now, `held`, how many of them something speaks against, for chats `beside` and `agents`, and `days` and `most` of those that go by themselves), `days` (`day`, counted from 1970, and `bytes`), `free` on that disk, and `leaving` and `leaves`: how many archived chats go by themselves, and when. With `again` it is measured now; `measures` is how many kinds are done by then, and the event `storage` comes after each |
+| `storage.things` | `kinds` | `now`, by the clock of that machine, and `things`, the largest first: each with a `mark`, its `kind`, `name`, `path`, `bytes`, `used` (when it was used last), `part` (which it is of the things that a line sums up), `ripe` if it is proposed to go, `session` or `pull` if it belongs to one, and what holds it: `hold` with `why` in words |
+| `storage.clean` | `marks`, `alone` (optional) | Takes these things away and gives `freed`, `gone` and `stayed`, each of those with its `why`. With `alone`, for one mark at a time, a thing goes that is held as `unsaved`: its user was asked about it by its name |
+
+The kinds are `builds`, `copies` and `mirrors`, which come back when something needs them; `rewinds`, `outputs` and `sent`, which go by themselves after a while; `chats`, `archived`, `folders` and `local`, which are nowhere else; and `runtime` and `rest`, which bloodcode works with. `hold` is `none`, `unsaved` (work in the same folder isn't committed or pushed, a pull request of it is open or has comments that weren't sent, or no chat works in a folder any more), `fast` (something uses it now, or it isn't bloodcode's) or `chat` (it goes when that is deleted). Nothing makes a thing go that is held as `fast` or `chat`.
+
+`storage.clean` takes no paths. The server knows by a mark what it measured, and looks at it once more right before it goes: whether it still lies in the folder where its kind does, without a link on the way, is the same folder or file as then, and has nobody at work in it. It is moved into `going/` in one step and deleted there, so that nothing is left half gone where it was; what a crash leaves in `going/` goes when the server starts again. Links in it are deleted, and never what they lead to.
+
 ## Beside a session
 
 | Method | Parameters | Result |
@@ -286,6 +300,7 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 | `models` | `list` of `id`, `name`, `context` (what it holds by itself), `long` (what it holds with long context, or 0), `long_in` and `long_out` (how much dearer that is, such as `2x`), `efforts`, `effort` (its own), `cost` (such as `0.33x`), `off` (turned off for the account), or `failed`: why they can't be had | |
 | `changed` | `turn`, `files` | Files that a turn changed, each with `path`, `kind` (`added`, `deleted`, `changed`), `add` and `del` (lines) |
 | `diff` | `turn`, `since`, `text` | Those changes as Git writes them |
+| `storage` | `says`, if there is something to tell the user | A kind of what is on the disk was measured again, or something of it is gone. The same clients get it. `says` is that archived chats go in a week, where the setting `archived_stay` wants that |
 | `reminds` | `session`, `title`, `due` | An intent waits for its user and is due tomorrow, or was already. The same clients get it, once for each day that it is given |
 | `pulls` | `changed` | Something about pull requests is different. `changed` names those whose pages are. The clients that asked for `pull.all` or `pull.page` get it, and ask again |
 | `intents` | | Something in the tree of intents or the inbox is different. It belongs to no session, and only clients that asked for it with `intents.get` get it |
