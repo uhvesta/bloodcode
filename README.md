@@ -212,7 +212,7 @@ What it shows and does is the same as in the terminal, with the chats as a tree 
 | Ctrl-E, Ctrl-Shift-H | Writes in the whole page of the intent, and shows its versions |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the chats, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
-| Ctrl-1, Ctrl-2, Ctrl-3 | Your chats, your intents, and the [reviews](#reviews) that wait for you: the places at the top, each as you left it |
+| Ctrl-1, Ctrl-2, Ctrl-3 | Your chats, your intents, and the [reviews](#reviews) that wait for you: the places over the list, each as you left it |
 | Alt-I | The view of intents, and back to the chats: Up and Down go through the tree, Left and Right fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and what else there is to do stands there with its key |
 | Alt-R | The reviews, and back to the chats. Ctrl-0 goes to their list, where Enter opens one, O shows it on GitHub and A or Delete puts it aside. Ctrl-N adds another |
 | Ctrl +, Ctrl - | Everything larger, or smaller |
