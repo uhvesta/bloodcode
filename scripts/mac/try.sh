@@ -238,7 +238,7 @@ hand click $(middle Shop); sleep 1; hand click $(box); hand type "for tomorrow";
 # It stands where it stood.
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set position of window 1 to {120, 90}' -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set size of window 1 to {980, 640}'
 sleep 2; was=$(hand window); see 14-smaller
-menu bloodcode "Quit bloodcode"
+menu Bloodcode "Quit Bloodcode"
 holds "the menu ends it" ended
 start
 holds "what wasn't sent is there again" eval 'click_on Shop; until_reads "= \"for tomorrow\"" 12'
@@ -264,7 +264,7 @@ open "$app"; sleep 2
 holds "to open it twice opens one" [ "$(pgrep -f "$app/Contents/MacOS/bloodcode-desktop" | wc -l)" -eq 1 ]
 holds "keys come to it without a click" until_reads '= "without a click"' 6
 see 15-finder
-osascript -e 'tell application "bloodcode" to quit' || hand key cmd+q
+osascript -e 'tell application "Bloodcode" to quit' || hand key cmd+q
 holds "it quits when it is told to" ended
 if ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i bloodcode; then cp ~/Library/Logs/DiagnosticReports/*loodcode* "$pictures/"; bad=1; fi
 exec 9>&-
