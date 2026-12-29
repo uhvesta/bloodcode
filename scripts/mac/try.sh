@@ -180,7 +180,8 @@ for i in $(seq 50); do
 done
 holds "a long turn comes to its end" reads 'All of the list is done'
 holds "its edits gathered while it worked" [ -n "$grew" ]
-holds "and stand on one card" reads 'Edited 4 files'
+# The cart is right by now, so one of four has nothing left to change.
+holds "and stand on one card" reads 'Edited 3 files'
 holds "and its steps on lines" reads 'ran '
 see 45-gathered
 hand key cmd+shift+r; holds "its changes stand beside it" eval 'until_reads "Close the changes" 12 && reads "All of the list is done"'; sleep 1; see 46-beside
