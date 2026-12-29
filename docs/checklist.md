@@ -600,7 +600,7 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
 | `Ctrl-0` · to the tree of chats: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be … | x | x | ~ |
-| `Ctrl-1`, `Ctrl-2`, `Ctrl-3` · ours alone: the places at the top, each as it was left |  | x | x |
+| `Ctrl-1`, `Ctrl-2`, `Ctrl-3` · ours alone: the places over the list, each as it was left |  | x | x |
 | `Alt-R` · ours alone: the reviews that wait, and back; Ctrl-N there adds one | x | x |  |
 | `Ctrl-B`, `Ctrl-Shift-I` · show or hide the chats, and the panel of this one | x | x | ~ |
 | `Ctrl-I` · ours alone: makes an intent of this chat, and `Ctrl-Enter` in the empty message box starts it | x | x |  |

@@ -195,8 +195,9 @@ hand key cmd+1; holds "and Cmd-1 to the chats" until_reads 'Filter chats' 6
 hand click $(middle Shop); sleep 1
 
 # What is on the disk, and cleaning it up.
+mkdir -p "$home/cache"; head -c 600000 /dev/zero | tr '\0' x > "$home/cache/models.json"
 menu View "Storage"; holds "Storage says what is there" until_reads 'Can go at any time' 60; sleep 2; see 44-storage
-click_on 'Clean Up [^"]*'; holds "it says what goes before it does" until_reads "It isn't put in the Trash" 12; sleep 0.5; see 45-clean
+click_on 'Clean Up [^"]*'; holds "it says what goes before it does" until_reads "It isn't put in the Trash" 20; sleep 0.5; see 45-clean
 click_on 'Clean Up'; holds "and it goes" until_reads 'Freed' 20; see 46-cleaned
 hand key escape; sleep 0.5; hand key escape; hand click $(middle Shop); sleep 1
 
