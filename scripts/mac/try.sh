@@ -100,7 +100,7 @@ hand key cmd+a backspace
 can() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to get enabled of menu item "'"$2"'" of menu 1 of menu bar item "'"$1"'" of menu bar 1' | grep -qx "$3"; }
 holds "what can't be done now is grey" can Chat "Stop" false
 holds "what can be done isn't" can Chat "Rename…" true
-menu Chat "Rename…"; holds "a menu asks for the new name" until_reads 'A new name' 6; hand key escape
+menu Chat "Rename…"; sleep 0.5; hand key cmd+a; hand type "By the menu"; see 7-renames; hand key enter; holds "a menu has the name written in its line" until_reads 'AXButton "By the menu"' 12
 open_menu() { osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to click menu bar item "'"$1"'" of menu bar 1' > /dev/null 2>&1 & sleep 1.5; screencapture -x "$pictures/menu-$1.png"; hand key escape; sleep 0.5; }
 for m in Bloodcode File View Chat Intent Window Help; do open_menu "$m"; done
 hand key cmd+m; sleep 2; holds "Cmd-M puts the window into the Dock" eval '! hand window > /dev/null 2>&1'
@@ -159,7 +159,7 @@ clean; brings cmd+f "a search" '= "/find '
 clean; brings cmd+shift+m "the models" 'quick-2'; see 16-models
 clean; brings cmd+, "the settings" 'Search the settings'; see 17-settings; hand key escape
 brings cmd+shift+x "the archive" 'Search the archive'; hand key escape; sleep 0.5
-hand key cmd+b; holds "cmd+b hides the sessions" gone 'Filter chats'; hand key cmd+b
+hand key cmd+b; holds "cmd+b hides the list" gone 'All chats'; hand key cmd+b
 brings cmd+shift+r "the changes beside the chat" 'Close the changes'; sleep 2; see 18-changes
 hand key cmd+shift+r; holds "and once more in the whole window" until_reads 'Filter changed files' 12; see 18-whole
 hand key escape; sleep 0.5; holds "which Escape closes" gone 'Filter changed files'
@@ -221,8 +221,8 @@ till=$(middle 'The till counts itself'); shop=$(middle Shop); was=$(left 'The ti
 SHOT="$pictures/32-dragged.png" hand drag $till $shop; sleep 1; see 33-under
 holds "what is dragged onto a chat goes under it" [ "$(middle 'The till counts itself')" != "$till" ]
 hand key cmd+z; sleep 1; holds "and is taken back too ($was, $(left 'The till'))" [ "$(middle 'The till counts itself')" = "$till" ]
-hand key cmd+2; holds "Cmd-2 goes to the intents" gone 'Filter chats'; sleep 1; see 34-intents
-hand key cmd+1; holds "and Cmd-1 to the chats" until_reads 'Filter chats' 6
+hand key cmd+2; holds "Cmd-2 goes to the intents" until_reads 'All intents' 6; sleep 1; see 34-intents
+hand key cmd+1; holds "and Cmd-1 to the chats" until_reads 'All chats' 6
 hand click $(middle Shop); sleep 1
 
 # What is on the disk, and cleaning it up.
