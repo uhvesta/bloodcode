@@ -225,6 +225,21 @@ hand key cmd+2; holds "Cmd-2 goes to the intents" until_reads 'All intents' 6; s
 hand key cmd+1; holds "and Cmd-1 to the chats" until_reads 'All chats' 6
 hand click $(middle Shop); sleep 1
 
+# The one list: what needs its user stands on top, and is answered from any chat.
+hand key cmd+n; sleep 2; hand click $(box); hand type "which database should it be"; hand key enter
+holds "a chat asks" until_reads 'Which database should the shop use?' 60
+hand click $(middle Shop); sleep 1
+holds "what waits stands on top of the list" until_reads 'Needs you' 12; see 49-needs
+hand key cmd+j; holds "Cmd-J goes to it" until_reads 'Postgres' 12; sleep 1; see 50-next
+hand type 2; hand key enter; holds "it is answered there" until_reads "Good, I'll use that." 30
+holds "and is off the list" gone 'Needs you'
+hand key cmd+0 backspace; holds "a key that did something else says so once" until_reads 'Delete archives now' 6
+hand key cmd+0 backspace; holds "then it archives" until_reads 'Archived "' 12; see 51-archived
+hand key cmd+z; holds "and Cmd-Z brings it back" until_reads "Good, I'll use that." 12
+usual=$(list_at); hand drag 256 300 560 300; sleep 1; holds "dragged wide the list says how each stands" until_reads '"State"' 6; see 52-wide
+hand drag 560 300 256 300; sleep 1
+hand click $(middle Shop); sleep 1
+
 # What is on the disk, and cleaning it up.
 mkdir -p "$home/cache"; head -c 600000 /dev/zero | tr '\0' x > "$home/cache/models.json"
 menu View "Storage"; holds "Storage says what is there" until_reads 'Can go at any time' 60; sleep 2; see 44-storage
