@@ -11,9 +11,9 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/plan [TASK]` | Look around and write a plan first |
 | `/autopilot [TASK]` | Go on until the task is done |
 | `/intent [WORDS\|start\|draft\|due DAY\|history\|undo\|add\|out\|pin [TEXT]\|unpin\|clear]` | Make this chat [an intent](intents.md), which agents work on until you notice what it says. By itself its agent writes down what you have landed on, on a card over the message box; `start` begins with it and `draft` keeps it as one. `due` sets the day, `history` shows the versions of its page, `undo` takes the last step back, `add` has the chat belong to an intent that you have, `out` makes it an ordinary chat again. `pin` only has this chat go by a text |
-| `/intents [TITLE\|run\|pause\|N\|history\|undo]` | What you want to notice, as a tree that agents work through, and what needs you in it (Alt-I goes there and back); with a title, a new one |
-| `/tree` | All chats, each with those under it |
-| `/inbox` | What waits for you, from every chat |
+| `/intents [TITLE\|run\|pause\|N\|history\|undo]` | The list with only your intents, which agents work through (Alt-I goes there and back); with a title, a new one |
+| `/tree` | The list with all chats, each with those under it, and what needs you on top |
+| `/inbox` | Goes to the next that needs you, from every chat |
 | `/goal [GOAL\|intent\|resume\|off]` | Work until a check finds this met |
 | `/permissions [ask\|edits\|auto\|all\|never]` | What runs without asking, and the exceptions to that |
 | `/allow [all\|auto\|edits\|ask\|COMMAND]` | Let everything run, some of it, or commands that begin like this, such as `/allow npm test`. `/allow project COMMAND` keeps that for this project and `/allow everywhere COMMAND` for all; `/allow project edits` lets the project's files be changed. A tool goes by its name, one of a server as `SERVER/TOOL`, and one of your own as `/allow tool NAME`. `/allow off` asks again |

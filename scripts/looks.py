@@ -58,7 +58,25 @@ def styles(line):
     return re.split(r'(boxes\.St \{|\.\{|\{)', line)
 
 
+def of_kind(key, n, line):
+    """The number that has to stand there for a size, a corner or a gap."""
+    if key == 'size': return SIZES[size(n, line)]
+    if key == 'round': return '0.0' if n == 0.0 else ROUNDS[corner(n, line)]
+    return str(gap(n))
+
+
+BRACED = r'\{ (R \+ )?([0-9]+\.[0-9]+) \}'
+
+
+def chosen(line):
+    """What is one of several numbers (`px: if small { 8.0 } else { 12.0 }`), or is put into a style later on."""
+    line = re.sub(rf'\b(size|round|{GAP}): (if [^{{}}]*\{{[^{{}}]*\}}(?: else if [^{{}}]*\{{[^{{}}]*\}})*(?: else \{{[^{{}}]*\}})?)',
+                  lambda m: f'{m[1]}: ' + re.sub(BRACED, lambda k: f'{{ {k[1] or ""}{"0.0" if float(k[2]) == 0.0 else of_kind(m[1], float(k[2]), line)} }}', m[2]), line)
+    return re.sub(rf'\bst\.(size|round|{GAP}) = (R \+ )?([0-9]+\.[0-9]+)\b', lambda m: f'st.{m[1]} = {m[2] or ""}{of_kind(m[1], float(m[3]), line)}', line)
+
+
 def mended(line):
+    line = chosen(line)
     out = []
     for part in styles(line):
         m = re.search(r'\bsize: ([0-9]+\.[0-9]+)\b', part)
