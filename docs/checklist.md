@@ -465,7 +465,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-X I`, `Ctrl-X U` · ours alone: makes an intent of this chat, on a card with what to press, and takes that back | x | x |  |
 | `Left`, `Right`, `Tab`, `Enter`, `Esc` · ours alone: on that card, from button to button, presses, closes; `Up`, `Down` scroll a long page | x | x |  |
 | `Ctrl-X P`, `Ctrl-X F` · show what the agent writes, and go along with it again after scrolling | x | x | x |
-| `Alt-Comma`, `Alt-Period` · with two panes: more room for the right one, or for the left one. The line between them can be dragged too, and two clicks on it put it back | x | x | x |
+| `Alt-Comma`, `Alt-Period` · with two panes: more room for the right one, or for the left one. The line between them can be dragged too, and two clicks on it put it back. The next window has it where you left it | x | x | x |
 | `?` · the keys at a glance, while nothing is typed | x | x | x |
 | `Ctrl-Z` · puts bloodcode aside | x | x | x |
 | `Ctrl-C twice`, `Ctrl-D` · leave | x | x | x |

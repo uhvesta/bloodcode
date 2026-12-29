@@ -160,10 +160,41 @@ clean; brings cmd+shift+m "the models" 'quick-2'; see 16-models
 clean; brings cmd+, "the settings" 'Search the settings'; see 17-settings; hand key escape
 brings cmd+shift+x "the archive" 'Search the archive'; hand key escape; sleep 0.5
 hand key cmd+b; holds "cmd+b hides the sessions" gone 'Filter chats'; hand key cmd+b
-brings cmd+shift+r "all changes" 'All changes'; sleep 2; see 18-changes; hand key escape; sleep 0.5
+brings cmd+shift+r "the changes beside the chat" 'Close the changes'; sleep 2; see 18-changes
+hand key cmd+shift+r; holds "and once more in the whole window" until_reads 'Filter changed files' 12; see 18-whole
+hand key escape; sleep 0.5; holds "which Escape closes" gone 'Filter changed files'
 clean; hand key cmd+0 f2; sleep 0.5; hand key cmd+a; hand type "Shop"; hand key enter
 holds "F2 renames a session" until_reads 'AXButton "Shop"' 12
 hand other $(middle Shop); holds "the right button opens a small menu" until_reads 'New Chat Under It' 6; see 19-row; hand key escape; holds "which Escape closes" gone 'New Chat Under It'
+
+# A long turn, whose steps share lines and whose edits gather on one card, and the lines between the parts.
+config() { (. "$work/world"; "$app/Contents/MacOS/bloodcode" config "$@"); }
+config profile full; config permissions edits
+hand move $(middle Shop); sleep 0.5; click_on 'New chat under this one'; sleep 2; hand click $(box); hand type "go through the whole list"; hand key enter
+grew=
+for i in $(seq 50); do
+  sleep 1; hand said > "$work/said" 2> /dev/null
+  grep -q 'Editing ' "$work/said" && { [ -n "$grew" ] || see 44-editing; grew=1; }
+  grep -q 'All of the list is done' "$work/said" && break
+  grep -qE 'Yes|The cart is free' "$work/said" && hand key enter
+done
+holds "a long turn comes to its end" reads 'All of the list is done'
+holds "its edits gathered while it worked" [ -n "$grew" ]
+# The cart is right by now, so one of four has nothing left to change.
+holds "and stand on one card" reads 'Edited 3 files'
+holds "and its steps on lines" reads 'ran '
+see 45-gathered
+hand key cmd+shift+r; holds "its changes stand beside it" eval 'until_reads "Close the changes" 12 && reads "All of the list is done"'; sleep 1; see 46-beside
+# Without the list there is room for more of the one or the other.
+hand key cmd+b; sleep 1
+line=$(hand said 2>/dev/null | sed -n 's/.*AXStaticText.*"Changes".* \[\([0-9]*\) .*/\1/p' | sort -n | tail -1)
+say "      the changes begin at $line"
+[ -z "$line" ] || { hand drag $((line - 21)) 400 $((line + 79)) 400; sleep 1; }
+is=$(hand said 2>/dev/null | sed -n 's/.*AXStaticText.*"Changes".* \[\([0-9]*\) .*/\1/p' | sort -n | tail -1)
+holds "the line between them is dragged ($line, $is)" [ "${is:-0}" -gt "${line:-0}" ]; see 47-dragged
+hand key cmd+b; sleep 0.5; hand key escape; sleep 0.5
+list_at() { hand said 2>/dev/null | sed -n 's/.*"Hide the list[^"]*".* \[\([0-9]*\) .*/\1/p' | head -1; }
+config profile default; config permissions ask
 
 # From a chat to an intent, its page, and where it stands.
 hand key cmd+n; sleep 2; hand click $(box); hand type "we count the till by hand"; hand key enter
@@ -283,11 +314,14 @@ hand click $(middle Shop); sleep 1; hand click $(box); hand type "for tomorrow";
 # It stands where it stood.
 osascript -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set position of window 1 to {120, 90}' -e 'tell application "System Events" to tell (first process whose unix id is '"$pid"') to set size of window 1 to {980, 640}'
 sleep 2; was=$(hand window); see 14-smaller
+usual=$(list_at); hand drag 256 300 300 300; sleep 1; see 48-list; listed=$(list_at)
+holds "the list is dragged too ($usual, $listed)" [ "${listed:-0}" -gt "${usual:-0}" ]
 menu Bloodcode "Quit Bloodcode"
 holds "the menu ends it" ended
 start
 holds "what wasn't sent is there again" eval 'click_on Shop; until_reads "= \"for tomorrow\"" 12'
 holds "it opens where it was ($was)" [ -n "$was" -a "$was" = "$(hand window)" ]
+holds "its list is as wide as it was made" [ "$listed" = "$(list_at)" ]
 say "      it is at $(hand window), and kept $(cat "$(sed -n "s/^export BLOODCODE_HOME='\(.*\)'$/\1/p" "$work/world")/window.json")"
 hand key cmd+w
 holds "Cmd-W ends it" ended
