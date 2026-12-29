@@ -1,11 +1,11 @@
-# Intents and the inbox
+# Chats and intents
 
 Your chats are a tree: any chat can have others under it. Each can have an **intent**: an outcome that somebody notices, and never the code that brings it about. "You can refund from the order page" is one, "Land the refund PR" isn't. Agents work until it is there, and come to you when they need you.
 
-There are two ways to look at all this, and Alt-I, or `Chats | Intents` at the top, goes from one to the other:
+All of this is one list, with the same lines, signs and keys wherever it stands. `Chats | Intents` over it, or Alt-I, says how much of it shows:
 
-- **Chats** has all of them in one list, with the inbox. Nothing there needs an intent.
-- **Intents** are what you want to notice, as a tree, with what each needs from you.
+- **Chats** has all of them, those with an intent among them. Nothing there needs an intent.
+- **Intents** has only what you want to notice.
 
 Nothing starts, stops or moves when you go over, and bloodcode opens with the one you left it in. The setting `intents` turned off leaves only the chats: no view, no commands, and nothing that an agent is told of. What you had is kept until you turn it on again.
 
@@ -19,22 +19,27 @@ Nothing starts, stops or moves when you go over, and bloodcode opens with the on
 - `/intent due next friday` sets the day, `/intent out` makes it an ordinary chat again.
 - A text in `intent.md` in bloodcode's folder, or in `.bloodcode` of a project that you trust, is the template for yours.
 
-## The view of intents
+## The list
 
-It has the tree, and beside it what is chosen, with what there is to do about that.
+What needs you stands on top, permissions first and then by the day it is due, and below it the tree. A click or Enter opens a line: its chat, with the intent beside it.
 
 | | What it asks | What you say |
 |---|---|---|
 | **Proposal** | An agent proposes this. Is it right? | `s` starts it, `n` sends it back with a word of yours |
 | **Review** | Is this what you wanted? | `y` it's done, `n` not yet, and what is missing |
 | **Question** | An agent asks | `1` to `9`, or your own words |
-| **Permission** | An agent wants to do what has to be asked about | `1` yes, `2` no, with the command in full |
+| **Permission** | An agent wants to do what has to be asked about | `y` yes, `n` no, with the command in full |
+| **Stopped** | It didn't get there | `s` goes on, `n` says how, `y` it's done all the same |
 
-- **Tab** goes to the next that needs you: permissions first, then by the day it is due. An amber line leads to what waits for your answer.
-- **Enter** has the chats of an intent beside the tree. One of them is the work; `+` adds another, new or one that you have. **`e`** edits its text, **`t`** the day it is due, **`a`** begins a new one, **`x`** puts it away, **`/`** finds and **`!`** leaves only what needs you. **`P`** pauses all agents, and goes on.
-- **`@`** asks about it, in [the chat that goes along with you](commands.md#ask).
+In the window all of it stands on one card over the message box, also when one of its sub-agents asks. In the terminal it stands beside the list, or below it.
+
+- **Ctrl-J** (Cmd-J on a Mac, Ctrl-X J or `/inbox` in the terminal) goes to the next that needs you, and so does `Tab` in the list. Chats and Intents each say how many wait, and the Dock says it once for all.
 - An answer goes out after five seconds, and until then `u` takes it back. A key answers only what has been in view for a moment.
-- **Pull requests** stand under their intent, the first to land furthest in. One that two others need stands once, and the other chain points to it. **`p`** shows all, **`d`** the code and **`o`** GitHub.
+- The keys are the same everywhere: **`+`** a new one under it, **`e`** edits its text, **`t`** the day it is due, **F2** its title, **`s`** starts it, **`x`** stops it, **Delete** archives, **`c`** its changes, **`o`** GitHub, **`g`** the chat that has a pull request, **`/`** finds, and **Space** shows all else that can be done, such as adding another chat to an intent or leaving only what needs you. A key that did something else before says so the first time. Only the archive deletes for good.
+- **`@`** asks about it, in [the chat that goes along with you](commands.md#ask).
+- **Pull requests** stand under their intent or chat, the first to land furthest in. One that two others need stands once, and the other chain points to it. Those that are merged fold away, and the menu of the list shows all.
+- The line over the list has what goes for all of it: how many work, `p` to pause agents or go on, how many work at once, and in its menu only this machine, all pull requests and the order by last use.
+- Dragged wide, the list has a column for the day and one for how it stands, with the lines that join them. An amber line leads to what waits for your answer, and that says what it waits for.
 
 **Due dates** are optional, and only you set them. The day shows amber from two days before, and red once it has passed. If the intent waits for you the day before, you get one notice.
 
@@ -53,7 +58,7 @@ An intent is a page: a title of its own, and any Markdown. Headings, tables, che
 - One that has others with intents under it is done by doing those.
 - They can be moved at any time, and `Draft` takes one back, which stops its agent and those of all under it.
 
-**In the terminal** the page stands beside its chat, and at the right in the view of intents: under its title how it is, the day it is due and its pull requests, then the Markdown as it is meant to look.
+**In the terminal** the page stands beside its chat, and at the right of the list: under its title how it is, the day it is due and its pull requests, then the Markdown as it is meant to look.
 
 - **`e`** opens the whole page in your editor, the one that `VISUAL` or `EDITOR` names, with the title as `# ` in the first line. Without an editor there is a box. If somebody changed the page meanwhile, the newer one shows and yours is kept: `e` opens yours again, for you to bring both together.
 - **`v`** goes into it, from one thing to the next, and Space ticks a point of a checklist. So does a click on the box.
@@ -79,7 +84,7 @@ A chat that was never opened costs nothing: it has no process and asks no model.
 ## In the window
 
 - **Make Intent**, at the top right of a chat that has none, does what `/intent` does; so do Cmd-I (Ctrl-I), the menu Chat and the menu of the chat. Its agent writes the page, and that stands on a card over the message box with **Start**, **Keep as Draft**, **Edit**, a due day and its place in the tree. Say what to change, or press Cmd-Return in the empty box to start. Closing the card changes nothing, and Make Intent shows it again.
-- Then the page stands beside the chat, and beside the tree in the view of intents. Its state and what there is to do about that, such as **Stop**, stand at the top right.
+- Then the page stands beside the chat, and in the terminal beside the list. Its state and what there is to do about that, such as **Stop**, stand at the top right.
 - **Click a passage** to write in that one, while the rest stays as it reads. A click elsewhere or Cmd-Return keeps it, and Esc puts back what was there. A box of a checklist is ticked with a click. Cmd-E has all of the page as Markdown.
 - If somebody else changed the same place meanwhile, the page shows theirs, with yours above it: **Use Mine**, **Copy Mine** or **Keep Theirs**.
 - What the agent suggests stands in its place on the page, with **Take It** and **Leave It**, and a line in the chat leads there.
@@ -133,12 +138,11 @@ On a Mac Ctrl is Cmd.
 
 ## The tree in the terminal
 
-`/tree` opens it: all your chats, those with an intent with a sign before them. `·` is a draft, `○` queued, `◐` working, `?` needs you and `✓` done. `●` stands before an ordinary chat that is working. What a chat handed off and got back is one line, which Enter unfolds.
+`/tree` opens the list with all your chats, Alt-I with your intents and Alt-R with the [reviews](../README.md#reviews). `·` is a draft, `○` queued, `◐` working, `?`, `±`, `+` and `!` need you and `✓` is done. `●` stands before an ordinary chat that is working. What a chat handed off and got back is one line, which Enter unfolds.
 
-- The arrows go through it and fold, and `/` finds a chat by its title.
-- Enter opens a chat. One with an intent shows its chat with the intent beside it, and Esc goes back. What an agent handed off shows as a chat too, where you can talk to it, and `x` stops it. Any other chat takes the place of the conversation, and the one before it goes on.
-- The line at the foot has the keys for what is chosen, such as `s` to start, `e` to edit, `o` for its own instructions and `a` for a new one. Each can be clicked, and `?` shows the rest. `x` puts a chat away, and asks first where others stand under it.
-- `p` is Run or Pause, `+` and `-` say how many intents agents work on at the same time, `u` takes back what was laid out last, and Alt or Shift with an arrow moves an intent: up, down, under the one above it, or out from under its own. `u` right after a move takes that back instead.
+- The arrows go through it and fold. Enter opens a chat. One with an intent shows its chat with the intent beside it, and Esc goes back. What an agent handed off shows as a chat too, where you can talk to it. Any other chat takes the place of the conversation, and the one before it goes on.
+- The two lines at the foot have the keys for what is chosen, and each can be clicked. Those that find no room there stand behind Space, with its instructions, and how many intents agents work on at the same time.
+- Alt or Shift with an arrow moves a line: up, down, under the one above it, or out from under its own. `u` right after that, or after Delete, takes it back, and else what was laid out last.
 - **`v`** goes into the page: Up, Down and Tab go from one thing to the next, a point, a pointer, a fold or a comment, and Enter opens or ticks it. **`v`** again marks words: the arrows or `h` `j` `k` `l` move, and `v` or Space holds the place where they begin. The line at the foot has the keys for what is chosen, and each can be clicked.
 - In the chat of an intent, Ctrl-X O goes to the intent and back. `/intents ready`, `draft`, `start`, `stop`, `done`, `edit`, `instructions` and `archive` do there what the keys do.
 
@@ -146,7 +150,7 @@ On a Mac Ctrl is Cmd.
 
 Agents take up what you started without another word of yours, what is due first before the rest. With **Run**, they also take what is queued without that, from the top. **Pause** starts nothing new, and lets those that are working finish.
 
-- How many intents agents work on at the same time stands beside `Run`, and you change it there or with `/intents 3`. If more are working than you allow, those finish first.
+- How many intents agents work on at the same time stands over the list, and you change it there or with `/intents 3`. If more are working than you allow, those finish first.
 - Each intent has a folder of its own under `~/.bloodcode/spaces`, and its agent fetches what it needs there.
 - The agent is told the intent and those above it. It keeps a list of steps, attaches what it makes, and notes work it comes across as a draft behind its own.
 - With a credit limit in the settings, what all agents use after **Run** counts together. Once it is reached, those that are working say where things stand and stop, nothing new begins, and Run gives them as many again. Without one there is no limit.
@@ -156,14 +160,16 @@ Agents take up what you started without another word of yours, what is due first
 
 Only you say that an intent is done, or that it isn't yet and what is missing. When all under one is done, you are asked about that one.
 
-## The inbox
+## What needs you
 
-All that waits for you, the latest first, from every chat:
+All of it stands on top of the list, from every chat:
 
-- questions, and commands that need your permission, of chats that you aren't looking at
+- questions, and commands that need your permission
 - changes that an agent sent you for review
 - chats whose agents say that their intent is done, that stopped or that failed
 - what a goal or autopilot came to while you were elsewhere
+
+It leaves once you answered, or said **Done with It**.
 
 ## Where it is kept
 

@@ -103,7 +103,7 @@ Shift-Tab or `/mode` switches between three ways of working. The last line of th
 
 Meanwhile you can steer: a message sent while it works reaches it at its next step, and Ctrl-Q keeps one until the turn is over. `/btw QUESTION` asks something in a side chat, which the conversation never sees and `/side` opens again. That chat has a model of its own (`/model` there, or `side_model` for all of them), and `/clear` and `/compact` there leave the main chat alone; each one is kept, and `/resume` there finds the earlier ones. `@ask QUESTION` opens another one that goes along with you, from chat to chat and into a review. `@intent` opens one to find out what to build, before anything is built: it looks things up, tries them and talks them through with you. Once you both know enough, `/intent` there, or its button, makes a short spec of the whole conversation. Change it, talk on and run it again to bring it up to date, or pin it: then the chat goes by it, and it holds through every summary until you change it. `/every 10m MESSAGE` and `/after 1h MESSAGE` send messages later, while the chat is open.
 
-**[Intents](docs/intents.md)** say what you want to notice, such as "You can refund from the order page". A chat that lands on one becomes it once you say so, and agents work until it is there. Alt-I goes to the view of them and back to your chats: a tree with what needs you, be it a proposal, a result to look at or a question. Before you see a result, another agent has used it without seeing the code. Your chats stay as they are, and the setting `intents` turns all of this off. `bloodcode intents` prints the tree, and `/inbox` shows all that waits for you.
+**[Intents](docs/intents.md)** say what you want to notice, such as "You can refund from the order page". A chat that lands on one becomes it once you say so, and agents work until it is there. They stand in the same list as your chats, and Alt-I leaves only them there. What needs you stands on top, be it a proposal, a result to look at or a question. Before you see a result, another agent has used it without seeing the code. Your chats stay as they are, and the setting `intents` turns all of this off. `bloodcode intents` prints the tree, and `/inbox` goes to the next that needs you.
 
 ## What runs without asking
 
@@ -157,11 +157,12 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Ctrl-G | Write the message in your editor (`$VISUAL` or `$EDITOR`) |
 | Ctrl-X P, `/pair` | See what the agent writes beside the conversation, letter by letter, in a window that is 110 columns wide or more. A click on a file shows that one, the wheel leaves the agent, and Ctrl-X F goes along with it again. The setting `pair` opens it from the start |
 | Alt-Comma, Alt-Period | With two panes side by side: more room for the right one, or for the left one. The line between them can be dragged too, and two clicks on it put it back. The next window has it where you left it |
+| Ctrl-X J, `/inbox` | The next that needs you, from any chat |
 | Ctrl-X G, `/go` | Go to a review or another chat, from one list. Ctrl-X L, or `/go -`, goes back to the chat before, and there again |
 | Paste | A text of more than 10 lines or 1,000 characters shows as one pill, `[Pasted 60 lines]`, and the model gets all of it. Tab or a click opens it: there Enter puts it in the message as text, Delete takes it out and Esc closes it. Once it is sent, a click on it in the conversation opens it too. [How long is long](#long-pastes) is a setting |
 | Ctrl-S | Set the message aside for another one, and bring it back |
 | Alt-P | Pick the model |
-| Alt-I | The view of intents, and back to your chats. There the arrows go through the tree and fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and the foot has the other keys |
+| Alt-I | The list with your intents, and back to all chats. There the arrows go through it and fold, Enter opens a chat with its intent beside it, Tab goes to the next that needs you, and the foot and Space have the other keys |
 | Alt-R | The [reviews](#reviews) that wait for you, and back to your chats: Enter opens one, O shows it on GitHub, + begins a chat on it, Delete puts it aside, Ctrl-N adds another, and / finds one |
 | `?` | With nothing typed: the keys at a glance |
 | Ctrl-Z, Ctrl-C twice, Ctrl-D | Put it aside; leave, which ends the chat unless another window has it open |
