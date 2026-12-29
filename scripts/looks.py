@@ -5,7 +5,8 @@ text, three round corners and five gaps.
     scripts/looks.py            says where another number stands
     scripts/looks.py --fix      puts the nearest one there
 
-Two points are allowed inside a pill or a segment, and between lines that belong together, and a gap of 0.
+Two points are allowed inside a pill or a segment, and between lines that belong together, one between
+the bars of a chart, and a gap of 0.
 What is as wide as something else, such as an icon and the gap after it, is written as that sum.
 """
 import os, re, subprocess, sys
@@ -14,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHELL = os.path.join(ROOT, 'desktop', 'shell')
 SIZES = {11.0: 'FACT', 12.0: 'SECOND', 13.0: 'LISTED', 14.0: 'SAID', 18.0: 'TITLE', 26.0: 'FIGURE'}
 ROUNDS = {6.0: 'INSIDE', 8.0: 'PRESSED', 12.0: 'CARD', 9999.0: 'PILL'}
-GAPS = [0.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0]
+GAPS = [0.0, 1.0, 2.0, 4.0, 8.0, 12.0, 16.0, 24.0]
 GAP = r'gap|gap_y|p|px|py|pt|pr|pb|pl|mt|mr|mb|ml'
 
 
@@ -40,7 +41,7 @@ def gap(n):
     if n in GAPS: return n
     if n > 24.0: return n
     # In the middle it goes to the smaller one, as what stands close belongs together.
-    return min(GAPS[1:] if n < 4.0 else GAPS[2:], key=lambda g: (abs(g - n), g))
+    return min(GAPS[2:] if n < 4.0 else GAPS[3:], key=lambda g: (abs(g - n), g))
 
 
 def lead_of(n, was):
