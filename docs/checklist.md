@@ -96,6 +96,8 @@ Each line has three marks:
 | `pr`, `create` · ours alone, `bloodcode pr create` is what `review` is called now: opens a local pull request; also `--draft`, `--to here` or `--to github` | x | x |  |
 | `pr`, `list`, `view` · ours alone: the pull requests that are known here, and one of them; `--all`, `--json`, `--diff` | x | x |  |
 | `pr` with `comment`, `merge`, `close`, `reopen`, `publish` · ours alone, and not for an agent: what a user does with a local one; `--anyway`, `--mark MARK` | x | x |  |
+| `pr`, `howto` and `create --by NAME` · ours alone: what an agent elsewhere is told, and it sends its change under its own name | x | x |  |
+| `ask` with `add`, `--pr WHICH`, `--name NAME` · ours alone: pipes a piece of context into the box of the Ask chat | x | x |  |
 | `storage` · ours alone: what is on this disk, by what can be done about it; `--json` | x | x |  |
 | `storage`, `clean` · ours alone, and not for an agent: takes away what comes back when it is needed, after it showed what goes and asked; `-y`, `--yes` | x | x |  |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
@@ -768,6 +770,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
 | `pull.list` · The user's own pull requests that are open, `mine`, and those that wait for their review, `reviews`: each with `name` … | x | x | x |
 | `pull.all`, `pull.page`, `pull.change`, `pull.merge`, `pull.unmerge`, `pull.publish`, `pull.tell` · ours alone: all pull requests with who has them, the page of one, and what is done with a local one | x | x |  |
+| `pull.send`, `pull.context` · ours alone: a change from an agent elsewhere, and context piped into the box of the Ask chat | x | x |  |
 | `pull.waiting` · ours alone: the pull requests of others that wait for the user, and why each does | x | x |  |
 | `pull.mark` · ours alone: one of those was opened, put aside, taken back or added | x | x |  |
 | `pull.talk` · ours alone: what others said about a pull request on GitHub, and its checks | x | x |  |
@@ -798,6 +801,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 
 | Event | P | T | C |
 |---|---|---|---|
+| `piped` · ours alone: context for the box of the Ask chat | x |  |  |
 | `ready` · A session is open. `resumed` says its earlier messages come before this. | x | x | x |
 | `user` · A message was sent, by any client | x | x | x |
 | `delta` · A piece of the answer being written, and of the model's reasoning. | x | x | x |
