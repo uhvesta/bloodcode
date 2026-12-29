@@ -420,6 +420,8 @@ In the terminal, Enter on one, or `/pr 4`, opens its page over the conversation:
 
 A pull request belongs to one chat. Put that away or delete it, and you are asked about those that are still open: leave them, close those on this computer, or give them to another chat. None is lost with a chat.
 
+**Other agents.** A command-line agent that isn't one of Bloodcode's chats sends its change with `bloodcode pr create --by NAME --title "…"`, and `bloodcode pr howto` prints what to tell it. Those stand under Reviews, in a list of their own. Comment there, press **Copy Prompt** and paste your comments to the agent. **Add to Ask** puts lines, a file or a comment into the box of the Ask chat as a pill, and `cargo test 2>&1 | bloodcode ask add --pr 4` does the same with what a command prints.
+
 ```sh
 bloodcode pr                      # those that are open here; --all for every repository and what is over; --json
 bloodcode pr view 4               # its description, stack, commits and comments; --diff, --json
