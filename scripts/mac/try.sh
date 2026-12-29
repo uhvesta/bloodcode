@@ -173,6 +173,17 @@ click_on 'Keep as Draft'; holds "it is an intent" until_reads 'AXButton "History
 hand click $(middle 'Cash stays as it is.'); sleep 1; hand key end; hand type " For now."; see 30-writes; hand key cmd+enter
 holds "what is written in the page stays" until_reads 'Cash stays as it is. For now.' 12
 hand key cmd+z; holds "and is taken back" gone 'For now.'
+# Words of it that are marked: they are folded away, and somebody says something about them.
+marks() { local at; at=$(hand said 2>/dev/null | sed -n 's/.*"'"$1"'".* \[\(-*[0-9]*\) \(-*[0-9]*\) \([0-9]*\) \([0-9]*\)\]$/\1 \2 \3 \4/p' | awk 'NR == 1 { y = int($2 + $4 / 2); print $1 + 1, y, $1 + $3 + 6, y }'); [ -n "$at" ] || return 1; hand drag $at; sleep 0.7; }
+marks 'Cash stays as it is.'; holds "marked words have a bar under them" until_reads 'Compact' 6; see 38-marked
+hand key cmd+alt+c; sleep 0.7; hand key cmd+a; hand type "About cash"; hand key enter
+holds "they are folded away behind one line" eval 'until_reads "About cash" 12 && gone "Cash stays as it is."'; see 39-folded
+hand key cmd+z; holds "and come back" until_reads 'Cash stays as it is.' 12
+marks 'Cash stays as it is.'; hand key cmd+alt+m; sleep 0.7; hand type "Until when?"; sleep 0.5; see 40-comment; hand key cmd+enter
+holds "a comment stands with them" until_reads 'Not sent yet' 12; see 41-commented
+click_on 'Click to write more'; sleep 0.7; hand type "It began in [[sho"; holds "what is there to point to shows" until_reads 'Shop' 6; see 42-points; hand key enter; hand key cmd+enter
+holds "a pointer says what it is and not how it's written" eval 'until_reads "It began in" 12 && gone "[["'; see 43-pointer
+hand key cmd+z; sleep 0.5
 click_on 'History'; holds "its versions show" until_reads 'As It Was' 12; see 31-history; hand key escape; sleep 0.5
 left() { hand said 2>/dev/null | sed -n 's/.*AXButton "\('"$1"'\)[^"]*" \[\([0-9]*\) .*/\2/p' | sort -n | head -1; }
 till=$(middle 'The till counts itself'); shop=$(middle Shop); was=$(left 'The till')
@@ -182,6 +193,12 @@ hand key cmd+z; sleep 1; holds "and is taken back too ($was, $(left 'The till'))
 hand key cmd+2; holds "Cmd-2 goes to the intents" gone 'Filter chats'; sleep 1; see 34-intents
 hand key cmd+1; holds "and Cmd-1 to the chats" until_reads 'Filter chats' 6
 hand click $(middle Shop); sleep 1
+
+# What is on the disk, and cleaning it up.
+menu View "Storage"; holds "Storage says what is there" until_reads 'Can go at any time' 60; sleep 2; see 44-storage
+click_on 'Clean Up [^"]*'; holds "it says what goes before it does" until_reads "It isn't put in the Trash" 12; sleep 0.5; see 45-clean
+click_on 'Clean Up'; holds "and it goes" until_reads 'Freed' 20; see 46-cleaned
+hand key escape; sleep 0.5; hand key escape; hand click $(middle Shop); sleep 1
 
 clean; hand key cmd+k; sleep 0.5; hand type "archive"; sleep 0.5; see 20-go; hand key escape
 
