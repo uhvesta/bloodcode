@@ -135,7 +135,8 @@ hand click $(box)
 hand type "send me a review"; hand key enter
 for i in $(seq 12); do sleep 3; reads 'Yes' && hand key enter; reads 'for you to review' && break; done
 see 12-sent
-click_on 'Take the coupon off once'; sleep 3
+holds "what is ready to be looked at says so" until_reads 'Ready for you to look at' 12
+click_on 'Local 1 [^"]*'; sleep 3
 holds "the review opens" gone 'send me a review'
 see 13-review
 holds "it is on this Mac" reads 'On this Mac'
@@ -144,7 +145,8 @@ click_on 'ycode'; holds "and as ycode does" until_reads 'Commits' 12; sleep 1; s
 click_on 'GitHub'; holds "and as GitHub does again" until_reads 'Files changed' 12
 click_on 'Merge'; holds "Merge says first what lands" until_reads 'Nothing is pushed' 12; sleep 0.5; see 37-merge
 hand key escape; holds "which Escape calls off" gone 'Nothing is pushed'
-hand key escape
+hand key escape; sleep 0.5
+click_on 'Done with It'; holds "one press, and it doesn't wait any more" eval 'sleep 1; gone "Ready for you to look at"'
 
 # What the keys bring, each told by what is there then.
 clean() { hand key escape; sleep 0.4; hand click $(box); hand key cmd+a backspace; sleep 0.3; }
@@ -236,12 +238,14 @@ holds "and is off the list" gone 'Needs you'
 hand key cmd+0 backspace; holds "a key that did something else says so once" until_reads 'Delete archives now' 6
 hand key cmd+0 backspace; holds "then it archives" until_reads 'Archived "' 12; see 51-archived
 hand key cmd+z; holds "and Cmd-Z brings it back" until_reads "Good, I'll use that." 12
-usual=$(list_at); hand drag 256 300 560 300; sleep 1; holds "dragged wide the list says how each stands" until_reads '"State"' 6; see 52-wide
+usual=$(list_at); hand drag 256 300 560 300; sleep 1; holds "dragged wide the list says how each stands" until_reads 'State"' 6; see 52-wide
 hand drag 560 300 256 300; sleep 1
 hand click $(middle Shop); sleep 1
 
 # What is on the disk, and cleaning it up.
 mkdir -p "$home/cache"; head -c 600000 /dev/zero | tr '\0' x > "$home/cache/models.json"
+hand key cmd+,; holds "the settings are on a page" until_reads 'What runs without asking' 12; sleep 0.5; see 53-settings
+click_on 'Asks first'; holds "what there are more than three of is a menu" until_reads 'Edits run' 6; see 54-menu; hand key escape; sleep 0.5; hand key escape; sleep 0.5
 menu View "Storage"; holds "Storage says what is there" until_reads 'Can go at any time' 60; sleep 2; see 44-storage
 click_on 'Clean Up [^"]*'; holds "it says what goes before it does" until_reads "It isn't put in the Trash" 20; sleep 0.5; see 45-clean
 click_on 'Clean Up'; holds "and it goes" until_reads 'Freed' 20; see 46-cleaned
