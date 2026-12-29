@@ -53,6 +53,7 @@ blood pkg fetch
 blood build cli.main --release -o build/bloodcode
 cp build/bloodcode ~/.local/bin/      # or anywhere on your PATH
 bloodcode setup     # fetches the Copilot runtime (about 250 MB) into ~/.bloodcode; the first start offers it too
+scripts/looks.py    # no size, corner or gap of the window that is not in desktop/look.blood
 scripts/test.py     # incremental tests side by side (--fast for rapid package iteration, --full for release benchmarks)
 ```
 
@@ -223,7 +224,7 @@ One thing at a time stands at the right of the chat: its details, its changes, t
 | Ctrl-1, Ctrl-2, Ctrl-3 | Your chats, your intents, and the [reviews](#reviews) that wait for you: the places over the list, each as you left it |
 | Alt-I | Your intents, and back to your chats |
 | Alt-R | The reviews, and back to the chats. Ctrl-0 goes to their list, where Enter opens one, O shows it on GitHub and Delete puts it aside. Ctrl-N adds another |
-| Ctrl +, Ctrl - | Everything larger, or smaller |
+| Ctrl +, Ctrl - | Everything larger, or smaller, the changes too |
 | Ctrl-W, Ctrl-Q | Close the window, and leave |
 | **Beside the conversation** |  |
 | Ctrl-Shift-R | The changes of the chat beside it: those of its open pull request, or else all that it changed. Once more they take the whole window, at the same place, and go back beside it. **All of the Checkout** and the last turn are in the menu at their name |
@@ -523,7 +524,7 @@ They live in `~/.bloodcode/plugins`. `plugins` in the settings names more folder
 
 ## Settings
 
-`/settings` shows them all and changes them, with the keys or the mouse. In the desktop window it is a page with the common ones first and the rest under More settings. The first ones are what new chats begin with: the model, how hard it thinks, its context, and what runs without asking. `/model`, `/effort` and `/allow` are about the chat you are in and change none of that. `/settings KEY VALUE` changes one at once. In a shell:
+`/settings` shows them all and changes them, with the keys or the mouse. In the desktop window it is a page with the common ones first and the rest under More Settings. The first ones are what new chats begin with: the model, how hard it thinks, its context, and what runs without asking. `/model`, `/effort` and `/allow` are about the chat you are in and change none of that. `/settings KEY VALUE` changes one at once. In a shell:
 
 ```sh
 bloodcode config                 # every setting, its value and what it is for

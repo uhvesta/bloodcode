@@ -176,7 +176,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 These are on purpose, and apart from the Rust app:
 
-- What went well shares one line, `Read 6 files, ran 4 commands`, and what a turn changed stands on one card, file by file (`view/gathered.blood`, for both front ends). The setting `details` with `output` has a line for each step, and under a command the first lines of what it printed (`view/few.blood`). The Rust app has a line for each, and one that several reads share.
+- What went well shares one line, `Read 6 files, ran 4 commands`, and what a turn changed stands on one card, file by file (`view/gathered.blood`, for both front ends). The setting `details` with `output` has a line for each step, and under a command the first lines of what it printed, or the last ones where it failed, since those say why (`view/few.blood`). The Rust app has a line for each, and one that several reads share.
 - What a turn took stands on that card, or under its last answer. It doesn't come up under the pointer where `show_credits` is off.
 - What is opened stays on its row, and only what is below it moves. Nothing stays at the top while one scrolls in it. On the last rows of the window it comes up by a few lines, so that it shows how it begins.
 - A task has a screen of its own (`view/chat/tasks.blood`, `term/agents.blood`, `desktop/shell/beside.blood`), also a command: one of the turn while it runs, and one in the background, whose output is read with `file.end`. Escape leaves it and stops nothing.
@@ -186,6 +186,13 @@ These are on purpose, and apart from the Rust app:
 - How many lines are left to the end stands in the middle over the message box, and no line stands over what is new.
 - In the terminal a message has the half of a row under it as over it, also where it is the last thing said.
 - In the terminal what can be picked stands on grey, and what is picked on a light blue with dark words: the tabs, the choices and buttons in a line, and the line of a list (`term/choice.blood`). In the Rust app an arrow, brackets or bold letters say it.
+- Every foot, hint and question of the terminal says its keys the same way, in blue and with a dot between (`Line.key` in `term/choice.blood`).
+- The window has five sizes of text, three corners, a few gaps, and three kinds of buttons, all from `desktop/look.blood` and `desktop/shell/bits.blood`. `scripts/looks.py` holds every file of it to them, and `desktop/look_tests.blood` sees that all words can be read on what they stand on, also with the colors for the colorblind. The page with a review keeps the looks of GitHub, VS Code and ycode.
+- How a chat or a machine stands is a sign and a word in every place, and never only a color.
+- A setting with more than three choices, or with long ones, has a menu; one with few has them side by side, and yes or no is a switch.
+- What goes for good asks on a sheet over the window, where Enter keeps it (`Sight.last_word`). In the terminal the same words stand under the message box, or in a box on the page with the storage.
+- `text_size` counts for the page with the changes too. In the Rust app that stays as it is.
+- A button does what was pressed though something new pushes it away before the mouse is up, as long as the pointer stood still.
 
 ## `ycode`, multi-machine Fleet Management, and `tca-blood-v2`
 

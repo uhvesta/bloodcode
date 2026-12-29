@@ -268,7 +268,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | A kind for some models only | x | x | ~ |
 | A kind of one's own · add from another, remove, go back to the default | x | x | ~ |
 | Search in the settings · by name, key and what is said of them | x | x | ~ |
-| More settings, Fewer settings | x | x | ~ |
+| More Settings, Fewer Settings | x | x | ~ |
 | Colors, background and other looks stay with the window · `theme`, `background`, `colorblind`, `text_size` | x | x | ~ |
 
 ## Slash commands
