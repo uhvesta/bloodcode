@@ -167,7 +167,9 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | Ctrl-Z, Ctrl-C twice, Ctrl-D | Put it aside; leave, which ends the chat unless another window has it open |
 | `/` | Commands: [all of them](docs/commands.md) |
 
-What the model did takes one line: `Read src/cart.rs`, `Edited src/cart.rs +1 −2`, or the command and how it ended, with the reason when it failed. Under a command stands what it printed: up to five lines of that whole, and of more the first four and how many there are besides. A click or Enter on it shows all of it right there, and nothing else moves; one on a change shows that. A question always shows the whole command. The setting `details` has it `folded` to the one line, or shows `some` of any other output and change too, or `all`, from the start.
+What the model did shares one line as long as it went well: `Read 6 files, ran 4 commands, edited 2 files`. What runs stands under it by itself, and what failed stays there with the reason and what it printed. A click or Enter on the line shows each of its steps, another one on a step all that came of it, and nothing else moves; the line folds them again. The setting `details` has `output` for a line for each step, with the first lines of what a command printed under it, `folded` for that without the output, `some` for a few lines of any other output and change too, or `all`.
+
+What it changes gathers on one card, which grows while it works: `Editing 4 files +98 −7`, with the file that it is at. That card is what the turn ends with, along with what the turn took: `Edited 4 files +98 −7 · 2.10 credits`. Each file on it opens to what became of it, with a click, or with Tab and Enter. **Show Changes** has all of them beside the chat, `/diff` too. With your next message it folds to its one line.
 
 <a id="what-is-at-work"></a>**What is working** stands under the message all the time: first the chat itself, then its sub-agents and its commands, each with what it does and for how long. Five of them are in view at once, fewer in a low window, and a row says how many more there are below, and above once you scrolled: Down and Up do, and so does the wheel. Their count stands right under the message box. A click on it shows them all, as far as the window has room, and so does Up from the chat's line to it and then Enter, or `/tasks`. A command comes there after five seconds, or at once if it is in the background, and what ended stays until your next message. Down goes there, or a click. Enter opens one, over the whole window: a sub-agent with its conversation and a message box of its own, a command with its output as that comes. Esc goes back and stops nothing. `x` stops the marked one and leaves the rest.
 
@@ -184,6 +186,10 @@ A key or a click answers a question only once it has been there for a moment, so
 ## In the desktop app
 
 What it shows and does is the same as in the terminal, with the chats as a tree at the left and, in a panel that Ctrl-Shift-I opens, what you keep about a chat at the right, or [the page of its intent](docs/intents.md#in-the-window). Under the title stands the folder that the chat works in: a click copies its path, opens it or picks another. Rest the pointer on a button that is only a picture, and a note says what it does and which key does the same. On a Mac it is Cmd in place of Ctrl, but for Ctrl-Tab and the terminal.
+
+One thing at a time stands at the right of the chat: its details, its changes, the page of its intent, a second chat or what the agent writes. Each closes with the cross in its head, and what was there before it comes back. The list and all of these are as wide as you drag the line beside them, which the app remembers for each on this computer. Two clicks on a line bring the usual width back, and **Usual Widths** in the View menu does that for all. In a window that has no room for two, what you opened takes the place of the chat until you close it.
+
+**The changes beside the chat** (Ctrl-Shift-R) are those of its open pull request, or else all that it changed, in the look that you used last. Their name leads to the last turn or to all of the checkout. You can comment there as on the whole page, which the button beside the cross opens at the same file and place.
 
 | Keys | What they do |
 | --- | --- |

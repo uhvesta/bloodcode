@@ -176,7 +176,8 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 These are on purpose, and apart from the Rust app:
 
-- What a command printed stands under it at once: up to five lines whole, of more the first four (`view/few.blood`, the setting `details` with `output`). The Rust app has one line until it is opened.
+- What went well shares one line, `Read 6 files, ran 4 commands`, and what a turn changed stands on one card, file by file (`view/gathered.blood`, for both front ends). The setting `details` with `output` has a line for each step, and under a command the first lines of what it printed (`view/few.blood`). The Rust app has a line for each, and one that several reads share.
+- What a turn took stands on that card, or under its last answer. It doesn't come up under the pointer where `show_credits` is off.
 - What is opened stays on its row, and only what is below it moves. Nothing stays at the top while one scrolls in it. On the last rows of the window it comes up by a few lines, so that it shows how it begins.
 - A task has a screen of its own (`view/chat/tasks.blood`, `term/agents.blood`, `desktop/shell/beside.blood`), also a command: one of the turn while it runs, and one in the background, whose output is read with `file.end`. Escape leaves it and stops nothing.
 - The terminal lists what is at work under the message box all the time (`term/tasks.blood`), five at once and the others by scrolling, with keys of its own, and a task takes the whole window above that. It takes two Escapes to stop a turn there, of which the first only says so. The desktop app keeps its list and the pane beside the chat.

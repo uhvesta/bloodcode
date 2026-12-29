@@ -192,7 +192,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `langserve_speed` · text, by itself `balanced`. What langserve may take for a review: efficient (less memory), balanced, or instant (all it can get, and answers sooner). |  | x | x |
 | `langserve_languages` · list. The languages that langserve looks at in a review. Empty is all. |  | x | x |
 | `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | x | x |
-| `details` · text, by itself `output`. How much shows of what a tool did: output (one line, and under a command the first lines of what it … | x | x | x |
+| `details` · text, by itself `gathered`, which is ours alone. How much shows of what a tool did: gathered (what went well shares one line, and a click opens it), output, folded, some or all. | x | x | x |
 | `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | x | x |
 | `paste_pill` · number, by itself `10`. How many lines a pasted text may have before it shows as one pill that opens on a click; a hundred characters … | x | x | x |
 | `show_credits` · flag, by itself `true`. Show what the chat and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
@@ -954,6 +954,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | a sub-agent of a sub-agent asks | x | x | x |
 | a sub-agent that is done | x | x | x |
 | a task | x | x | x |
+| a task, gathered · ours alone | x | x |  |
 | all sessions, those of this folder first | x | x | x |
 | an error | x | x | x |
 | autopilot with a goal | x | x | x |
@@ -985,6 +986,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | vim's normal mode, and a status line of the user's own | x | x | x |
 | what is new | x | x | x |
 | what was done, folded | x | x | x |
+| what was done, gathered · ours alone | x | x |  |
 | a chat in the inbox · the tree | x | x | x |
 | a draft · the tree | x | x | x |
 | a draft that needs an intent · the tree | x | x | x |
@@ -1104,6 +1106,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Notices of the system | x | ~ |  |
 | Drafts · of messages, comments and intents are there the next time | x | x |  |
 | Speed · a long chat, a long answer, many chats, a large diff, a huge paste, nothing drawn while nothing moves | x | ~ |  |
+| The changes beside the chat · ours alone, in small and in the look used last; the whole page at the same place, and back | x | x |  |
+| One thing at the right of the chat · ours alone, with one head: changes, a second chat, what the agent writes, the page of an intent, details | x | x |  |
+| The lines between the parts · ours alone, dragged, kept for each kind of part on this computer; two presses bring the usual width back | x | x |  |
+| Steps on one line, and the card with what a turn changed · ours alone, in both front ends | x | x |  |
 
 ## What the agent can do
 

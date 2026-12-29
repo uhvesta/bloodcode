@@ -46,6 +46,14 @@ What a key does stands in one table, `bindings` in `shell/binds.blood`, with the
 
 A button that is only a picture says what it does once the pointer rests on it: `v.tells(mut p, "Hide the sessions", .ToggleSessions)` right after its `on_click`, or `p.note(says, keys)` in the pages of `review`. The key comes from the table, so it is written down once. `boxes/note.blood` knows when a note is due, where it goes and how it is drawn, also for a button in the page with a review, and a screen reader calls the button by the same words. `Shell.unsaid` finds buttons without one, and every scene that is played fails by it.
 
+### What stands beside the chat
+
+`Desk.right()` in `right.blood` is the one place that says what stands there, and `Desk.makes_way` closes what is in the way of something new. `Sight.rooms(d)` in `shell/room.blood` is the one place that says how wide the list, the middle and that are, and what a narrow window does. Whatever it is begins with `v.right_begins(..)`, so all have the same head. A width that somebody dragged is in the file with the drafts, by `Region`.
+
+### What an agent did
+
+`Chat.lines` in `view/gathered.blood` says which steps share a line and what is open, for this window and for the terminal. What opens has a number: an entry its key, the line over steps `view.over(key)`, and a file on a card `view.file_of(key, n)`. `Chat.turn_fold` takes any of them. The card of the turn at work is `view.EDITS`, the last row of a `Pane` while there is one.
+
 ### What keeps it quick
 
 - What the servers told is taken in as it comes, but the rows follow once for each picture (`Shell.catch_up`).
