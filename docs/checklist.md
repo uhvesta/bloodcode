@@ -178,7 +178,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `notify_on` · list, by itself `done, question, error`. What to tell you of: done, question and error; `review` is ours alone. | x | x | x |
 | `notify_command` · text. A shell command to run as well for each notification. It gets BLOODCODE_EVENT, BLOODCODE_TITLE … | x | x | x |
 | `theme` · text, by itself `auto`. The colors. auto goes by the terminal's background. | x | x | x |
-| `text_size` · text, by itself `100`. How large the desktop app shows everything but the page with the changes, in percent.; how that is drawn is under the pages | x | x | x |
+| `text_size` · text, by itself `100`. How large the desktop app shows everything, in percent.; how that is drawn is under the pages | x | x | x |
 | `background` · text, by itself `bloodcode`. What is behind the text in the terminal: bloodcode (a dark blue grey, or white), or what your terminal has … | x | x | x |
 | `review_look` · text, by itself `github`. How changes show: github, vscode, or ycode.; how that is drawn is under the pages |  | x | x |
 | `code_dark` · text. The colors of code while the window is dark, in changes and in chats: a theme of ycode's, such as Tokyo Night, or one of yours from ~/.config/ycode/themes. Empty has those of how changes show, and in chats those of the window. |  | x | x |
