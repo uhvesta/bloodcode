@@ -169,7 +169,7 @@ hand other $(middle Shop); holds "the right button opens a small menu" until_rea
 
 # A long turn, whose steps share lines and whose edits gather on one card, and the lines between the parts.
 config() { (. "$work/world"; "$app/Contents/MacOS/bloodcode" config "$@"); }
-config profile lean; config permissions edits
+config profile full; config permissions edits
 hand key cmd+n; sleep 2; hand click $(box); hand type "go through the whole list"; hand key enter
 grew=
 for i in $(seq 50); do
