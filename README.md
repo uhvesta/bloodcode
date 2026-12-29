@@ -213,15 +213,16 @@ One thing at a time stands at the right of the chat: its details, its changes, t
 | Ctrl-Alt-Down, Ctrl-Alt-Up | The next line at the left and the one before: chats, and the reviews, sub-agents and chats under them |
 | Ctrl-Alt-Left | Back to where you were, and there again |
 | Tab | Goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back |
-| Ctrl-0 | To the tree of chats: arrows move and fold, Enter opens, N makes one under it, F2 renames, A archives, Delete deletes, Space shows all that can be done. Alt with the arrows moves it, and with an intent R starts it and D makes it a draft |
+| Ctrl-0 | To the list at the left, with the same keys in every place: arrows move and fold, Enter opens, + makes a new one under it, F2 renames, Delete archives and U takes that back, S starts and X stops, Tab goes to the next that needs you, Y and N say whether it's done, E edits, T sets the day, C shows its changes, O opens it on GitHub, / finds, P pauses the agents, and Space shows all else. Alt with the arrows moves it |
+| Ctrl-J | The next that needs you, wherever you are |
 | Ctrl-Z | Takes back the last move in the tree, or the last step with an intent, where the message box has nothing to take back |
 | Ctrl-I | Makes an intent of this chat: its agent writes the page, and Ctrl-Enter in the empty message box starts it |
 | Ctrl-E, Ctrl-Shift-H | Writes in the whole page of the intent, and shows its versions |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the chats, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
 | Ctrl-1, Ctrl-2, Ctrl-3 | Your chats, your intents, and the [reviews](#reviews) that wait for you: the places over the list, each as you left it |
-| Alt-I | The view of intents, and back to the chats: Up and Down go through the tree, Left and Right fold it, Enter has the chats of an intent, Tab goes to the next that needs you, and what else there is to do stands there with its key |
-| Alt-R | The reviews, and back to the chats. Ctrl-0 goes to their list, where Enter opens one, O shows it on GitHub and A or Delete puts it aside. Ctrl-N adds another |
+| Alt-I | Your intents, and back to your chats |
+| Alt-R | The reviews, and back to the chats. Ctrl-0 goes to their list, where Enter opens one, O shows it on GitHub and Delete puts it aside. Ctrl-N adds another |
 | Ctrl +, Ctrl - | Everything larger, or smaller |
 | Ctrl-W, Ctrl-Q | Close the window, and leave |
 | **Beside the conversation** |  |
@@ -419,6 +420,8 @@ Each has one line wherever it stands: its number and title, whose it is, what it
 In the terminal, Enter on one, or `/pr 4`, opens its page over the conversation: the description, its stack with the owners and which lands first, the commits, what was said, and the changes in the look you use for reviews. It needs no chat, so it opens for anybody's. `c` comments on a line, a selection or all of it, `a` asks about it, and the rest are buttons with their keys: Approve, Request Changes, Merge, Publish to GitHub, Close, another owner, or a chat that works on it. What lands or what others see is shown word for word first, and only done once you say so. Merging is on this computer alone and can be undone while nothing else came after it. What stands on it goes into the main branch then, and its agent hears of that.
 
 A pull request belongs to one chat. Put that away or delete it, and you are asked about those that are still open: leave them, close those on this computer, or give them to another chat. None is lost with a chat.
+
+**Other agents.** A command-line agent that isn't one of Bloodcode's chats sends its change with `bloodcode pr create --by NAME --title "…"`, and `bloodcode pr howto` prints what to tell it. Those stand under Reviews, in a list of their own. Comment there, press **Copy Prompt** and paste your comments to the agent. **Add to Ask** puts lines, a file or a comment into the box of the Ask chat as a pill, and `cargo test 2>&1 | bloodcode ask add --pr 4` does the same with what a command prints.
 
 ```sh
 bloodcode pr                      # those that are open here; --all for every repository and what is over; --json
