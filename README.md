@@ -371,7 +371,7 @@ Servers don't know of each other: only your window connects them.
 
 ### Moving a chat
 
-This is off until you want it, and then there is no command, menu or question about it. `/settings move_sessions on` turns it on, or "Move chats between machines" under more settings in the desktop app. It has to be on on both machines, and one where it is off neither gives a chat away nor takes one in: `bloodcode config move_sessions on` turns it on there.
+This is off until you want it, and then there is no command, menu or question about it. `/settings move_sessions on` turns it on, or "Move chats between machines" under More Settings in the desktop app. It has to be on on both machines, and one where it is off neither gives a chat away nor takes one in: `bloodcode config move_sessions on` turns it on there.
 
 `/move box` takes the chat you are in to `box`, and `/move here` takes it back to this computer. It goes between any two machines on the list. In the desktop window you can also drag a chat onto a machine in the tree, or choose "Move to another machine" from its menu. You see first what goes, where to, and what would be missing there, and nothing happens before you agree.
 
