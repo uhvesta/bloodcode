@@ -140,7 +140,7 @@ What the Blood version does otherwise than the Rust one, and why. Bugs of the Ru
 
 - What was said is kept open or pressed as in the Rust app, but whoever looks at it has to open it first.
 - (From the Rust app) A copy of a session, by `/rewind` or `/fork`, is told of before its record is written, and a window that opens it at once may hear that there is no such session. Here it is written first.
-- (From the Rust app) A command that `Command.Force` stops may end without a word (`tool_end`) where the turn goes on at the same moment, about one time in three.
+- Sending a message right now (Alt-M, `Command.Force`) stops nothing: commands go on in the background as sub-agents do, a summary is written to its end, a question stays open, and commands that wait still wait. The Rust app stops the turn with its commands, gives the summary up, takes the question away, and does all that waits.
 - (From the Rust app) Work on a file that is stopped or put into the background before its turn came is left out and never answered (`work_on_files` in `engine/jobs.rs`).
 - What reaches a session comes in one queue, in the order in which it happened: commands, words of other sessions, what the runtime says and what helpers found. The Rust app has three, and takes any of them first that has something.
 - What a session started for itself, such as the second model or a request that keeps a cache warm, ends with it. The Rust app lets that run to its end, which nobody hears any more.

@@ -436,7 +436,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Enter` · sends; while the model works it waits for its next step, and another one joins it | x | x | x |
 | `Shift-Enter`, `Ctrl-J` · starts a new line | x | x | x |
 | `Ctrl-Q` · sends once the turn is over | x | x | x |
-| `Alt-M`, `Ctrl-X Ctrl-S` · stops the model and sends what is typed and what waits; so does Ctrl-Enter where the terminal tells it from Enter | x | x | x |
+| `Alt-M`, `Ctrl-X Ctrl-S` · sends what is typed and the messages that wait right now, and stops nothing; so does Ctrl-Enter where the terminal tells it from Enter | x | x | x |
 | `@` · names a file; a picture named that way is sent | x | x | x |
 | `!` · runs a command that the model sees, and !! one that it doesn't | x | x | x |
 | `Up`, `Ctrl-R` · takes back what still waits, to change it; then earlier messages, one by one or to search | x | x | x |
@@ -565,7 +565,7 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Enter` · sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over | x | x | ~ |
 | `Esc` · stops the turn, or closes what you opened; twice it goes back to an earlier message | x | x | ~ |
 | `Up`, `Ctrl-R` · takes back what waits, then earlier messages, one by one; or searches them | x | x | ~ |
-| `Alt-M` · sends what is typed and what waits right now, without waiting for the turn | x | x | ~ |
+| `Alt-M` · sends what is typed and the messages that wait right now, and stops nothing | x | x | ~ |
 | `Shift-Tab`, `Ctrl-Shift-P` · chat, plan or autopilot; what runs without asking | x | x | ~ |
 | `Ctrl-Shift-M` · the model | x | x | ~ |
 | `Ctrl-F` · finds words in the conversation | x | x | ~ |
@@ -700,7 +700,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.done` · Says that what was due is done. Nothing after it goes on before that | x | x | x |
 | `session.export` · `path`: the Markdown file that was written. A file that is there already is never replaced. With `inline` no file is … | x | x | x |
 | `session.find` · `sessions` in which that was said, at most 50, the last used first: `id`, and `text`, the place in one line | x | x | x |
-| `session.force` · Goes on with what waits right now: the turn is stopped with its commands, and so is a summary that is being written. … | x | x | x |
+| `session.force` · The messages that wait go to the model at its next step, before any command that waits, and nothing is stopped for them: the commands … | x | x | x |
 | `session.fork` · Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy | x | x | x |
 | `session.goal` · Works toward it until a check finds it met. Without `text`, gives the goal up | x | x | x |
 | `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | x | x | x |

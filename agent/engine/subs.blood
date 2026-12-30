@@ -41,6 +41,10 @@ struct Sub {
     owed: agent.Owed = agent.Owed {}
     /// Its name among what runs in the background, if whoever started it goes on meanwhile.
     task: Option<str> = .None
+    /// It is there only for a message that was to go in now.
+    moved: bool = false
+    /// Its turn is over, but not what it would have waited for without such a message.
+    rests: bool = false
 }
 
 fn Sub.works(s: Sub) -> bool { !s.told || s.core.busy }
@@ -59,6 +63,10 @@ priv fn Engine.sub_by(e: Engine, call: str) -> Option<u64> {
 
 /// Starts a sub-agent for the session `parent`, or keeps it for later when many are at work.
 fn Engine.start_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec) needs { rt.World } {
+    if spec.session == "" && !spec.background && e.hurries(parent) {
+        spec.background = true
+        spec.moved = true
+    }
     if spec.model != "" && !spec.named { return e.start_named(parent, spec) }
     if e.at_work() >= MOST_SUBS { return e.waiting_subs.push((parent.clone(), spec)) }
     e.begin_sub(parent, spec)
@@ -99,14 +107,16 @@ priv fn Engine.begin_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec)
     core.heed(e.core, mut fx)
     core.start(mut fx)
     core.command(.Prompt { text: spec.task.clone(), queue: false }, e.now(), mut fx)
-    let (who, call, background) = (core.session.clone(), spec.call.clone(), spec.background)
+    let (who, call, background, named) = (core.session.clone(), spec.call.clone(), spec.background, spec.as_task.clone())
     let now = agent.now_ms()
-    let sub = Sub { core, parent: parent.clone(), depth, spec, from: std.sys.Clock.now(), created: now, used: now }
+    let moved = spec.moved
+    let sub = Sub { core, parent: parent.clone(), depth, spec, from: std.sys.Clock.now(), created: now, used: now, moved }
     e.hand_off(sub)
     e.subs.push(sub)
     e.tell_of_sub(who)
     e.apply(who, fx)
-    if background { e.sub_goes_on(call) }
+    if named != "" { if e.sub_by(call) is .Some(i) { e.subs[i].task = .Some(named) } }
+    else if background { e.sub_goes_on(call) }
 }
 
 /// What the requests of a sub-agent are for.
@@ -158,18 +168,27 @@ fn Engine.sub_goes_on(mut e: Engine, call: str) needs { rt.World } {
     e.with(parent) { mut c, now, mut fx => c.task_started(t, "", now, mut fx) }
 }
 
-/// The turn that started them is about to be stopped, and they are to go on without it.
+/// The turn that started them goes on without them, also where one hasn't begun yet.
 fn Engine.leave_subs(mut e: Engine, parent: str) needs { rt.World } {
-    let stay: Vec<str> = []
+    let later: Vec<agent.Started> = []
     for i in 0..e.waiting_subs.len() {
         if e.waiting_subs[i].0 == parent && !e.waiting_subs[i].1.background {
+            e.count += 1
+            let id = "agent-${e.count}"
             e.waiting_subs[i].1.background = true
-            stay.push(text.first_line(e.waiting_subs[i].1.task, 60))
+            e.waiting_subs[i].1.moved = true
+            e.waiting_subs[i].1.as_task = id.clone()
+            let spec = e.waiting_subs[i].1
+            later.push(agent.Started { call: spec.call.clone(), id, command: text.first_line(spec.task, 60), log: "" })
         }
     }
-    e.with(parent) { mut c, _, mut _fx => for task in stay { c.sub_stays(task) } }
+    for t in later { e.with(parent) { mut c, now, mut fx => c.task_started(t, "", now, mut fx) } }
     let calls: Vec<str> = []
-    for s in e.subs { if s.parent == parent { calls.push(s.spec.call.clone()) } }
+    for s in mut e.subs {
+        if s.parent != parent || s.told || s.task is .Some(_) { continue }
+        s.moved = true
+        calls.push(s.spec.call.clone())
+    }
     for call in calls { e.sub_goes_on(call) }
 }
 
@@ -225,6 +244,7 @@ priv fn Engine.halt_waiting(mut e: Engine, call: str) needs { rt.World } {
 /// The call of the sub-agent with this name in the background.
 fn Engine.sub_named(e: Engine, task: str) -> Option<str> {
     for s in e.subs { if !s.told && s.task is .Some(t) && t == task { return .Some(s.spec.call.clone()) } }
+    for w in e.waiting_subs { if w.1.as_task == task { return .Some(w.1.call.clone()) } }
     .None
 }
 
@@ -233,6 +253,7 @@ fn Engine.refuse_sub(mut e: Engine, parent: str, spec: agent.AgentSpec, why: str
 }
 
 fn Engine.answer_for(mut e: Engine, parent: str, spec: agent.AgentSpec, d: agent.JobDone) needs { rt.World } {
+    if spec.as_task != "" { return e.with(parent) { mut c, now, mut fx => c.task_ended(spec.as_task, d.clone(), now, mut fx) } }
     e.with(parent) { mut c, now, mut fx => c.job_done(spec.call, .Model, spec.task, d.clone(), now, mut fx) }
 }
 
@@ -244,7 +265,10 @@ fn Engine.show(mut e: Engine, who: str, move ev: protocol.Event) needs { rt.Worl
     match ev {
         // The server says when one is over.
         .Stopped => return
-        .Busy => e.subs[i].failed = false
+        .Busy => {
+            e.subs[i].failed = false
+            e.subs[i].rests = false
+        }
         .Delta { .. } => e.subs[i].said = true
         .ToolStart { tool, .. } => {
             e.subs[i].said = true
@@ -257,7 +281,8 @@ fn Engine.show(mut e: Engine, who: str, move ev: protocol.Event) needs { rt.Worl
         }
         .Idle { aborted } => {
             // The next one begins with what the user said to it.
-            if !e.subs[i].core.goes_on_with_line() && e.subs[i].ended is .None {
+            if !aborted && e.waits_for_moved(who) { e.subs[i].rests = true }
+            else if !e.subs[i].core.goes_on_with_line() && e.subs[i].ended is .None {
                 let how: str = if !aborted { "done" } else if e.subs[i].halted { agent.core.BY_USER } else { "stopped" }
                 e.subs[i].ended = .Some((how, !aborted))
             }
@@ -290,6 +315,12 @@ priv fn Engine.shorten_answer(mut e: Engine, mut d: agent.JobDone) needs { rt.Wo
 
 /// Gives the answers of sub-agents that are done to the agent that asked, and lets go of them.
 fn Engine.end_subs(mut e: Engine) needs { rt.World } {
+    for i in 0..e.subs.len() {
+        // What it waited for ended, and gave it nothing to do.
+        if !e.subs[i].rests || e.subs[i].core.busy || e.waits_for_moved(e.subs[i].core.session) { continue }
+        e.subs[i].rests = false
+        if e.subs[i].ended is .None { e.subs[i].ended = .Some(("done", true)) }
+    }
     while e.subs.find_index({ s => s.ended is .Some(_) }) is .Some(i) {
         let (how, ok) = std.mem.replace(mut e.subs[i].ended, .None) ?? ("", false)
         if e.subs[i].told { continue }

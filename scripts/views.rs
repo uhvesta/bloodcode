@@ -147,8 +147,8 @@ impl D {
         out.push(json!(["behind", c.before(), c.usage.brief(), c.usage.told(), c.usage.near(), aside]));
         if !c.line().is_empty() {
             let line: Vec<_> = c.line().iter().map(|w| json!([which(w.which), w.text, w.when.name(), w.own])).collect();
-            let (what, now) = c.waits_for();
-            out.push(json!(["line", line, what, now]));
+            let (what, _) = c.waits_for();
+            out.push(json!(["line", line, what]));
         }
         if !c.questions.is_empty() {
             let q: Vec<_> = c.questions.iter().map(|q| json!([q.id, q.agent, q.title("box"), q.subject.in_a_line(), q.since])).collect();

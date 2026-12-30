@@ -663,8 +663,6 @@ def step():
         ["unread"],
         ["recall", True],
         ["recall", False],
-        ["force"],
-        ["waiting"],
         ["fold", R.randint(0, 12), R.random() < 0.2],
         ["fold", R.randint(0, 12), False],
         ["thoughts"],
@@ -827,7 +825,7 @@ def turn():
             out += [
                 ["say", R.choice([text(), "/clear", "/rewind", "/plan it", "/compact", "/model m2 high", "/usage", "/goal x"]), R.random() < 0.3],
                 said({"event": "queue", "list": queued(), "held": False}),
-                R.choice([["recall", True], ["take away", 0], ["force"], ["waiting"], ["say", "and then", False], ["tick", 5]]),
+                R.choice([["recall", True], ["take away", 0], ["say", "and then", False], ["tick", 5]]),
             ]
         elif r < 0.92:
             out.append(said({"event": "user", "text": word()}))

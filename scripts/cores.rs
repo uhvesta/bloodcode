@@ -57,7 +57,7 @@ fn told(fx: &Fx) -> Value {
     json!({
         "events": fx.events,
         "calls": fx.calls.iter().map(|c| json!([c.method, c.params, ask(&c.ask)])).collect::<Vec<_>>(),
-        "flags": [fx.open, fx.anew, fx.kill, fx.leave, fx.repointed],
+        "flags": [fx.open, fx.anew, fx.kill, fx.repointed],
         "past": fx.past,
         "models": fx.models,
         "account": fx.account,
@@ -121,7 +121,7 @@ fn stands(c: &Core) -> Value {
         "lone": c.lone,
         "items": encode(&c.items),
         "said": c.words,
-        "lists": [json!(c.open_calls), json!(c.ended), json!(c.parked), json!(c.steered), json!(c.read), json!(c.notices), json!(c.left), json!(c.doomed),
+        "lists": [json!(c.open_calls), json!(c.ended), json!(c.parked), json!(c.steered), json!(c.read), json!(c.notices), json!(c.doomed),
             json!(c.weighed),            json!(c.meant), json!(c.looked.iter().map(|l| &l.0).collect::<Vec<_>>()), json!(c.withheld.len()), json!(c.edited.is_some()), json!(c.written.is_some())],
         "sizes": c.sizes.iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect::<Vec<_>>(),
         "moving": c.moving.as_ref().map(|m| json!([m.all, m.was, m.context, m.back])),

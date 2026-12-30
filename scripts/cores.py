@@ -533,8 +533,9 @@ class Session:
             return self.tell("prompt", text=t, queue=r.random() < 0.25)
         if x < 0.36:
             return self.tell("abort")
+        # `force` is something else there: it stops the turn.
         if x < 0.4:
-            return self.tell("force")
+            return self.tell("prompt", text="now", queue=False)
         if x < 0.44:
             return self.tell(r.choice(["unqueue", "take_back"]), id=r.choice(self.waits or [0, 7]) if r.random() < 0.6 else r.choice([0, 1]))
         if x < 0.48:
@@ -592,7 +593,7 @@ class Session:
         if x < 0.5:
             return self.tell(r.choice(["unqueue", "take_back", "take_back"]), id=r.choice(self.waits or [0]) if r.random() < 0.3 else 0)
         if x < 0.55:
-            return self.tell("force")
+            return self.tell("unqueue", id=0)
         if x < 0.7 and self.queue:
             name = r.choice(list(self.queue))
             return self.reads(self.queue.pop(name), name if r.random() < 0.7 else None)

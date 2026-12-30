@@ -95,7 +95,7 @@ Some answer to the names they have elsewhere, which are offered once you type th
 <a id="while-it-works"></a>
 ## While the model works
 
-What you send while the model works, or while it writes a summary, stands over the message box until it is its turn. All of it is done in the order in which you typed it, and nothing overtakes a command.
+What you send while the model works, or while it writes a summary, stands over the message box until it is its turn. All of it is done in the order in which you typed it, and only a message that you send right now with Alt-M overtakes a command.
 
 | | |
 |---|---|
@@ -106,7 +106,12 @@ What you send while the model works, or while it writes a summary, stands over t
 | Everything else: what only shows something (`/usage`, `/context`, `/diff`, `/help`), what is allowed, the mode, `/btw`, `/side`, `/fork`, and going to another chat | Is done at once, and the turn goes on |
 
 - **Up** in the empty box brings the last of it back to edit: a message with all that joined it, a command, or the choice of another model. When the model got it at that moment, it says so.
-- **Alt-M** sends what is typed and what waits right now, without waiting for the turn, which stops where it is. A command that runs is stopped with it. A sub-agent isn't: it goes on in the background, and the model hears of it once it is done. A summary is given up, and the conversation stays as it was. The line under what waits says which of these it is. In the window, `Send Now` beside that line sends only what waits, and leaves alone what you are writing. In the terminal Ctrl-Enter does it too, where the terminal tells it from Enter, and so does Ctrl-X Ctrl-S. A question that waits for your yes counts as not answered, and what it was about isn't done.
+- **Alt-M** gets the message that is typed, and those that wait, to the model right now, and stops nothing. A command or a sub-agent that the model waits for goes on in the background, and the model hears of it once it is done. What it begins until it has read your message does so too: a command after two seconds, a sub-agent at once. The line under what waits says what goes on that way, and says nothing of Alt-M where the message can't come any sooner:
+  - A summary is written to its end, and the message goes right after it.
+  - A question that waits for your yes is still yours to answer, and the message goes after that.
+  - What the model writes at that moment it writes to its end. Work on a file and the tools of MCP servers can't go to the background either.
+
+  Commands that wait, such as `/compact` or another model, still wait for the end of the turn. In the window, `Send Now` beside that line sends only what waits, and leaves alone what you are writing. In the terminal Ctrl-Enter does it too, where the terminal tells it from Enter, and so does Ctrl-X Ctrl-S. To stop something, press Esc.
 - **Esc**, in the terminal pressed twice, stops the turn and sends nothing: what waits is held, and goes with your next message. Where something else ended the turn, such as a crash or `/quit`, what waits goes by itself once the chat is open again.
 - **Another model** shows as `old → new, queued` at the bottom until it is there, and a line in the conversation says when it is. Picking the one that is there drops the change, and a third one takes its place.
 

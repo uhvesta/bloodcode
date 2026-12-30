@@ -143,7 +143,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 | `!make`, `!!make` | Run a command yourself, and show it to the model or not |
 | Shift-Tab, Ctrl-P | Switch between chat, plan and autopilot; switch what runs without asking |
 | Enter while the model works | The message waits over the box for the next step, and another one joins it. Up takes it back to edit. [Commands and another model wait too](docs/commands.md#while-it-works) |
-| Alt-M, Ctrl-Enter or Ctrl-X Ctrl-S | Send what is typed and what waits right now, without waiting for the turn. Alt is Option on a Mac |
+| Alt-M, Ctrl-Enter or Ctrl-X Ctrl-S | Send what is typed and the messages that wait right now. Nothing is stopped for them: a command or a sub-agent goes on in the background. Alt is Option on a Mac |
 | Ctrl-Q | Send once the turn is over |
 | Ctrl-B | Move the command that runs into the background |
 | Up, Ctrl-R | Take back what waits, then earlier messages of this folder, one by one; or search them |
@@ -199,7 +199,7 @@ One thing at a time stands at the right of the chat: its details, its changes, t
 | Enter | Sends; Shift-Enter starts a line, Ctrl-Enter sends once the turn is over |
 | Esc | Stops the turn, or closes what you opened, or goes back to the list that this one was opened from; twice it goes back to an earlier message. A click anywhere in what is open closes it too, and a drag marks text |
 | Up, Ctrl-R | Takes back what waits, then earlier messages, one by one; or searches them |
-| Alt-M | Sends what is typed and what waits right now, without waiting for the turn (Option-M on a Mac) |
+| Alt-M | Sends what is typed and the messages that wait right now, and stops nothing (Option-M on a Mac) |
 | Shift-Tab, Ctrl-Shift-P | Chat, plan or autopilot; what runs without asking |
 | Ctrl-Shift-M | The model |
 | Ctrl-F | Finds words in the conversation |
