@@ -505,6 +505,12 @@ Bloodcode knows the tools of a server that isn't running from the last time that
 
 What a project brings is loaded only once you trust it, with `/trust` or `--trust`, because it can start programs and tell the model what to do. When its settings, hooks, MCP servers, tools or plugins are other ones later, or a script in the project that one of them names, after a `git pull` for example, Bloodcode names the files and leaves all of those out until you say `/trust` again. What such a script runs in turn isn't looked at, nor one that Git doesn't have, which was made on your machine.
 
+### Many calls in one program
+
+`"programs": true` gives the model Copilot's tool `run_program`, which GitHub calls programmatic tool calling and has as a preview. The model writes a short JavaScript program that calls `bash`, `mcp` and its other tools, goes through what they give, and returns only what matters. That saves tokens and time where many calls of MCP servers belong together, such as page after page of a list. For commands alone `bash` does the same without it. The tool costs about a thousand tokens at the beginning of every chat, so it is off by itself.
+
+Each call in a program goes by the same rules as any other: it asks, `/deny`, hooks and the sandbox hold, and it shows in the chat with what it did. The program itself reaches no files and no network. A chat has it from when it is opened.
+
 ## Plugins
 
 A plugin is a folder with any of the above, in the format of Copilot CLI and Claude Code: a `plugin.json`, and `skills/`, `agents/`, `commands/`, `hooks/hooks.json` and `.mcp.json` beside it. For Bloodcode it may bring `profiles/` and `tools/` as well, as [docs/profiles.md](docs/profiles.md) has them. A repository with nothing but skills will do too. All of it works whatever the profile, one of your own included, as long as that one has a tool to read a skill with and names `custom` and `mcp`.

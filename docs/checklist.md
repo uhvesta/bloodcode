@@ -214,6 +214,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `output_reader` · ours alone: text. With `output_filter`: a small model that says what is where in long texts in which nothing else finds its way. | x | x |  |
 | `output_reader_cost` · ours alone: number, by itself `1`. Most AI credits that one such map may cost. | x | x |  |
 | `tools` · list. Tools of the Copilot runtime to offer with every profile, such as web_fetch. | x | x | x |
+| `programs` · ours alone: flag, by itself `false`. Let the model call its tools from a short program, and get only what that returns. | x | x |  |
 | `skill_dirs` · list. Folders that hold skills, besides the skills folder beside this file and the project's own. | x | x | x |
 | `plugins` · list. Paths of plugins, or of folders that hold some, besides those that /plugins has put in. | x | x | x |
 | `plugins_off` · list. Plugins that are switched off, by name. /plugins does the same. | x | x | x |
