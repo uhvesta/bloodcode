@@ -20,6 +20,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/ask COMMAND` | Always ask about commands that begin like this, written as for `/allow` |
 | `/deny COMMAND` | Never run them |
 | `/yolo [off]` | Run everything without asking; `off` asks again |
+| `/nightly [on\|off]` | Turn on [what we think makes the agent better](../README.md#nightly), before anybody measured it. Alone it says what that is |
 | `/settings [KEY VALUE]` | See and change the settings. A word, as in `/settings credit`, shows those that have it |
 | `/new [MESSAGE]` | Start afresh in this folder, as `/clear` does; `/resume` has this chat |
 | `/sub [MESSAGE]` | Start a new chat under this one, with an empty conversation |

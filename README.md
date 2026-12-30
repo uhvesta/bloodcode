@@ -337,9 +337,19 @@ Bloodcode knows the output of GitHub Actions, Gradle, Maven, Bazel, Blood, Cargo
 
 `output_rules` decides for single commands: `"terraform *: whole"` leaves them as they are, and `"./check.sh*: filter"` filters them also when they went well. The first that fits wins.
 
-A long text in which none of this finds its way, such as a log of your own program or a document, stays cut in the middle. With `output_reader` a small model reads all of it first and says which lines hold what: `"output_reader": "NAME low"`. It has no tools, and gets the text, the command and your last message. A text that would cost more than `output_reader_cost` (1) goes without, and so does one that takes the model longer than 20 seconds. The model that works is told that the map isn't its own and may be wrong. What the maps cost stands in `/usage` in a line of its own.
+A long text in which none of this finds its way, such as a log of your own program or a document, stays cut in the middle. With `output_reader` a small model reads all of it first and says which lines hold what: `"output_reader": "NAME low"`, or `"auto"` for the cheapest of those that Copilot calls small and names a price for. It has no tools, and gets the text, the command and your last message. A text that would cost more than `output_reader_cost` (1) goes without, and so does one that takes the model longer than 20 seconds. The model that works is told that the map isn't its own and may be wrong. What the maps cost stands in `/usage` in a line of its own.
 
 A command that was filtered says so, as in `exit 1 · the model got 4.9 kB of 19 kB`. You see all of its output as ever, and below it, once you open it, what the model got.
+
+## Nightly
+
+`/nightly on` turns on what we think makes the agent better, before anybody measured whether it does. `/nightly off` turns it off again, and `/nightly` alone says what is in it and how each stands. In a shell that is `bloodcode config nightly on`. It is off by itself, and holds for chats that you open from then on. Now it has:
+
+- `output_filter` `auto`: of [long output](#long-output) the model gets what failed and a map of what is where.
+- `output_reader` `auto`: a small model reads a long text in which that finds its way nowhere, and says which lines hold what. This uses AI credits, one at most for each text.
+- `programs`: the model can put [many calls in one program](#many-calls-in-one-program).
+
+What you set yourself holds either way, so `/settings programs off` keeps that one off. An update can change what is in it, and then the next chat that you open says so. Nothing in it changes what an agent may do, or on which machine.
 
 ## Notifications
 

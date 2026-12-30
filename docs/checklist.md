@@ -136,6 +136,7 @@ Each line has three marks:
 | `sessions/` · the conversations of the runtime, with their events; the runtime writes them, so only which there are is compared, not what is in them | x | x | ~ |
 | `trust.json` · what was trusted, file by file | x | x | x |
 | `intents.json` · with `todo.json` taken over | x | x | x |
+| `nightly.json` · ours alone: what was in nightly when its user was told last, so that an update can say what is new | x | x |  |
 | `places.json` · ours alone: the order that chats were given by hand, by what they stand under | x | x |  |
 | `intents.json.before-pages` · ours alone: the file as an earlier version kept it, before its intents became pages | x | x |  |
 | `prs/NAME.json`, `prs/NAME.sent`, `sessions/ID/prs.json` · ours alone: who has a pull request and what was said about it, the change as it was sent last, and those that go to another machine with their chat | x | x |  |
@@ -200,6 +201,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `show_credits` · flag, by itself `true`. Show what the chat and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
 | `pair` · flag, by itself `false`. Show what the agent writes beside the conversation, as it writes it. /pair opens and closes that for now. | x | x | x |
 | `status_command` · text. A shell command whose first line shows at the bottom left while nothing goes on. It gets the state of the … | x | x | x |
+| `nightly` · ours alone: flag, by itself `false`. Turn on what we think makes the agent better, before anybody measured it | x | x |  |
 | `sandbox` · flag, by itself `false`. Keep the model's commands from writing outside the project and the temporary folder. Needs bubblewrap on …; there is no bubblewrap here, so only the refusal without it is compared | x | x | ~ |
 | `sandbox_network` · flag, by itself `true`. Let commands in the sandbox use the network; compared as far as `sandbox` is | x | x | ~ |
 | `questions` · flag, by itself `true`. Let the model put a question with choices to you. | x | x | x |
@@ -294,6 +296,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/ask COMMAND` · always ask about this command | x | x | x |
 | `/deny COMMAND` · never run this command | x | x | x |
 | `/yolo [off]` · run everything without asking | x | x | x |
+| `/nightly [on\|off]` · ours alone: what is in it and how each stands, and turning it on and off | x | x |  |
 | `/settings [KEY VALUE]` · see and change the settings | x | x | x |
 | `/new [MESSAGE]` · start afresh in this folder, as /clear does; /resume has this chat | x | x | x |
 | `/sub [MESSAGE]` · start a new chat under this one, which goes on with what it does | x | x | x |
