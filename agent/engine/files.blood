@@ -5,6 +5,11 @@ namespace agent.engine
 priv const FILES_PATIENCE: u64 = 30 * rt.SECOND
 /// The longest that the end of a session waits for a copy.
 priv const LAST_COPY: u64 = 3 * rt.SECOND
+/// Where a copy takes longer than this, commands aren't held up to see what each of them changes: that
+/// shows at the end of the turn.
+priv const QUICK: u64 = 250 * rt.MILLI
+/// The longest that a command waits for the look at the files before it.
+priv const LOOK_PATIENCE: u64 = 3 * rt.SECOND
 
 /// What a piece of work on the copies is for.
 @derive(Eq, Show)
@@ -22,6 +27,10 @@ enum FileWork {
     Places
     /// What a command of session `who` changed, for somebody who looks on.
     Seen { who: str }
+    /// The files right before a command that may change some.
+    Look
+    /// What the command `call` of session `who` did to them since then.
+    Ran { who: str, call: str, since: str }
 }
 
 /// What the user was last shown about going back to `at`.
@@ -51,8 +60,13 @@ struct Files {
     branch: Option<(str, bool)> = .None
     /// The conversation that is to go on once the last turn's files are copied.
     goes: Option<str> = .None
-    /// Turns whose copy takes too long after that time for commands to wait.
-    late: Vec<(u64, u64)> = []
+    /// Work that takes too long after that time for commands to wait.
+    late: Vec<(FileWork, u64)> = []
+    /// When the work at hand began, and whether the last copy took long.
+    began: u64 = 0
+    slow: bool = false
+    /// The files as they are right before the commands that wait for that, or nothing.
+    look: str = ""
 }
 
 fn Files.new(c: agent.Config, root: str, move turns: agent.turns.Turns) -> Files needs { std.sys.Fs, std.sys.Clock } {
@@ -73,13 +87,16 @@ priv fn Files.any(f: Files, fits: FileWork -> bool) -> bool {
 priv fn Files.unsettled(f: Files) -> bool { f.off == "" && f.any { w => w is .Before { .. } || w is .After { .. } } }
 
 /// Whether commands have to wait for a copy of the files.
-fn Files.holds(f: Files) -> bool { f.any { w => w is .Before { .. } } }
+fn Files.holds(f: Files) -> bool { f.any { w => w is .Before { .. } | .Look } }
 
-priv fn Files.waits_for(f: Files, turn: u64) -> bool { f.any { w => w == FileWork.Before { turn } } }
+/// Whether it is worth while to look at the files before and after a command.
+fn Files.looks(f: Files) -> bool { f.off == "" && !f.slow }
+
+priv fn Files.waits_for(f: Files, work: FileWork) -> bool { f.any { w => w == work } }
 
 /// When a copy takes too long.
 fn Files.late_at(mut f: Files) -> Option<u64> {
-    while f.late.len() > 0 && !f.waits_for(f.late[0].0) { let _ = f.late.remove(0) ?? (0, 0) }
+    while f.late.len() > 0 && !f.waits_for(f.late[0].0) { let _ = f.late.remove(0) ?? (FileWork.Warm, 0) }
     if f.late.is_empty() { .None } else { .Some(f.late[0].1) }
 }
 
@@ -96,7 +113,8 @@ fn Files.recount(mut f: Files, points: u64) {
 /// The task for a piece of work, or nothing when there is nothing to do.
 priv fn Files.task(f: Files, w: FileWork) -> Option<agent.turns.Task> {
     match w {
-        .Warm | .Before { .. } => .Some(.Take { since: "" })
+        .Warm | .Before { .. } | .Look => .Some(.Take { since: "" })
+        .Ran { since, .. } => .Some(.Compare { since: since.clone() })
         .Seen { .. } => if f.seen == "" { .None } else { .Some(.Take { since: f.seen.clone() }) }
         .After { turn } => .Some(.Take { since: f.turns.turns[turn].before.tree.clone() })
         .Plan { at } => {
@@ -131,7 +149,9 @@ fn Engine.finish_files(mut e: Engine) needs { rt.World } {
     while true {
         let deadline: Option<u64> = match e.files.now {
             .Some(.Restore { .. }) => .None
-            .Some(.Before { .. }) | .Some(.After { .. }) => .Some(until)
+            .Some(.Before { .. }) | .Some(.After { .. }) | .Some(.Ran { .. }) => .Some(until)
+            // The copy after the turn may be behind it.
+            .Some(.Look) | .Some(.Seen { .. }) if e.files.unsettled() => .Some(until)
             _ => return
         }
         let .Some(m) = e.mail.next(deadline) else { return }
@@ -166,7 +186,7 @@ fn Engine.begin_turn(mut e: Engine) needs { rt.World } {
     if e.files.off == "" {
         let turn = e.files.turns.turns.len() - 1
         e.begin_copy(.Before { turn })
-        e.files.late.push((turn, std.sys.Clock.now() + FILES_PATIENCE))
+        e.files.late.push((.Before { turn }, std.sys.Clock.now() + FILES_PATIENCE))
     }
 }
 
@@ -185,6 +205,13 @@ fn Engine.name_turn(mut e: Engine) needs { rt.World } {
     if n == 0 || e.files.turns.turns[n - 1].event != "" || e.files.turns.turns[n - 1].after.tree != "" { return }
     e.files.turns.turns[n - 1].event = id
     if e.files.turns.turns[n - 1].before.tree != "" { e.save_turns() }
+}
+
+/// Has the files looked at right before a command.
+fn Engine.look_before(mut e: Engine) needs { rt.World } {
+    // One that waits for its turn is as good for this command too.
+    if !e.files.queue.contains(FileWork.Look) { e.files.late.push((.Look, std.sys.Clock.now() + LOOK_PATIENCE)) }
+    e.look_at(.Look)
 }
 
 /// The same, unless it waits to be done already or can't be.
@@ -219,6 +246,7 @@ priv fn Engine.next_copy(mut e: Engine) needs { rt.World } {
         }
         e.files.now = .Some(w)
         e.files.work += 1
+        e.files.began = std.sys.Clock.now()
         let j = CopyJob { takers: e.common.takers.share(), home: e.c.home.clone(), root: e.files.root.clone(), task, work: e.files.work, to: e.mail.sink() }
         match std.sys.Thread.spawn(move j, rt.named("files"), { move j => run_copy(move j) }) {
             .Ok(t) => e.crew.keep(move t)
@@ -232,6 +260,8 @@ fn Engine.let_go(mut e: Engine) needs { rt.World } {
     if e.files.holds() { return }
     let held = std.mem.replace(mut e.held, [])
     for (who, spec) in move held { e.start_job(who, spec) }
+    // It is of no use to a command that begins later.
+    e.files.look = ""
     if e.files.unsettled() { return }
     if std.mem.replace(mut e.files.branch, .None) is .Some(b) { e.branch(b.0, b.1) }
     if std.mem.replace(mut e.files.goes, .None) is .Some(to) { e.go_over(to, .None) }
@@ -240,8 +270,16 @@ fn Engine.let_go(mut e: Engine) needs { rt.World } {
 /// Copying the files takes too long for commands to wait.
 fn Engine.too_late(mut e: Engine) needs { rt.World } {
     if e.files.late.is_empty() { return }
-    let (turn, _) = e.files.late.remove(0) catch { _ => return }
-    if e.files.waits_for(turn) {
+    let (work, _) = e.files.late.remove(0) catch { _ => return }
+    if !e.files.waits_for(work) { return }
+    if work is .Look {
+        // The commands go without, and so do those after them until a copy is quick again.
+        e.files.slow = true
+        e.files.queue.retain { w => !(w is .Look) }
+        if e.files.now is .Some(.Look) { e.files.now = .None }
+        e.next_copy()
+        e.let_go()
+    } else {
         e.no_copies("copying the files takes too long", true)
         e.let_go()
     }
@@ -250,6 +288,7 @@ fn Engine.too_late(mut e: Engine) needs { rt.World } {
 fn Engine.copied(mut e: Engine, work: u64, move r: Result<agent.turns.Outcome, agent.snapshot.SnapError>) needs { rt.World } {
     if e.files.work != work { return }
     let .Some(w) = std.mem.replace(mut e.files.now, .None) else { return }
+    if w is .Before { .. } | .After { .. } | .Look { e.files.slow = std.sys.Clock.now() - e.files.began > QUICK }
     match move r {
         .Ok(o) => e.use_copy(w, o)
         .Err(err) => {
@@ -273,6 +312,7 @@ priv fn Engine.use_copy(mut e: Engine, move w: FileWork, move o: agent.turns.Out
         .Took { now, files } => {
             e.files.seen = now.tree.clone()
             match w {
+                .Look => e.files.look = now.tree
                 .Warm => { let _ = try rt.remove_file(agent.snapshot.off_mark(e.c.home, e.files.root)) }
                 .Seen { who } => if !files.is_empty() { e.show(who, .Wrote { root: e.files.root.clone(), files }) }
                 .Before { turn } => {
@@ -290,6 +330,14 @@ priv fn Engine.use_copy(mut e: Engine, move w: FileWork, move o: agent.turns.Out
                     e.save_turns()
                 }
                 _ => {}
+            }
+        }
+        .Compared { now, files, diff } => {
+            e.files.seen = now.tree
+            if w is .Ran { who, call, .. } && !files.is_empty() {
+                let what = agent.altered(call, e.files.root, files, diff)
+                if who == e.core.session { e.core.keep_altered(what) }
+                e.show(who, .Altered { what: Box.new(what) })
             }
         }
         .Planned { now, files, left } => if w is .Plan { at } {
@@ -313,7 +361,7 @@ priv fn Engine.use_copy(mut e: Engine, move w: FileWork, move o: agent.turns.Out
 
 priv fn Engine.not_copied(mut e: Engine, w: FileWork, why: str) needs { rt.World } {
     match w {
-        .Warm | .Before { .. } | .After { .. } | .Seen { .. } => {}
+        .Warm | .Before { .. } | .After { .. } | .Seen { .. } | .Look | .Ran { .. } => {}
         .Plan { at } => {
             e.files.planned = .None
             // Where nothing was done to the files since then, nothing is missing.
@@ -332,7 +380,7 @@ priv fn Engine.not_copied(mut e: Engine, w: FileWork, why: str) needs { rt.World
 
 /// From now on without copies, and if it `lasts` also in later sessions of this project.
 priv fn Engine.no_copies(mut e: Engine, why: str, lasts: bool) needs { rt.World } {
-    e.files.queue.retain { w => !(w is .Before { .. }) }
+    e.files.queue.retain { w => !(w is .Before { .. } | .Look) }
     if e.files.now is .Some(w) && w is .Before { .. } { e.files.now = .None }
     if e.files.off != "" { return }
     e.files.off = why.clone()
@@ -516,6 +564,7 @@ fn Engine.branched(mut e: Engine, move b: agent.Branched) needs { rt.World } {
     copy_all(std.path.join(from, "pills"), std.path.join(to, "pills"), agent.pills.START)
     copy_all(std.path.join(from, "pastes"), std.path.join(to, "pastes"), "")
     copy_all(std.path.join(from, "folds"), std.path.join(to, "folds"), "")
+    let _ = try rt.copy_into(std.path.join(from, "altered.json"), std.path.join(to, "altered.json"))
     let _ = try rt.copy_into(std.path.join(from, "intent.json"), std.path.join(to, "intent.json"))
     if b.rewind { e.hand_over(b.id) } else { e.instruct_too(b.id) }
     if b.start is .Some(start) {

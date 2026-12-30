@@ -793,6 +793,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `tool_output` · A piece of its output | x | x | x |
 | `tool_end` · Its result, whole, in place of the pieces | x | x | x |
 | `given` · ours alone: `id` `text`. What the model got of a long output in place of all of it | x | x |  |
+| `altered` · ours alone: `id` `root` `files` `more` `diff` `cut`. What a command did to the project's files, after its end | x | x |  |
 | `permission` · The turn waits for a `Command.Answer` with this id. `call` is the tool call it is about, `why` says why it is asked … | x | x | x |
 | `settled` · That question is answered, perhaps by another client | x | x | x |
 | `question` · The model asks the user something, or an MCP server does, and the turn waits for a `Command.Reply`. | x | x | x |
