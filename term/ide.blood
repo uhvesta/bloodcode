@@ -1,0 +1,86 @@
+/// Watches generic IDE selection files (`$IDE_SELECTION_FILE` or
+/// `${XDG_STATE_HOME:-~/.local/state}/ide-selection/*.json`) so any editor can surface its active
+/// highlighted selection as a thin pointer in the chat.
+namespace term
+
+/// Minimum interval between disk checks, in milliseconds.
+priv const IDE_POLL_MS: u64 = 350
+
+pub struct IdeWatch {
+    pub last_check: u64 = 0
+    pub active: bool = false
+    priv last_path: str = ""
+    priv last_mtime: i64 = 0
+    priv current: Option<protocol.Selection> = .None
+}
+
+pub fn IdeWatch.new() -> IdeWatch { IdeWatch {} }
+
+/// Directory where editors publish live selection files.
+pub fn ide_selection_dir(env: Map<str, str>, user_home: str) -> str {
+    if env.get_view("XDG_STATE_HOME") is .Some(dir) && dir != "" { return "$dir/ide-selection" }
+    "$user_home/.local/state/ide-selection"
+}
+
+priv fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 { return true }
+    (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+/// Polls for changes in the IDE's highlighted selection. Returns `.Some(next)` only when the
+/// selection actually changed.
+pub fn IdeWatch.poll(mut w: IdeWatch, now_ms: u64, env: Map<str, str>, user_home: str, host: str, cwd: str) -> Option<Option<protocol.Selection>> needs { std.sys.Fs, std.sys.Process } {
+    if w.last_check > 0 && now_ms < w.last_check + IDE_POLL_MS { return .None }
+    w.last_check = now_ms
+
+    // Fast path: terminal was spawned by an IDE that set IDE_SELECTION_FILE.
+    if env.lookup("IDE_SELECTION_FILE") is .Some(exact) && exact != "" {
+        w.active = true
+        let mtime = match (try std.sys.Fs.stat(exact)).ok() { .Some(st) => st.modified.ns, .None => -1 }
+        if exact == w.last_path && mtime == w.last_mtime { return .None }
+        w.last_path = exact.clone()
+        w.last_mtime = mtime
+        let next: Option<protocol.Selection> = if mtime >= 0 {
+            let raw = (try std.sys.Fs.read_text(exact)).ok() ?? ""
+            match protocol.Selection.from_ide_json(raw) {
+                .Some((sel, pid, _)) => if sel.is_active() && pid_alive(pid) && sel.matches(host, cwd) { .Some(sel) } else { .None }
+                .None => .None
+            }
+        } else { .None }
+        if next != w.current {
+            w.current = next.clone()
+            return .Some(next)
+        }
+        return .None
+    }
+
+    // Generic fallback: scan the shared ide-selection directory and pick the newest matching live IDE.
+    let dir = ide_selection_dir(env, user_home)
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else {
+        w.active = false
+        if w.current is .Some(_) {
+            w.current = .None
+            return .Some(.None)
+        }
+        return .None
+    }
+    w.active = !entries.is_empty()
+    let best: Option<protocol.Selection> = .None
+    let best_updated: u64 = 0
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let full = std.path.join(dir, e.name)
+        let .Some(raw) = (try std.sys.Fs.read_text(full)).ok() else { continue }
+        let .Some((sel, pid, updated)) = protocol.Selection.from_ide_json(raw) else { continue }
+        if !sel.is_active() || !pid_alive(pid) || !sel.matches(host, cwd) { continue }
+        if best is .None || updated >= best_updated {
+            best = .Some(sel)
+            best_updated = updated
+        }
+    }
+    if best != w.current {
+        w.current = best.clone()
+        return .Some(best)
+    }
+    .None
+}
