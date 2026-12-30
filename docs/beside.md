@@ -109,6 +109,7 @@ Everything the documentation of GitHub Copilot CLI (1.0.129) and Claude Code (2.
 | Chats on another machine | Yes | `bloodcode --host me@box`: the window here, the chat there, over `ssh`; a cut wire loses nothing |
 | Several machines at once | Yes | `/machine me@box`: their chats in one list with those here |
 | Moving a chat to another machine | Yes | `/move box`: the conversation and the code as it stands, over `ssh`, with nothing pushed anywhere. Off until you turn it on |
+| An agent that starts a chat on another machine | Yes | When you ask for it and say yes in your window, in a folder that is there. Off until you turn it on |
 | A server for other front ends | Yes | [docs/rpc.md](rpc.md) |
 | Agent Client Protocol, SDKs in other languages, editor plugins | No | The server is a few JSON lines over a socket |
 | Output that fits a JSON schema | No | Ask for JSON in the message and check it in the script |

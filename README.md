@@ -389,6 +389,17 @@ A chat that is working moves once its turn is over, or you stop the turn. One th
 
 `BLOODCODE_SSH` names another `ssh`, or gives it options, as in `BLOODCODE_SSH="ssh -i ~/.ssh/work"`. On a machine that ends all you started when you sign out, `loginctl enable-linger` lets a turn go on without you.
 
+### Starting a chat on another machine
+
+"Start a session on `box` that runs the Linux tests" has the agent start one there. This is off until you want it: `/settings start_elsewhere on` in a chat of each of the two machines, or `bloodcode config start_elsewhere on` in a shell there, turns it on for chats that begin after that. It has to be on on both.
+
+- **Your window does it.** It asks you before each start, with the machine, the folder and the whole task, also in a chat that otherwise runs everything without asking, and no rule answers for you. It has to be connected to both machines, and only for the start: from then on the chat works there by itself. It stands in the list under its machine.
+- **It works in a folder that is there already**, by itself at the same place in your home directory as here. Nothing is copied, so it doesn't see work that you haven't pushed. To take code along, [move a chat](#moving-a-chat) instead.
+- **It may do no more than the chat that started it**, nor more than the settings of its own machine say, and it keeps what that chat forbids or asks about.
+- **Nothing comes back by itself.** You read the result in that chat, as with any other that an agent starts here.
+
+Sub-agents always stay on the machine of their chat.
+
 ## Sub-agents
 
 The model can hand a task to a sub-agent, which has a context of its own and reports back, so a long search costs the conversation only its result. Up to six work at once. A sub-agent has the tools for its model but not `ask`, and its commands go through the same permissions, hooks and limits as the model's own. What it does shows under its task, and a click opens it. It is a chat of its own in the tree: once it has given its result you can open it and go on with it by itself. Those that you never touch go to the archive when your next turn is over.

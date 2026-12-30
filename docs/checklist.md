@@ -225,6 +225,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `check_intents` · ours alone: flag, by itself `true`. Another agent tries what was made before it comes to its user | x | x |  |
 | `machines` · list. Other machines whose chats show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
 | `move_sessions` · flag, by itself `false`. Let chats move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
+| `start_elsewhere` · ours alone: flag, by itself `false`. Let a chat start another one on another machine when its user asks for it. The window asks before each start. | x | x |  |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
 | `prompt_file` · text. A file whose text replaces the prompt of every profile for chats. To change tools as well, write a profile. | x | x | x |
 | `runtime` · text. The path of the copilot-runtime program. Empty takes the one that bloodcode setup has put in. | x | x | x |
@@ -749,6 +750,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.unschedule` · `id` | x | x | x |
 | `session.usage` · Asks for a `spending` event: what this session used, part by part | x | x | x |
 | `session.within` · What waits for a sub-agent that works is taken back, taken away or sent now: `command` is `Command.TakeBack` … | x | x | x |
+| `session.start` · ours alone: starts a session that a chat on another machine wants here: `session`, `title` and `cwd` | x | x |  |
+| `session.started` · ours alone: what came of a start on another machine, which the client saw to | x | x |  |
 | `session.wrap_up` · Has the agent say where things stand and stop, as when its credits are used up | x | x | x |
 | `session.yolo` · The same with `all` or `ask`, for a front end that knows no more than that | x | x | x |
 | `about.change` · What is kept about the session now, which `session.list` has as `about`. It is for people: the model gets none of it … | x | x | x |
