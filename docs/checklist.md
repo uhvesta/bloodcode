@@ -192,7 +192,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `langserve_python` · text, by itself `certain`. What langserve says of Python: certain (what is surely wrong), or all that a type checker says. |  | x | x |
 | `langserve_rust` · flag, by itself `true`. Whether langserve looks for problems in Rust. |  | x | x |
 | `langserve_speed` · text, by itself `balanced`. What langserve may take for a review: efficient (less memory), balanced, or instant (all it can get, and answers sooner). |  | x | x |
-| `langserve_languages` · list. The languages that langserve looks at in a review. Empty is all. |  | x | x |
+| `langserve_languages` · list. The languages that langserve looks at. Empty is all. |  | x | x |
 | `colorblind` · flag, by itself `false`. Blue and orange in place of green and red. | x | x | x |
 | `details` · text, by itself `gathered`, which is ours alone. How much shows of what a tool did: gathered (what went well shares one line, and a click opens it), output, folded, some or all. | x | x | x |
 | `editor_mode` · text, by itself `plain`. The keys of the message box: plain, or vim with its insert and normal mode. | x | x | x |
@@ -214,6 +214,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `output_reader` · ours alone: text. With `output_filter`: a small model that says what is where in long texts in which nothing else finds its way. | x | x |  |
 | `output_reader_cost` · ours alone: number, by itself `1`. Most AI credits that one such map may cost. | x | x |  |
 | `tools` · list. Tools of the Copilot runtime to offer with every profile, such as web_fetch. | x | x | x |
+| `errors_after_edits` · ours alone: flag, by itself `true`. Tell the model at once of errors that its change to a file brings anywhere in the project. | x | x |  |
 | `programs` · ours alone: flag, by itself `false`. Let the model call its tools from a short program, and get only what that returns. | x | x |  |
 | `skill_dirs` · list. Folders that hold skills, besides the skills folder beside this file and the project's own. | x | x | x |
 | `plugins` · list. Paths of plugins, or of folders that hold some, besides those that /plugins has put in. | x | x | x |

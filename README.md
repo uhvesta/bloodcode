@@ -505,6 +505,12 @@ Bloodcode knows the tools of a server that isn't running from the last time that
 
 What a project brings is loaded only once you trust it, with `/trust` or `--trust`, because it can start programs and tell the model what to do. When its settings, hooks, MCP servers, tools or plugins are other ones later, or a script in the project that one of them names, after a `git pull` for example, Bloodcode names the files and leaves all of those out until you say `/trust` again. What such a script runs in turn isn't looked at, nor one that Git doesn't have, which was made on your machine.
 
+### Errors that an edit brings
+
+After each `edit` or `write` of the model, [langserve](https://github.com/uhvesta/langserve) looks at what the change breaks in the whole project, and the model hears of it with the result: `pay.py:1: 'total' is not defined in 'cart'`, for instance, when it renamed that in `cart.py`. It is told of new errors alone, ten at most, and of no warnings, and a line in the chat says so to you. Of several edits that it makes at once, the last one brings the answer for all.
+
+langserve has errors for Go, Rust, Python, Java, Starlark, YAML, JSON, TOML, Bash and Terraform, but not for TypeScript and JavaScript, and says less than a compiler does, so the model still has to build and test. What commands change isn't looked at. An edit waits four seconds for it at most; where that was too short twice in a row, the session goes on without. `"errors_after_edits": false` turns it off, and `langserve_languages`, `langserve_python` and `langserve_rust` say what it looks for, here and in reviews.
+
 ### Many calls in one program
 
 `"programs": true` gives the model Copilot's tool `run_program`, which GitHub calls programmatic tool calling and has as a preview. The model writes a short JavaScript program that calls `bash`, `mcp` and its other tools, goes through what they give, and returns only what matters. That saves tokens and time where many calls of MCP servers belong together, such as page after page of a list. For commands alone `bash` does the same without it. The tool costs about a thousand tokens at the beginning of every chat, so it is off by itself.
