@@ -27,7 +27,7 @@ bloodcode config profile lean                           # every new session; aut
 bloodcode config profile_rules 'local-*: lean, big-mini: full'   # by the model's name, before anything else
 ```
 
-`/profile` lists them, and `/profile NAME` starts a new chat with one. With `--profile`, a chat that is resumed changes to it.
+`/profile` lists them. `/profile NAME` changes the chat that you are in: what was said stays, and from your next message on it has the prompt and the tools of that profile, and its `model` if it names one. The file is read again, so after a change to it the same line brings that in. The provider reads the whole conversation anew after a change, which costs more once. `/profile new NAME` starts a new chat with one. With `--profile`, a chat that is resumed changes to it.
 
 ## Other kinds of chats
 
@@ -107,6 +107,7 @@ Tools:
 | `tools` | `bash`, `read`, `edit`, `write`, `agent` and `ask` are Bloodcode's. `custom` stands for all tools of your own and `mcp` for all of your MCP servers; to pick from them, name a tool, `SERVER/*` or `SERVER/TOOL`. Any other name is a tool of the Copilot runtime, such as `grep` or `web_fetch`. |
 | `models` | The models it is picked for by itself: names, patterns with `*`, or `small`. Your own profiles come before a project's, and those before the built-in ones; the first that fits wins. With `of`, it is one for that kind of chat, and otherwise for chats. Without it, a profile is a kind of its own, used where you name it. |
 | `model`, `effort` | What a new chat of this kind begins with. |
+| `subagents` | The profiles that its agent may pick for a sub-agent, such as `[full, scout]`. The first is what one goes by when none is picked. Without this key a sub-agent goes by the profile that you named for the chat, or else by the one for its model, and the agent may pick from the profiles that you added. |
 | `offered` | Where a kind of your own is there to be picked: `chat`, `review` or `both` (the default). |
 | `without` | What the prompt leaves out after the text: `skills`, `instructions` or both. |
 | `context` | `kept` (the default) leaves the context alone, and a long conversation is summed up. With `edited`, the conversation is written to a file before each command and each use of a tool for files, and the model may change that file. **Each change waits for your yes** before the model sees any of it: you are shown what it takes out, changes and adds, with the sizes. That holds in every permission mode and in autopilot, and no rule, setting, hook or project lifts it; "always" isn't among the answers. After a no the context is as it was, and the model goes on. Where nobody is there to ask, the answer is no: with `-p`, in a sub-agent, for a message on a schedule, and with permissions set to `never`. The prompt has to name the file, as `$BLOODCODE_CONTEXT` or `{context}`. |
@@ -117,6 +118,41 @@ Tools:
 In the text, `{tools}` becomes a line for each tool, for a model that does better with a list than with the descriptions alone, which it gets anyway. After it come the folder, the skills and the instructions of the project, whatever the profile. In a text of yours `{context}` becomes the path of the file, which is another one in each chat. Commands also find it in `$BLOODCODE_CONTEXT`, which is only set with `context: edited`. A prompt that names the variable is the same in all chats and sub-agents of a folder, which then share what the provider has cached.
 
 The setting `prompt_file` replaces the text of every profile for chats and leaves their tools as they are.
+
+## A profile that leads others
+
+A chat can work in one way and its sub-agents in others. This is `~/.bloodcode/profiles/lead.md`:
+
+```markdown
+---
+description: Plans, and hands the work to sub-agents
+model: gemini-4-neon
+tools: [agent, read, ask]
+subagents: [full, scout]
+---
+You lead. Split the work, pick a profile for each part, and check what comes back.
+```
+
+And this `scout.md`, for sub-agents that only look:
+
+```markdown
+---
+description: Finds things and changes nothing
+model: claude-haiku-5.5
+tools: [read, bash]
+---
+You find what you are asked for, and say where it is.
+```
+
+`bloodcode --profile lead` starts with it. Its agent sees what each of the two is for, and for each sub-agent it can
+
+- pick one of them, with `profile`. It has the tools and the text of that, and its `model` if it names one.
+- write instructions for that one alone, with `prompt`.
+- leave it only some of the tools of its profile, with `tools`.
+
+So it can put one together for a single task, and never one with more tools than the profile has. What it leaves a sub-agent holds for those further down too. You can ask for any of it in words: "have a scout look for it, with nothing but `read`". The same is asked about before it runs as in the chat.
+
+Sub-agents have only the MCP servers that the chat has, so one that they need has to be among the `tools` here. One that you go on with later as a chat of its own has all tools of its profile.
 
 ## A tool
 

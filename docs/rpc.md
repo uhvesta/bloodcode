@@ -59,6 +59,60 @@ The kinds are `builds`, `copies` and `mirrors`, which come back when something n
 
 `storage.clean` takes no paths. The server knows by a mark what it measured, and looks at it once more right before it goes: whether it still lies in the folder where its kind does, without a link on the way, is the same folder or file as then, and has nobody at work in it. It is moved into `going/` in one step and deleted there, so that nothing is left half gone where it was; what a crash leaves in `going/` goes when the server starts again. Links in it are deleted, and never what they lead to.
 
+## Following along
+
+For an editor, or anything else that shows what the agents of a session do to files while they do it. One request, and the server tells each step as one event, with the path, the lines, the change and the reason. Nobody has to put together half-written calls or compare files. The desktop app's pane is a client of the same.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `session.follow` | `session`, `on`, `last` (optional) | With `on`, this client gets the events `step` and `typing` of the session from here on, and `stopped` when it closes. The answer has what was done before, as `session.steps` gives it, so that nothing is missed in between. It needs no `session.open` of its own, but the session has to be open |
+| `session.steps` | `session`, `last` (200 unless said, 1000 at most), `before` (the `id` of a step) | `cwd`, `steps`, the oldest first, and `more` if there are some before them. For a chat that was just opened again it is answered once all of it is read. Each is the same object as the `params` of a `step` event, but for `session`. This is what a replay plays |
+
+`step` is something that an agent does. The same `id` comes again as more is known, and the latest holds:
+
+| Field | |
+|---|---|
+| `id`, `agent` | `agent` is the call that started the sub-agent whose step it is, and is missing for the session's own agent |
+| `does` | `read`, `edit`, `write`, `run` (a command), or, for a file that a command changed, `change` or `delete` |
+| `state` | `writing` (the model still writes the call), `running`, `done` or `failed` |
+| `path` | The whole path. A `run` has none |
+| `from`, `to` | The lines that are read, from 1. Without them it is the whole file, and with only `from` it goes to the end |
+| `why` | What the agent said right before, or else thought, 600 bytes at most. Missing if it said nothing |
+| `command` | The command, where one did it |
+| `diff` | What it changed: the hunks of a unified diff, from the first `@@` on. `@@ @@` without numbers begins one of which only the text is known, not the lines. Missing where nothing of it was kept, see below |
+| `by` | `user` for what isn't the agent's doing: a file that a client wrote with `file.write`, or a command that the user ran, and what it changed |
+| `at`, `ms` | When it was told, in milliseconds of Unix time, and how long it took. Steps of which only the conversation is left have neither |
+
+`typing` is an edit as it is written, some letters at a time: `id` of the step, `path`, `edit` (which of its replacements), `text` (what is added now), `whole` once that was the last of it, and the first time `old`, the text that it takes the place of. Without `old` it is the whole file. The file on disk changes when the step is `done`.
+
+Commands such as `cat` and `sed -n 10,40p` count as reads of their files. Of any other command nobody can tell what it reads, so it is a `run`. What commands change is found by comparing the files after each of them, while somebody follows or steps are kept; two commands that end at nearly the same time can be told as one, and the `diff` of a command that comes right after an edit of the same file can have that edit in it. Files that Git ignores aren't looked at.
+
+Steps are kept, whether or not anybody follows: each is written to `sessions/ID/steps.jsonl` as it ends, so a chat that is over can be played back later. `session.open` with `resume` opens it, and `session.steps` has all of it, page by page with `before`. How it was typed isn't kept. A diff over 128 KB is left out, and so is any of a file whose name says that it holds keys or passwords. Once the file has 4 MB its older half goes. For what isn't in it, such as chats from before there was one, the conversation still tells the reads, edits, commands and reasons, and for an edit the old and the new text; not what commands changed, and not what `write` wrote. A chat that goes on from another, by a fork or a rewind, has the steps up to there. The setting `keep_steps` `false` keeps none, in chats that are opened from then on.
+
+To share the work, an editor saves with `file.write` and the `stamp` it read. If the agent changed the file meanwhile, nothing is lost: the answer is `changed`, with what is there now. The other way around the agent is refused, and told to read the file again. Everybody who follows a session that works in that folder gets a `step` with `by`. `session.prompt` tells the agent something, `session.abort` stops it.
+
+A listener, whole:
+
+```python
+import json, os, socket, sys
+
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.path.expanduser("~/.bloodcode/server.sock"))
+s.sendall(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "session.follow",
+                      "params": {"session": sys.argv[1], "on": True}}).encode() + b"\n")
+for line in s.makefile(encoding="utf-8"):
+    m = json.loads(line)
+    if "error" in m:
+        sys.exit(m["error"]["message"])
+    steps = m["result"]["steps"] if m.get("id") == 1 else [m["params"]] if m.get("method") == "event" else []
+    for e in steps:
+        if e["event"] == "step":
+            print(e["state"], e["does"], e.get("path") or e.get("command"), e.get("from", ""), "-", e.get("why", ""))
+            print(e.get("diff", ""), end="\n" if "diff" in e else "")
+```
+
+`session.list` has the ids of the sessions, with the folder of each and whether it is `open`.
+
 ## Beside a session
 
 | Method | Parameters | Result |
@@ -77,7 +131,7 @@ The kinds are `builds`, `copies` and `mirrors`, which come back when something n
 
 The events, which come like those of a session:
 
-- `writing`: `call`, `tool`, `piece`, the next part of the JSON that the model writes as a call's arguments, before the call is made. `wrote`: `root` and `files`, what a command changed.
+- `writing`: `call`, `tool`, `piece`, the next part of the JSON that the model writes as a call's arguments, before the call is made. `wrote`: `root`, `files` and `diff`, what a command changed. Both are what [following](#following-along) is made of; a new client is better off with that.
 - `shell_output`: `shell`, `data` in Base64, `at` (all that was written up to here), and `anew` if it doesn't go on from the last piece. `shell_ended`: `shell`.
 
 ## Plugins and skills
@@ -254,6 +308,7 @@ Commands all take `session`:
 | `session.quota` | | Asks for a `quota` event: what the account has used |
 | `session.usage` | | Asks for a `spending` event: what this session used, part by part |
 | `session.model` | `id`, `effort` (optional) | Changes the model. `:long` behind the `id` means its long context |
+| `session.profile` | `name` | Goes on with this profile from the next message on: its prompt, its tools, and the model that it names. What was said stays |
 | `session.compact` | `focus`, `with`, `label`, `from`, `to`, `show` (all optional) | Puts the conversation aside, with a summary that keeps what `focus` says, or with the text `with`, in its place. `from` and `to` are messages of `points`: the part begins with the one and ends before the other. With `show` the summary is only written, and comes as `draft` |
 | `session.read_pill` | `id` | What a pill holds, answered by `pill_read` |
 | `session.checkpoints` | | Asks for a `checkpoints` event: the summary of each compaction |

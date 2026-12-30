@@ -4,6 +4,9 @@ namespace view.pair
 /// Files of one command that are opened.
 priv const MOST: u64 = 12
 
+/// So many steps are kept for playing them back.
+priv const MOST_STEPS: u64 = 1000
+
 @derive(Eq, Show)
 pub enum Pairing {
     /// Opens the view, or closes it.
@@ -22,6 +25,18 @@ pub enum Pairing {
     Still
     /// Goes along with this sub-agent, or with the session's own agent.
     Of(Option<str>)
+    /// The steps that were done before anybody followed.
+    Steps(Result<std.json.Value, str>)
+    /// Plays the steps back, or holds that. From what goes on now it begins at the first.
+    Play
+    /// Goes on in what is played back.
+    Beat
+    /// To the step before, or the next.
+    Turn { back: bool }
+    /// Faster, up to four times, and then as at first.
+    Speed
+    /// Leaves what is played back, for what goes on now.
+    Now
     /// What the server says of a file.
     Read { path: str, answer: Result<std.json.Value, str> }
 }
@@ -53,8 +68,13 @@ pub struct Pair {
     priv asked: Set<str> = Set.new()
     /// Changes when the place that the agent is at is to be in view.
     pub moved: u64 = 0
+    /// What the agent did, each step as it is by now, and what is played back of it.
+    pub steps: Vec<protocol.FollowStep> = []
+    pub back: Option<view.replay.Replay> = .None
     /// What the settings said last of whether it is open.
     priv set: str = ""
+    /// The folder that paths count from.
+    priv cwd: str = ""
 }
 
 pub fn Pair.new() -> Pair { Pair {} }
@@ -70,7 +90,7 @@ priv fn Pair.of(mut p: Pair, path: str) -> u64 {
 }
 
 priv fn Pair.went(mut p: Pair, at: u64) {
-    if !p.follow { return }
+    if !p.follow || p.back is .Some(_) { return }
     p.at = at
     p.moved += 1
 }
@@ -83,10 +103,60 @@ priv fn Pair.want(mut p: Pair, at: u64) {
 
 priv fn Pair.stay_within(mut p: Pair) { p.at = std.num.min(p.at, p.docs.len().saturating_sub(1)) }
 
+/// The step that shows: the one that is played back, or the last.
+pub fn Pair.step(p: Pair) -> Option<view protocol.FollowStep> from { p } {
+    if p.back is .Some(r) { return p.steps.get_view(r.at) }
+    if p.steps.is_empty() { .None } else { p.steps.get_view(p.steps.len() - 1) }
+}
+
+/// The document that shows: what is typed again, or a file.
+pub fn Pair.shown(p: Pair) -> Option<view view.doc.Doc> from { p } {
+    if p.back is .Some(r) { if r.types() { return .Some(r.doc) } }
+    p.docs.get_view(p.at)
+}
+
+/// Takes in a step. With `live` it goes to where that is.
+priv fn Pair.take_step(mut p: Pair, s: protocol.FollowStep, cwd: str, live: bool) {
+    if p.steps.find_index({ o => o.id == s.id }) is .Some(at) { p.steps[at] = s.clone() }
+    else {
+        p.steps.push(s.clone())
+        if p.back is .None && p.steps.len() > MOST_STEPS { let _ = try p.steps.remove(0) }
+    }
+    if live && s.does == "read" && s.state == "running" && p.follow && p.back is .None { p.look_at(s, cwd) }
+}
+
+/// Opens what a step reads, in the place of the last that was only read.
+priv fn Pair.look_at(mut p: Pair, s: protocol.FollowStep, cwd: str) {
+    let path = "${text.strip_prefix(s.path, "$cwd/") ?? s.path}"
+    if p.where_is(path) is .None {
+        p.docs.retain({ d => !d.glance })
+        p.stay_within()
+    }
+    let new = p.where_is(path) is .None
+    let at = p.of(path)
+    if new { p.docs[at].glance = true }
+    p.docs[at].seen()
+    p.docs[at].reads = .Some(text.Span { from: s.from.saturating_sub(1), to: if s.to == 0 { std.u64.MAX } else { s.to } })
+    p.want(at)
+    p.at = at
+    p.moved += 1
+}
+
+/// Has the file of the step that is played back in view, where there is nothing to type.
+priv fn Pair.show_step(mut p: Pair, cwd: str) {
+    p.moved += 1
+    let .Some(r) = p.back else { return }
+    if r.types() || r.at >= p.steps.len() { return }
+    let s = p.steps[r.at].clone()
+    if s.path != "" && s.does != "delete" { p.look_at(s, cwd) }
+}
+
 /// Takes in what happened in the session. `cwd` is the folder that paths count from.
 pub fn Pair.happened(mut p: Pair, h: protocol.Happened, cwd: str) {
     if h.agent != p.agent { return }
+    p.cwd = cwd.clone()
     match h.event {
+        .Step { step } => p.take_step(step.view().to_owned(), cwd, true)
         .Writing { call, tool, piece } => p.act(.Piece { call: call.clone(), tool: tool.clone(), piece: piece.clone() })
         .ToolEnd { id, ok, .. } => p.act(.Over { call: id.clone(), saved: ok })
         .Idle { .. } => p.act(.Still)
@@ -98,6 +168,8 @@ pub fn Pair.happened(mut p: Pair, h: protocol.Happened, cwd: str) {
                 if n > MOST { break }
                 let full = "$root/${f.path}"
                 let at = p.of((text.strip_prefix(full, "$cwd/") ?? full).to_owned())
+                p.docs[at].glance = false
+                p.docs[at].reads = .None
                 p.want(at)
                 p.went(at)
             }
@@ -137,6 +209,7 @@ pub fn Pair.act(mut p: Pair, move it: Pairing) {
             if on { p.went(p.docs.find_index({ d => d.pending() }) ?? p.at) }
         }
         .Front(at) => {
+            if p.back is .Some(_) { p.back = .None }
             if at < p.docs.len() && at != p.at {
                 p.at = at
                 p.follow = false
@@ -145,6 +218,28 @@ pub fn Pair.act(mut p: Pair, move it: Pairing) {
         .File { path, text } => p.take_file(path, text)
         .Read { path, answer } => p.take_read(path, answer)
         .Still => p.hold_still()
+        .Steps(answer) => if answer is .Ok(v) {
+            p.cwd = v.text("cwd").to_owned()
+            // What came since stands after them.
+            let since = std.mem.take(mut p.steps)
+            for x in serde.items_of(v.under("steps")) {
+                if protocol.Happened.from_value(x) is .Some(h) && h.agent == p.agent && h.event is .Step { step } { p.steps.push(step.view().to_owned()) }
+            }
+            let cwd = p.cwd.clone()
+            for s in since { p.take_step(s, cwd, false) }
+        }
+        .Play => p.play()
+        .Beat => p.beat()
+        .Turn { back } => p.turn(back)
+        .Speed => if move std.mem.replace(mut p.back, .None) is .Some(r) {
+            r.speed = if r.speed >= 4 { 1 } else { r.speed * 2 }
+            p.back = .Some(r)
+        }
+        .Now => {
+            p.back = .None
+            p.follow = true
+            p.moved += 1
+        }
         .Of(agent) => {
             p.hold_still()
             p.agent = agent
@@ -152,6 +247,53 @@ pub fn Pair.act(mut p: Pair, move it: Pairing) {
         .Piece { call, tool, piece } => p.take_piece(call, tool, piece)
         .Over { call, saved } => p.end_call(call, saved)
     }
+}
+
+/// The steps that are over, which can be played back.
+priv fn Pair.over(p: Pair) -> u64 {
+    let n = p.steps.len()
+    while n > 0 && !view.replay.shows(p.steps[n - 1]) { n -= 1 }
+    n
+}
+
+priv fn Pair.play(mut p: Pair) {
+    if p.over() == 0 { return }
+    let cwd = p.cwd.clone()
+    match move std.mem.replace(mut p.back, .None) {
+        .Some(r) => {
+            r.plays = !r.plays
+            // At the very end it begins anew, and else where it stands.
+            if r.plays { r.go(p.steps, if r.at + 1 >= p.steps.len() { 0 } else { r.at }) }
+            p.back = .Some(r)
+        }
+        .None => {
+            let r = view.replay.Replay.new(0, true)
+            r.go(p.steps, 0)
+            p.back = .Some(r)
+        }
+    }
+    p.show_step(cwd)
+}
+
+priv fn Pair.beat(mut p: Pair) {
+    let .Some(r) = move std.mem.replace(mut p.back, .None) else { return }
+    let was = r.at
+    r.beat(p.steps)
+    let went = r.at != was
+    p.back = .Some(r)
+    let cwd = p.cwd.clone()
+    if went { p.show_step(cwd) } else { p.moved += 1 }
+}
+
+priv fn Pair.turn(mut p: Pair, back: bool) {
+    let n = p.over()
+    if n == 0 { return }
+    let r = match move std.mem.replace(mut p.back, .None) { .Some(r) => r, .None => view.replay.Replay.new(n, false) }
+    r.plays = false
+    r.go(p.steps, if back { r.at.saturating_sub(1) } else { std.num.min(r.at + 1, n - 1) })
+    p.back = .Some(r)
+    let cwd = p.cwd.clone()
+    p.show_step(cwd)
 }
 
 priv fn Pair.hold_still(mut p: Pair) {
@@ -163,7 +305,17 @@ priv fn Pair.take_file(mut p: Pair, path: str, content: str) {
     let known = if p.where_is(path) is .Some(at) { !p.docs[at].is_blank() } else { false }
     let at = p.of(path)
     let was = p.docs[at].place()
-    if known { p.docs[at].renewed(content) } else { p.docs[at] = view.doc.Doc.new(path, content) }
+    if known { p.docs[at].renewed(content) } else {
+        let d = view.doc.Doc.new(path, content)
+        d.reads = p.docs[at].reads
+        d.glance = p.docs[at].glance
+        p.docs[at] = d
+    }
+    // What it reads isn't new, and can only be gone to now that it is there.
+    if p.docs[at].reads is .Some(_) {
+        p.docs[at].seen()
+        if p.follow && p.at == at { p.moved += 1 }
+    }
     for i in 0..p.calls.len() { p.write(i) }
     if p.at == at && p.docs[at].place() != was { p.went(at) }
 }
@@ -216,6 +368,8 @@ priv fn Pair.write(mut p: Pair, call: u64) {
         p.want(at)
     }
     let .Some(at) = p.where_is(path) else { return }
+    p.docs[at].glance = false
+    p.docs[at].reads = .None
     let found = false
     let writes = p.calls[call].args.writes(p.calls[call].tool)
     for nth in 0..writes.len() {

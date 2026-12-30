@@ -144,6 +144,7 @@ Each line has three marks:
 | `sessions/ID/folds/*.md` · ours alone: what was folded away on the page of an intent | x | x |  |
 | `sessions/ID/versions.json` · ours alone: the versions of the page of an intent | x | x |  |
 | `sessions/ID/started.md` · ours alone: the page as its user stands behind it, for the model that judges a piece | x | x |  |
+| `sessions/ID/steps.jsonl` · ours alone: what was done to files in a chat, a line for each step, for playing it back | x | x |  |
 | `snapshots/` · copies of a project's files, in Git | x | x | x |
 | `moves/` · chats under way to another machine | x | x | x |
 | `spaces/` · folders that were made for chats | x | x | x |
@@ -200,6 +201,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `paste_pill` · number, by itself `10`. How many lines a pasted text may have before it shows as one pill that opens on a click; a hundred characters … | x | x | x |
 | `show_credits` · flag, by itself `true`. Show what the chat and each turn took, in AI credits, or in tokens where Copilot tells no credits. /usage … | x | x | x |
 | `pair` · flag, by itself `false`. Show what the agent writes beside the conversation, as it writes it. /pair opens and closes that for now. | x | x | x |
+| `keep_steps` · ours alone: flag, by itself `true`. Keep with each chat what was done to files in it, also by its commands, with the changes | x | x |  |
 | `status_command` · text. A shell command whose first line shows at the bottom left while nothing goes on. It gets the state of the … | x | x | x |
 | `nightly` · ours alone: flag, by itself `false`. Turn on what we think makes the agent better, before anybody measured it | x | x |  |
 | `sandbox` · flag, by itself `false`. Keep the model's commands from writing outside the project and the temporary folder. Needs bubblewrap on …; there is no bubblewrap here, so only the refusal without it is compared | x | x | ~ |
@@ -344,7 +346,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/add-dir FOLDER` · another folder that belongs to the work | x | x | x |
 | `/skills [add SOURCE\|on NAME\|off NAME]` · the skills: run, add, switch, update, remove (/NAME runs one) | x | x | x |
 | `/agents [NAME]` · list the named agents, or start a new chat as one | x | x | x |
-| `/profile [NAME]` · list the profiles, or start a new chat with one | x | x | x |
+| `/profile [[new] NAME]` · list the profiles, or go on with another one, here or in a new chat | x | x | x |
 | `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` · the model, tools and prompt of each kind of chat: chats, side and intent chats, @ask and your own | x | x | x |
 | `/plugins [add SOURCE\|remove NAME\|on NAME\|off NAME]` · the plugins: see, add, update, switch, remove | x | x | x |
 | `/use-config [copilot\|claude\|agy [off]]` · what is set up in another program: see it, use it, stop using it; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
@@ -724,8 +726,11 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.mcp_switch` · Turns a server on or off for good, in every session, or with an empty `name` all of them. The settings `mcp_off` and … | x | x | x |
 | `session.mode` · How it goes about a message | x | x | x |
 | `session.model` · Changes the model. `:long` behind the `id` means its long context | x | x | x |
+| `session.profile` · Goes on with this profile from the next message on: its prompt, its tools, and the model that it names. What was said stays | x | x | x |
 | `session.models` · Asks for a `models` event: once as it is known, twice as it was and as it is, or only what is new | ~ | x | x |
 | `session.open` · `session`, `joined`, and `intent` for one that has an intent | x | x | x |
+| `session.follow` · This client gets the events `step` and `typing` of the session, or no longer. The answer has the steps so far | x | x |  |
+| `session.steps` · What the agents did so far, in pages from the end, for playing it back | x | x |  |
 | `session.pair` · This client gets the events `writing` and `wrote` of the session, or no longer. Nothing is sent or worked out for them … | x | x | x |
 | `session.permissions` · What runs without asking | x | x | x |
 | `session.plan` · Asks for a `plan` event: what going back would do to the files. `at` is a message, or `back` for the last rewind | x | x | x |
@@ -838,6 +843,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `checkpoints` · The summaries of all that was compacted, the oldest first. | x | x | x |
 | `context` · The profile is the one that the session keeps | x | x | x |
 | `pull` · The pull request that the session is about, and what is new there. | x | x | x |
+| `step` · What an agent does to a file, or the command that it runs, with the reason and the change. Only to who follows | x | x |  |
+| `typing` · An edit as it is written, some letters at a time. Only to who follows | x | x |  |
 | `writing` · The model writes the arguments of a call that isn't made yet: the next `piece` of their JSON. Like `Event.Wrote` it … | x | x | x |
 | `wrote` · Files that a command changed, by their paths from `root`. | x | x | x |
 | `shell_output` · What a shell of the user's own wrote, in Base64, up to the byte `at` of all it ever wrote. With `anew` it doesn't go on … | x | x | x |

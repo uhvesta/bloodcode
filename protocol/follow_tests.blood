@@ -1,0 +1,155 @@
+namespace protocol.follow.tests
+
+priv fn on(mut f: protocol.Follower, e: protocol.Event) -> Vec<protocol.Event> { [h.event.clone() for h in f.takes(protocol.Happened.of(e.clone()), 7)] }
+
+priv fn start(id: str, tool: str, args: str) -> protocol.Event { .ToolStart { id: id.clone(), tool: tool.clone(), args: args.clone() } }
+
+priv fn end(id: str, ok: bool, output: str) -> protocol.Event { .ToolEnd { id: id.clone(), ok, output: output.clone(), ms: 5 } }
+
+priv fn only(all: Vec<protocol.Event>) -> protocol.FollowStep {
+    assert all.len() == 1
+    if all[0] is .Step { step } { step.view().to_owned() } else { protocol.FollowStep {} }
+}
+
+test "a read says which lines of which file, and why" {
+    let f = protocol.Follower.new("/w", 3)
+    assert on(mut f, .Delta { text: "Let me look " }).is_empty()
+    assert on(mut f, .Delta { text: "at the cart." }).is_empty()
+    let s = only(on(mut f, start("1", "read", "src/a.rs, lines 3 to 9")))
+    assert s == protocol.FollowStep { id: "1", does: "read", state: "running", path: "/w/src/a.rs", from: 3, to: 9, why: "Let me look at the cart.", at: 7 }
+    let s = only(on(mut f, end("1", true, "fn a() {}")))
+    assert (s.state, s.ms) == ("done", 5)
+    // A second one for the same reason still has it, and what is said next is a new one.
+    assert only(on(mut f, start("2", "read", "b.rs, from line 4"))).why == "Let me look at the cart."
+    let _ = on(mut f, .Answer { text: "Now the tests." })
+    let s = only(on(mut f, start("3", "read", "/etc/hosts")))
+    assert (s.why, s.path, s.from) == ("Now the tests.", "/etc/hosts", 0)
+}
+
+priv fn one(c: str) -> Vec<(str, str, u64, u64)> { [(s.does.clone(), s.path.clone(), s.from, s.to) for s in protocol.steps_of("/w", "1", "bash", c)] }
+
+test "commands that only read files count as reads" {
+    assert one("sed -n '10,40p' src/a.rs") == [("read", "/w/src/a.rs", 10, 40)]
+    assert one("cat a.rs ./b.rs") == [("read", "/w/a.rs", 0, 0), ("read", "/w/b.rs", 0, 0)]
+    assert one("cd sub && cat a.rs") == [("read", "/w/sub/a.rs", 0, 0)]
+    assert one("cd /x && head -5 a.rs") == [("read", "/x/a.rs", 0, 0)]
+    // More than can be told for certain is a command, and no guess.
+    assert one("cd $$HOME && cat a.rs") == [("run", "", 0, 0)]
+    assert one("cat a.rs > b.rs") == [("run", "", 0, 0)]
+    assert one("sed -i 's/a/b/' a.rs") == [("run", "", 0, 0)]
+    assert protocol.steps_of("/w", "1", "agent", "do it").is_empty()
+    let ids: Vec<str> = [s.id.clone() for s in protocol.steps_of("/w", "1", "bash", "cat a b")]
+    assert ids == ["1", "1:2"]
+}
+
+test "an edit is told letter by letter, then with its diff" {
+    let f = protocol.Follower.new("/w", 3)
+    let args = "{\"path\":\"a.rs\",\"edits\":[{\"old\":\"let b = 2;\",\"new\":\"let b = 3;\\nlet c\"},{\"old\":\"x\",\"new\":\"yy\"}]}"
+    let steps: u64 = 0
+    let typed: Vec<str> = ["", ""]
+    let olds: Vec<str> = ["", ""]
+    let over: Vec<u64> = [0, 0]
+    for i in 0..args.len() {
+        for e in on(mut f, .Writing { call: "1", tool: "edit", piece: args[i..i + 1].clone() }) {
+            if e is .Step { step } { steps += 1; assert step.view().state == "writing"; assert step.view().path == "/w/a.rs" }
+            if e is .Typing { edit, old, text: t, whole, .. } { typed[edit].push(t); olds[edit].push(old); if whole { over[edit] += 1 } }
+        }
+    }
+    assert steps == 1
+    assert typed == ["let b = 3;\nlet c", "yy"]
+    assert olds == ["let b = 2;", "x"]
+    assert over == [1, 1]
+    assert only(on(mut f, start("1", "edit", "a.rs"))).state == "running"
+    let s = only(on(mut f, end("1", true, "@@ -1 +1 @@\n-a\n+b")))
+    assert (s.state, s.does, s.diff) == ("done", "edit", "@@ -1 +1 @@\n-a\n+b")
+}
+
+test "files that a command changed come with its reason and their own diffs" {
+    let diff = "diff --git a/a.rs b/a.rs\nindex 1..2\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/b.rs b/b.rs\ndeleted file mode 100644\n--- a/b.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+    let f = protocol.Follower.new("/w", 3)
+    let _ = on(mut f, .Answer { text: "I rename it everywhere." })
+    let _ = on(mut f, start("1", "bash", "sed -i s/a/b/ a.rs; rm b.rs"))
+    let _ = on(mut f, end("1", true, "[exit 0]"))
+    let files: Vec<protocol.FileChange> = [protocol.FileChange { path: "a.rs", kind: "modified" }, protocol.FileChange { path: "b.rs", kind: "deleted" }]
+    let all = on(mut f, .Wrote { root: "/w", files, diff })
+    assert all.len() == 2
+    let (a, b) = (only([all[0].clone()]), only([all[1].clone()]))
+    assert (a.does, a.path, a.diff, a.why) == ("change", "/w/a.rs", "@@ -1 +1 @@\n-a\n+b", "I rename it everywhere.")
+    assert a.command == "sed -i s/a/b/ a.rs; rm b.rs"
+    assert (b.does, b.diff) == ("delete", "@@ -1 +0,0 @@\n-x")
+}
+
+priv fn git(by: str) -> str { "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@ fn x\n-a\n+$by\n" }
+
+test "what the agent edited itself isn't told twice, unless a command changed it once more" {
+    let f = protocol.Follower.new("/w", 3)
+    let files: Vec<protocol.FileChange> = [protocol.FileChange { path: "a.rs", kind: "modified" }]
+    let _ = on(mut f, start("1", "edit", "a.rs"))
+    let _ = on(mut f, end("1", true, "@@ -1 +1 @@\n-a\n+b"))
+    assert on(mut f, .Wrote { root: "/w", files: files.clone(), diff: git("b") }).is_empty()
+    let _ = on(mut f, start("2", "edit", "a.rs"))
+    let _ = on(mut f, end("2", true, "@@ -1 +1 @@\n-a\n+b"))
+    assert only(on(mut f, .Wrote { root: "/w", files, diff: git("c") })).does == "change"
+}
+
+test "a command of the users own is theirs, and so is what it changed" {
+    let f = protocol.Follower.new("/w", 3)
+    let _ = on(mut f, .Answer { text: "Done." })
+    let s = only(on(mut f, start("1", "!", "make")))
+    assert (s.does, s.by, s.why) == ("run", "user", "")
+    let _ = on(mut f, end("1", true, ""))
+    let files: Vec<protocol.FileChange> = [protocol.FileChange { path: "a.rs", kind: "modified" }]
+    assert only(on(mut f, .Wrote { root: "/w", files, diff: git("b") })).by == "user"
+}
+
+test "what was stopped has failed" {
+    let f = protocol.Follower.new("/w", 3)
+    let _ = on(mut f, start("1", "bash", "sleep 9"))
+    assert only(on(mut f, .Idle { aborted: true })).state == "failed"
+    assert on(mut f, .Idle { aborted: true }).is_empty()
+}
+
+priv fn ids(s: protocol.Steps) -> Vec<str> { [h.to_params().text("id").to_owned() for h in s.list] }
+
+test "what was done so far comes in pages, each step once as it ended" {
+    let all: Vec<protocol.Happened> = []
+    for i in 0..5 { all.push(protocol.Happened.of(start("$i", "read", "f$i"))); all.push(protocol.Happened.of(end("$i", true, ""))) }
+    let (_, last) = protocol.steps_in("/w", all, protocol.KeptSteps {}, false, "", 2)
+    assert (ids(last), last.more) == (["3", "4"], true)
+    let (_, first) = protocol.steps_in("/w", all, protocol.KeptSteps {}, false, "3", 9)
+    assert (ids(first), first.more) == (["0", "1", "2"], false)
+    let v = first.to_value()
+    assert v.text("cwd") == "/w"
+    assert serde.items_of(v.under("steps"))[0].text("event") == "step"
+    assert serde.items_of(v.under("steps"))[0].text("state") == "done"
+}
+
+test "several edits that come as one change are the agents own" {
+    let f = protocol.Follower.new("/w", 3)
+    for (id, l) in [("1", "b"), ("2", "c")] {
+        let _ = on(mut f, start(id, "edit", "a.rs"))
+        let _ = on(mut f, end(id, true, "@@ -1 +1 @@\n-a\n+$l"))
+    }
+    let files: Vec<protocol.FileChange> = [protocol.FileChange { path: "a.rs", kind: "modified" }]
+    assert on(mut f, .Wrote { root: "/w", files, diff: git("b\n+c") }).is_empty()
+}
+
+priv fn kept(id: str, does: str, by: str, command: str) -> protocol.Happened {
+    protocol.Happened.of(.Step { step: Box.new(protocol.FollowStep { id: id.clone(), does: does.clone(), state: "done", by: by.clone(), command: command.clone(), diff: "@@ kept", at: 5 }) })
+}
+
+test "what was written down comes among what the conversation tells of" {
+    let all: Vec<protocol.Happened> = []
+    for (id, tool, args) in [("0", "edit", "a"), ("1", "bash", "make"), ("own-before-0", "!", "ls"), ("2", "read", "b"), ("3", "edit", "c")] {
+        all.push(protocol.Happened.of(start(id, tool, args)))
+        all.push(protocol.Happened.of(end(id, true, "")))
+    }
+    let k = protocol.KeptSteps { born: 9, steps: [kept("1", "run", "", "make"), kept("change-4-1", "change", "", "make"), kept("own-1-4", "run", "user", "ls"), kept("user-4-1", "edit", "user", "")] }
+    k.diffs.insert("0", "@@ @@\n-a\n+b")
+    let (_, s) = protocol.steps_in("/w", all, k, false, "", 0)
+    assert ids(s) == ["0", "1", "change-4-1", "own-1-4", "user-4-1", "2", "3"]
+    assert [h.to_params().text("diff").to_owned() for h in s.list] == ["@@ @@\n-a\n+b", "@@ kept", "@@ kept", "@@ kept", "@@ kept", "", ""]
+    // Where the conversation tells of none of them they come after it.
+    let (_, s) = protocol.steps_in("/w", [], protocol.KeptSteps { steps: [kept("user-4-1", "edit", "user", "")] }, false, "", 0)
+    assert ids(s) == ["user-4-1"]
+}

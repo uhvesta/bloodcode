@@ -612,7 +612,7 @@ move.look move.room move.pack move.begin move.read move.write move.place move.le
 session.losses session.archive about.change session.look pull.read pull.list pull.look pull.update pull.post review.list code.names review.diff review.read
 notes.list notes.change notes.send notes.nothing session.export session.open session.leave session.close session.prompt session.unqueue session.take_back session.later session.done session.force
 session.run session.answer session.reply session.abort session.wrap_up session.shell session.background session.kill session.mode session.permissions session.yolo session.rule
-session.rules session.goal session.intent session.resume session.retry session.btw session.schedule session.unschedule session.models session.quota session.usage session.model
+session.rules session.goal session.intent session.resume session.retry session.btw session.schedule session.unschedule session.models session.quota session.usage session.model session.profile
 session.compact session.read_pill session.checkpoints session.uncompact session.context session.rename session.points session.stir session.fork session.plan session.rewind session.diff
 session.add_dir session.mcp session.mcp_login session.mcp_switch session.login session.report session.say session.halt session.within""".split()
 

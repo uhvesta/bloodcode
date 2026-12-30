@@ -71,6 +71,181 @@ test "what the agent writes is seen by who asks" {
     }
 }
 
+priv fn step_of(e: protocol.Event) -> Option<protocol.FollowStep> { if e is .Step { step } { .Some(step.view().to_owned()) } else { .None } }
+
+/// The steps that came, each as it is by now.
+priv fn Front.steps(f: Front) -> Vec<protocol.FollowStep> {
+    let out: Vec<protocol.FollowStep> = []
+    for (_, h) in f.seen {
+        let .Some(s) = step_of(h.event) else { continue }
+        if out.find_index({ o => o.id == s.id }) is .Some(at) { out[at] = s } else { out.push(s) }
+    }
+    out
+}
+
+@timeout(ms: 240000)
+test "an editor goes along with what the agent does to files" {
+    provide { rt.Real } {
+        let s = script([
+            says("I'll look at it first.").and_calls("read", params([("path", "a.rs")])),
+            says("The second line is wrong.").and_calls("edit", serde.obj([("path", serde.string("a.rs")), ("edits", serde.list([params([("old", "two"), ("new", "2")])]))])),
+            bash("printf 'new\n' > b.txt; sed -i.x 's/one/1/' a.rs; rm a.rs.x"),
+            says("done"),
+            says("quiet"),
+        ])
+        let .Some(r) = rig_with(s, .None, { mut w =>
+            w.write("home/profiles/writer.md", "---\ndescription: d\ntools: bash, read, edit, write\n---\nDo what you are asked.\n")
+            w.write("work/a.rs", "one\ntwo\nthree\n")
+            w.set("profile", serde.string("writer"))
+        }) else { return }
+        // The one only talks, and the other only follows.
+        let (f, ide) = (r.front(), r.front())
+        let s = f.begin(r.new_session())
+        let now = ide.ok("session.follow", serde.obj([("session", serde.string(s)), ("on", serde.flag(true))]))
+        assert serde.items_of(now.under("steps")).is_empty()
+        let cwd = now.text("cwd").to_owned()
+        f.turn(s, "mend it")
+        let _ = ide.until { e => step_of(e) is .Some(s) && s.does == "change" && s.path.ends_with("/b.txt") }
+        let all = ide.steps()
+        let read = all[all.find_index({ s => s.does == "read" }) ?? 0].clone()
+        assert (read.path, read.state, read.why) == ("$cwd/a.rs", "done", "I'll look at it first.")
+        let edit = all[all.find_index({ s => s.does == "edit" }) ?? 0].clone()
+        assert (edit.path, edit.state, edit.why) == ("$cwd/a.rs", "done", "The second line is wrong.")
+        check(edit.diff.contains("-two\n+2"), edit.diff)
+        assert ide.saw { e => e is .Typing { text, old, .. } && text == "2" && old == "two" }
+        let made = all[all.find_index({ s => s.path.ends_with("/b.txt") }) ?? 0].clone()
+        check(made.diff.contains("+new") && made.command.starts_with("printf"), made.diff)
+        let sed = all[all.find_index({ s => s.does == "change" && s.path.ends_with("/a.rs") }) ?? 0].clone()
+        // Where the machine is slow the edit from right before is in it too.
+        check(sed.diff.contains("-one\n") && sed.diff.contains("+1\n"), sed.diff)
+        // Nobody else gets any of it, and who follows gets nothing but that.
+        assert !f.saw { e => e.follows() }
+        assert !ide.saw { e => e is .Answer || e is .ToolStart }
+
+        // The user writes too, and whoever follows sees it.
+        let stamp = f.ok("file.read", params([("cwd", cwd.clone()), ("path", "b.txt")])).text("stamp").to_owned()
+        let _ = f.ok("file.write", params([("cwd", cwd.clone()), ("path", "b.txt"), ("text", "mine\n"), ("stamp", stamp)]))
+        let _ = ide.until { e => step_of(e) is .Some(s) && s.by == "user" }
+        let mine = ide.steps()
+        assert mine[mine.len() - 1].diff.contains("-new\n+mine")
+
+        // Somebody who comes later gets all of it, for playing it back.
+        let late = r.front()
+        let was = late.ok("session.steps", params([("session", s.clone())]))
+        let list = serde.items_of(was.under("steps"))
+        assert [v.text("id").to_owned() for v in list] == [s.id.clone() for s in ide.steps()]
+        assert [v.text("diff").to_owned() for v in list] == [s.diff.clone() for s in ide.steps()]
+        assert list.all { v => v.text("state") == "done" }
+        let _ = ide.ok("session.follow", serde.obj([("session", serde.string(s)), ("on", serde.flag(false))]))
+        ide.seen = []
+        f.turn(s, "and now nobody looks")
+        assert !ide.saw { e => e.follows() }
+        late.drop()
+        ide.drop()
+        r.end(f)
+    }
+}
+
+/// The steps of a session, once there is one that does this.
+priv fn Front.steps_with(mut f: Front, session: str, does: str) -> Vec<protocol.FollowStep> needs { rt.World } {
+    let out: Vec<protocol.FollowStep> = []
+    for _ in 0..200 {
+        let list = serde.items_of(f.ok("session.steps", params([("session", session.clone())])).under("steps"))
+        out = [serde.from_value<protocol.FollowStep>(v) ?? protocol.FollowStep {} for v in list]
+        if out.any({ s => s.does == does }) { return out }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    check(false, "nothing does $does: ${std.text.show(out)}")
+    out
+}
+
+priv fn mends() -> testkit.Script {
+    script([
+        says("I look first.").and_calls("read", params([("path", "a.rs")])),
+        says("The second line is wrong.").and_calls("edit", serde.obj([("path", serde.string("a.rs")), ("edits", serde.list([params([("old", "two"), ("new", "2")])]))])),
+        bash("printf 'new\n' > b.txt"),
+        says("done"),
+        says("again"),
+    ])
+}
+
+priv fn as_writer(mut w: testkit.World) needs { rt.World } {
+    w.write("home/profiles/writer.md", "---\ndescription: d\ntools: bash, read, edit, write\n---\nDo what you are asked.\n")
+    w.write("work/a.rs", "one\ntwo\nthree\n")
+    w.set("profile", serde.string("writer"))
+}
+
+@timeout(ms: 240000)
+test "what was done while nobody looked is played back after a restart" {
+    provide { rt.Real } {
+        let .Some(r) = rig_with(mends(), .None, { mut w => as_writer(mut w) }) else { return }
+        let f = r.front()
+        let s = f.begin(r.new_session())
+        f.turn(s, "mend it")
+        let was = f.steps_with(s, "change")
+        assert [(s.does.clone(), s.state.clone()) for s in was] == [("read", "done"), ("edit", "done"), ("run", "done"), ("change", "done")]
+        assert was.all { s => s.at > 0 }
+        let _ = f.ok("session.shell", params([("session", s.clone()), ("command", "echo mine > c.txt")]))
+        let _ = f.until { e => e is .ToolEnd }
+        for _ in 0..200 { if f.steps_with(s, "run").any({ s => s.path.ends_with("/c.txt") }) { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        was = f.steps_with(s, "change")
+        assert [s.by.clone() for s in was] == ["", "", "", "", "user", "user"]
+
+        let r = r.restart(f)
+        let f = r.front()
+        let _ = f.open(r.again(s))
+        // Asked at once, before the runtime told what was said.
+        let now = f.steps_with(s, "change")
+        check(now == was, "${std.text.show(now)}\nand not\n${std.text.show(was)}")
+        // Who shows the conversation gets nothing of it.
+        f.turn(s, "and now")
+        assert !f.saw { e => e.follows() }
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "without steps that are kept an old edit still tells what it changed" {
+    provide { rt.Real } {
+        let .Some(r) = rig_with(mends(), .None, { mut w => as_writer(mut w); w.set("keep_steps", serde.flag(false)) }) else { return }
+        let f = r.front()
+        let s = f.begin(r.new_session())
+        f.turn(s, "mend it")
+        assert !rt.exists(agent.steps.path(r.w.path("home"), s))
+        let r = r.restart(f)
+        let f = r.front()
+        let _ = f.open(r.again(s))
+        let now = f.steps_with(s, "run")
+        assert [(s.does.clone(), s.why.clone(), s.diff.clone()) for s in now] == [("read", "I look first.", ""), ("edit", "The second line is wrong.", "@@ @@\n-two\n+2"), ("run", "The second line is wrong.", "")]
+        r.end(f)
+    }
+}
+
+@timeout(ms: 240000)
+test "a session that goes on from another has its steps up to there" {
+    provide { rt.Real } {
+        let more = script([bash("printf 1 > b.txt"), says("done"), bash("printf 2 > c.txt"), says("done"), says("quiet")])
+        let .Some(r) = rig_with(more, .None, { mut w => as_writer(mut w) }) else { return }
+        let f = r.front()
+        let s = f.begin(r.new_session())
+        f.turn(s, "first")
+        let _ = f.steps_with(s, "change")
+        f.turn(s, "second")
+        for _ in 0..200 { if f.steps_with(s, "change").len() == 4 { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        f.command(s, .Points)
+        let (_, e) = f.until { e => e is .Points }
+        let at = ""
+        if e is .Points { list, .. } { for p in list { if p.text == "second" { at = p.id.clone() } } }
+        f.command(s, .Rewind { at, talk: true, files: false, mine: false })
+        let (_, e) = f.until { e => e is .Moved }
+        let to = if e is .Moved { to, .. } { to.clone() } else { "" }
+        let _ = f.open(r.again(to))
+        let now = f.steps_with(to, "change")
+        assert [(s.does.clone(), s.path.ends_with("/b.txt")) for s in now] == [("run", false), ("change", true)]
+        r.end(f)
+    }
+}
+
 /// A terminal as a front end has it: it takes what comes, says so, and shows it.
 priv struct Pane { id: str, vt: vt.Terminal, all: std.bytes.Bytes, anew: u64, ended: bool }
 

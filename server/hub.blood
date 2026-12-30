@@ -58,6 +58,8 @@ enum Note {
     /// its user is to know.
     Took { session: str, any: bool, says: Vec<str> }
     Rb(FromRb)
+    /// A client wrote this file, and what it changed.
+    UserWrote { path: str, diff: str, new: bool }
     /// Work elsewhere changed what the list of sessions says.
     Changed
     /// And this where sessions stand in the tree, or whether they are still there.
@@ -120,6 +122,8 @@ linear struct Hub {
     tidy_at: Option<u64> = .None
     tidies: bool = false
     shells: Shells
+    /// How many files a client wrote that somebody saw.
+    written_by_user: u64 = 0
     /// What is known of the disk, and since when nobody works.
     room: storage.Room
     idle_at: u64
@@ -402,6 +406,7 @@ fn Hub.take(mut h: Hub, n: Note) needs { rt.World } {
         }
         .Say { who, line } => if h.peers.of(who) is .Some(peer) { h.send(peer, line) }
         .Tidied => h.tidy_at = .Some(std.sys.Clock.now() + TIDY)
+        .UserWrote { path, diff, new } => h.user_wrote(path, diff, new)
         .Changed => {
             h.intents.news = true
             h.announce()
@@ -498,6 +503,8 @@ fn Hub.happened(mut h: Hub, of: str, what: protocol.Happened) needs { rt.World }
             h.send(peer, protocol.event_line(session, protocol.Happened.of(.Unheard { commands })))
         }
     }
+    // It can't be opened, so nothing will tell what was done in it before.
+    if it.agent is .None && it.event is .Error && h.at(session) is .Some(i) && h.live[i].recalls { h.recalled(session) }
     h.mind(session, it)
     if it.event is .Moved { to, how, .. } && how == "back" { h.went_back(to) }
     if it.agent is .None && it.event is .Idle { aborted } && !aborted {
@@ -518,6 +525,7 @@ fn Hub.ended(mut h: Hub, session: str) needs { rt.World } {
     h.all_let_go(session)
     if h.at(session) is .Some(i) {
         if (try h.live.remove(i)) is .Ok(l) {
+            for (peer, id, _, _) in l.wants_steps { h.reply(peer, id, .Err(protocol.RpcError.bad("The chat ended before all of it was read."))) }
             for (peer, id, _, _) in l.asks { h.reply(peer, id, .Err(protocol.RpcError.bad("The chat ended before all of it was read."))) }
             let cwd = l.cwd.clone()
             Live.end(move l)
@@ -553,6 +561,8 @@ fn Hub.send_to(mut h: Hub, line: str, to: Peer -> bool) needs { rt.World } {
 }
 
 fn Hub.publish(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
+    h.tell_followers(session, it)
+    if it.event is .Step { return }
     // What only matters to those who look on goes to nobody else.
     let on = it.event is .Writing | .Wrote
     if !h.peers.any({ p => hears_of(p, session, on) }) { return }
@@ -560,6 +570,29 @@ fn Hub.publish(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World
 }
 
 priv fn hears_of(p: Peer, session: str, on: bool) -> bool { if on { p.pairing.contains(session) } else { p.watching.contains(session) } }
+
+/// Tells those who follow a session what its agents do.
+priv fn Hub.tell_followers(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
+    let .Some(i) = h.at(session) else { return }
+    let .Some(f) = move std.mem.replace(mut h.live[i].follower, .None) else { return }
+    let steps = f.takes(it, agent.now_ms())
+    h.live[i].follower = .Some(f)
+    if h.live[i].keeps { for s in steps { if s.event is .Step { step } && (step.view().state == "done" || step.view().state == "failed") { agent.steps.keep(h.s.home, session, s) } } }
+    for s in steps { h.send_to(protocol.event_line(session, s), { p => p.following.contains(session) }) }
+    // Who only follows hears of the end too.
+    if it.event is .Stopped { h.send_to(protocol.event_line(session, it), { p => p.following.contains(session) && !p.watching.contains(session) }) }
+}
+
+/// Somebody wrote a file beside the sessions that work there: those who follow them see it.
+priv fn Hub.user_wrote(mut h: Hub, path: str, diff: str, new: bool) needs { rt.World } {
+    let ids: Vec<str> = []
+    for i in 0..h.live.len_linear() { if h.live[i].follower is .Some(_) && path.starts_with("${h.live[i].cwd}/") { ids.push(h.live[i].id.clone()) } }
+    for id in ids {
+        h.written_by_user += 1
+        let step = protocol.FollowStep { id: "user-${agent.now_ms()}-${h.written_by_user}", does: if new { "write" } else { "edit" }, state: "done", path: path.clone(), by: "user", diff: diff.clone(), at: agent.now_ms() }
+        h.say(id, .Step { step: Box.new(step) })
+    }
+}
 
 /// Tells the one client that this is for.
 priv fn Hub.tell_one(mut h: Hub, session: str, to: u64, id: u64, it: protocol.Happened) needs { rt.World } {
@@ -647,7 +680,8 @@ priv fn Hub.sweep(mut h: Hub) needs { rt.World } {
     let needed = h.needed()
     for i in 0..h.live.len_linear() {
         let id = h.live[i].id.clone()
-        let on = h.peers.any { p => h.has_under(id, p.pairing) }
+        let on = h.peers.any { p => h.has_under(id, p.pairing) || h.has_under(id, p.following) }
+        if h.live[i].follower is .Some(_) && !h.live[i].keeps && !h.peers.any({ p => p.following.contains(id) }) { h.live[i].follower = .None }
         if on != h.live[i].paired {
             h.live[i].paired = on
             h.live[i].order(.Pair { on })
@@ -816,7 +850,7 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
         "folder.worktree" => .Worktree { cwd: p.text("cwd").to_owned(), name: p.text("name").to_owned() }
         "file.read" => .Read { cwd: p.text("cwd").to_owned(), path: p.text("path").to_owned() }
         "file.end" => .End { cwd: p.text("cwd").to_owned(), path: p.text("path").to_owned(), size: p.num("size") }
-        "file.write" => .Write { cwd: p.text("cwd").to_owned(), path: p.text("path").to_owned(), text: p.text("text").to_owned(), stamp: p.text("stamp").to_owned() }
+        "file.write" => .Write { cwd: p.text("cwd").to_owned(), path: p.text("path").to_owned(), text: p.text("text").to_owned(), stamp: p.text("stamp").to_owned(), shows: h.follows_any() }
         "settings.get" => .Settings
         "settings.set" => .Set { key: p.text("key").to_owned(), value: p.text("value").to_owned() }
         "kinds.get" => .Kinds { cwd: p.text("cwd").to_owned(), change: .None }
@@ -956,16 +990,37 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
             if h.peers.at(peer) is .Some(i) {
                 h.peers.all[i].watching.retain { w => w != session }
                 h.peers.all[i].pairing.retain { w => w != session }
+                h.peers.all[i].following.retain { w => w != session }
             }
             if h.at(session) is .Some(i) {
                 h.live[i].wait.retain { p => p != peer }
                 h.live[i].asks.retain { a => a.0 != peer }
+                h.live[i].wants_steps.retain { a => a.0 != peer }
             }
             h.looks(peer, session, false)
         }
         "pair" => if h.peers.at(peer) is .Some(i) {
             h.peers.all[i].pairing.retain { w => w != session }
             if p.flag("on") { h.peers.all[i].pairing.push(session.clone()) }
+        }
+        "follow" | "steps" => {
+            if name == "steps" && h.live[i].recalls {
+                h.live[i].wants_steps.push((peer, id.clone(), p.text("before").to_owned(), p.num("last")))
+                return
+            }
+            let (f, steps) = h.live[i].steps(h.s.home, p.text("before").to_owned(), p.num("last"))
+            if name == "follow" {
+                let on = p.flag("on")
+                if h.peers.at(peer) is .Some(k) {
+                    h.peers.all[k].following.retain { w => w != session }
+                    if on { h.peers.all[k].following.push(session.clone()) }
+                }
+                // One that somebody follows already knows more than what is kept.
+                if on && h.live[i].follower is .None { h.live[i].follower = .Some(f) }
+                if !on { h.agree(peer, id); return }
+            }
+            h.reply(peer, id, .Ok(steps.to_value()))
+            return
         }
         "earlier" => {
             let before = if p.get_view("before") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
@@ -1043,7 +1098,8 @@ priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: 
     }
     said.past = all.len()
     // That is no part of what was said before, and stays where a glance turns out to be wrong.
-    let since: Vec<str> = if said.glance { [protocol.event_line(session, it) for it in h.live[i].since()] } else { [] }
+    all.retain { it => !it.event.follows() }
+    let since: Vec<str> = if said.glance { [protocol.event_line(session, it) for it in h.live[i].since() if !it.event.follows()] } else { [] }
     h.reply(peer, id, .Ok(serde.to_value(said)))
     for it in all { h.send(peer, protocol.event_line(session, it)) }
     for line in since { h.send(peer, line) }
@@ -1055,15 +1111,33 @@ priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: 
 priv fn Hub.earlier(mut h: Hub, peer: u64, id: std.json.Value, session: str, end: u64, size: u64) needs { rt.World } {
     let .Some(i) = h.at(session) else { return }
     match h.live[i].earlier(end, Wants { size }) {
-        .Some((page, before)) => h.send(peer, protocol.reply_text(id, protocol.Earlier.text(page, before)))
+        .Some((page, before)) => { page.retain { it => !it.event.follows() }; h.send(peer, protocol.reply_text(id, protocol.Earlier.text(page, before))) }
         .None => h.live[i].asks.push((peer, id.clone(), end, size))
     }
+}
+
+/// What was done in the session is known now, or never will be: whoever asked for it gets what there is.
+priv fn Hub.recalled(mut h: Hub, session: str) needs { rt.World } {
+    let .Some(i) = h.at(session) else { return }
+    h.live[i].recalls = false
+    for (peer, id, before, last) in std.mem.replace(mut h.live[i].wants_steps, []) {
+        let .Some(i) = h.at(session) else { return }
+        let (_, steps) = h.live[i].steps(h.s.home, before, last)
+        h.reply(peer, id, .Ok(steps.to_value()))
+    }
+}
+
+/// Whether anybody sees or keeps what is done in some session.
+priv fn Hub.follows_any(h: Hub) -> bool {
+    for i in 0..h.live.len_linear() { if h.live[i].follower is .Some(_) { return true } }
+    false
 }
 
 /// Now it is known what was said in a session before it was opened.
 priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>) needs { rt.World } {
     let turns = h.shelf.about(h.s.home, session).turns
     let .Some(i) = h.at(session) else { return }
+    let events = h.live[i].learn(events)
     let wait = std.mem.replace(mut h.live[i].wait, [])
     let all_peers: Vec<u64> = []
     for p in h.peers.all {
@@ -1079,12 +1153,19 @@ priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>
     let past: Vec<protocol.Happened> = [protocol.Happened.of(e.clone()) for e in events]
     let .Some(i) = h.at(session) else { return }
     let (rest, before) = h.live[i].past_came(move events, wants_for(0, turns))
+    rest.retain { it => !it.event.follows() }
     let asks = std.mem.replace(mut h.live[i].asks, [])
     for peer in wait {
         if before is .Some(b) { h.send(peer, protocol.event_line(session, protocol.Happened.of(.Earlier { before: b }))) }
         for it in rest { h.send(peer, protocol.event_line(session, it)) }
     }
     for (peer, id, end, size) in asks { h.earlier(peer, id, session, end, size) }
+    h.recalled(session)
+    // Those who follow it knew nothing of what came before.
+    if h.peers.any({ p => p.following.contains(session) }) && h.at(session) is .Some(i) {
+        let (_, steps) = h.live[i].steps(h.s.home, "", 0)
+        for s in steps.list { h.send_to(protocol.event_line(session, s), { p => p.following.contains(session) }) }
+    }
     let last_end: Option<protocol.Happened> = .None
     for it in past {
         if it.event is .ToolEnd { .. } { last_end = .Some(it.clone()) }
@@ -1193,9 +1274,14 @@ fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { rt.World } fails
     let session = a.id.clone()
     let held = a.bounds.clone()
     let end = std.mem.replace(mut a.glance, .None)
+    let keeps = a.keeps
     let own_env: Option<Map<str, str>> = if s.env == h.env { .None } else { .Some(s.env.clone()) }
     let l = Live.new(session, s.cwd, .Some(move a), move own_env)
     l.beside = beside
+    l.born = agent.now_ms()
+    l.keeps = keeps
+    l.recalls = end is .Some(_)
+    if keeps { l.follower = .Some(protocol.Follower.new(l.cwd, l.born)) }
     l.made = made
     l.reports = reports
     l.bounds = held

@@ -1,0 +1,371 @@
+/// What agents do to files, for somebody who goes along: an editor, or whoever else listens. It is made of
+/// what happens in a session, live or afterwards, so both tell the same.
+namespace protocol
+
+/// How long the reason for a step may be.
+priv const WHY: u64 = 600
+
+/// One thing that an agent does.
+@derive(serde.Json, Eq, Show)
+pub struct FollowStep {
+    pub id: str = ""
+    /// `read`, `edit`, `write`, `run` (a command that isn't known to be one of those), and for what a
+    /// command did to a file `change` or `delete`.
+    pub does: str = ""
+    /// `writing` (the model still writes the call), `running`, `done` or `failed`.
+    pub state: str = ""
+    /// The whole path. A command that runs has none.
+    @serde.Json(skip: true) pub path: str = ""
+    /// The lines that are read, counted from 1. 0 where that isn't known, and `to` for up to the end.
+    @serde.Json(skip: true) pub from: u64 = 0
+    @serde.Json(skip: true) pub to: u64 = 0
+    /// What the agent said right before it, or else thought.
+    @serde.Json(skip: true) pub why: str = ""
+    /// Whose doing it is: empty for the agent, and `user` for a file that was written with
+    /// `file.write`, or a command of the user's own.
+    @serde.Json(skip: true) pub by: str = ""
+    /// The command, for all that is done by one.
+    @serde.Json(skip: true) pub command: str = ""
+    /// What it changed: the hunks of a unified diff, without the names of the files.
+    @serde.Json(skip: true) pub diff: str = ""
+    /// Milliseconds of Unix time when it was told, and how many it took. 0 where nobody knows.
+    @serde.Json(skip: true) pub at: u64 = 0
+    @serde.Json(skip: true) pub ms: u64 = 0
+}
+
+/// What one agent said since its last step.
+priv struct Voice { agent: Option<str>, words: str = "", thought: str = "", spent: bool = false }
+
+/// A call that isn't over.
+priv struct Doing {
+    id: str
+    agent: Option<str>
+    tool: str
+    args: text.Partial
+    /// Of each replacement, how many bytes were told, and whether that was all.
+    typed: Vec<(u64, bool)> = []
+    steps: Vec<FollowStep> = []
+}
+
+pub struct Follower {
+    priv cwd: str
+    /// Since when it is, so that what it names itself is called like nothing of another time.
+    priv born: u64 = 0
+    priv voices: Vec<Voice> = []
+    priv doing: Vec<Doing> = []
+    /// What the agent's own tools changed, which is known when the copies tell of it: the path and the diff.
+    priv known: Vec<(str, str)> = []
+    /// The last command that ended, and its reason.
+    priv ran: FollowStep = FollowStep {}
+    priv changes: u64 = 0
+}
+
+pub fn Follower.new(cwd: str, born: u64) -> Follower { Follower { cwd: cwd.clone(), born } }
+
+/// A path as a whole one. `..` stays as it is.
+priv fn whole(cwd: str, path: str) -> str {
+    let p = path[0..].clone()
+    while text.strip_prefix(p, "./") is .Some(rest) { p = rest.to_owned() }
+    if p.starts_with("/") || p.starts_with("~") { p } else if cwd.ends_with("/") { "$cwd$p" } else { "$cwd/$p" }
+}
+
+priv fn number(s: str) -> Option<u64> { (try std.num.parse_u64(s)).ok() }
+
+/// The path and lines of `src/a.rs, lines 3 to 9`.
+priv fn lines_in(s: str) -> (str, u64, u64) {
+    if text.rsplit_once(s, ", lines ") is .Some((path, rest)) {
+        if text.split_once(rest, " to ") is .Some((a, b)) {
+            if number(a) is .Some(from) { return (path.to_owned(), from, number(b) ?? 0) }
+        }
+    }
+    if text.rsplit_once(s, ", from line ") is .Some((path, a)) { if number(a) is .Some(from) { return (path.to_owned(), from, 0) } }
+    (s[0..].clone(), 0, 0)
+}
+
+/// What a call does, each file by itself. Nothing for a tool that has nothing to do with files.
+pub fn steps_of(cwd: str, id: str, tool: str, args: str) -> Vec<FollowStep> {
+    if tool == "read" || tool == "edit" || tool == "write" {
+        if text.is_blank(args) { return [] }
+        let (path, from, to) = if tool == "read" { lines_in(args) } else { (args[0..].clone(), 0u64, 0u64) }
+        return [FollowStep { id: id.clone(), does: tool.clone(), state: "running", path: whole(cwd, path), from, to }]
+    }
+    if tool != "bash" && tool != "!" { return [] }
+    let by: str = if tool == "!" { "user" } else { "" }
+    let run = FollowStep { id: id.clone(), does: "run", state: "running", by: by.clone(), command: args[0..].clone() }
+    // Many begin by going to a folder, from which their paths count.
+    let (at, rest) = (cwd[0..].clone(), text.trim(args).to_owned())
+    if text.strip_prefix(rest, "cd ") is .Some(after) && text.split_once(after, "&&") is .Some((to, then)) {
+        let to = text.trim(to).to_owned()
+        let bare = text.deeds.unquoted(to)
+        // Only a plain name: a shell makes something else of the others.
+        for c in bare.chars() { if c == '$' || c == '`' || c == '~' || c == ';' || c == '|' || c == '\\' || c == ' ' && bare == to { return [run] } }
+        at = whole(cwd, bare)
+        rest = text.trim(then).to_owned()
+    }
+    let .Some((deed, files)) = text.deeds.of_command(rest) else { return [run] }
+    // What a command changed is told once it is known.
+    if deed != .Read || files == "" { return [run] }
+    let (all, from, to) = lines_in(files)
+    let out: Vec<FollowStep> = []
+    for f in all.split(", ") {
+        out.push(FollowStep { id: if out.is_empty() { id.clone() } else { "$id:${out.len() + 1}" }, does: "read", state: "running", path: whole(at, f), from, to, by: by.clone(), command: args[0..].clone() })
+    }
+    out
+}
+
+/// Whether the call is a command that only reads files, for certain.
+pub fn only_reads(tool: str, args: str) -> bool {
+    let steps = steps_of("/", "", tool, args)
+    tool == "bash" && !steps.is_empty() && steps.all({ s => s.does == "read" })
+}
+
+priv fn Follower.voice(mut f: Follower, agent: Option<str>) -> u64 {
+    if f.voices.find_index({ v => v.agent == agent }) is .Some(i) { return i }
+    f.voices.push(Voice { agent: agent.clone() })
+    f.voices.len() - 1
+}
+
+/// It says something new, after it did something.
+priv fn Follower.speaks(mut f: Follower, agent: Option<str>) -> u64 {
+    let i = f.voice(agent)
+    if f.voices[i].spent { f.voices[i] = Voice { agent: agent.clone() } }
+    i
+}
+
+priv fn Follower.why(mut f: Follower, agent: Option<str>) -> str {
+    let i = f.voice(agent)
+    f.voices[i].spent = true
+    let said = text.trim(f.voices[i].words).to_owned()
+    if said == "" { said = text.trim(f.voices[i].thought).to_owned() }
+    text.cut(said, WHY)
+}
+
+/// Takes in what happened, and says what that means for who goes along. `now` is the time, or 0 for what
+/// happened some time ago.
+pub fn Follower.takes(mut f: Follower, h: Happened, now: u64) -> Vec<Happened> {
+    let out: Vec<Event> = []
+    match h.event {
+        .User { .. } => { let i = f.voice(h.agent); f.voices[i] = Voice { agent: h.agent.clone() } }
+        .Delta { text: t } => { let i = f.speaks(h.agent); f.voices[i].words.push(t) }
+        .Answer { text: t } => { let i = f.speaks(h.agent); f.voices[i].words = t.clone() }
+        .Thinking { text: t } => { let i = f.speaks(h.agent); f.voices[i].thought.push(t) }
+        .Writing { call, tool, piece } => f.writes(h.agent, call, tool, piece, now, mut out)
+        .ToolStart { id, tool, args } => {
+            // What the agent said isn't why its user does something.
+            let why = if tool == "!" { "" } else { f.why(h.agent) }
+            let steps = steps_of(f.cwd, id, tool, args)
+            for s in mut steps {
+                s.why = why.clone()
+                s.at = now
+                // Those of the user are counted anew each time.
+                if tool == "!" { s.id = "${s.id}-${f.born}" }
+            }
+            let at = f.doing.find_index({ d => d.id == id }) ?? f.doing.len()
+            if at < f.doing.len() { f.doing[at].steps = steps.clone() }
+            else if !steps.is_empty() { f.doing.push(Doing { id: id.clone(), agent: h.agent.clone(), tool: tool.clone(), args: text.Partial.new(), steps: steps.clone() }) }
+            for s in steps { out.push(.Step { step: Box.new(s.clone()) }) }
+        }
+        .ToolEnd { id, ok, output, ms } => if f.doing.find_index({ d => d.id == id }) is .Some(at) {
+            let steps = f.doing[at].steps.clone()
+            let _ = try f.doing.remove(at)
+            for s in mut steps {
+                s.state = if ok { "done" } else { "failed" }
+                s.ms = ms
+                s.at = now
+                if ok && (s.does == "edit" || s.does == "write") {
+                    if output.starts_with("@@ ") { s.diff = output.clone() }
+                    f.known.push((s.path.clone(), changed_in(s.diff)))
+                }
+                if s.command != "" { f.ran = s.clone() }
+                out.push(.Step { step: Box.new(s.clone()) })
+            }
+        }
+        .Wrote { root, files, diff } => {
+          let known = move std.mem.take(mut f.known)
+          for c in files {
+            let path = whole(root, c.path)
+            let its = hunks_of(diff, c.path)
+            // A command may have changed the same file after the agent did.
+            if is_known(known, path, changed_in(its)) { continue }
+            f.changes += 1
+            out.push(.Step { step: Box.new(FollowStep { id: "change-${f.born}-${f.changes}", does: if c.kind == "deleted" { "delete" } else { "change" }, state: "done", path, why: f.ran.why.clone(), by: f.ran.by.clone(), command: f.ran.command.clone(), diff: its, at: now }) })
+          }
+        }
+        .Step { step } => {
+            if step.view().by != "" { f.known.push((step.view().path.clone(), changed_in(step.view().diff))) }
+            out.push(h.event.clone())
+        }
+        .Idle { .. } => {
+            // Nobody may tell of the end of a call that was stopped.
+            let rest: Vec<Doing> = []
+            for d in move std.mem.take(mut f.doing) {
+                if d.agent != h.agent { rest.push(d); continue }
+                for s in d.steps { out.push(.Step { step: Box.new(FollowStep { state: "failed", at: now, ..s.clone() }) }) }
+            }
+            f.doing = rest
+        }
+        _ => {}
+    }
+    [Happened { agent: h.agent.clone(), event: e.clone() } for e in out]
+}
+
+/// More of a call that the model still writes.
+priv fn Follower.writes(mut f: Follower, agent: Option<str>, call: str, tool: str, piece: str, now: u64, mut out: Vec<Event>) {
+    if tool != "edit" && tool != "write" { return }
+    let at = f.doing.find_index({ d => d.id == call }) ?? f.doing.len()
+    if at == f.doing.len() { f.doing.push(Doing { id: call.clone(), agent: agent.clone(), tool: tool.clone(), args: text.Partial.new() }) }
+    f.doing[at].args.feed(piece)
+    let path = match f.doing[at].args.path() { .Some(p) => whole(f.cwd, p), .None => return }
+    if f.doing[at].steps.is_empty() {
+        let s = FollowStep { id: call.clone(), does: tool.clone(), state: "writing", path: path.clone(), why: f.why(agent), at: now }
+        f.doing[at].steps.push(s.clone())
+        out.push(.Step { step: Box.new(s) })
+    }
+    let told = f.doing[at].typed.clone()
+    let writes = f.doing[at].args.writes(tool)
+    for nth in 0..writes.len() {
+        let w = writes[nth]
+        let first = nth >= told.len()
+        let (from, over) = if first { (0u64, false) } else { told[nth] }
+        if over || !first && w.new.len() == from && !w.whole { continue }
+        let old = if first && w.old is .Some(o) { "$o" } else { "" }
+        out.push(.Typing { id: call.clone(), path: path.clone(), edit: nth, old, text: "${w.new[from..w.new.len()]}", whole: w.whole })
+        if first { told.push((w.new.len(), w.whole)) } else { told[nth] = (w.new.len(), w.whole) }
+    }
+    f.doing[at].typed = told
+}
+
+/// Whether the agent's own tools did all of what these lines change. Several edits may come as one change.
+priv fn is_known(known: Vec<(str, str)>, path: str, says: str) -> bool {
+    let lines: Set<str> = Set.new()
+    let any = false
+    for k in known {
+        if k.0 != path { continue }
+        if k.1 == "" || says == "" { return true }
+        any = true
+        for l in k.1.split("\n") { let _ = lines.insert(l.clone()) }
+    }
+    any && says.split("\n").all({ l => lines.contains(l) })
+}
+
+/// The lines that a diff takes and brings, whatever stands around them.
+priv fn changed_in(diff: str) -> str {
+    let out = ""
+    for l in diff.split("\n") { if l.starts_with("+") || l.starts_with("-") { out.push(l); out.push("\n") } }
+    out
+}
+
+/// Whether it is only for those who go along with an agent.
+pub fn Event.follows(e: Event) -> bool { e is .Writing | .Wrote | .Step | .Typing }
+
+/// The most steps that are told at once, and how many where nobody says.
+priv const MOST_STEPS: u64 = 1000
+priv const STEPS: u64 = 200
+
+/// What was done so far, each as an event like those that come while somebody follows.
+pub struct Steps {
+    pub cwd: str
+    pub list: Vec<Happened>
+    /// There are more before these.
+    pub more: bool
+}
+
+pub fn Steps.to_value(s: Steps) -> std.json.Value {
+    let list = serde.list([h.to_params() for h in s.list])
+    serde.obj([("cwd", serde.string(s.cwd)), ("steps", list), ("more", serde.flag(s.more))])
+}
+
+priv fn noted(it: Happened, mut out: Vec<Happened>, mut places: Map<str, u64>) {
+    let .Step { step } = it.event else { return }
+    if places.get_view(step.view().id) is .Some(at) { out[at] = it.clone(); return }
+    places.insert(step.view().id.clone(), out.len())
+    out.push(it.clone())
+}
+
+/// What is known of steps besides what the conversation tells.
+pub struct KeptSteps {
+    /// When the server opened the session.
+    pub born: u64 = 0
+    /// The steps that were written down when they ended.
+    pub steps: Vec<Happened> = []
+    /// What earlier edits changed, by their ids.
+    pub diffs: Map<str, str> = Map.new()
+}
+
+priv fn is_same(h: Happened, s: FollowStep) -> bool {
+    let .Step { step } = h.event else { return false }
+    let o = step.view()
+    !o.id.starts_with("change-") && o.by == s.by && o.does == s.does && o.path == s.path && o.command == s.command
+}
+
+/// The steps that were written down among those that the conversation tells of. What the conversation
+/// knows nothing of, such as a file that a command changed, stays behind what it came after.
+priv fn joined(told: Vec<Happened>, kept: Vec<Happened>) -> Vec<Happened> {
+    if kept.is_empty() { return told.clone() }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..kept.len() { if kept[i].event is .Step { step } { at.insert(step.view().id.clone(), i) } }
+    // Which of the kept ones each of the told ones is.
+    let used: Set<u64> = Set.new()
+    let same: Vec<Option<u64>> = []
+    for h in told {
+        let .Step { step } = h.event else { same.push(.None); continue }
+        let s = step.view()
+        let is = at.lookup(s.id)
+        // A command of the user's has another id once its session is read back.
+        if is is .None && s.by != "" {
+            for i in 0..kept.len() { if !used.contains(i) && is_same(kept[i], s) { is = .Some(i); break } }
+        }
+        if is is .Some(i) { let _ = used.insert(i) }
+        same.push(is)
+    }
+    let out: Vec<Happened> = []
+    let next: u64 = 0
+    // Those from before the first that the conversation knows.
+    if !used.is_empty() { while !used.contains(next) { out.push(kept[next].clone()); next += 1 } }
+    for i in 0..told.len() {
+        let .Some(k) = same[i] else { out.push(told[i].clone()); continue }
+        out.push(kept[k].clone())
+        let j = k + 1
+        while j < kept.len() && !used.contains(j) { out.push(kept[j].clone()); j += 1 }
+    }
+    if used.is_empty() { for h in kept { out.push(h.clone()) } }
+    out
+}
+
+/// The steps in all that happened: the last `most` before the one called `before`. Each comes once, as it
+/// was in the end, where it began.
+pub fn steps_in(cwd: str, all: Vec<Happened>, kept: KeptSteps, busy: bool, before: str, most: u64) -> (Follower, Steps) {
+    let f = Follower.new(cwd, kept.born)
+    let out: Vec<Happened> = []
+    let places: Map<str, u64> = Map.new()
+    for h in all { for it in f.takes(h, 0) { noted(it, mut out, mut places) } }
+    // What nobody told the end of isn't going on.
+    if !busy { for it in f.takes(Happened.of(.Idle { aborted: false }), 0) { noted(it, mut out, mut places) } }
+    for h in mut out {
+        let .Step { step } = h.event else { continue }
+        let s = step.view().to_owned()
+        if s.diff != "" || s.state != "done" { continue }
+        let diff = kept.diffs.lookup(s.id) ?? continue
+        h.event = .Step { step: Box.new(FollowStep { diff, ..s }) }
+    }
+    let seen: Vec<Happened> = []
+    let places: Map<str, u64> = Map.new()
+    for h in joined(out, kept.steps) { noted(h, mut seen, mut places) }
+    let out = move seen
+    let end = if before == "" { out.len() } else { out.find_index({ h => h.event is .Step { step } && step.view().id == before }) ?? 0 }
+    let from = end.saturating_sub(std.num.min(if most == 0 { STEPS } else { most }, MOST_STEPS))
+    (f, Steps { cwd: cwd.clone(), list: out[from..end].to_vec(), more: from > 0 })
+}
+
+/// The part of what `git diff` says that is about the file `path`, from its first hunk on.
+pub fn hunks_of(diff: str, path: str) -> str {
+    let out = ""
+    let (mine, hunk) = (false, false)
+    for l in diff.split("\n") {
+        if l.starts_with("diff --git ") { mine = l.ends_with(" b/$path"); hunk = false; continue }
+        if !mine { continue }
+        if l.starts_with("@@ ") { hunk = true }
+        if hunk { out.push(l); out.push("\n") }
+    }
+    text.trim_end(out).to_owned()
+}

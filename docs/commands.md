@@ -67,7 +67,7 @@ Typing `/` offers them, and `/help` lists them with the keys. Everything they do
 | `/add-dir FOLDER` | Another folder that belongs to the work |
 | `/skills [add SOURCE\|on NAME\|off NAME]` | The skills: run, add, switch, update, remove (/NAME runs one) |
 | `/agents [NAME]` | List the named agents, or start a new chat as one |
-| `/profile [NAME]` | List the [profiles](profiles.md), or start a new chat with one |
+| `/profile [[new] NAME]` | List the [profiles](profiles.md), or go on with another one: here, or with `new` in a new chat |
 | `/kinds [NAME [KEY VALUE]\|add NAME of KIND]` | See and change the model, tools and prompt of [each kind of chat](profiles.md#other-kinds-of-chats): chats, side and intent chats, `@ask`, and your own |
 | `/plugins [add SOURCE\|remove NAME\|on NAME\|off NAME]` | The plugins: see, add, update, switch, remove |
 | `/use-config [copilot\|claude\|agy [off]]` | Use what you have set up in Copilot CLI, Claude Code or Antigravity here too |
@@ -107,7 +107,7 @@ What you send while the model works, or while it writes a summary, stands over t
 | Everything else: what only shows something (`/usage`, `/context`, `/diff`, `/help`), what is allowed, the mode, `/btw`, `/side`, `/fork`, and going to another chat | Is done at once, and the turn goes on |
 
 - **Up** in the empty box brings the last of it back to edit: a message with all that joined it, a command, or the choice of another model. When the model got it at that moment, it says so.
-- **Alt-M** gets the message that is typed, and those that wait, to the model right now, and stops nothing. A command or a sub-agent that the model waits for goes on in the background, and the model hears of it once it is done. What it begins until it has read your message does so too: a command after two seconds, a sub-agent at once. The line under what waits says what goes on that way, and says nothing of Alt-M where the message can't come any sooner:
+- **Alt-M** gets the message that is typed, and those that wait, to the model right now, and stops nothing. A command or a sub-agent that the model waits for goes on in the background, and the model hears of it once it is done. What it begins until it has read your message does so too: a command after two seconds, a sub-agent at once. The line under what waits says what goes on that way, and says nothing of Alt-M where the message can't come any sooner. There, in the middle of a step of the model's, Alt-M says that the message goes in at the end of it, and Alt-M again within three seconds stops the step and sends it:
   - A summary is written to its end, and the message goes right after it.
   - A question that waits for your yes is still yours to answer, and the message goes after that.
   - What the model writes at that moment it writes to its end. Work on a file and the tools of MCP servers can't go to the background either.

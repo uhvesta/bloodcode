@@ -63,6 +63,7 @@ priv fn Engine.sub_by(e: Engine, call: str) -> Option<u64> {
 
 /// Starts a sub-agent for the session `parent`, or keeps it for later when many are at work.
 fn Engine.start_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec) needs { rt.World } {
+    if spec.looks != "" { return e.look_at_sub(parent, spec) }
     if spec.session == "" && !spec.background && e.hurries(parent) {
         spec.background = true
         spec.moved = true
@@ -70,6 +71,21 @@ fn Engine.start_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec) need
     if spec.model != "" && !spec.named { return e.start_named(parent, spec) }
     if e.at_work() >= MOST_SUBS { return e.waiting_subs.push((parent.clone(), spec)) }
     e.begin_sub(parent, spec)
+}
+
+/// Tells whoever started a sub-agent how far that is. It hears nothing of it, and goes on.
+priv fn Engine.look_at_sub(mut e: Engine, parent: str, spec: agent.AgentSpec) needs { rt.World } {
+    if e.waiting_subs.any({ w => w.1.call == spec.looks }) {
+        return e.answer_for(parent, spec, agent.JobDone { text: "It waits for others to be done, and hasn't begun.", status: "not begun; nothing was sent to it", ok: true })
+    }
+    let .Some(i) = e.sub_by(spec.looks) else {
+        return e.answer_for(parent, spec, agent.JobDone { text: "It is done, and you got its result.", status: "done; nothing was sent to it", ok: true })
+    }
+    let lately = e.subs[i].core.lately()
+    let took = text.duration((std.sys.Clock.now() - e.subs[i].from) / rt.MILLI)
+    let steps = text.plural(e.subs[i].steps, "step")
+    let (whole, status) = if e.subs[i].works() { ("$lately\n\nIt goes on, and you get its result when it is done.", "at work for $took, $steps so far") } else { ("$lately\n\nIt is done, and you got its result.", "done after $steps") }
+    e.answer_for(parent, spec, agent.JobDone { text: whole, status: "$status; nothing was sent to it", ok: true })
 }
 
 /// Opens a session for a sub-agent and gives it its task.
@@ -82,12 +98,31 @@ priv fn Engine.begin_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec)
     let kind: Option<agent.AgentKind> = e.kit.agents.find { k => k.name == spec.kind }
     if spec.kind != "" && kind is .None { return e.refuse_sub(parent, spec, "There is no sub-agent named ${spec.kind}.") }
     let depth = (if e.sub_at(parent) is .Some(i) { e.subs[i].depth } else { 0 }) + 1
+    // Whoever starts it picks a profile for it, or goes by one that says what the others go by.
+    let above = if e.sub_at(parent) is .Some(i) { e.subs[i].core } else { e.core }
+    let profiles = above.opts.profiles.clone()
+    let picked = spec.profile.clone()
+    if picked == "" && above.profile is .Some(p) && !p.subagents.is_empty() { picked = p.subagents[0].clone() }
+    let (of_profile, its_effort) = ("", "")
+    if picked != "" {
+        let p = profiles.get(picked) catch { why => return e.refuse_sub(parent, spec, why.text) }
+        of_profile = p.model.clone()
+        its_effort = p.effort.clone()
+        profiles.fix(picked)
+    }
+    // What held for whoever starts it holds for it too.
+    let only = above.opts.only.clone()
+    if !spec.only.is_empty() { only.push(spec.only.clone()) }
     let opts = agent.CoreOptions {
-        role: agent.prompt.of_child(kind), agents: depth < e.c.agent_depth, questions: false, sessions: false, intent: false, child: true, guest: spec.guest,
+        profiles, only, role: agent.prompt.of_child(kind), agents: depth < e.c.agent_depth, questions: false, sessions: false, intent: false, child: true, guest: spec.guest,
         kind: "", free_effort: false, shared_tokens: [], ..e.core.opts.clone()
     }
     let core = agent.Core.new(opts, agent.new_id(), false)
     let (prompt, task) = agent.own_prompt_of(spec.task)
+    if spec.prompt != "" {
+        prompt = protocol.OwnPrompt.new(spec.prompt, false, false) catch { no => return e.refuse_sub(parent, spec, no.why) }
+        task = spec.task.clone()
+    }
     if !prompt.is_none() {
         if (try agent.save_about(e.c.home, core.session, protocol.About { prompt })) is .Err(err) {
             return e.refuse_sub(parent, spec, "Its instructions can't be written down: ${rt.io_told(err)}.")
@@ -99,17 +134,24 @@ priv fn Engine.begin_sub(mut e: Engine, parent: str, move spec: agent.AgentSpec)
     // The runtime's own would be made of what was said last.
     core.named = true
     let of_kind = if kind is .Some(k) { k.model.clone() } else { "" }
-    core.model = if spec.model != "" { spec.model.clone() } else if of_kind != "" { of_kind } else { e.core.model.clone() }
+    core.model = if spec.model != "" { spec.model.clone() } else if of_kind != "" { of_kind } else if of_profile != "" { of_profile.clone() } else { e.core.model.clone() }
     if spec.effort != "" { core.effort = spec.effort.clone() }
+    else if its_effort != "" && (of_profile == "" || core.model == of_profile) { core.effort = its_effort }
     else if core.model == e.core.model { core.effort = e.core.effort.clone() }
     let fx = agent.Fx {}
     core.follow(e.core, mut fx)
     core.heed(e.core, mut fx)
     core.start(mut fx)
+    if !core.lacks.is_empty() {
+        let has = std.text.join(core.profile_tools(), ", ")
+        return e.refuse_sub(parent, spec, "The profile ${core.profile_name()} doesn't give a sub-agent ${std.text.join(core.lacks, ", ")}. It has: $has.")
+    }
     core.command(.Prompt { text: spec.task.clone(), queue: false }, e.now(), mut fx)
     let (who, call, background, named) = (core.session.clone(), spec.call.clone(), spec.background, spec.as_task.clone())
     let now = agent.now_ms()
     let moved = spec.moved
+    let hand = (who.clone(), call.clone(), text.one_line(spec.title))
+    if e.sub_at(parent) is .Some(i) { e.subs[i].core.hands.push(hand) } else { e.core.hands.push(hand) }
     let sub = Sub { core, parent: parent.clone(), depth, spec, from: std.sys.Clock.now(), created: now, used: now, moved }
     e.hand_off(sub)
     e.subs.push(sub)
