@@ -36,6 +36,7 @@ pub struct TurnResult {
     pub ok: bool = false
     pub event: DriverEvent = .Done
     pub text: str = ""
+    pub session_id: str = ""
     pub error: str = ""
     pub latency_ms: u64 = 0
 }
@@ -92,12 +93,23 @@ pub fn open_command(
     }
 }
 
-/// Builds the non-interactive single-shot command for Layer 0 Conductor routing or Layer 3
-/// leaf helper tasks.
+/// Builds the non-interactive single-shot or resumed structured JSON command for Layer 0
+/// Conductor routing and live Layer 1..N workers across all 5 backends (zero screen scraping).
 pub fn prompt_command(
     driver: protocol.DriverKind,
     model: str,
     effort: str,
+    prompt: str,
+    memory_block: str,
+) -> LaunchSpec {
+    prompt_command_with(driver, model, effort, "", prompt, memory_block)
+}
+
+pub fn prompt_command_with(
+    driver: protocol.DriverKind,
+    model: str,
+    effort: str,
+    session_id: str,
     prompt: str,
     memory_block: str,
 ) -> LaunchSpec {
@@ -107,6 +119,9 @@ pub fn prompt_command(
             let args: Vec<str> = []
             if model != "" { args.push("--model"); args.push(model.clone()) }
             if effort != "" { args.push("--effort"); args.push(effort.clone()) }
+            if session_id != "" { args.push("--resume"); args.push(session_id.clone()) }
+            args.push("--output")
+            args.push("json")
             args.push("-p")
             args.push(full)
             LaunchSpec { program: "bloodcode", args }
@@ -114,6 +129,7 @@ pub fn prompt_command(
         .OpenCode => {
             let args: Vec<str> = ["run", "--format", "json"]
             if model != "" { args.push("--model"); args.push(model.clone()) }
+            if session_id != "" { args.push("--session"); args.push(session_id.clone()) }
             args.push(full)
             LaunchSpec { program: "opencode", args }
         }
@@ -121,6 +137,7 @@ pub fn prompt_command(
             let args: Vec<str> = ["-p", "--output-format", "stream-json", "--verbose"]
             if model != "" { args.push("--model"); args.push(model.clone()) }
             if effort != "" { args.push("--effort"); args.push(effort.clone()) }
+            if session_id != "" { args.push("--resume"); args.push(session_id.clone()) }
             if memory_block != "" { args.push("--append-system-prompt"); args.push(memory_block.clone()) }
             args.push(prompt.clone())
             LaunchSpec { program: "claude", args }
@@ -129,14 +146,20 @@ pub fn prompt_command(
             let args: Vec<str> = ["--output-format", "json"]
             if model != "" { args.push("--model"); args.push(model.clone()) }
             if effort != "" && !model.contains("(") { args.push("--effort"); args.push(effort.clone()) }
+            if session_id != "" { args.push("--conversation"); args.push(session_id.clone()) }
             args.push("-p")
             args.push(full)
             LaunchSpec { program: "agy", args }
         }
         .Codex => {
-            let args: Vec<str> = ["exec", "--skip-git-repo-check", "--json"]
+            let args: Vec<str> = if session_id != "" {
+                ["exec", "resume", "--skip-git-repo-check", "--json"]
+            } else {
+                ["exec", "--skip-git-repo-check", "--json"]
+            }
             if model != "" { args.push("-m"); args.push(model.clone()) }
             if effort != "" { args.push("-c"); args.push("model_reasoning_effort=$effort") }
+            if session_id != "" { args.push(session_id.clone()) }
             args.push(full)
             LaunchSpec { program: "codex", args }
         }
@@ -159,8 +182,7 @@ pub fn is_available_in(driver: protocol.DriverKind, path_env: str) -> bool needs
     false
 }
 
-/// Executes a single-shot prompt via the selected driver (used by the stateless Router and
-/// single-shot leaf helpers), returning parsed output text and latency.
+/// Executes a single-shot prompt via the selected driver (used by the stateless Router).
 pub fn send_once(
     driver: protocol.DriverKind,
     model: str,
@@ -169,7 +191,34 @@ pub fn send_once(
     prompt: str,
     memory_block: str,
 ) -> TurnResult needs { rt.World } {
-    let spec = prompt_command(driver, model, effort, prompt, memory_block)
+    send_turn(driver, model, effort, "", cwd, prompt, memory_block)
+}
+
+/// Executes a new or resumed structured turn against a worker backend, returning parsed text,
+/// extracted `session_id` for subsequent turns / PTY resume, and classified lifecycle event.
+pub fn send_turn(
+    driver: protocol.DriverKind,
+    model: str,
+    effort: str,
+    session_id: str,
+    cwd: str,
+    prompt: str,
+    memory_block: str,
+) -> TurnResult needs { rt.World } {
+    send_turn_with_pid(driver, model, effort, session_id, cwd, prompt, memory_block, { _ => })
+}
+
+pub fn send_turn_with_pid(
+    driver: protocol.DriverKind,
+    model: str,
+    effort: str,
+    session_id: str,
+    cwd: str,
+    prompt: str,
+    memory_block: str,
+    on_pid: u64 -> (),
+) -> TurnResult needs { rt.World } {
+    let spec = prompt_command_with(driver, model, effort, session_id, prompt, memory_block)
     let cmd = std.sys.argv_command([spec.program.clone()])
     for a in spec.args { cmd.args.push(a.clone()) }
     if cwd != "" { cmd.cwd = cwd.clone() }
@@ -181,6 +230,7 @@ pub fn send_once(
             return TurnResult { ok: false, event: .NeedsHuman, error: "${driver.name()} failed to start: ${rt.io_told(e)}" }
         }
     }
+    on_pid(child.pid().to_u64())
     let out = match try std.sys.IoChild.close(move child) {
         .Ok(o) => o
         .Err(e) => return TurnResult { ok: false, event: .NeedsHuman, error: "${driver.name()} wait failed: ${rt.io_told(e)}" },
@@ -192,18 +242,63 @@ pub fn send_once(
     let raw_out = text.cut(std.text.from_utf8_lossy(out.stdout), MAX_OUTPUT_BYTES)
     let raw_err = text.cut(std.text.from_utf8_lossy(out.stderr), 4096)
     let code: i32 = match out.status { .Code { code } => code.to_i32(), _ => -1 }
+    let sid = extract_session_id(driver, raw_out)
     if code != 0 {
         return TurnResult {
             ok: false,
             event: .NeedsHuman,
             text: raw_out,
+            session_id: sid,
             error: if text.trim(raw_err) != "" { text.trim(raw_err).to_owned() } else { "exit $code" },
             latency_ms: ms,
         }
     }
     let extracted = extract_reply_text(driver, raw_out)
     let event = classify_event(extracted)
-    TurnResult { ok: true, event, text: extracted, latency_ms: ms }
+    TurnResult { ok: true, event, text: extracted, session_id: sid, latency_ms: ms }
+}
+
+/// Extracts the backend's native session/conversation/thread ID from structured JSON/JSONL output.
+pub fn extract_session_id(driver: protocol.DriverKind, raw: str) -> str {
+    let trimmed = text.trim(raw).to_owned()
+    if trimmed == "" { return "" }
+    match driver {
+        .Copilot => {
+            if (try serde.decode<std.json.Value>(trimmed)).ok() is .Some(v) {
+                let s = v.text("session")
+                if s != "" { return s.to_owned() }
+                let sid = v.text("session_id")
+                if sid != "" { return sid.to_owned() }
+            }
+            ""
+        }
+        .Agy => {
+            if (try serde.decode<std.json.Value>(trimmed)).ok() is .Some(v) {
+                let c1 = v.text("conversationId")
+                if c1 != "" { return c1.to_owned() }
+                let c2 = v.text("conversation_id")
+                if c2 != "" { return c2.to_owned() }
+                let c3 = v.text("session_id")
+                if c3 != "" { return c3.to_owned() }
+            }
+            ""
+        }
+        .Claude | .OpenCode | .Codex => {
+            let found = ""
+            for line in text.lines(trimmed) {
+                let l = text.trim(line)
+                if !l.starts_with("{") { continue }
+                let .Some(v) = (try serde.decode<std.json.Value>(l)).ok() else { continue }
+                let s1 = v.text("session_id")
+                if s1 != "" { found = s1.to_owned(); continue }
+                let s2 = v.text("sessionID")
+                if s2 != "" { found = s2.to_owned(); continue }
+                let s3 = v.text("thread_id")
+                if s3 != "" { found = s3.to_owned(); continue }
+            }
+            found
+        }
+    }
 }
 
 /// Extracts final assistant text from CLI JSON/stream-json/NDJSON output.
@@ -211,7 +306,17 @@ pub fn extract_reply_text(driver: protocol.DriverKind, raw: str) -> str {
     let trimmed = text.trim(raw).to_owned()
     if trimmed == "" { return "" }
     match driver {
-        .Copilot => trimmed.clone()
+        .Copilot => {
+            if (try serde.decode<std.json.Value>(trimmed)).ok() is .Some(v) {
+                let a = v.text("answer")
+                if a != "" { return a.to_owned() }
+                let r = v.text("result")
+                if r != "" { return r.to_owned() }
+                let t = v.text("text")
+                if t != "" { return t.to_owned() }
+            }
+            trimmed.clone()
+        }
         .Agy => {
             if (try serde.decode<std.json.Value>(trimmed)).ok() is .Some(v) {
                 let r = v.text("result")

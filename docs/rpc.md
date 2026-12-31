@@ -470,8 +470,11 @@ All Conductor methods execute off the Hub thread and persist atomically under `$
 | `conductor.sub` | `SpawnRequest` (`parent_id` required) | Creates a Layer 2/3 sub-worker (`"4.1"`, `"4.2.1"`); hard-rejects depth > 3 |
 | `conductor.state` | `id`, `state`, `reason`, `handoff` | Transitions state (`idle`/`working`/`needs_human`/`ready_for_review`/`done`/`failed`/`stopped`) and auto-captures 1-line `handoff` memory |
 | `conductor.peek` | `id` | Compact inline `PeekCard` snapshot without waking the worker |
-| `conductor.config` | `spec` (`driver:model`), `effort` | Gets or hot-swaps the Layer 0 Conductor backend/model (`copilot`, `opencode`, `claude`, `agy`, `codex`) with zero lost workstream state |
-| `conductor.drivers` | — | Reports availability of all 5 pluggable runtime drivers on this host |
+| `conductor.config` | `spec` (`driver:model`), `effort`, `max_depth`, `allowed_drivers` | Gets or updates Layer 0 Conductor backend/model, tunable `max_depth` (`0` = unlimited or `1..12`), and `allowed_drivers` allowlist (bidirectionally synced with `settings.json`) |
+| `conductor.drivers` | — | Reports installation (`available`) and allowlist (`allowed`) status of all 5 pluggable runtime drivers on this host |
+| `conductor.send` | `id`, `message`, `sync` | Dispatches a real structured turn to a worker backend (`bloodcode`/`claude`/`opencode`/`agy`/`codex`), capturing `session_id`, `last_reply`, handoff, and lifecycle state (sync or background) |
+| `conductor.stop` | `id` | Terminates an in-flight worker process (`pid`) and marks the workstream `stopped` |
+| `conductor.open_cmd` | `id` | Returns the resumed interactive TUI launch command line (`claude --resume ...`, `bloodcode --resume ...`, etc.) for a workstream |
 | `conductor.gate` | `id` | Runs the silent `langserve diff` pre-review gate on a Layer 1 workstream (auto-bounces up to 3 times before escalating to `needs_human`) |
 | `conductor.link` | `id`, `deliverable`, `pr_name`, `pr_url`, `pr_state`, `intent_id`, `session_id`, `branch`, `steps_done`, `steps_total` | Links deliverable/outcome, PR, intent, session, branch, and checklist progress metadata to a workstream |
 | `conductor.board` | — | Returns a unified `BoardSnapshot` auto-joining `manifest`, `inbox`, `sessions`, `outcomes` (Intents + Layer 1 deliverables), and `pulls` (local + GitHub PRs) |

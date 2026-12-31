@@ -103,3 +103,63 @@ test "conductor.link and conductor.board join workstreams, deliverables, session
         assert snap.sessions.len() == 1 && snap.sessions[0].open && snap.sessions[0].workstream_id == "1"
     }
 }
+
+test "tunable conductor_max_depth allows deep nesting, unlimited mode, and sub-session subagents" {
+    provide { rt.Real } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let s = server.conductor.Store.load(home, [])
+        let _ = s.spawn(protocol.SpawnRequest { title: "L1" }, 1)?
+        let _ = s.spawn(protocol.SpawnRequest { parent_id: "1", title: "L2" }, 2)?
+        let _ = s.spawn(protocol.SpawnRequest { parent_id: "1.1", title: "L3" }, 3)?
+        // Default cap = 3 rejects L4
+        assert (try s.spawn(protocol.SpawnRequest { parent_id: "1.1.1", title: "L4" }, 4)).is_err()
+        // Raise cap to 5 -> allows L4 and L5, rejects L6
+        let cfg5 = s.state.config.clone()
+        cfg5.max_depth = 5
+        s.set_config(cfg5, 5)?
+        let l4 = s.spawn(protocol.SpawnRequest { parent_id: "1.1.1", title: "L4" }, 6)?
+        let l5 = s.spawn(protocol.SpawnRequest { parent_id: l4.id.clone(), title: "L5" }, 7)?
+        assert l4.id == "1.1.1.1" && l4.depth == 4 && l5.id == "1.1.1.1.1" && l5.depth == 5
+        assert s.breadcrumb("1.1.1.1.1") == "L1 › L2 › L3 › L4 › L5"
+        assert (try s.spawn(protocol.SpawnRequest { parent_id: l5.id.clone(), title: "L6" }, 8)).is_err()
+        // Blocked leaf propagates blocked_subs all the way up to L1
+        let _ = s.set_state(l5.id.clone(), .NeedsHuman, "Approve?", "", 9)?
+        assert (s.get("1").map({ move w => w.blocked_subs }) ?? 0) == 1
+        assert (s.get("1.1.1").map({ move w => w.blocked_subs }) ?? 0) == 1
+        // Unlimited mode (0) allows L6+
+        let cfg0 = s.state.config.clone()
+        cfg0.max_depth = 0
+        s.set_config(cfg0, 10)?
+        let l6 = s.spawn(protocol.SpawnRequest { parent_id: l5.id.clone(), title: "L6" }, 11)?
+        assert l6.id == "1.1.1.1.1.1" && l6.depth == 6
+        // Router fast-path parses /conductor depth
+        assert server.conductor.router.parse_fast_path("/conductor depth 5", s) == .SetMaxDepth(5)
+        assert server.conductor.router.parse_fast_path("/conductor depth unlimited", s) == .SetMaxDepth(0)
+        // Bloodcode (Copilot) sub-sessions do NOT pass any flag disabling subagents
+        let oc = server.conductor.drivers.open_command(.Copilot, "claude-sonnet-5.5", "low", "s1", "<goal>sub</goal>")
+        let pc = server.conductor.drivers.prompt_command_with(.Copilot, "claude-sonnet-5.5", "low", "s1", "task", "")
+        assert !oc.args.contains("--no-agents") && !pc.args.contains("--no-agents") && pc.args.contains("--resume") && pc.args.contains("json")
+        // Resume flags and session ID extraction across all 5 drivers
+        assert server.conductor.drivers.prompt_command_with(.Claude, "sonnet", "", "c-1", "hi", "").args.contains("--resume")
+        assert server.conductor.drivers.prompt_command_with(.OpenCode, "m", "", "o-1", "hi", "").args.contains("--session")
+        assert server.conductor.drivers.prompt_command_with(.Agy, "m", "", "a-1", "hi", "").args.contains("--conversation")
+        assert server.conductor.drivers.prompt_command_with(.Codex, "m", "", "t-1", "hi", "").args.contains("resume")
+        assert server.conductor.drivers.extract_session_id(.Copilot, "{\"session\":\"bc-42\",\"answer\":\"PONG\"}") == "bc-42"
+        assert server.conductor.drivers.extract_reply_text(.Copilot, "{\"session\":\"bc-42\",\"answer\":\"PONG\"}") == "PONG"
+        assert server.conductor.drivers.extract_session_id(.Claude, "{\"type\":\"system\",\"session_id\":\"cl-9\"}\n") == "cl-9"
+        assert server.conductor.drivers.extract_session_id(.Codex, "{\"type\":\"thread.started\",\"thread_id\":\"cx-7\"}\n") == "cx-7"
+        assert server.conductor.drivers.extract_session_id(.OpenCode, "{\"sessionID\":\"oc-3\"}\n") == "oc-3"
+        assert server.conductor.drivers.extract_session_id(.Agy, "{\"conversationId\":\"ag-5\",\"result\":\"ok\"}") == "ag-5"
+        // conductor_drivers allowlist blocks disallowed drivers on conductor.spawn
+        let shelf = server.Shelf.new()
+        defer server.Shelf.release(move shelf)
+        let _ = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.config", serde.obj([("allowed_drivers", serde.string("copilot,claude"))]), 20)?
+        assert (try server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.spawn", serde.to_value(protocol.SpawnRequest { title: "Blocked", driver: .Codex }), 21)).is_err()
+        let ok_ws = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.spawn", serde.to_value(protocol.SpawnRequest { title: "Allowed", driver: .Claude }), 22)?
+        let w_id = ok_ws.text("id").to_owned()
+        let stopped = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.stop", serde.obj([("id", serde.string(w_id))]), 23)?
+        assert stopped.text("state") == "stopped"
+    }
+}

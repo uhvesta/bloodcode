@@ -3,6 +3,8 @@
 namespace protocol
 
 pub const MAX_WORKSTREAM_DEPTH: u8 = 3
+pub const MAX_WORKSTREAM_DEPTH_CEILING: u8 = 12
+pub const MAX_DOTTED_SEGMENTS: u64 = 32
 pub const DEFAULT_HOT_CAP: u64 = 30
 pub const DEFAULT_MEMORY_BUDGET_CHARS: u64 = 1600
 pub const DEFAULT_MEMORY_MAX_ITEMS: u64 = 8
@@ -102,7 +104,7 @@ pub fn workstream_depth(id: str) -> u8 {
     if clean.starts_with("#") || clean.starts_with("@") { clean = clean[1..].clone() }
     if clean == "" { return 0 }
     let parts = clean.split(".")
-    if parts.is_empty() || parts.len() > MAX_WORKSTREAM_DEPTH.to_u64() { return 0 }
+    if parts.is_empty() || parts.len() > MAX_DOTTED_SEGMENTS { return 0 }
     for p in parts {
         if p == "" { return 0 }
         let n = std.num.parse_u64(p) catch { _ => return 0 }
@@ -137,6 +139,8 @@ pub struct Workstream {
     pub goal: str = ""
     pub repo: str = ""
     pub cwd: str = ""
+    pub worktree: bool = false
+    pub start: bool = false
     pub branch: str = ""
     /// Empty or "local" means this machine; otherwise SSH host alias from Fleet.
     pub host: str = "local"
@@ -166,11 +170,17 @@ pub struct Workstream {
     pub intent_id: str = ""
     pub steps_done: u64 = 0
     pub steps_total: u64 = 0
+    /// Live OS process ID while a background CLI worker turn is running (0 when idle).
+    pub pid: u64 = 0
+    /// Last structured reply text returned by the worker backend.
+    pub last_reply: str = ""
 }
 
 pub fn Workstream.is_remote(w: Workstream) -> bool { w.host != "" && w.host != "local" }
 
-pub fn Workstream.can_spawn_child(w: Workstream) -> bool { w.depth < MAX_WORKSTREAM_DEPTH }
+pub fn Workstream.can_spawn_child_within(w: Workstream, max_depth: u8) -> bool { max_depth == 0 || w.depth < max_depth }
+
+pub fn Workstream.can_spawn_child(w: Workstream) -> bool { w.can_spawn_child_within(MAX_WORKSTREAM_DEPTH) }
 
 pub fn Workstream.target_label(w: Workstream) -> str {
     let spec = format_driver_spec(w.driver, w.model)
@@ -185,9 +195,74 @@ pub struct ConductorConfig {
     /// Empirically selected default fast routing model (see docs/conductor_evals.md).
     pub model: str = "gemini-helium"
     pub effort: str = "low"
+    /// Tunable nesting depth cap (1..=12, or 0 for unlimited; default 3).
+    pub max_depth: u8 = MAX_WORKSTREAM_DEPTH
+    /// Allowlist of CLI/TUI drivers the Conductor may spawn or route to (empty = all 5).
+    pub allowed_drivers: Vec<DriverKind> = [.Copilot, .OpenCode, .Claude, .Agy, .Codex]
     pub hot_cap: u64 = DEFAULT_HOT_CAP
     pub langserve_gate: bool = true
     pub memory_budget_chars: u64 = DEFAULT_MEMORY_BUDGET_CHARS
+}
+
+pub fn ConductorConfig.allows(c: ConductorConfig, d: DriverKind) -> bool {
+    c.allowed_drivers.is_empty() || c.allowed_drivers.contains(d)
+}
+
+/// POSIX single-quote shell escaping for safe command-line rendering inside PTYs.
+pub fn shell_quote(s: str) -> str {
+    if s == "" { return "''" }
+    let safe = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+            || b == 95 || b == 46 || b == 47 || b == 58 || b == 64 || b == 61 || b == 45
+        if !ok { safe = false; break }
+    }
+    if safe { return s.clone() }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+/// Builds the interactive TUI launch/resume command line for a worker backend, suitable for
+/// auto-running inside an embedded desktop PTY or terminal tab.
+pub fn open_command_line(driver: DriverKind, model: str, effort: str, session_id: str) -> str {
+    let parts: Vec<str> = []
+    match driver {
+        .Copilot => {
+            parts.push("bloodcode")
+            if model != "" { parts.push("--model"); parts.push(shell_quote(model)) }
+            if effort != "" { parts.push("--effort"); parts.push(shell_quote(effort)) }
+            if session_id != "" { parts.push("--resume"); parts.push(shell_quote(session_id)) }
+        }
+        .OpenCode => {
+            parts.push("opencode")
+            if model != "" { parts.push("--model"); parts.push(shell_quote(model)) }
+            if session_id != "" { parts.push("--session"); parts.push(shell_quote(session_id)) }
+        }
+        .Claude => {
+            parts.push("claude")
+            if model != "" { parts.push("--model"); parts.push(shell_quote(model)) }
+            if effort != "" { parts.push("--effort"); parts.push(shell_quote(effort)) }
+            if session_id != "" { parts.push("--resume"); parts.push(shell_quote(session_id)) }
+        }
+        .Agy => {
+            parts.push("agy")
+            if model != "" { parts.push("--model"); parts.push(shell_quote(model)) }
+            if effort != "" && !model.contains("(") { parts.push("--effort"); parts.push(shell_quote(effort)) }
+            if session_id != "" { parts.push("--conversation"); parts.push(shell_quote(session_id)) }
+        }
+        .Codex => {
+            parts.push("codex")
+            if session_id != "" {
+                parts.push("resume")
+                if model != "" { parts.push("-m"); parts.push(shell_quote(model)) }
+                parts.push(shell_quote(session_id))
+            } else {
+                if model != "" { parts.push("-m"); parts.push(shell_quote(model)) }
+                if effort != "" { parts.push("-c"); parts.push(shell_quote("model_reasoning_effort=$effort")) }
+            }
+        }
+    }
+    std.text.join(parts, " ")
 }
 
 /// Bounded two-tier manifest projection sent to the stateless Router.
@@ -347,6 +422,8 @@ pub struct SpawnRequest {
     pub goal: str = ""
     pub repo: str = ""
     pub cwd: str = ""
+    pub worktree: bool = false
+    pub start: bool = false
     pub branch: str = ""
     pub host: str = "local"
     pub driver: DriverKind = .Copilot
@@ -446,7 +523,7 @@ pub fn BoardSnapshot.merge(mut dst: BoardSnapshot, other: BoardSnapshot) {
         let mh = if m == "" { "local" } else { m.clone() }
         if !dst.machines.contains(mh) { dst.machines.push(mh) }
     }
-    if dst.manifest.conductor.model == "" && other.manifest.conductor.model != "" {
+    if !has_local || fallback_host == "local" {
         dst.manifest.conductor = other.manifest.conductor.clone()
     }
     dst.manifest.warm_count += other.manifest.warm_count

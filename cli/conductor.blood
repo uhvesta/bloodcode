@@ -112,7 +112,7 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             let mach: Vec<str> = []
             for m in snap.machines { mach.push("$m ✓") }
             for o in offline { mach.push("$o [offline]") }
-            let out = "Conductor: ${protocol.format_driver_spec(snap.manifest.conductor.driver, snap.manifest.conductor.model)} (effort=${snap.manifest.conductor.effort})\n"
+            let out = "Conductor: ${protocol.format_driver_spec(snap.manifest.conductor.driver, snap.manifest.conductor.model)} (effort=${snap.manifest.conductor.effort}, max_depth=${if snap.manifest.conductor.max_depth == 0 { "unlimited" } else { "${snap.manifest.conductor.max_depth}" }})\n"
             out.push("Machines: ${if mach.is_empty() { "local ✓" } else { std.text.join(mach, " · ") }}\n\n")
             out.push("CONVEYOR BELT (${snap.inbox.len()}):\n")
             if snap.inbox.is_empty() {
@@ -230,7 +230,7 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             let v = c.call("manifest.list", serde.none()) catch { e => fail cli.fell(e.text()) }
             if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
             let m = serde.from_value<protocol.TwoTierManifest>(v) catch { e => fail cli.fell(serde.text(e)) }
-            let out = "Conductor: ${protocol.format_driver_spec(m.conductor.driver, m.conductor.model)} (effort=${m.conductor.effort}) | ${m.hot.len()} hot / ${m.warm_count} warm / ${m.total_count} total\n"
+            let out = "Conductor: ${protocol.format_driver_spec(m.conductor.driver, m.conductor.model)} (effort=${m.conductor.effort}, max_depth=${if m.conductor.max_depth == 0 { "unlimited" } else { "${m.conductor.max_depth}" }}) | ${m.hot.len()} hot / ${m.warm_count} warm / ${m.total_count} total\n"
             for w in m.hot {
                 let subs = if w.sub_count > 0 { " [${w.sub_count} sub${if w.blocked_subs > 0 { ", ${w.blocked_subs} blocked" } else { "" }}]" } else { "" }
                 out.push("  #${w.id} (L${w.depth}) [${w.state.label()}] ${w.title} · ${protocol.format_driver_spec(w.driver, w.model)} @ ${w.host}$subs\n")
@@ -238,12 +238,41 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             out
         }
         "send" => {
-            let msg = std.text.join(rest, " ")
-            if text.trim(msg) == "" { fail cli.misused("usage: bloodcode conductor send <message>") }
-            let v = c.call("router.send", serde.obj([("message", serde.string(msg))])) catch { e => fail cli.fell(e.text()) }
+            let to_id = ""
+            let sync = false
+            let words: Vec<str> = []
+            let i: u64 = 0
+            while i < rest.len() {
+                if rest[i] == "--to" && i + 1 < rest.len() { to_id = protocol.normalize_ws_id(rest[i + 1].clone()); i += 2 }
+                else if rest[i] == "--sync" { sync = true; i += 1 }
+                else { words.push(rest[i].clone()); i += 1 }
+            }
+            let msg = std.text.join(words, " ")
+            if text.trim(msg) == "" { fail cli.misused("usage: bloodcode conductor send [--to <id>] [--sync] <message>") }
+            if to_id != "" {
+                let v = c.call("conductor.send", serde.obj([
+                    ("id", serde.string(to_id)),
+                    ("message", serde.string(msg)),
+                    ("sync", serde.flag(sync)),
+                ])) catch { e => fail cli.fell(e.text()) }
+                if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+                let w = serde.from_value<protocol.Workstream>(v) catch { e => fail cli.fell(serde.text(e)) }
+                let sid = if w.session_id != "" { " [sid:${w.session_id}]" } else { "" }
+                let rep = if w.last_reply != "" { "\n${w.last_reply}" } else { "" }
+                "#${w.id} [${w.state.label()}]$sid$rep"
+            } else {
+                let v = c.call("router.send", serde.obj([("message", serde.string(msg))])) catch { e => fail cli.fell(e.text()) }
+                if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+                let r = serde.from_value<protocol.RouteReceipt>(v) catch { e => fail cli.fell(serde.text(e)) }
+                r.format_line()
+            }
+        }
+        "stop" => {
+            if rest.is_empty() { fail cli.misused("usage: bloodcode conductor stop <id>") }
+            let v = c.call("conductor.stop", serde.obj([("id", serde.string(rest[0].clone()))])) catch { e => fail cli.fell(e.text()) }
             if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
-            let r = serde.from_value<protocol.RouteReceipt>(v) catch { e => fail cli.fell(serde.text(e)) }
-            r.format_line()
+            let w = serde.from_value<protocol.Workstream>(v) catch { e => fail cli.fell(serde.text(e)) }
+            "Stopped #${w.id} [${w.state.label()}]"
         }
         "inbox" | "queue" => {
             let v = c.call("inbox.list", serde.none()) catch { e => fail cli.fell(e.text()) }
@@ -283,6 +312,9 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             let driver = protocol.DriverKind.Copilot
             let model = ""
             let host = "local"
+            let goal_override = ""
+            let worktree = false
+            let start = false
             let words: Vec<str> = []
             let i: u64 = 0
             while i < title_parts.len() {
@@ -291,17 +323,26 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
                     driver = d; model = m; i += 2
                 } else if title_parts[i] == "--host" && i + 1 < title_parts.len() {
                     host = title_parts[i + 1].clone(); i += 2
+                } else if title_parts[i] == "--goal" && i + 1 < title_parts.len() {
+                    goal_override = title_parts[i + 1].clone(); i += 2
+                } else if title_parts[i] == "--worktree" {
+                    worktree = true; i += 1
+                } else if title_parts[i] == "--run" || title_parts[i] == "--start" {
+                    start = true; i += 1
                 } else {
                     words.push(title_parts[i].clone()); i += 1
                 }
             }
             let title = std.text.join(words, " ")
             if text.trim(title) == "" { fail cli.misused("title is required") }
-            let req = protocol.SpawnRequest { parent_id, title: title.clone(), goal: title, cwd: cwd.clone(), host, driver, model }
+            let goal = if goal_override != "" { goal_override } else { title.clone() }
+            let req = protocol.SpawnRequest { parent_id, title: title.clone(), goal, cwd: cwd.clone(), worktree, start, host, driver, model }
             let v = c.call(if is_sub { "conductor.sub" } else { "conductor.spawn" }, serde.to_value(req)) catch { e => fail cli.fell(e.text()) }
             if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
             let w = serde.from_value<protocol.Workstream>(v) catch { e => fail cli.fell(serde.text(e)) }
-            "Spawned ${w.target_label()}"
+            let wt_note = if worktree { " [worktree: ${w.cwd}]" } else { "" }
+            let run_note = if start { " [running]" } else { "" }
+            "Spawned ${w.target_label()}$wt_note$run_note"
         }
         "search" => {
             let q = std.text.join(rest, " ")
@@ -317,22 +358,49 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             out
         }
         "config" => {
-            let params = if rest.is_empty() { serde.none() } else {
-                let obj = serde.obj([("spec", serde.string(rest[0].clone()))])
-                if rest.len() > 1 { serde.put_key(mut obj, "effort", serde.string(rest[1].clone())) }
-                obj
+            let params = serde.obj([])
+            let i: u64 = 0
+            while i < rest.len() {
+                if rest[i] == "--max-depth" && i + 1 < rest.len() {
+                    let raw_d = text.lower(text.trim(rest[i + 1]).to_owned())
+                    let d: u64 = if raw_d == "unlimited" || raw_d == "off" || raw_d == "none" { 0 } else {
+                        std.num.parse_u64(raw_d) catch { _ => fail cli.misused("--max-depth expects 1-12 or unlimited (0)") }
+                    }
+                    if d > protocol.MAX_WORKSTREAM_DEPTH_CEILING.to_u64() {
+                        fail cli.misused("--max-depth must be 0 (unlimited) or 1 to ${protocol.MAX_WORKSTREAM_DEPTH_CEILING}")
+                    }
+                    serde.put_key(mut params, "max_depth", serde.num(d))
+                    i += 2
+                } else if rest[i] == "--drivers" && i + 1 < rest.len() {
+                    serde.put_key(mut params, "allowed_drivers", serde.string(rest[i + 1].clone()))
+                    i += 2
+                } else if rest[i] == "--effort" && i + 1 < rest.len() {
+                    serde.put_key(mut params, "effort", serde.string(rest[i + 1].clone()))
+                    i += 2
+                } else if params.get_view("spec") is .None {
+                    serde.put_key(mut params, "spec", serde.string(rest[i].clone()))
+                    i += 1
+                } else if params.get_view("effort") is .None {
+                    serde.put_key(mut params, "effort", serde.string(rest[i].clone()))
+                    i += 1
+                } else {
+                    i += 1
+                }
             }
             let v = c.call("conductor.config", params) catch { e => fail cli.fell(e.text()) }
             if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
             let cfg = serde.from_value<protocol.ConductorConfig>(v) catch { e => fail cli.fell(serde.text(e)) }
-            "Conductor: ${protocol.format_driver_spec(cfg.driver, cfg.model)} (effort=${cfg.effort}, hot_cap=${cfg.hot_cap}, langserve_gate=${cfg.langserve_gate})"
+            let dlabel = if cfg.max_depth == 0 { "unlimited" } else { "${cfg.max_depth}" }
+            "Conductor: ${protocol.format_driver_spec(cfg.driver, cfg.model)} (effort=${cfg.effort}, max_depth=$dlabel, hot_cap=${cfg.hot_cap}, langserve_gate=${cfg.langserve_gate})"
         }
         "drivers" => {
             let v = c.call("conductor.drivers", serde.none()) catch { e => fail cli.fell(e.text()) }
             if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
             let out = ""
             for d in v.list("drivers") {
-                out.push("  ${d.text("driver")}: ${if d.flag("available") { "installed" } else { "missing" }}\n")
+                let avail = if d.flag("available") { "installed" } else { "missing" }
+                let allow = if d.flag("allowed") { "allowed" } else { "blocked by conductor_drivers" }
+                out.push("  ${d.text("driver")}: $avail ($allow)\n")
             }
             out
         }

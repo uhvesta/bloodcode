@@ -18,6 +18,35 @@ pub fn handle_rpc(
     p: std.json.Value,
     now: u64,
 ) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    handle_rpc_async(shelf, home, env, live_sessions, method, p, now)?.0
+}
+
+/// Like `handle_rpc`, also returning an optional `(ws_id, message)` background worker turn to run
+/// on the caller's helper thread *after* the JSON-RPC reply has been sent.
+pub fn handle_rpc_async(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    live_sessions: Vec<str>,
+    method: str,
+    p: std.json.Value,
+    now: u64,
+) -> (std.json.Value, Option<(str, str)>) needs { rt.World } fails { protocol.RpcError } {
+    let bg: Option<(str, str)> = .None
+    let val = handle_rpc_inner(shelf, home, env, live_sessions, method, p, now, mut bg)?
+    (val, bg)
+}
+
+priv fn handle_rpc_inner(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    live_sessions: Vec<str>,
+    method: str,
+    p: std.json.Value,
+    now: u64,
+    mut bg: Option<(str, str)>,
+) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
     match method {
         "manifest.list" => {
             let store = shelf.held(|| Store.load(home, live_sessions))
@@ -43,11 +72,83 @@ pub fn handle_rpc(
             if method == "conductor.sub" && text.trim(req.parent_id) == "" {
                 fail protocol.RpcError.bad("conductor.sub requires \"parent_id\"")
             }
+            let allowed = shelf.held(|| Store.load(home, live_sessions).state.config.allows(req.driver))
+            if !allowed {
+                fail protocol.RpcError.bad("driver \"${req.driver.name()}\" is blocked by conductor_drivers setting")
+            }
+            let spawn_req = req.clone()
+            if spawn_req.worktree && text.trim(spawn_req.cwd) != "" {
+                let slug = slug_of(spawn_req.title)
+                let wt = agent.open_worktree(spawn_req.cwd.clone(), slug.clone()) catch { e => fail protocol.RpcError.failed("worktree: ${e.text()}") }
+                spawn_req.cwd = wt.at.clone()
+                if spawn_req.branch == "" { spawn_req.branch = slug }
+            }
             let ws = shelf.held(|| {
                 let store = Store.load(home, live_sessions)
-                try store.spawn(req, now)
+                try store.spawn(spawn_req.clone(), now)
             })?
+            if spawn_req.start && !ws.is_remote() {
+                let first_msg = if text.trim(ws.goal) != "" { ws.goal.clone() } else { ws.title.clone() }
+                bg = .Some((ws.id.clone(), first_msg))
+            }
             serde.to_value(ws)
+        }
+        "conductor.send" => {
+            let id = p.text("id").to_owned()
+            let msg = p.text("message").to_owned()
+            let sync = p.flag("sync")
+            if text.trim(id) == "" || text.trim(msg) == "" {
+                fail protocol.RpcError.bad("conductor.send requires \"id\" and \"message\"")
+            }
+            let (ws_opt, allowed) = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                let w = store.get(id)
+                let ok = match w { .Some(x) => store.state.config.allows(x.driver), .None => false }
+                (w, ok)
+            })
+            let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$id not found") }
+            if !allowed {
+                fail protocol.RpcError.bad("driver \"${w.driver.name()}\" is blocked by conductor_drivers setting")
+            }
+            if sync {
+                let updated = dispatch_worker_sync(shelf, home, env, w.id.clone(), msg, now)?
+                serde.to_value(updated)
+            } else {
+                let working = shelf.held(|| {
+                    let store = Store.load(home, live_sessions)
+                    try store.set_state(w.id.clone(), .Working, "", "", now)
+                })?
+                bg = .Some((w.id.clone(), msg))
+                serde.to_value(working)
+            }
+        }
+        "conductor.stop" => {
+            let id = p.text("id").to_owned()
+            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.stop requires \"id\"") }
+            let pid_to_kill: u64 = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                if store.get(id) is .Some(w) { w.pid } else { 0 }
+            })
+            if pid_to_kill > 0 { rt.Terminals.hang_up(pid_to_kill.to_i32()) }
+            let updated = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                let _ = try store.set_pid(id.clone(), 0, now)
+                try store.set_state(id, .Stopped, "stopped by user", "", now)
+            })?
+            serde.to_value(updated)
+        }
+        "conductor.open_cmd" => {
+            let id = p.text("id").to_owned()
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
+            let cmd = protocol.open_command_line(w.driver, w.model, w.effort, w.session_id)
+            serde.obj([
+                ("id", serde.string(w.id)),
+                ("command", serde.string(cmd)),
+                ("cwd", serde.string(w.cwd)),
+                ("host", serde.string(w.host)),
+                ("session_id", serde.string(w.session_id)),
+            ])
         }
         "conductor.state" => {
             let id = p.text("id").to_owned()
@@ -87,32 +188,83 @@ pub fn handle_rpc(
         "conductor.config" => {
             let spec = p.text("spec").to_owned()
             let effort = p.text("effort").to_owned()
+            let has_depth = p.get_view("max_depth") is .Some(_)
+            let req_depth = p.num("max_depth")
+            if has_depth && req_depth > protocol.MAX_WORKSTREAM_DEPTH_CEILING.to_u64() {
+                fail protocol.RpcError.bad("max_depth must be 0 (unlimited) or 1 to ${protocol.MAX_WORKSTREAM_DEPTH_CEILING}")
+            }
+            let has_drivers = p.get_view("allowed_drivers") is .Some(_)
+            let parsed_drivers: Vec<protocol.DriverKind> = []
+            if has_drivers {
+                let raw_list = serde.texts_of(p.under("allowed_drivers"))
+                if raw_list.is_empty() && p.text("allowed_drivers") != "" {
+                    for part in p.text("allowed_drivers").to_owned().split(",") {
+                        let t = text.trim(part).to_owned()
+                        if t == "" { continue }
+                        let .Some(dk) = protocol.DriverKind.parse(t) else { fail protocol.RpcError.bad("unknown driver \"$t\"") }
+                        if !parsed_drivers.contains(dk) { parsed_drivers.push(dk) }
+                    }
+                } else {
+                    for item in raw_list {
+                        let .Some(dk) = protocol.DriverKind.parse(item) else { fail protocol.RpcError.bad("unknown driver \"$item\"") }
+                        if !parsed_drivers.contains(dk) { parsed_drivers.push(dk) }
+                    }
+                }
+            }
+            let updated_depth: Option<u8> = .None
+            let updated_drivers: Option<Vec<protocol.DriverKind>> = .None
             let store = shelf.held(|| {
                 let store = Store.load(home, live_sessions)
-                if spec != "" {
-                    let (driver, model) = match protocol.parse_driver_spec(spec) { .Ok(pair) => pair, .Err(e) => fail protocol.RpcError.bad(e) }
+                if spec != "" || effort != "" || has_depth || has_drivers {
+                    let (driver, model) = if spec != "" {
+                        match protocol.parse_driver_spec(spec) { .Ok(pair) => pair, .Err(e) => fail protocol.RpcError.bad(e) }
+                    } else {
+                        (store.state.config.driver, store.state.config.model.clone())
+                    }
+                    let next_depth = if has_depth { req_depth.to_u8() } else { store.state.config.max_depth }
+                    let next_allowed = if has_drivers { parsed_drivers.clone() } else { store.state.config.allowed_drivers.clone() }
                     let cfg = protocol.ConductorConfig {
                         driver,
                         model,
                         effort: if effort != "" { effort.clone() } else { store.state.config.effort.clone() },
+                        max_depth: next_depth,
+                        allowed_drivers: next_allowed.clone(),
                         hot_cap: store.state.config.hot_cap,
                         langserve_gate: store.state.config.langserve_gate,
                         memory_budget_chars: store.state.config.memory_budget_chars,
                     }
+                    if !cfg.allows(driver) {
+                        fail protocol.RpcError.bad("driver \"${driver.name()}\" is blocked by conductor_drivers setting")
+                    }
                     store.set_config(cfg, now)?
+                    if has_depth { updated_depth = .Some(next_depth) }
+                    if has_drivers { updated_drivers = .Some(next_allowed) }
                 }
                 store
             })?
+            if updated_depth is .Some(d) {
+                if (try agent.Config.load(env)).ok() is .Some(ac) {
+                    let _ = try agent.set_setting(ac, "conductor_max_depth", "$d")
+                }
+            }
+            if updated_drivers is .Some(drvs) {
+                if (try agent.Config.load(env)).ok() is .Some(ac) {
+                    let names: Vec<str> = [d.name() for d in drvs]
+                    let _ = try agent.set_setting(ac, "conductor_drivers", std.text.join(names, ", "))
+                }
+            }
             serde.to_value(store.state.config)
         }
         "conductor.drivers" => {
             let all: Vec<protocol.DriverKind> = [.Copilot, .OpenCode, .Claude, .Agy, .Codex]
+            let cfg = shelf.held(|| Store.load(home, live_sessions).state.config.clone())
             let items: Vec<std.json.Value> = []
             let path_env = env.lookup("PATH") ?? ""
             for d in all {
                 items.push(serde.obj([
                     ("driver", serde.string(d.name())),
                     ("available", serde.flag(drivers.is_available_in(d, path_env))),
+                    ("allowed", serde.flag(cfg.allows(d))),
                 ]))
             }
             serde.obj([("drivers", serde.list(items))])
@@ -179,7 +331,15 @@ pub fn handle_rpc(
         }
         "router.send" => {
             let msg = p.text("message").to_owned()
-            let receipt = route_message(shelf, home, live_sessions, msg, p.flag("dry_run"), now)?
+            let dry = p.flag("dry_run")
+            let no_dispatch = p.flag("no_dispatch")
+            let receipt = route_message(shelf, home, live_sessions, msg, dry, now)?
+            if !dry && !no_dispatch && receipt.target_id != "" && (receipt.action is .Direct | .Routed | .SpawnLead | .SpawnSub) {
+                let send_msg = if receipt.message != "" { receipt.message.clone() } else { msg.clone() }
+                if send_msg != "" && (receipt.host == "" || receipt.host == "local") {
+                    bg = .Some((receipt.target_id.clone(), send_msg))
+                }
+            }
             serde.to_value(receipt)
         }
         "router.undo" => {
@@ -323,6 +483,7 @@ pub fn route_message(
                     let next_cfg = protocol.ConductorConfig {
                         driver, model: model.clone(),
                         effort: if effort != "" { effort.clone() } else { store.state.config.effort.clone() },
+                        max_depth: store.state.config.max_depth,
                         hot_cap: store.state.config.hot_cap,
                         langserve_gate: store.state.config.langserve_gate,
                         memory_budget_chars: store.state.config.memory_budget_chars,
@@ -331,6 +492,24 @@ pub fn route_message(
                     let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
                     store.record_receipt(protocol.RouteReceipt {
                         action: .Config, driver, model: model.clone(), can_undo: false, latency_ms: ms, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .SetMaxDepth(d) => {
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let store = Store.load(home, live_sessions)
+                    let next_cfg = store.state.config.clone()
+                    next_cfg.max_depth = d
+                    store.set_config(next_cfg, now)?
+                    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+                    let label = if d == 0 { "unlimited" } else { "$d" }
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .Config, driver: next_cfg.driver, model: next_cfg.model.clone(),
+                        reply: "Updated Conductor max nesting depth to $label.",
+                        can_undo: false, latency_ms: ms, at: now,
                     })?
                 }
             })
@@ -452,7 +631,7 @@ pub fn route_message(
                 }
                 "reject_depth" => protocol.RouteReceipt {
                     action: .Answered, target_id: dec.target_id.clone(),
-                    reply: "Cannot spawn under #${dec.target_id}: hard nesting depth cap is ${protocol.MAX_WORKSTREAM_DEPTH}.",
+                    reply: "Cannot spawn under #${dec.target_id}: nesting depth cap is ${if store.state.config.max_depth == 0 { "unlimited" } else { "${store.state.config.max_depth}" }} (tune via conductor_max_depth or /conductor depth).",
                     latency_ms: ms, at: now,
                 },
                 "peek" => {
@@ -669,4 +848,129 @@ pub fn build_board(
         outcomes,
         pulls,
     }
+}
+
+/// Converts a workstream title into a safe git worktree / branch slug.
+priv fn slug_of(title: str) -> str {
+    let out = ""
+    let low = text.lower(text.trim(title).to_owned())
+    let prev_dash = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        if ok {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push("-")
+            prev_dash = true
+        }
+        if out.len() >= 32 { break }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out == "" { "task" } else { out }
+}
+
+priv struct WorkerJob {
+    shelf: server.Shelf
+    home: str
+    env: Map<str, str>
+    ws_id: str
+    message: str
+    now: u64
+}
+
+/// Runs one real structured turn against the worker's configured CLI backend (`bloodcode`,
+/// `claude`, `opencode`, `agy`, `codex`), persisting `session_id`, `last_reply`, `handoff`,
+/// and lifecycle state (`Working -> NeedsHuman | ReadyForReview | Done`), plus running the
+/// `langserve diff` pre-review gate on Layer 1 leads.
+pub fn dispatch_worker_sync(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    ws_id: str,
+    message: str,
+    now: u64,
+) -> protocol.Workstream needs { rt.World } fails { protocol.RpcError } {
+    let (ws_opt, cfg, mem_block) = shelf.held(|| {
+        let store = Store.load(home, [])
+        let w = store.get(ws_id)
+        let c = store.state.config.clone()
+        let mb = match w {
+            .Some(x) => {
+                let entries = memory.load(home)
+                let recalled = memory.recall(entries, x.repo, x.files_touched, "", x.goal, c.memory_budget_chars, protocol.DEFAULT_MEMORY_MAX_ITEMS)
+                memory.format_injection(x.goal, recalled)
+            }
+            .None => ""
+        }
+        (w, c, mb)
+    })
+    let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$ws_id not found") }
+    if !cfg.allows(w.driver) {
+        fail protocol.RpcError.bad("driver \"${w.driver.name()}\" is blocked by conductor_drivers setting")
+    }
+    let _ = shelf.held(|| {
+        let store = Store.load(home, [])
+        try store.set_state(w.id.clone(), .Working, "", "", now)
+    })
+    let res = drivers.send_turn_with_pid(
+        w.driver,
+        w.model,
+        w.effort,
+        w.session_id,
+        w.cwd,
+        message,
+        mem_block,
+        { pid =>
+            let _ = shelf.held(|| {
+                let st = Store.load(home, [])
+                try st.set_pid(w.id.clone(), pid, now)
+            })
+        },
+    )
+    let done_at = agent.now_ms()
+    let (next_state, reason): (protocol.WorkerState, str) = if !res.ok {
+        (.NeedsHuman, res.error.clone())
+    } else if res.event is .NeedsHuman {
+        (.NeedsHuman, text.cut(res.text, 240))
+    } else if w.depth == 1 && (res.event is .ReadyForReview | .Done) {
+        if cfg.langserve_gate && w.cwd != "" {
+            let status = gate.run_with_env(w.cwd, env.lookup("PATH") ?? "", env.lookup("HOME") ?? "")
+            match status {
+                .Bounced { errors, summary } => {
+                    let next_b = w.bounce_count.saturating_add(1)
+                    let _ = shelf.held(|| {
+                        let st = Store.load(home, [])
+                        try st.set_gate(w.id.clone(), status.clone(), 1, done_at)
+                    })
+                    if next_b >= protocol.MAX_GATE_BOUNCES {
+                        (.NeedsHuman, "langserve diff failed $next_b times: $summary")
+                    } else {
+                        (.Working, gate.bounce_prompt(errors, summary, next_b))
+                    }
+                }
+                _ => {
+                    let _ = shelf.held(|| {
+                        let st = Store.load(home, [])
+                        try st.set_gate(w.id.clone(), status.clone(), 0, done_at)
+                    })
+                    (.ReadyForReview, "")
+                }
+            }
+        } else {
+            (.ReadyForReview, "")
+        }
+    } else {
+        (.Done, "")
+    }
+    let fin: Result<protocol.Workstream, protocol.RpcError> = shelf.held(|| {
+        let store = Store.load(home, [])
+        try store.finish_turn(w.id.clone(), res.session_id.clone(), next_state, reason, res.text.clone(), done_at)
+    })
+    let updated = fin?
+    if res.ok && res.text != "" {
+        memory.capture_handoff(home, updated.clone(), text.cut(text.one_line(res.text), 300), done_at)
+    }
+    updated
 }

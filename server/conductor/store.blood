@@ -89,7 +89,7 @@ pub fn Store.append_event(s: Store, kind: str, ws_id: str, detail: str, now: u64
     let _ = try std.sys.Fs.write_all(fd, "${serde.encode(rec)}\n")
 }
 
-/// Recomputes `sub_count` and `blocked_subs` rollups bottom-up across all 3 layers.
+/// Recomputes `sub_count` (direct children) and `blocked_subs` (all blocked descendants) across any depth.
 pub fn Store.recount_all(mut s: Store) {
     for w in mut s.state.workstreams {
         w.sub_count = 0
@@ -101,10 +101,15 @@ pub fn Store.recount_all(mut s: Store) {
         if pid == "" { continue }
         if s.index_of(pid) is .Some(pi) {
             s.state.workstreams[pi].sub_count += 1
-            if blocked { s.state.workstreams[pi].blocked_subs += 1 }
-            let gpid = s.state.workstreams[pi].parent_id.clone()
-            if gpid != "" && s.index_of(gpid) is .Some(gi) && blocked {
-                s.state.workstreams[gi].blocked_subs += 1
+            if blocked {
+                let cur = pid.clone()
+                let guard: u64 = 0
+                while cur != "" && guard < protocol.MAX_DOTTED_SEGMENTS {
+                    let .Some(ai) = s.index_of(cur) else { break }
+                    s.state.workstreams[ai].blocked_subs += 1
+                    cur = s.state.workstreams[ai].parent_id.clone()
+                    guard += 1
+                }
             }
         }
     }
@@ -123,7 +128,7 @@ pub fn Store.get(s: Store, raw_id: str) -> Option<protocol.Workstream> {
     .Some(s.state.workstreams[i].clone())
 }
 
-/// Allocates the next canonical dotted ID, enforcing the hard depth cap of 3.
+/// Allocates the next canonical dotted ID, enforcing the configurable `max_depth` (0 = unlimited).
 pub fn Store.alloc_id(mut s: Store, parent_raw: str) -> (str, str, u8) fails { protocol.RpcError } {
     let pid = protocol.normalize_ws_id(parent_raw)
     if pid == "" {
@@ -133,8 +138,9 @@ pub fn Store.alloc_id(mut s: Store, parent_raw: str) -> (str, str, u8) fails { p
     }
     let .Some(pi) = s.index_of(pid) else { fail protocol.RpcError.bad("parent workstream #$pid not found") }
     let parent_depth = s.state.workstreams[pi].depth
-    if parent_depth >= protocol.MAX_WORKSTREAM_DEPTH {
-        fail protocol.RpcError.bad("nesting depth cap reached: #$pid is already layer ${protocol.MAX_WORKSTREAM_DEPTH} (leaf helpers cannot spawn children)")
+    let limit = s.state.config.max_depth
+    if limit > 0 && parent_depth >= limit {
+        fail protocol.RpcError.bad("nesting depth cap reached: #$pid is already layer $limit (raise conductor_max_depth or set 0 for unlimited)")
     }
     let n = (try s.state.next_child.get(pid)).ok() ?? 1
     s.state.next_child.insert(pid.clone(), n + 1)
@@ -211,6 +217,42 @@ pub fn Store.attach_session(mut s: Store, raw_id: str, session_id: str, now: u64
     s.save()?
 }
 
+pub fn Store.set_pid(mut s: Store, raw_id: str, pid: u64, now: u64) needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let .Some(i) = s.index_of(raw_id) else { fail protocol.RpcError.bad("workstream #$raw_id not found") }
+    s.state.workstreams[i].pid = pid
+    s.state.workstreams[i].updated_at = now
+    s.state.version += 1
+    s.save()?
+}
+
+/// Records the result of a completed background worker turn (session ID, reply, handoff, state).
+pub fn Store.finish_turn(
+    mut s: Store,
+    raw_id: str,
+    session_id: str,
+    state: protocol.WorkerState,
+    reason: str,
+    reply: str,
+    now: u64,
+) -> protocol.Workstream needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let .Some(i) = s.index_of(raw_id) else { fail protocol.RpcError.bad("workstream #$raw_id not found") }
+    s.state.workstreams[i].pid = 0
+    if session_id != "" { s.state.workstreams[i].session_id = session_id.clone() }
+    s.state.workstreams[i].state = state
+    s.state.workstreams[i].waiting_reason = reason.clone()
+    if reply != "" {
+        s.state.workstreams[i].last_reply = text.cut(reply, 2000)
+        s.state.workstreams[i].handoff = text.cut(text.one_line(reply), 300)
+    }
+    s.state.workstreams[i].updated_at = now
+    s.state.version += 1
+    s.recount_all()
+    s.save()?
+    let id = s.state.workstreams[i].id.clone()
+    s.append_event(state.label(), id, if reason != "" { reason } else { text.cut(text.one_line(reply), 200) }, now)
+    s.state.workstreams[i].clone()
+}
+
 /// Links deliverable, PR, intent, session, branch, and optional step progress metadata to a workstream.
 pub fn Store.link(
     mut s: Store,
@@ -261,8 +303,8 @@ pub fn Store.record_file(mut s: Store, raw_id: str, path: str, now: u64) needs {
 pub fn Store.breadcrumb(s: Store, raw_id: str) -> str {
     let parts: Vec<str> = []
     let cur = protocol.normalize_ws_id(raw_id)
-    let guard: u8 = 0
-    while cur != "" && guard <= protocol.MAX_WORKSTREAM_DEPTH {
+    let guard: u64 = 0
+    while cur != "" && guard < protocol.MAX_DOTTED_SEGMENTS {
         let .Some(i) = s.index_of(cur) else { break }
         parts.push(s.state.workstreams[i].title.clone())
         cur = s.state.workstreams[i].parent_id.clone()
