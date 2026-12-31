@@ -1,5 +1,7 @@
 # bloodcode
 
+[![BloodPkg](https://bloodpkg.org/badge/uhvesta/bloodcode.svg)](https://bloodpkg.org/pkg/uhvesta/bloodcode/)
+
 Bloodcode is a lean coding agent for the terminal and the desktop, written in [Blood](https://github.com/anomalyco/blood). It tells the model little and leaves it to work, asks before it changes something unless you choose otherwise, and shows you what it did as a diff that you can comment on.
 
 - **One chat, any window.** The terminal and the desktop app show the same chats, and you can leave one while it works and come back to it.
