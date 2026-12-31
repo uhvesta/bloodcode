@@ -1,0 +1,302 @@
+/// Native desktop GUI state, multi-machine RPC wiring, and pure query helpers for the
+/// 3-layer Conductor PTY-Tree Cockpit (`Layer 1 Lead -> Layer 2 Sub-worker -> Layer 3 Leaf`),
+/// displaying per-PTY Intents/Deliverables, per-PTY GitHub PRs, and per-PTY Local PRs across machines.
+namespace desktop
+
+/// State for the `Conductor` dashboard page in `bloodcode-desktop`.
+@derive(Eq, Show)
+pub struct ConductorDesk {
+    pub board: protocol.BoardSnapshot = protocol.BoardSnapshot {}
+    pub selected_id: str = ""
+    pub selected_host: str = "local"
+    pub filter_host: str = ""
+    pub receipts: Vec<protocol.RouteReceipt> = []
+    pub status_note: str = ""
+    pub loading: bool = false
+}
+
+/// Actions dispatched by the Conductor PTY-Tree GUI.
+@derive(Eq, Show)
+pub enum OnConductor {
+    Refresh
+    Board { host: str, answer: Result<std.json.Value, str> }
+    Select { id: str, host: str }
+    FilterHost(str)
+    OpenPty { id: str, host: str, cwd: str, title: str }
+    RunGate { id: str, host: str }
+    GateDone { answer: Result<std.json.Value, str> }
+    SendOmni(str)
+    Receipt { answer: Result<std.json.Value, str> }
+    Undo
+    SyncMemory
+    MemList { host: str, answer: Result<std.json.Value, str> }
+    MemSynced { answer: Result<std.json.Value, str> }
+}
+
+/// Queries `conductor.board` across local + every connected remote SSH host in `d.machines`.
+fn Desk.refresh_conductor(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.conductor.board = protocol.BoardSnapshot {}
+    d.conductor.loading = true
+    let asked = false
+    if d.linked == .Up {
+        asked = true
+        call(mut fx, "", "conductor.board", serde.obj([]), .ConductorBoard)
+    }
+    for m in d.machines {
+        if m.state == .Up {
+            asked = true
+            call(mut fx, m.name.clone(), "conductor.board", serde.obj([]), .ConductorBoard)
+        }
+    }
+    if !asked { d.conductor.loading = false }
+}
+
+/// Handles all actions inside the Conductor PTY-Tree GUI.
+fn Desk.with_conductor(mut d: Desk, move it: OnConductor, mut fx: tca.Effect<Action, Request, Slot>) {
+    match move it {
+        .Refresh => d.refresh_conductor(mut fx)
+        .Board { host, answer } => {
+            d.conductor.loading = false
+            match move answer {
+                .Ok(v) => {
+                    if (try serde.from_value<protocol.BoardSnapshot>(v)).ok() is .Some(snap) {
+                        let tagged = snap.clone()
+                        tagged.host = if host == "" { "local" } else { host.clone() }
+                        d.conductor.board.merge(tagged)
+                        if d.conductor.selected_id == "" && !d.conductor.board.manifest.hot.is_empty() {
+                            let nodes = ordered_tree_nodes(d.conductor.board, d.conductor.filter_host)
+                            if !nodes.is_empty() {
+                                d.conductor.selected_id = nodes[0].id.clone()
+                                d.conductor.selected_host = if nodes[0].host == "" { "local" } else { nodes[0].host.clone() }
+                            }
+                        }
+                    }
+                }
+                .Err(why) => { d.conductor.status_note = why }
+            }
+        }
+        .Select { id, host } => {
+            d.conductor.selected_id = id.clone()
+            d.conductor.selected_host = if host == "" { "local" } else { host.clone() }
+            // If an embedded terminal is already tagged for this workstream, focus it.
+            let tag = "#$id"
+            for t in d.terminals {
+                if t.name.starts_with("$tag ") || t.name == tag {
+                    d.terminal.insert(d.in_view().chat.session.clone(), t.id)
+                    break
+                }
+            }
+        }
+        .FilterHost(host) => {
+            d.conductor.filter_host = host.clone()
+            let nodes = ordered_tree_nodes(d.conductor.board, d.conductor.filter_host)
+            if !nodes.is_empty() && !nodes.any({ w => w.id == d.conductor.selected_id && host_of(w.host) == d.conductor.selected_host }) {
+                d.conductor.selected_id = nodes[0].id.clone()
+                d.conductor.selected_host = host_of(nodes[0].host)
+            }
+        }
+        .OpenPty { id, host, cwd, title } => {
+            let tag = "#$id"
+            let found: Option<u64> = .None
+            for t in d.terminals {
+                if t.name.starts_with("$tag ") || t.name == tag { found = .Some(t.id); break }
+            }
+            if found is .Some(tid) {
+                d.terminal.insert(d.in_view().chat.session.clone(), tid)
+                d.conductor.status_note = "Focused PTY $tag"
+            } else {
+                let target_host = if host == "" || host == "local" { "" } else { host.clone() }
+                let target_cwd = if cwd != "" { cwd.clone() } else { d.in_view().chat.cwd.clone() }
+                d.new_terminal_in(target_host, target_cwd, mut fx)
+                let last_i = d.terminals.len()
+                if last_i > 0 {
+                    d.terminals[last_i - 1].name = "$tag ${text.cut(title, 18)}"
+                }
+                d.conductor.status_note = "Opened PTY $tag on ${host_of(host)}"
+            }
+        }
+        .RunGate { id, host } => {
+            let target = if host == "" || host == "local" { "" } else { host.clone() }
+            d.conductor.status_note = "Running langserve diff gate on #$id..."
+            call(mut fx, target, "conductor.gate", serde.obj([("id", serde.string(id))]), .ConductorGate)
+        }
+        .GateDone { answer } => {
+            match move answer {
+                .Ok(_) => { d.conductor.status_note = "langserve gate updated"; d.refresh_conductor(mut fx) }
+                .Err(why) => { d.conductor.status_note = why }
+            }
+        }
+        .SendOmni(msg) => {
+            if text.trim(msg) != "" {
+                call(mut fx, "", "router.send", serde.obj([("message", serde.string(msg))]), .ConductorReceipt)
+            }
+        }
+        .Receipt { answer } => {
+            match move answer {
+                .Ok(v) => {
+                    if (try serde.from_value<protocol.RouteReceipt>(v)).ok() is .Some(r) {
+                        d.conductor.status_note = r.format_line()
+                        d.conductor.receipts.push(r)
+                        d.refresh_conductor(mut fx)
+                    }
+                }
+                .Err(why) => { d.conductor.status_note = why }
+            }
+        }
+        .Undo => call(mut fx, "", "router.undo", serde.obj([]), .ConductorReceipt)
+        .SyncMemory => {
+            d.conductor.status_note = "Syncing memory across connected machines..."
+            if d.linked == .Up { call(mut fx, "", "memory.list", serde.obj([]), .ConductorMemList) }
+            for m in d.machines {
+                if m.state == .Up { call(mut fx, m.name.clone(), "memory.list", serde.obj([]), .ConductorMemList) }
+            }
+        }
+        .MemList { host: _, answer } => {
+            if answer is .Ok(v) {
+                if (try serde.from_value<Vec<protocol.MemoryEntry>>(v)).ok() is .Some(entries) && !entries.is_empty() {
+                    let payload = serde.obj([("entries", serde.to_value(entries))])
+                    if d.linked == .Up { call(mut fx, "", "memory.sync", payload.clone(), .ConductorMemSync) }
+                    for m in d.machines {
+                        if m.state == .Up { call(mut fx, m.name.clone(), "memory.sync", payload.clone(), .ConductorMemSync) }
+                    }
+                }
+            }
+        }
+        .MemSynced { answer } => {
+            if answer is .Ok(v) {
+                let added = v.num("added")
+                d.conductor.status_note = if added > 0 { "Memory synced (+$added new)" } else { "Memory up to date" }
+            }
+        }
+    }
+}
+
+pub fn host_of(raw: str) -> str { if raw == "" { "local" } else { raw.clone() } }
+
+/// Orders workstreams hierarchically (Layer 1 -> its Layer 2 children -> their Layer 3 leaves),
+/// optionally filtered to a single machine host.
+pub fn ordered_tree_nodes(board: protocol.BoardSnapshot, filter_host: str) -> Vec<protocol.Workstream> {
+    let all: Vec<protocol.Workstream> = []
+    for w in board.manifest.hot {
+        if filter_host != "" && host_of(w.host) != filter_host { continue }
+        all.push(w.clone())
+    }
+    let out: Vec<protocol.Workstream> = []
+    let added: Set<str> = Set.new()
+    // Layer 1 roots first (sorted by dotted id), then depth-first children.
+    let roots: Vec<protocol.Workstream> = []
+    for w in all {
+        if w.depth == 1 { roots.push(w.clone()) }
+    }
+    roots.sort_by { a, b =>
+        let ha = host_of(a.host)
+        let hb = host_of(b.host)
+        if ha != hb {
+            if ha == "local" { return .Less }
+            if hb == "local" { return .Greater }
+            return ha.cmp(hb)
+        }
+        a.id.cmp(b.id)
+    }
+    for r in roots {
+        append_subtree(r, all, mut out, mut added)
+    }
+    // Any orphaned L2/L3 whose parent is filtered out still stays visible.
+    for w in all {
+        let key = "${host_of(w.host)}:${w.id}"
+        if !added.contains(key) {
+            added.insert(key)
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+priv fn append_subtree(node: protocol.Workstream, all: Vec<protocol.Workstream>, mut out: Vec<protocol.Workstream>, mut added: Set<str>) {
+    let h = host_of(node.host)
+    let key = "$h:${node.id}"
+    if added.contains(key) { return }
+    added.insert(key)
+    out.push(node.clone())
+    if node.depth >= protocol.MAX_WORKSTREAM_DEPTH { return }
+    let kids: Vec<protocol.Workstream> = []
+    for w in all {
+        if w.parent_id == node.id && (host_of(w.host) == h || w.depth > node.depth) {
+            kids.push(w.clone())
+        }
+    }
+    kids.sort_by { a, b => a.id.cmp(b.id) }
+    for k in kids {
+        append_subtree(k, all, mut out, mut added)
+    }
+}
+
+/// Finds the currently selected workstream (or the first visible node if none is selected).
+pub fn selected_conductor_node(d: Desk) -> Option<protocol.Workstream> {
+    let nodes = ordered_tree_nodes(d.conductor.board, d.conductor.filter_host)
+    if nodes.is_empty() { return .None }
+    for w in nodes {
+        if w.id == d.conductor.selected_id && host_of(w.host) == d.conductor.selected_host {
+            return .Some(w.clone())
+        }
+    }
+    for w in nodes {
+        if w.id == d.conductor.selected_id { return .Some(w.clone()) }
+    }
+    .Some(nodes[0].clone())
+}
+
+/// Splits all PRs correlated with one PTY/workstream into `(github_prs, local_prs)`.
+pub fn pulls_for_node(board: protocol.BoardSnapshot, w: protocol.Workstream) -> (Vec<protocol.BoardPull>, Vec<protocol.BoardPull>) {
+    let gh: Vec<protocol.BoardPull> = []
+    let loc: Vec<protocol.BoardPull> = []
+    for p in board.pulls {
+        let matched = if p.workstream_id != "" {
+            p.workstream_id == w.id
+        } else {
+            let same_name = w.pr_name != "" && p.name == w.pr_name
+            let same_sess = w.session_id != "" && p.owner_session == w.session_id
+            let same_branch = w.branch != "" && p.branch != "" && p.branch == w.branch && (p.host == host_of(w.host) || !p.is_local)
+            let same_root = w.cwd != "" && p.root != "" && p.root == w.cwd && p.host == host_of(w.host)
+            same_name || same_sess || same_branch || same_root
+        }
+        if matched {
+            if p.is_local { loc.push(p.clone()) } else { gh.push(p.clone()) }
+        }
+    }
+    (gh, loc)
+}
+
+/// Returns the best matching deliverable/intent outcome for one PTY/workstream.
+pub fn outcome_for_node(board: protocol.BoardSnapshot, w: protocol.Workstream) -> Option<protocol.BoardOutcome> {
+    for o in board.outcomes {
+        if o.workstream_id != "" && o.workstream_id == w.id && host_of(o.host) == host_of(w.host) { return .Some(o.clone()) }
+    }
+    for o in board.outcomes {
+        if (w.intent_id != "" && o.id == w.intent_id) || o.id == "ws:${w.id}" || (o.workstream_id != "" && o.workstream_id == w.id) {
+            return .Some(o.clone())
+        }
+    }
+    .None
+}
+
+/// Returns how many live embedded PTY terminals are open for this workstream node.
+pub fn pty_count_for_node(d: Desk, w: protocol.Workstream) -> u64 {
+    let tag = "#${w.id}"
+    let n: u64 = 0
+    for t in d.terminals {
+        if t.name.starts_with("$tag ") || t.name == tag { n += 1 }
+    }
+    n
+}
+
+/// Summary line shown in the top bar when the Conductor GUI is open.
+pub fn conductor_summary(d: Desk) -> str {
+    let nodes = ordered_tree_nodes(d.conductor.board, d.conductor.filter_host)
+    let mach_n = std.num.max(1, d.conductor.board.machines.len())
+    let gh_n: u64 = 0
+    let loc_n: u64 = 0
+    for p in d.conductor.board.pulls { if p.is_local { loc_n += 1 } else { gh_n += 1 } }
+    let model = protocol.format_driver_spec(d.conductor.board.manifest.conductor.driver, d.conductor.board.manifest.conductor.model)
+    "$model · ${nodes.len()} PTYs · $gh_n GitHub PRs · $loc_n local PRs · ${text.plural(mach_n, "machine")}"
+}

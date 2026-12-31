@@ -438,18 +438,42 @@ priv fn App.count_sessions(mut a: App) needs { rt.World } {
     }
 }
 
-/// Dispatches Conductor Duet overlay actions against the daemon and `ycode`.
+/// Dispatches Conductor Duet overlay actions against all connected Fleet machines and `ycode`.
 fn App.conductor_refresh(mut a: App) needs { rt.World } {
-    if !a.fleet.is_up(a.on) { return }
-    a.conductor_asks.push((a.fleet.ask(a.on, "manifest.list", serde.obj([])), "manifest"))
-    a.conductor_asks.push((a.fleet.ask(a.on, "inbox.list", serde.obj([])), "inbox"))
+    a.conductor.board = protocol.BoardSnapshot {}
+    let hosts: Vec<str> = [a.on.clone()]
+    for m in a.machines.all {
+        if m.up && !hosts.contains(m.name) { hosts.push(m.name.clone()) }
+    }
+    for h in hosts {
+        if !a.fleet.is_up(h) { continue }
+        let tag = if h == "" || h == view.HERE { "local" } else { h.clone() }
+        a.conductor_asks.push((a.fleet.ask(h, "conductor.board", serde.obj([])), "board:$tag"))
+    }
 }
 
 fn App.conductor_do(mut a: App, act: term.ConductorAction) needs { term.Needs } {
     match act {
         .None => {}
         .Close => a.conductor.open = false
-        .GoHome => a.conductor_refresh()
+        .GoHome | .RefreshAll => a.conductor_refresh()
+        .SyncMemory => {
+            let hosts: Vec<str> = [a.on.clone()]
+            for m in a.machines.all {
+                if m.up && !hosts.contains(m.name) { hosts.push(m.name.clone()) }
+            }
+            for h in hosts {
+                if a.fleet.is_up(h) {
+                    a.conductor_asks.push((a.fleet.ask(h, "memory.list", serde.obj([])), "memlist:$h"))
+                }
+            }
+            a.conductor.sync_note = "syncing memory..."
+        }
+        .OpenSession { host, session_id, cwd } => {
+            a.conductor.open = false
+            let target = if host == "" || host == "local" { view.HERE } else { host }
+            a.go(target, session_id, cwd)
+        }
         .Submit(msg) => {
             if a.fleet.is_up(a.on) {
                 a.conductor_asks.push((a.fleet.ask(a.on, "router.send", serde.obj([("message", serde.string(msg))])), "receipt"))
@@ -458,15 +482,24 @@ fn App.conductor_do(mut a: App, act: term.ConductorAction) needs { term.Needs } 
         .ZoomIn(id) => {
             a.conductor.open = false
             let sid = ""
+            let whost = ""
+            let wcwd = ""
             for w in a.conductor.manifest.hot {
-                if w.id == id && w.session_id != "" { sid = w.session_id.clone() }
+                if w.id == id && w.session_id != "" {
+                    sid = w.session_id.clone()
+                    whost = w.host.clone()
+                    wcwd = w.cwd.clone()
+                }
             }
             if sid != "" {
-                let target_on = a.on.clone()
-                a.go(target_on, sid, "")
-            } else if a.fleet.is_up(a.on) {
-                a.conductor.open = true
-                a.conductor_asks.push((a.fleet.ask(a.on, "conductor.peek", serde.obj([("id", serde.string(id))])), "peek"))
+                let target_on = if whost == "" || whost == "local" { a.on.clone() } else { whost }
+                a.go(target_on, sid, wcwd)
+            } else {
+                let req_host = if whost == "" || whost == "local" { a.on.clone() } else { whost }
+                if a.fleet.is_up(req_host) {
+                    a.conductor.open = true
+                    a.conductor_asks.push((a.fleet.ask(req_host, "conductor.peek", serde.obj([("id", serde.string(id))])), "peek"))
+                }
             }
         }
         .PopOut { from, to } => {
@@ -500,7 +533,36 @@ fn App.conductor_do(mut a: App, act: term.ConductorAction) needs { term.Needs } 
 
 priv fn App.conductor_answered(mut a: App, kind: str, move result: Result<std.json.Value, protocol.RpcError>) needs { rt.World } {
     let .Ok(v) = result else { return }
+    if text.strip_prefix(kind, "board:") is .Some(host_tag) {
+        if (try serde.from_value<protocol.BoardSnapshot>(v)).ok() is .Some(snap) {
+            let tagged = snap.clone()
+            tagged.host = host_tag.to_owned()
+            a.conductor.board.merge(tagged)
+            a.conductor.manifest = a.conductor.board.manifest.clone()
+            a.conductor.inbox = a.conductor.board.inbox.clone()
+        }
+        return
+    }
+    if text.strip_prefix(kind, "memlist:") is .Some(_) {
+        if (try serde.from_value<Vec<protocol.MemoryEntry>>(v)).ok() is .Some(entries) && !entries.is_empty() {
+            let payload = serde.obj([("entries", serde.to_value(entries))])
+            let hosts: Vec<str> = [a.on.clone()]
+            for m in a.machines.all {
+                if m.up && !hosts.contains(m.name) { hosts.push(m.name.clone()) }
+            }
+            for h in hosts {
+                if a.fleet.is_up(h) {
+                    a.conductor_asks.push((a.fleet.ask(h, "memory.sync", payload.clone()), "memsync"))
+                }
+            }
+        }
+        return
+    }
     match kind {
+        "memsync" => {
+            let added = v.num("added")
+            a.conductor.sync_note = if added > 0 { "memory +$added synced" } else { "memory synced" }
+        }
         "manifest" => {
             if (try serde.from_value<protocol.TwoTierManifest>(v)).ok() is .Some(m) {
                 a.conductor.manifest = m

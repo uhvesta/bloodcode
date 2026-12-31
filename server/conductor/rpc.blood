@@ -1,5 +1,5 @@
 /// JSON-RPC 2.0 dispatcher for Conductor / 3-Layer Nested Duet methods:
-///   - `conductor.spawn`, `conductor.sub`, `conductor.state`, `conductor.peek`, `conductor.config`, `conductor.drivers`, `conductor.gate`
+///   - `conductor.spawn`, `conductor.sub`, `conductor.state`, `conductor.peek`, `conductor.config`, `conductor.drivers`, `conductor.gate`, `conductor.link`, `conductor.board`
 ///   - `manifest.list`, `manifest.search`, `manifest.merge`
 ///   - `router.send`, `router.undo`
 ///   - `inbox.list`, `inbox.next`, `inbox.merge`
@@ -150,6 +150,32 @@ pub fn handle_rpc(
                 ("gate", serde.to_value(status)),
                 ("workstream", serde.to_value(updated)),
             ])
+        }
+        "conductor.link" => {
+            let id = p.text("id").to_owned()
+            let done_opt: Option<u64> = if p.get_view("steps_done") is .Some(_) { .Some(p.num("steps_done")) } else { .None }
+            let total_opt: Option<u64> = if p.get_view("steps_total") is .Some(_) { .Some(p.num("steps_total")) } else { .None }
+            let ws = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.link(
+                    id,
+                    p.text("deliverable").to_owned(),
+                    p.text("pr_name").to_owned(),
+                    p.text("pr_url").to_owned(),
+                    p.text("pr_state").to_owned(),
+                    p.text("intent_id").to_owned(),
+                    p.text("session_id").to_owned(),
+                    p.text("branch").to_owned(),
+                    done_opt,
+                    total_opt,
+                    now,
+                )
+            })?
+            serde.to_value(ws)
+        }
+        "conductor.board" => {
+            let snap = build_board(shelf, home, env, live_sessions)
+            serde.to_value(snap)
         }
         "router.send" => {
             let msg = p.text("message").to_owned()
@@ -449,4 +475,198 @@ pub fn route_message(
         }
     })
     res?
+}
+
+priv fn pull_state_str(s: protocol.PullState) -> str {
+    match s { .Open => "open", .Draft => "draft", .Merged => "merged", .Closed => "closed" }
+}
+
+priv fn checks_str(c: protocol.Checks) -> str {
+    match c { .None => "none", .Running => "running", .Pass => "pass", .Fail => "fail" }
+}
+
+priv fn stage_str(s: protocol.Stage) -> str {
+    match s { .Open => "open", .Working => "working", .NeedsYou => "needs_you", .Done => "done" }
+}
+
+/// Builds a unified `BoardSnapshot` auto-joining Workstreams, Conveyor Belt inbox, saved/live
+/// sessions, Intents/deliverables, and local/GitHub PRs with zero manual lock nesting.
+pub fn build_board(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    live_sessions: Vec<str>,
+) -> protocol.BoardSnapshot needs { rt.World } {
+    let raw_sessions = shelf.list(home)
+    let raw_pulls = server.prs.all(shelf, home, env)
+    let keeper = server.Keeper.load(home, env)
+    let (manifest, inbox, all_ws) = shelf.held(|| {
+        let store = Store.load(home, live_sessions)
+        (store.two_tier(), store.inbox(), store.state.workstreams.clone())
+    })
+
+    // Index workstreams for auto-correlation.
+    let ws_by_session: Map<str, str> = Map.new()
+    let ws_by_intent: Map<str, str> = Map.new()
+    let ws_by_pr: Map<str, str> = Map.new()
+    for w in all_ws {
+        if w.session_id != "" && !ws_by_session.contains(w.session_id) { ws_by_session.insert(w.session_id.clone(), w.id.clone()) }
+        if w.intent_id != "" && !ws_by_intent.contains(w.intent_id) { ws_by_intent.insert(w.intent_id.clone(), w.id.clone()) }
+        if w.pr_name != "" && !ws_by_pr.contains(w.pr_name) { ws_by_pr.insert(w.pr_name.clone(), w.id.clone()) }
+    }
+
+    // Build BoardPull rows and auto-match them to workstreams.
+    let pulls: Vec<protocol.BoardPull> = []
+    let pr_by_ws: Map<str, (str, str, str)> = Map.new()
+    for p in raw_pulls {
+        let ws_id = if ws_by_pr.lookup(p.name) is .Some(id) { id }
+            else if p.owner != "" && ws_by_session.lookup(p.owner) is .Some(id) { id }
+            else {
+                let matched = ""
+                for w in all_ws {
+                    if w.depth == 1 && ((p.root != "" && w.cwd != "" && p.root == w.cwd) || (p.head != "" && w.branch != "" && p.head == w.branch)) {
+                        matched = w.id.clone(); break
+                    }
+                }
+                matched
+            }
+        let st = pull_state_str(p.state)
+        let url = p.url()
+        if ws_id != "" && !pr_by_ws.contains(ws_id) {
+            pr_by_ws.insert(ws_id.clone(), (p.name.clone(), st.clone(), url.clone()))
+        }
+        pulls.push(protocol.BoardPull {
+            name: p.name.clone(),
+            title: p.title.clone(),
+            state: st,
+            checks: checks_str(p.checks),
+            branch: p.head.clone(),
+            repo: p.repo.clone(),
+            host: "local",
+            root: p.root.clone(),
+            owner_session: p.owner.clone(),
+            workstream_id: ws_id,
+            talks: p.talks,
+            url,
+            is_local: p.is_local(),
+            at: p.at,
+        })
+    }
+    pulls.sort_by { a, b =>
+        let pa = if a.state == "open" { 0u8 } else if a.state == "draft" { 1u8 } else { 2u8 }
+        let pb = if b.state == "open" { 0u8 } else if b.state == "draft" { 1u8 } else { 2u8 }
+        let cr = pa.cmp(pb)
+        if cr != .Equal { return cr }
+        b.at.cmp(a.at)
+    }
+
+    // Build BoardOutcome rows from non-archived Intents + unlinked Layer 1 Workstreams.
+    let outcomes: Vec<protocol.BoardOutcome> = []
+    let outcome_by_ws: Map<str, (u64, u64, str)> = Map.new()
+    let seen_ws_outcome: Set<str> = Set.new()
+    for it in keeper.all().intents {
+        if it.archived { continue }
+        let done: u64 = 0
+        for st in it.steps { if st.state is .Done { done += 1 } }
+        let total = it.steps.len()
+        let ws_id = if ws_by_intent.lookup(it.id) is .Some(id) { id }
+            else if ws_by_session.lookup(it.id) is .Some(id) { id }
+            else { "" }
+        let pr_name = ""
+        let pr_state = ""
+        if ws_id != "" {
+            seen_ws_outcome.insert(ws_id.clone())
+            if !outcome_by_ws.contains(ws_id) {
+                outcome_by_ws.insert(ws_id.clone(), (done, total, it.title.clone()))
+            }
+            if pr_by_ws.lookup(ws_id) is .Some((pn, ps, _)) { pr_name = pn; pr_state = ps }
+        }
+        outcomes.push(protocol.BoardOutcome {
+            id: it.id.clone(),
+            title: it.title.clone(),
+            deliverable: it.title.clone(),
+            stage: stage_str(it.stage),
+            host: "local",
+            steps_done: done,
+            steps_total: total,
+            workstream_id: ws_id,
+            pr_name,
+            pr_state,
+            shown_count: it.shown.len(),
+            summary: it.how.clone(),
+        })
+    }
+    for w in all_ws {
+        if w.depth != 1 || w.archived || seen_ws_outcome.contains(w.id) { continue }
+        let pr_name = w.pr_name.clone()
+        let pr_state = w.pr_state.clone()
+        if pr_name == "" && pr_by_ws.lookup(w.id) is .Some((pn, ps, _)) { pr_name = pn; pr_state = ps }
+        let deliv = if w.deliverable != "" { w.deliverable.clone() } else { w.goal.clone() }
+        outcomes.push(protocol.BoardOutcome {
+            id: "ws:${w.id}",
+            title: w.title.clone(),
+            deliverable: deliv,
+            stage: w.state.label(),
+            host: if w.host == "" { "local" } else { w.host.clone() },
+            steps_done: w.steps_done,
+            steps_total: w.steps_total,
+            workstream_id: w.id.clone(),
+            pr_name,
+            pr_state,
+            shown_count: 0,
+            summary: w.handoff.clone(),
+        })
+    }
+
+    // Backfill auto-correlated PR & intent fields onto returned hot workstreams.
+    for w in mut manifest.hot {
+        if w.pr_name == "" && pr_by_ws.lookup(w.id) is .Some((pn, ps, pu)) {
+            w.pr_name = pn; w.pr_state = ps; w.pr_url = pu
+        } else if w.pr_state == "" && pr_by_ws.lookup(w.id) is .Some((_, ps, pu)) {
+            w.pr_state = ps
+            if w.pr_url == "" { w.pr_url = pu }
+        }
+        if w.steps_total == 0 && outcome_by_ws.lookup(w.id) is .Some((d, t, title)) {
+            w.steps_done = d; w.steps_total = t
+            if w.deliverable == "" { w.deliverable = title }
+        }
+    }
+
+    // Build BoardSession rows from saved + live sessions.
+    let sessions: Vec<protocol.BoardSession> = []
+    for s in raw_sessions {
+        let open = live_sessions.contains(s.id)
+        let ws_id = ws_by_session.lookup(s.id) ?? ""
+        sessions.push(protocol.BoardSession {
+            id: s.id.clone(),
+            title: s.called(),
+            cwd: s.cwd.clone(),
+            model: s.model.clone(),
+            host: "local",
+            open,
+            working: false,
+            asks: false,
+            failed: false,
+            workstream_id: ws_id,
+            intent_id: "",
+            used: s.used,
+        })
+    }
+    sessions.sort_by { a, b =>
+        let oa = if a.open { 0u8 } else { 1u8 }
+        let ob = if b.open { 0u8 } else { 1u8 }
+        let cr = oa.cmp(ob)
+        if cr != .Equal { return cr }
+        b.used.cmp(a.used)
+    }
+
+    protocol.BoardSnapshot {
+        host: "local",
+        machines: ["local"],
+        manifest,
+        inbox,
+        sessions,
+        outcomes,
+        pulls,
+    }
 }

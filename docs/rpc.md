@@ -473,6 +473,8 @@ All Conductor methods execute off the Hub thread and persist atomically under `$
 | `conductor.config` | `spec` (`driver:model`), `effort` | Gets or hot-swaps the Layer 0 Conductor backend/model (`copilot`, `opencode`, `claude`, `agy`, `codex`) with zero lost workstream state |
 | `conductor.drivers` | — | Reports availability of all 5 pluggable runtime drivers on this host |
 | `conductor.gate` | `id` | Runs the silent `langserve diff` pre-review gate on a Layer 1 workstream (auto-bounces up to 3 times before escalating to `needs_human`) |
+| `conductor.link` | `id`, `deliverable`, `pr_name`, `pr_url`, `pr_state`, `intent_id`, `session_id`, `branch`, `steps_done`, `steps_total` | Links deliverable/outcome, PR, intent, session, branch, and checklist progress metadata to a workstream |
+| `conductor.board` | — | Returns a unified `BoardSnapshot` auto-joining `manifest`, `inbox`, `sessions`, `outcomes` (Intents + Layer 1 deliverables), and `pulls` (local + GitHub PRs) |
 | `router.send` | `message`, `dry_run` | Runs 0 ms fast-path (`@4.2`, `/peek`, `/conductor`, `/undo`, `/spawn`, `/sub`, `/inbox`, `/next`, `/remember`) or stateless LLM routing over the two-tier manifest + memory, returning an undoable `RouteReceipt` |
 | `router.undo` | — | Records an undo receipt for the most recent undoable routing decision |
 | `memory.append` | `kind` (`lesson`/`decision`/`handoff`), `text`, `repo`, `anchor_path`, `anchor_symbol`, `cwd` | Appends one git-anchored entry to `~/.bloodcode/memory.jsonl` |
