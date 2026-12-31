@@ -79,10 +79,6 @@ linear struct Shell {
     written: std.sync.Shared<std.sync.Mutex<Written>>
     thread: std.sys.Thread<()>
     watchers: Vec<Watcher> = []
-    cols: u16 = 120
-    rows: u16 = 36
-    tui_at: u64 = 0
-    tui_mon: Option<server.conductor.tui.TuiMonitor> = .None
 }
 
 /// What its thread has.
@@ -310,75 +306,9 @@ priv fn Shells.at(s: Shells, id: str) -> Option<u64> {
     .None
 }
 
-/// Writes raw bytes directly into a live managed shell PTY (used by Conductor jittered input).
-fn Shells.write_bytes(s: Shells, id: str, bytes: Vec<u8>) -> bool {
-    if s.at(id) is .Some(i) {
-        let _ = s.list[i].to.send(.Typed(bytes.clone()))
-        return true
-    }
-    false
-}
-
-/// Feeds any new PTY output bytes into the shell's attached Conductor `TuiMonitor` shadow screen.
-fn Shell.feed_tui(mut s: Shell, now_ns: u64) needs { std.sys.Random } {
-    let .Some(mon) = std.mem.replace(mut s.tui_mon, .None) else { return }
-    let chunk: Vec<u8> = []
-    let from_at = s.tui_at
-    s.written.with_mutex { mut w =>
-        let start = std.num.max(from_at, w.begin())
-        if start < w.end {
-            let rel = w.from + (start - w.begin())
-            let end_rel = w.from + (w.end - w.begin())
-            for idx in rel..end_rel { chunk.push(w.bytes[idx]) }
-        }
-        s.tui_at = w.end
-    }
-    if !chunk.is_empty() { mon.feed(chunk, now_ns) }
-    s.tui_mon = .Some(mon)
-}
-
-/// Attaches a live `TuiMonitor` shadow VT screen to a managed shell for Conductor state parsing.
-fn Shells.attach_conductor(mut s: Shells, shell_id: str, ws_id: str, driver: protocol.DriverKind, now_ns: u64) -> bool needs { std.sys.Random } {
-    let .Some(i) = s.at(shell_id) else { return false }
-    let begin = s.list[i].written.with_mutex { mut w => w.begin() }
-    s.list[i].tui_at = begin
-    s.list[i].tui_mon = .Some(server.conductor.tui.TuiMonitor.new(ws_id, driver, s.list[i].cols.to_u64(), s.list[i].rows.to_u64()))
-    s.list[i].feed_tui(now_ns)
-    true
-}
-
-/// Returns the earliest pending CSPRNG-jittered quiescence deadline across all attached shells.
-fn Shells.next_tui_due(s: Shells) -> Option<u64> {
-    let due: Option<u64> = .None
-    for i in 0..s.list.len_linear() {
-        if s.list[i].tui_mon is .Some(mon) {
-            if mon.due_ns() is .Some(at) {
-                due = .Some(if due is .Some(cur) { std.num.min(cur, at) } else { at })
-            }
-        }
-    }
-    due
-}
-
-/// Polls all attached `TuiMonitor` shadow screens whose quiescence timer has elapsed.
-fn Shells.poll_tui(mut s: Shells, now_ns: u64) -> Vec<(str, server.conductor.tui.ScreenState, str)> {
-    let out: Vec<(str, server.conductor.tui.ScreenState, str)> = []
-    for i in 0..s.list.len_linear() {
-        if std.mem.replace(mut s.list[i].tui_mon, .None) is .Some(mon) {
-            if mon.poll_settled(now_ns) is .Some((st, snip)) {
-                out.push((mon.ws_id.clone(), st, snip))
-            }
-            s.list[i].tui_mon = .Some(mon)
-        }
-    }
-    out
-}
-
 /// Gives its place in the list.
 priv fn Shells.open(mut s: Shells, session: str, cwd: str, env: Map<str, str>, p: std.json.Value, hub: std.sync.Sink<Note>) -> u64 needs { rt.World } fails { std.sys.IoError } {
-    let cols = cols_of(p)
-    let rows = rows_of(p)
-    let (end, pid) = start_shell(cwd, env, cols, rows)?
+    let (end, pid) = start_shell(cwd, env, cols_of(p), rows_of(p))?
     let mine = rt.Wires.second(end) catch { e => {
         rt.Groups.kill(pid)
         std.sys.Fs.close_quiet(move end)
@@ -391,7 +321,7 @@ priv fn Shells.open(mut s: Shells, session: str, cwd: str, env: Map<str, str>, p
     let to = words.sink()
     let side = ShellSide { id: id.clone(), end: move end, pid, words: move words, written: written.share(), hub: hub.share() }
     match std.sys.Thread.spawn(move side, rt.named("shell"), { move side => ShellSide.run(move side) }) {
-        .Ok(t) => s.list.push_linear(Shell { id, session: session.clone(), cwd: cwd.clone(), end: move mine, pid, to: move to, written: move written, thread: move t, cols, rows })
+        .Ok(t) => s.list.push_linear(Shell { id, session: session.clone(), cwd: cwd.clone(), end: move mine, pid, to: move to, written: move written, thread: move t })
         .Err(e) => {
             let _ = to.send(.End)
             std.sync.Sink.release(move to)
@@ -447,13 +377,7 @@ fn Hub.in_shell(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.jso
                     let bytes = base64.decode(p.text("data").to_owned()) catch { e => fail protocol.RpcError.bad("\"data\" has to be Base64: ${e.why}.") }
                     let _ = h.shells.list[i].to.send(.Typed(bytes))
                 }
-                "size" => {
-                    let cols = cols_of(p)
-                    let rows = rows_of(p)
-                    h.shells.list[i].cols = cols
-                    h.shells.list[i].rows = rows
-                    rt.Terminals.resize(h.shells.list[i].end, cols, rows)
-                }
+                "size" => rt.Terminals.resize(h.shells.list[i].end, cols_of(p), rows_of(p))
                 "close" => {
                     let session = h.shells.list[i].session.clone()
                     let watchers = [w.peer for w in h.shells.list[i].watchers]
@@ -475,7 +399,6 @@ fn Hub.shell_wrote(mut h: Hub, id: str) needs { rt.World } {
     let out = h.shells.list[i].pieces()
     let (end, ended) = h.shells.list[i].written.with_mutex { mut w => (w.end, w.over) }
     let session = h.shells.list[i].session.clone()
-    h.shells.list[i].feed_tui(std.sys.Clock.now())
     if ended && !h.shells.list[i].watchers.any({ w => w.sent != end }) {
         for w in h.shells.list[i].watchers { out.push((w.peer, .ShellEnded { shell: id.clone() })) }
         h.shells.close(i)

@@ -1,0 +1,194 @@
+/// Native zero-ceremony stdio MCP server (`bloodcode conductor mcp`) exposing live workspace
+/// awareness and adaptive guardrail memory to any MCP-compatible agent (`bloodcode`, `claude`,
+/// `codex`, `agy`, `opencode`).
+///
+/// Protocol: JSON-RPC 2.0 over newline-delimited stdio (`protocolVersion: "2024-11-05"`).
+/// Tools:
+///   1. `conductor_pulse`      — live active/blocked/ready/done workstreams, PRs & deliverables
+///   2. `conductor_search`     — weighted search across hot, warm, and archived workstreams
+///   3. `memory_recall`        — git-drift-decayed ranked recall of lessons/decisions/handoffs/donts
+///   4. `memory_remember`      — record & reinforce git-anchored memory (auto-promotes guardrails)
+///   5. `memory_guardrails`    — adaptive "Do not do" guardrails for a repo/paths/task
+///   6. `intent_draft_context` — declarative outcome-first Intent Spec briefing with guardrails
+namespace server.conductor.mcp
+
+priv fn tool_def(name: str, desc: str, props: Vec<(str, std.json.Value)>, required: Vec<str>) -> std.json.Value {
+    let req_vals: Vec<std.json.Value> = [serde.string(r) for r in required]
+    serde.obj([
+        ("name", serde.string(name)),
+        ("description", serde.string(desc)),
+        ("inputSchema", serde.obj([
+            ("type", serde.string("object")),
+            ("properties", serde.obj(props.clone())),
+            ("required", serde.list(req_vals)),
+        ])),
+    ])
+}
+
+priv fn str_prop(desc: str) -> std.json.Value {
+    serde.obj([("type", serde.string("string")), ("description", serde.string(desc))])
+}
+
+priv fn num_prop(desc: str) -> std.json.Value {
+    serde.obj([("type", serde.string("integer")), ("description", serde.string(desc))])
+}
+
+priv fn bool_prop(desc: str) -> std.json.Value {
+    serde.obj([("type", serde.string("boolean")), ("description", serde.string(desc))])
+}
+
+priv fn tools_manifest() -> std.json.Value {
+    serde.obj([
+        ("tools", serde.list([
+            tool_def(
+                "conductor_pulse",
+                "Instant snapshot of what is currently being worked on, blocked, ready for review, done, active PRs, and deliverables.",
+                [],
+                [],
+            ),
+            tool_def(
+                "conductor_search",
+                "Weighted search across all hot, warm, and archived workstreams and deliverables.",
+                [("query", str_prop("Search query")), ("limit", num_prop("Max results (default 10)"))],
+                ["query"],
+            ),
+            tool_def(
+                "memory_recall",
+                "Retrieve ranked git-anchored lessons, decisions, handoffs, and guardrails with drift decay.",
+                [
+                    ("repo", str_prop("Repository name")),
+                    ("symbol", str_prop("Symbol or module name")),
+                    ("goal", str_prop("Current task or goal")),
+                    ("cwd", str_prop("Working directory for git drift calculation")),
+                ],
+                [],
+            ),
+            tool_def(
+                "memory_remember",
+                "Record a git-anchored lesson, decision, handoff, or dont guardrail (auto-tags and reinforces duplicates).",
+                [
+                    ("kind", str_prop("One of: lesson, decision, handoff, dont")),
+                    ("text", str_prop("Concise 1-line fact or guardrail")),
+                    ("repo", str_prop("Repository name")),
+                    ("anchor_path", str_prop("Relative file path anchor")),
+                    ("cwd", str_prop("Working directory for git SHA anchor")),
+                    ("global", bool_prop("Applies across all repositories")),
+                ],
+                ["kind", "text"],
+            ),
+            tool_def(
+                "memory_guardrails",
+                "Return the adaptive 'Do not do' guardrail list tailored to a repo and task so systemic rules are enforced automatically.",
+                [
+                    ("repo", str_prop("Repository name")),
+                    ("task", str_prop("Task or intent summary")),
+                    ("limit", num_prop("Max guardrails (default 8)")),
+                ],
+                [],
+            ),
+            tool_def(
+                "intent_draft_context",
+                "Return a declarative outcome-first Intent Spec briefing: active related workstreams, prior decisions, and adaptive Do-not-do guardrails.",
+                [
+                    ("topic", str_prop("Intent topic or goal")),
+                    ("repo", str_prop("Repository name")),
+                    ("cwd", str_prop("Working directory")),
+                ],
+                ["topic"],
+            ),
+        ])),
+    ])
+}
+
+priv fn ok_reply(id: std.json.Value, result: std.json.Value) -> str {
+    serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")),
+        ("id", id.clone()),
+        ("result", result.clone()),
+    ]))
+}
+
+priv fn err_reply(id: std.json.Value, code: i64, message: str) -> str {
+    serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")),
+        ("id", id.clone()),
+        ("error", serde.obj([("code", serde.to_value(code)), ("message", serde.string(message))])),
+    ]))
+}
+
+priv fn tool_text_result(text_val: str, is_error: bool) -> std.json.Value {
+    serde.obj([
+        ("content", serde.list([serde.obj([("type", serde.string("text")), ("text", serde.string(text_val))])])),
+        ("isError", serde.flag(is_error)),
+    ])
+}
+
+/// Handles one JSON-RPC 2.0 MCP line and returns the optional response line (`.None` for notifications).
+pub fn handle_request(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    raw_line: str,
+    now: u64,
+) -> Option<str> needs { rt.World } {
+    let trimmed = text.trim(raw_line).to_owned()
+    if trimmed == "" { return .None }
+    let .Some(req) = (try serde.decode<std.json.Value>(trimmed)).ok() else {
+        return .Some(err_reply(.Null, -32700, "invalid JSON"))
+    }
+    let id = req.under("id")
+    let method = req.text("method").to_owned()
+    if id is .Null || method == "notifications/initialized" {
+        return .None
+    }
+    match method {
+        "initialize" => .Some(ok_reply(id, serde.obj([
+            ("protocolVersion", serde.string("2024-11-05")),
+            ("capabilities", serde.obj([("tools", serde.obj([]))])),
+            ("serverInfo", serde.obj([("name", serde.string("bloodcode-conductor")), ("version", serde.string("1.0.0"))])),
+        ]))),
+        "ping" => .Some(ok_reply(id, serde.obj([]))),
+        "tools/list" => .Some(ok_reply(id, tools_manifest())),
+        "tools/call" => {
+            let params = req.under("params")
+            let name = params.text("name").to_owned()
+            let args = params.under("arguments")
+            let rpc_method = match name {
+                "conductor_pulse" => "conductor.board"
+                "conductor_search" => "manifest.search"
+                "memory_recall" => "memory.recall"
+                "memory_remember" => "memory.append"
+                "memory_guardrails" => "memory.guardrails"
+                "intent_draft_context" => "conductor.intent_context"
+                _ => return .Some(ok_reply(id, tool_text_result("Unknown tool \"$name\"", true)))
+            }
+            match try server.conductor.handle_rpc(shelf, home, env, [], rpc_method, args, now) {
+                .Ok(val) => {
+                    let pretty = std.json.format_pretty(std.json.encode(val)) ?? std.json.encode(val)
+                    .Some(ok_reply(id, tool_text_result(pretty, false)))
+                }
+                .Err(e) => .Some(ok_reply(id, tool_text_result(e.message, true)))
+            }
+        }
+        _ => .Some(err_reply(id, -32601, "Method not found: $method"))
+    }
+}
+
+/// Runs the stdio MCP server loop until stdin closes.
+pub fn serve_stdio(home: str, env: Map<str, str>) needs { rt.World, std.sys.Stdio } {
+    let shelf = server.Shelf.new()
+    defer server.Shelf.release(move shelf)
+    let lines = protocol.Lines.new()
+    let r#buf = std.bytes.Bytes.new()
+    while true {
+        r#buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut r#buf, 65_536) catch { _ => 0 }
+        if n == 0 { break }
+        lines.feed(r#buf)
+        for line in lines.take() {
+            if handle_request(shelf, home, env, line, agent.now_ms()) is .Some(resp) {
+                if (try std.sys.Stdio.write_out("$resp\n")).is_err() { return }
+            }
+        }
+    }
+}

@@ -1,0 +1,293 @@
+/// Native `codex app-server --stdio` JSON-RPC 2.0 client (Tier 1 structured protocol).
+/// Uses ChatGPT subscription auth (`~/.codex/auth.json`) natively, supports durable threads
+/// (`thread/start` / `thread/resume`), streaming `item/agentMessage/delta`, and live mid-turn
+/// approval & user-input requests (`item/commandExecution/requestApproval`,
+/// `item/fileChange/requestApproval`, `item/tool/requestUserInput`).
+namespace server.conductor.codex_app
+
+priv const PROBE_TIMEOUT_NS: u64 = 10 * rt.SECOND
+priv const TURN_TIMEOUT_NS: u64 = 120 * rt.SECOND
+
+@derive(serde.Json, Eq, Show)
+pub struct CodexAppInfo {
+    pub user_agent: str = ""
+    pub codex_home: str = ""
+    pub platform_os: str = ""
+}
+
+/// Parses `codex app-server` `initialize` JSON-RPC `result` object.
+pub fn parse_initialize_result(res: std.json.Value) -> CodexAppInfo {
+    CodexAppInfo {
+        user_agent: res.text("userAgent").to_owned(),
+        codex_home: res.text("codexHome").to_owned(),
+        platform_os: res.text("platformOs").to_owned(),
+    }
+}
+
+/// Parses a `codex app-server` JSON-RPC `ServerRequest` into `(question, choices, question_id)`.
+pub fn parse_server_request(method: str, params: std.json.Value) -> Option<(str, Vec<str>, str)> {
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let cmd = params.text("command").to_owned()
+            let reason = params.text("reason").to_owned()
+            let q = if cmd != "" { "Approve Codex command: $cmd" }
+                else if reason != "" { reason }
+                else { "Approve Codex command execution?" }
+            .Some((q, ["Accept", "Accept for session", "Decline"], ""))
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let reason = params.text("reason").to_owned()
+            let root = params.text("grantRoot").to_owned()
+            let q = if reason != "" { reason }
+                else if root != "" { "Approve Codex file changes in $root?" }
+                else { "Approve Codex file changes?" }
+            .Some((q, ["Accept", "Accept for session", "Decline"], ""))
+        }
+        "item/permissions/requestApproval" => {
+            let reason = params.text("reason").to_owned()
+            let q = if reason != "" { reason } else { "Approve Codex permissions?" }
+            .Some((q, ["Accept", "Accept for session", "Decline"], ""))
+        }
+        "item/tool/requestUserInput" => {
+            let qs = params.list("questions")
+            if qs.is_empty() { return .Some(("Codex requests input", [], "")) }
+            let first = qs[0]
+            let qid = first.text("id").to_owned()
+            let q = first.text("question").to_owned()
+            if q == "" { q = first.text("header").to_owned() }
+            if q == "" { q = "Codex requests input" }
+            let choices: Vec<str> = []
+            for opt in first.list("options") {
+                let lbl = opt.text("label").to_owned()
+                if lbl != "" && !choices.contains(lbl) { choices.push(lbl) }
+            }
+            .Some((q, choices, qid))
+        }
+        _ => .None
+    }
+}
+
+/// Builds the JSON-RPC 2.0 response line for a `codex app-server` approval or user-input request.
+pub fn build_approval_response(
+    req_id: std.json.Value,
+    method: str,
+    choice: u64,
+    text_reply: str,
+    question_id: str,
+) -> str {
+    if method == "item/tool/requestUserInput" {
+        let ans_val = if text.trim(text_reply) != "" { text.trim(text_reply).to_owned() }
+            else if choice > 0 { "$choice" }
+            else { "ok" }
+        let qid = if question_id != "" { question_id.clone() } else { "default" }
+        return serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")),
+            ("id", req_id.clone()),
+            ("result", serde.obj([
+                ("answers", serde.obj([
+                    (qid, serde.obj([("answers", serde.list([serde.string(ans_val)]))])),
+                ])),
+            ])),
+        ]))
+    }
+    let low = text.lower(text.trim(text_reply).to_owned())
+    let decision = if choice == 3 || low.starts_with("n") || low.contains("decline") || low.contains("deny") || low.contains("reject") {
+        "decline"
+    } else if choice == 2 || low.contains("session") || low.contains("always") {
+        "acceptForSession"
+    } else {
+        "accept"
+    }
+    serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")),
+        ("id", req_id.clone()),
+        ("result", serde.obj([("decision", serde.string(decision))])),
+    ]))
+}
+
+/// Extracts streamed assistant text from an `item/agentMessage/delta` notification.
+pub fn parse_notification_delta(method: str, params: std.json.Value) -> str {
+    if method == "item/agentMessage/delta" { return params.text("delta").to_owned() }
+    ""
+}
+
+/// Parses a `turn/completed` notification into `(ok, error_message)`.
+pub fn parse_turn_completed(method: str, params: std.json.Value) -> Option<(bool, str)> {
+    if method != "turn/completed" { return .None }
+    let turn = params.under("turn")
+    let status = text.lower(turn.text("status").to_owned())
+    let err = turn.under("error").text("message").to_owned()
+    let ok = status != "failed" && status != "cancelled" && err == ""
+    .Some((ok, if !ok && err == "" { "codex turn $status" } else { err }))
+}
+
+priv fn read_line_within(mut child: std.sys.IoChild, mut lines: protocol.Lines, until: u64) -> Option<str> needs { std.sys.Clock } {
+    let r#buf = std.bytes.Bytes.new()
+    while true {
+        let ready = lines.take()
+        if !ready.is_empty() { return .Some(ready[0].clone()) }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        r#buf.clear()
+        let n = child.read_stdout_within(mut r#buf, until - now) catch { _ => return .None }
+        if n == 0 { return .None }
+        lines.feed(r#buf)
+    }
+    .None
+}
+
+/// Probes `codex app-server --stdio` via a live JSON-RPC `initialize` handshake.
+pub fn probe(cwd: str) -> Result<CodexAppInfo, str> needs { rt.World } {
+    let cmd = std.sys.argv_command(["codex", "app-server", "--stdio"])
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("failed to start codex app-server: ${rt.io_told(e)}")
+    }
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return .Err("failed to write codex initialize")
+    }
+    let lines = protocol.Lines.new()
+    let until = std.sys.Clock.now() + PROBE_TIMEOUT_NS
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until) else {
+            std.sys.IoChild.abort(move child)
+            return .Err("codex app-server timed out waiting for initialize")
+        }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 1 {
+            std.sys.IoChild.abort(move child)
+            return .Ok(parse_initialize_result(v.under("result")))
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .Err("codex app-server closed before initialize")
+}
+
+/// Runs one structured turn over `codex app-server --stdio` with live mid-turn approval callbacks.
+pub fn run_turn(
+    model: str,
+    effort: str,
+    thread_id: str,
+    cwd: str,
+    prompt: str,
+    memory_block: str,
+    on_pid: u64 -> (),
+    on_ask: (str, Vec<str>) -> Option<(u64, str)>,
+) -> server.conductor.drivers.TurnResult needs { rt.World } {
+    let cmd = std.sys.argv_command(["codex", "app-server", "--stdio"])
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "codex app-server start failed: ${rt.io_told(e)}" }
+    }
+    on_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let until = start + TURN_TIMEOUT_NS
+
+    // 1. initialize + initialized
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "codex initialize write failed" }
+    }
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 1 { break }
+    }
+    let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n")
+
+    // 2. thread/resume or thread/start
+    let use_cwd = if cwd != "" { cwd.clone() } else { "." }
+    let tparams = serde.obj([
+        ("cwd", serde.string(use_cwd)),
+        ("approvalPolicy", serde.string("on-request")),
+        ("sandbox", serde.string("workspace-write")),
+    ])
+    if model != "" { serde.put_key(mut tparams, "model", serde.string(model.clone())) }
+    if memory_block != "" { serde.put_key(mut tparams, "developerInstructions", serde.string(memory_block.clone())) }
+    let tmethod = if thread_id != "" {
+        serde.put_key(mut tparams, "threadId", serde.string(thread_id.clone()))
+        "thread/resume"
+    } else {
+        "thread/start"
+    }
+    let treq = serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")),
+        ("id", serde.num(2)),
+        ("method", serde.string(tmethod)),
+        ("params", tparams),
+    ]))
+    if (try child.write_all("$treq\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "codex thread open failed" }
+    }
+    let active_tid = thread_id.clone()
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 2 {
+            let tid = v.under("result").under("thread").text("id").to_owned()
+            if tid != "" { active_tid = tid }
+            break
+        }
+    }
+    if active_tid == "" {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "codex app-server returned no thread id" }
+    }
+
+    // 3. turn/start
+    let turn_params = serde.obj([
+        ("threadId", serde.string(active_tid.clone())),
+        ("input", serde.list([serde.obj([("type", serde.string("text")), ("text", serde.string(prompt.clone()))])])),
+    ])
+    if model != "" { serde.put_key(mut turn_params, "model", serde.string(model.clone())) }
+    if effort != "" { serde.put_key(mut turn_params, "effort", serde.string(effort.clone())) }
+    let turn_req = serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")),
+        ("id", serde.num(3)),
+        ("method", serde.string("turn/start")),
+        ("params", turn_params),
+    ]))
+    if (try child.write_all("$turn_req\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, session_id: active_tid, error: "codex turn/start write failed" }
+    }
+
+    let collected = ""
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until) else {
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, text: collected, session_id: active_tid, error: "codex turn timed out", latency_ms: ms }
+        }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        let m = v.text("method").to_owned()
+        let params = v.under("params")
+        let delta = parse_notification_delta(m, params)
+        if delta != "" { collected.push(delta); continue }
+        if parse_server_request(m, params) is .Some((q, choices, qid)) {
+            if on_ask(q.clone(), choices.clone()) is .Some((ch, txt)) {
+                let resp = build_approval_response(v.under("id"), m, ch, txt, qid)
+                let _ = try child.write_all("$resp\n")
+                continue
+            }
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            return server.conductor.drivers.TurnResult { ok: true, event: .NeedsHuman, text: q, session_id: active_tid, choices, latency_ms: ms }
+        }
+        if parse_turn_completed(m, params) is .Some((ok, err_msg)) {
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            if !ok {
+                return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, text: collected, session_id: active_tid, error: err_msg, latency_ms: ms }
+            }
+            let ev = server.conductor.drivers.classify_event(collected)
+            return server.conductor.drivers.TurnResult { ok: true, event: ev, text: collected, session_id: active_tid, latency_ms: ms }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, session_id: active_tid, error: "codex app-server stream ended" }
+}

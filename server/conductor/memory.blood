@@ -47,6 +47,85 @@ pub fn append(home: str, move entry: protocol.MemoryEntry) -> protocol.MemoryEnt
     entry
 }
 
+/// Extracts normalized engineering pattern tags from text and path for adaptive guardrail recall.
+pub fn extract_tags(text_val: str, anchor_path: str) -> Vec<str> {
+    let low = text.lower("$text_val $anchor_path")
+    let out: Vec<str> = []
+    if low.contains("test") || low.contains("spec") || low.contains("assert") { out.push("tests") }
+    if low.contains("hardcod") || low.contains("magic number") || low.contains("fixture") { out.push("hardcoding") }
+    if low.contains("workaround") || low.contains("hack") || low.contains("bandaid") || low.contains("bypass") { out.push("workaround") }
+    if low.contains("systemic") || low.contains("root cause") || low.contains("pattern") || low.contains("general") { out.push("systemic-fix") }
+    if low.contains("security") || low.contains("inject") || low.contains("auth") || low.contains("token") { out.push("security") }
+    if low.contains("build") || low.contains("compile") || low.contains("ci") { out.push("build") }
+    if low.contains("api") || low.contains("rpc") || low.contains("schema") || low.contains("protocol") { out.push("api") }
+    if low.contains("refactor") || low.contains("cleanup") || low.contains("dead code") { out.push("refactor") }
+    if low.contains("ui") || low.contains("layout") || low.contains("render") || low.contains("tui") { out.push("ui") }
+    if low.contains("race") || low.contains("lock") || low.contains("deadlock") || low.contains("mutex") { out.push("concurrency") }
+    if low.contains("git") || low.contains("branch") || low.contains("commit") || low.contains("rebase") { out.push("git") }
+    out
+}
+
+/// Returns true when a lesson/correction expresses a prohibitive rule or anti-pattern guardrail.
+pub fn is_guardrail_text(text_val: str) -> bool {
+    let low = text.lower(text_val)
+    low.contains("don't") || low.contains("do not") || low.contains("never ") || low.contains("avoid ")
+        || low.contains("instead of") || low.contains("hardcod") || low.contains("workaround")
+        || low.contains("hack") || low.contains("skip test") || low.contains("systemic")
+        || low.contains("root cause") || low.contains("must not") || low.contains("leave alone")
+}
+
+priv fn token_overlap_ratio(a: Vec<str>, b: Vec<str>) -> f64 {
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let shared: u64 = 0
+    for t in a { if b.contains(t) { shared += 1 } }
+    let denom = std.num.min(a.len(), b.len())
+    if denom == 0 { 0.0 } else { shared.to_f64() / denom.to_f64() }
+}
+
+/// Adaptive memory write: auto-tags, auto-promotes corrective lessons into `Dont` guardrails,
+/// marks cross-repo engineering guardrails as `global`, and reinforces `hits` on overlapping
+/// existing entries instead of duplicating them.
+pub fn learn_entry(home: str, move entry: protocol.MemoryEntry) -> protocol.MemoryEntry needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let clean = text.cut(text.one_line(text.trim(entry.text)), 400)
+    if clean == "" { fail protocol.RpcError.bad("memory text cannot be empty") }
+    entry.text = clean
+    if entry.tags.is_empty() {
+        entry.tags = extract_tags(entry.text, entry.anchor_path)
+    }
+    if entry.kind is .Lesson && is_guardrail_text(entry.text) {
+        entry.kind = .Dont
+    }
+    if entry.kind is .Dont && (entry.repo == "" || entry.tags.contains("tests") || entry.tags.contains("hardcoding") || entry.tags.contains("workaround") || entry.tags.contains("systemic-fix")) {
+        entry.global = true
+    }
+    let all = load(home)
+    let new_toks = server.conductor.tokenize(entry.text)
+    let matched_idx: Option<u64> = .None
+    for i in 0..all.len() {
+        let ex = all[i]
+        if ex.kind != entry.kind { continue }
+        if !ex.global && !entry.global && ex.repo != entry.repo { continue }
+        if token_overlap_ratio(new_toks, server.conductor.tokenize(ex.text)) >= 0.6 {
+            matched_idx = .Some(i)
+            break
+        }
+    }
+    if matched_idx is .Some(idx) {
+        all[idx].hits = all[idx].hits.saturating_add(1)
+        if entry.created_at > all[idx].created_at { all[idx].created_at = entry.created_at }
+        if entry.global { all[idx].global = true }
+        for t in entry.tags {
+            if !all[idx].tags.contains(t) { all[idx].tags.push(t.clone()) }
+        }
+        rt.make_dirs(home, 0o700) catch { e => fail protocol.RpcError.failed("memory dir: ${rt.io_told(e)}") }
+        let out_str = ""
+        for e in all { out_str.push("${serde.encode(e)}\n") }
+        agent.write_whole(path_of(home), out_str) catch { e => fail protocol.RpcError.failed("memory rewrite: ${rt.io_told(e)}") }
+        return all[idx].clone()
+    }
+    append(home, entry)?
+}
+
 /// Resolves current HEAD git SHA for `cwd` (empty string if not a git repo).
 pub fn current_sha(cwd: str) -> str needs { rt.World } {
     if cwd == "" { return "" }
@@ -102,6 +181,8 @@ pub fn recall(
                 if etoks.contains(t) { base += 1.0 }
             }
         }
+        if e.global { base += 2.5 }
+        if e.kind is .Dont { base += 1.5 * std.num.min(e.hits, 5).to_f64() }
         if e.kind is .Lesson { base += 0.5 }
         if base <= 0.0 && repo_low != "" { continue }
         let decay = 1.0 / (1.0 + 0.15 * e.drift_commits.to_f64())
@@ -124,16 +205,82 @@ pub fn recall(
     out
 }
 
-/// Renders the compact `<memory>` injection block passed to any of the 5 runtime backends.
+/// Selects the top adaptive "Do NOT do" guardrails (`Dont` entries and reinforced `Lesson`s)
+/// relevant to a repo, paths, and task description, ranked by hits, tag match, and drift decay.
+pub fn guardrails_for(
+    entries: Vec<protocol.MemoryEntry>,
+    repo: str,
+    paths: Vec<str>,
+    task_text: str,
+    max_items: u64,
+) -> Vec<protocol.MemoryEntry> {
+    let cap = if max_items == 0 { 8 } else { max_items }
+    let repo_low = text.lower(repo)
+    let task_tags = extract_tags(task_text, std.text.join(paths, " "))
+    let task_toks = server.conductor.tokenize(task_text)
+    let scored: Vec<(f64, protocol.MemoryEntry)> = []
+    for e in entries {
+        let eligible = e.kind is .Dont || (e.kind is .Lesson && e.hits >= 2)
+        if !eligible { continue }
+        let base: f64 = 0.0
+        if e.global { base += 3.0 }
+        if repo_low != "" && text.lower(e.repo) == repo_low { base += 4.0 }
+        if e.anchor_path != "" {
+            for p in paths {
+                if p == e.anchor_path || p.ends_with("/${e.anchor_path}") || e.anchor_path.ends_with("/$p") {
+                    base += 5.0
+                    break
+                }
+            }
+        }
+        for t in task_tags {
+            if e.tags.contains(t) { base += 3.5 }
+        }
+        if !task_toks.is_empty() {
+            let etoks = server.conductor.tokenize(e.text)
+            for t in task_toks {
+                if etoks.contains(t) { base += 1.5 }
+            }
+        }
+        if base <= 0.0 && !e.global && repo_low != "" { continue }
+        let hit_boost = 1.0 + 0.35 * std.num.min(e.hits, 8).to_f64()
+        let decay = 1.0 / (1.0 + 0.10 * e.drift_commits.to_f64())
+        scored.push(((base + 1.0) * hit_boost * decay, e.clone()))
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { return .Less }
+        if a.0 < b.0 { return .Greater }
+        b.1.created_at.cmp(a.1.created_at)
+    }
+    let out: Vec<protocol.MemoryEntry> = []
+    for i in 0..std.num.min(scored.len(), cap) { out.push(scored[i].1.clone()) }
+    out
+}
+
+/// Renders the compact `<goal>`, `<guardrails>`, and `<memory>` injection block passed to any
+/// of the 5 runtime backends.
 pub fn format_injection(parent_goal: str, entries: Vec<protocol.MemoryEntry>) -> str {
     if parent_goal == "" && entries.is_empty() { return "" }
     let out = ""
     if parent_goal != "" {
         out.push("<goal>${text.cut(text.one_line(parent_goal), 240)}</goal>\n")
     }
-    if !entries.is_empty() {
+    let guards: Vec<protocol.MemoryEntry> = []
+    let others: Vec<protocol.MemoryEntry> = []
+    for e in entries {
+        if e.kind is .Dont { guards.push(e.clone()) } else { others.push(e.clone()) }
+    }
+    if !guards.is_empty() {
+        out.push("<guardrails>\n")
+        for g in guards {
+            let hits_tag = if g.hits > 1 { " (x${g.hits})" } else { "" }
+            out.push("- [do-not$hits_tag] ${g.text}\n")
+        }
+        out.push("</guardrails>\n")
+    }
+    if !others.is_empty() {
         out.push("<memory>\n")
-        for e in entries {
+        for e in others {
             let anchor = if e.anchor_path != "" { " ${e.anchor_path}" } else { "" }
             out.push("- [${e.kind.label()}$anchor] ${e.text}\n")
         }
@@ -159,11 +306,11 @@ pub fn capture_handoff(home: str, w: protocol.Workstream, text_val: str, now: u6
     })
 }
 
-/// Auto-captures a 1-line lesson from a human review comment.
+/// Auto-captures a 1-line lesson (or auto-promoted `Dont` guardrail) from a human review comment.
 pub fn capture_review_lesson(home: str, repo: str, cwd: str, path: str, comment: str, ws_id: str, now: u64) needs { rt.World } {
     if text.trim(comment) == "" { return }
     let sha = current_sha(cwd)
-    let _ = try append(home, protocol.MemoryEntry {
+    let _ = try learn_entry(home, protocol.MemoryEntry {
         id: "lesson-$ws_id-$now",
         kind: .Lesson,
         repo: repo.clone(),

@@ -1,0 +1,243 @@
+/// Native Claude Agent SDK bidirectional `stream-json` stdio client (Tier 1 structured protocol).
+/// Speaks the official Claude Agent SDK wire protocol directly over `claude -p --input-format
+/// stream-json --output-format stream-json --permission-prompts host --permission-prompt-tool stdio
+/// --verbose` using your Claude subscription plan auth, with full model/effort/context control and
+/// live mid-turn `can_use_tool` `control_request` -> `control_response` handling.
+namespace server.conductor.claude_sdk
+
+priv const PROBE_TIMEOUT_NS: u64 = 15 * rt.SECOND
+priv const TURN_TIMEOUT_NS: u64 = 120 * rt.SECOND
+
+@derive(serde.Json, Eq, Show)
+pub struct ClaudeSdkInfo {
+    pub ok: bool = false
+    pub command_count: u64 = 0
+    pub model: str = ""
+}
+
+/// Parses a Claude Agent SDK `control_response` to `initialize`.
+pub fn parse_init_response(v: std.json.Value) -> ClaudeSdkInfo {
+    let resp = v.under("response")
+    let ok = resp.text("subtype") == "success"
+    let inner = resp.under("response")
+    let cmds = inner.list("commands")
+    ClaudeSdkInfo { ok, command_count: cmds.len(), model: inner.text("model").to_owned() }
+}
+
+/// Parses a Claude Agent SDK `control_request` into `(request_id, prompt, choices, tool_input)`.
+pub fn parse_control_request(v: std.json.Value) -> Option<(str, str, Vec<str>, std.json.Value)> {
+    if v.text("type") != "control_request" { return .None }
+    let req_id = v.text("request_id").to_owned()
+    let req = v.under("request")
+    let subtype = req.text("subtype").to_owned()
+    if subtype == "" || subtype == "initialize" { return .None }
+    let inp = req.under("input")
+    if subtype == "can_use_tool" {
+        let tool = req.text("tool_name").to_owned()
+        let detail = inp.text("command").to_owned()
+        if detail == "" { detail = inp.text("file_path").to_owned() }
+        if detail == "" { detail = inp.text("path").to_owned() }
+        let q = if detail != "" { "Allow Claude $tool(${text.cut(detail, 80)})?" }
+            else if tool != "" { "Allow Claude tool: $tool?" }
+            else { "Allow Claude tool execution?" }
+        return .Some((req_id, q, ["Allow once", "Always allow", "Deny"], inp.clone()))
+    }
+    .Some((req_id, "Claude request: $subtype", ["Allow", "Deny"], inp.clone()))
+}
+
+/// Builds a Claude Agent SDK `control_response` line answering a `control_request`.
+pub fn build_control_response(
+    request_id: str,
+    choice: u64,
+    text_reply: str,
+    tool_input: std.json.Value,
+) -> str {
+    let low = text.lower(text.trim(text_reply).to_owned())
+    let denied = choice == 3 || low.starts_with("n") || low.contains("deny") || low.contains("reject")
+    let inner = if denied {
+        let msg = if text.trim(text_reply) != "" { text.trim(text_reply).to_owned() } else { "Denied by user" }
+        serde.obj([("behavior", serde.string("deny")), ("message", serde.string(msg))])
+    } else {
+        let upd = if tool_input is .Null { serde.obj([]) } else { tool_input.clone() }
+        serde.obj([("behavior", serde.string("allow")), ("updatedInput", upd)])
+    }
+    serde.encode(serde.obj([
+        ("type", serde.string("control_response")),
+        ("response", serde.obj([
+            ("subtype", serde.string("success")),
+            ("request_id", serde.string(request_id.clone())),
+            ("response", inner),
+        ])),
+    ]))
+}
+
+/// Extracts joined assistant text blocks from a `type == "assistant"` stream-json event.
+pub fn parse_assistant_text(v: std.json.Value) -> str {
+    if v.text("type") != "assistant" { return "" }
+    let content = v.under("message").under("content")
+    if !content.is_array() { return "" }
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(blk) {
+            let t = blk.text("text")
+            if t != "" { parts.push(t.to_owned()) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+/// Parses a `type == "result"` stream-json event into `(ok, result_text, session_id)`.
+pub fn parse_result_event(v: std.json.Value) -> Option<(bool, str, str)> {
+    if v.text("type") != "result" { return .None }
+    let ok = !v.flag("is_error") && v.text("subtype") != "error"
+    .Some((ok, v.text("result").to_owned(), v.text("session_id").to_owned()))
+}
+
+priv fn read_line_within(mut child: std.sys.IoChild, mut lines: protocol.Lines, until: u64) -> Option<str> needs { std.sys.Clock } {
+    let r#buf = std.bytes.Bytes.new()
+    while true {
+        let ready = lines.take()
+        if !ready.is_empty() { return .Some(ready[0].clone()) }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        r#buf.clear()
+        let n = child.read_stdout_within(mut r#buf, until - now) catch { _ => return .None }
+        if n == 0 { return .None }
+        lines.feed(r#buf)
+    }
+    .None
+}
+
+priv fn sdk_command(model: str, effort: str, session_id: str, memory_block: str, cwd: str) -> std.sys.Command {
+    let cmd = std.sys.argv_command([
+        "claude", "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--permission-prompts", "host",
+        "--permission-prompt-tool", "stdio",
+        "--verbose",
+    ])
+    if model != "" { cmd.args.push("--model"); cmd.args.push(model.clone()) }
+    if effort != "" { cmd.args.push("--effort"); cmd.args.push(effort.clone()) }
+    if session_id != "" { cmd.args.push("--resume"); cmd.args.push(session_id.clone()) }
+    if memory_block != "" { cmd.args.push("--append-system-prompt"); cmd.args.push(memory_block.clone()) }
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    cmd
+}
+
+/// Probes Claude Agent SDK stdio mode via a live `control_request` `initialize` handshake.
+pub fn probe(cwd: str) -> Result<ClaudeSdkInfo, str> needs { rt.World } {
+    let cmd = sdk_command("", "", "", "", cwd)
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("failed to start claude SDK: ${rt.io_told(e)}")
+    }
+    let init_req = "{\"type\":\"control_request\",\"request_id\":\"probe-1\",\"request\":{\"subtype\":\"initialize\"}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return .Err("failed to write claude initialize")
+    }
+    let lines = protocol.Lines.new()
+    let until = std.sys.Clock.now() + PROBE_TIMEOUT_NS
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until) else {
+            std.sys.IoChild.abort(move child)
+            return .Err("claude SDK timed out waiting for initialize")
+        }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.text("type") == "control_response" {
+            std.sys.IoChild.abort(move child)
+            return .Ok(parse_init_response(v))
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    .Err("claude SDK closed before initialize")
+}
+
+/// Runs one structured turn over the Claude Agent SDK bidirectional `stream-json` protocol
+/// with live mid-turn `can_use_tool` permission callbacks.
+pub fn run_turn(
+    model: str,
+    effort: str,
+    session_id: str,
+    cwd: str,
+    prompt: str,
+    memory_block: str,
+    on_pid: u64 -> (),
+    on_ask: (str, Vec<str>) -> Option<(u64, str)>,
+) -> server.conductor.drivers.TurnResult needs { rt.World } {
+    let cmd = sdk_command(model, effort, session_id, memory_block, cwd)
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "claude SDK start failed: ${rt.io_told(e)}" }
+    }
+    on_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let until = start + TURN_TIMEOUT_NS
+    let active_sid = session_id.clone()
+
+    // 1. initialize control_request
+    let init_req = "{\"type\":\"control_request\",\"request_id\":\"init-1\",\"request\":{\"subtype\":\"initialize\"}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "claude initialize write failed" }
+    }
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) {
+            let sid = v.text("session_id").to_owned()
+            if sid != "" { active_sid = sid }
+            if v.text("type") == "control_response" { break }
+        }
+    }
+
+    // 2. Send user turn message
+    let user_msg = serde.encode(serde.obj([
+        ("type", serde.string("user")),
+        ("message", serde.obj([
+            ("role", serde.string("user")),
+            ("content", serde.string(prompt.clone())),
+        ])),
+    ]))
+    if (try child.write_all("$user_msg\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, session_id: active_sid, error: "claude user message write failed" }
+    }
+
+    let collected = ""
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until) else {
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, text: collected, session_id: active_sid, error: "claude SDK turn timed out", latency_ms: ms }
+        }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        let sid = v.text("session_id").to_owned()
+        if sid != "" { active_sid = sid }
+        if parse_control_request(v) is .Some((req_id, q, choices, tool_input)) {
+            if on_ask(q.clone(), choices.clone()) is .Some((ch, txt)) {
+                let resp = build_control_response(req_id, ch, txt, tool_input)
+                let _ = try child.write_all("$resp\n")
+                continue
+            }
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            return server.conductor.drivers.TurnResult { ok: true, event: .NeedsHuman, text: q, session_id: active_sid, choices, latency_ms: ms }
+        }
+        let atxt = parse_assistant_text(v)
+        if atxt != "" { collected = atxt }
+        if parse_result_event(v) is .Some((ok, res_text, res_sid)) {
+            if res_sid != "" { active_sid = res_sid }
+            let final_text = if res_text != "" { res_text } else { collected }
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            if !ok {
+                return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, text: final_text.clone(), session_id: active_sid, error: if final_text != "" { final_text } else { "claude SDK error" }, latency_ms: ms }
+            }
+            let ev = server.conductor.drivers.classify_event(final_text)
+            return server.conductor.drivers.TurnResult { ok: true, event: ev, text: final_text, session_id: active_sid, latency_ms: ms }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, session_id: active_sid, error: "claude SDK stream ended" }
+}

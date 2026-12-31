@@ -471,21 +471,20 @@ All Conductor methods execute off the Hub thread and persist atomically under `$
 | `conductor.state` | `id`, `state`, `reason`, `handoff` | Transitions state (`idle`/`working`/`needs_human`/`ready_for_review`/`done`/`failed`/`stopped`) and auto-captures 1-line `handoff` memory |
 | `conductor.peek` | `id` | Compact inline `PeekCard` snapshot without waking the worker |
 | `conductor.config` | `spec` (`driver:model`), `effort`, `max_depth`, `allowed_drivers` | Gets or updates Layer 0 Conductor backend/model, tunable `max_depth` (`0` = unlimited or `1..12`), and `allowed_drivers` allowlist (bidirectionally synced with `settings.json`) |
-| `conductor.drivers` | — | Reports installation (`available`), allowlist (`allowed`), hybrid `tier`, and `acp_subscription` status of all 5 pluggable runtime drivers on this host |
-| `conductor.acp_probe` | `driver`, `cwd` | Runs a live ACP `initialize` handshake for subscription-backed ACP drivers (`agy`, `opencode`) and reports capabilities + `agy_native_available` |
-| `conductor.send` | `id`, `message`, `sync` | Dispatches a real structured turn to a worker backend (`bloodcode`/`claude`/`opencode`/`agy`/`codex`), capturing `session_id`, `last_reply`, handoff, and lifecycle state (sync or background) |
-| `conductor.stop` | `id` | Terminates an in-flight worker process (`pid`) and marks the workstream `stopped` |
-| `conductor.open_cmd` | `id` | Returns the resumed interactive TUI launch command line (`claude --resume ... --settings <hooks>`, `bloodcode --resume ...`, etc.) and driver tier (`1`/`2`/`3`) |
-| `conductor.attach_shell` | `id`, `shell_id` | Binds a live `server.Shells` PTY ID to a workstream for direct bracketed-paste, jittered keystroke delivery, and automatic live `vt.Terminal` shadow-screen parsing |
-| `conductor.tui_send` | `id`, `message` | Sends a prompt directly into an attached live TUI PTY using bracketed paste + CSPRNG jittered pause (`65–195ms`) + `\r` (falling back to headless resume if detached) |
-| `conductor.answer` | `id`, `choice`, `text` | Answers a propagated `NeedsHuman` permission/question prompt (writes jittered keystrokes into live PTY or resumes headless turn) |
-| `conductor.hook_event` | `id`, `event` (or `raw`), `prompt`, `choices`, `transcript_path` | Ingests Claude Code native hook callbacks (`PermissionRequest`, `Notification`, `Stop` — either pre-parsed or raw JSON from `bloodcode conductor hook <id>`) to propagate structured choices or clean JSONL transcript replies |
+| `conductor.drivers` | — | Reports installation (`available`), allowlist (`allowed`), and native structured `protocol` (`native-rpc`, `acp`, `claude-agent-sdk`, `codex-app-server`) of all 5 runtime drivers |
+| `conductor.probe` | `driver`, `cwd` | Runs a live structured protocol `initialize` handshake (`agy`/`opencode` ACP, `codex app-server --stdio`, `claude` Agent SDK `stream-json`, or `copilot` native RPC) |
+| `conductor.send` | `id`, `message`, `sync` | Dispatches a real structured turn to a worker backend (`bloodcode`, `claude` Agent SDK, `opencode` ACP, `agy` ACP, `codex app-server`), capturing `session_id`, `last_reply`, handoff, and lifecycle state |
+| `conductor.stop` | `id` | Terminates an in-flight worker process (`pid`), cancels any live permission waiter, and marks the workstream `stopped` |
+| `conductor.open_cmd` | `id` | Returns the interactive human step-in launch command line (`claude --resume ...`, `codex resume ...`, `agy --conversation ...`, `bloodcode --resume ...`) and structured protocol name |
+| `conductor.answer` | `id`, `choice`, `text` | Answers a propagated `NeedsHuman` permission/question prompt — delivers directly into a live paused `codex app-server` / Claude Agent SDK / ACP turn via `PendingBridge` (zero restart), or resumes if detached |
 | `conductor.gate` | `id` | Runs the silent `langserve diff` pre-review gate on a Layer 1 workstream (auto-bounces up to 3 times before escalating to `needs_human`) |
 | `conductor.link` | `id`, `deliverable`, `pr_name`, `pr_url`, `pr_state`, `intent_id`, `session_id`, `branch`, `steps_done`, `steps_total` | Links deliverable/outcome, PR, intent, session, branch, and checklist progress metadata to a workstream |
 | `conductor.board` | — | Returns a unified `BoardSnapshot` auto-joining `manifest`, `inbox`, `sessions`, `outcomes` (Intents + Layer 1 deliverables), and `pulls` (local + GitHub PRs) |
 | `router.send` | `message`, `dry_run` | Runs 0 ms fast-path (`@4.2`, `/peek`, `/conductor`, `/undo`, `/spawn`, `/sub`, `/inbox`, `/next`, `/remember`) or stateless LLM routing over the two-tier manifest + memory, returning an undoable `RouteReceipt` |
 | `router.undo` | — | Records an undo receipt for the most recent undoable routing decision |
-| `memory.append` | `kind` (`lesson`/`decision`/`handoff`), `text`, `repo`, `anchor_path`, `anchor_symbol`, `cwd` | Appends one git-anchored entry to `~/.bloodcode/memory.jsonl` |
+| `memory.append` | `kind` (`lesson`/`decision`/`handoff`/`dont`), `text`, `repo`, `anchor_path`, `anchor_symbol`, `cwd`, `tags`, `global` | Appends or reinforces one git-anchored entry in `~/.bloodcode/memory.jsonl` (auto-promotes corrective lessons into `dont` guardrails) |
+| `memory.guardrails` | `repo`, `paths`, `task`, `limit` | Returns the adaptive "Do not do" guardrail list + Markdown bullets ranked by hits, tags, and drift decay |
+| `conductor.intent_context` | `topic`, `repo`, `cwd`, `paths` | Returns a declarative outcome-first Intent Spec briefing (live pulse, related workstreams, prior decisions, and adaptive `dont` guardrails) |
 | `memory.list` | — | All persisted memory entries |
 | `memory.recall` | `repo`, `cwd`, `paths`, `symbol`, `goal`, `budget_chars` | Returns drift-decayed top entries within `budget_chars` (~400 tokens) plus formatted `<memory>` injection block |
 | `memory.sync` | `entries` | Deduplicated Fleet merge of remote `memory.jsonl` entries |

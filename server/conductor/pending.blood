@@ -1,0 +1,86 @@
+/// Live mid-turn permission/question bridge between structured stdio worker turns
+/// (`codex app-server`, Claude Agent SDK `stream-json`, `agy`/`opencode` ACP) and
+/// `conductor.answer` / `conductor.stop` RPCs.
+///
+/// When a worker receives a live approval or user-input request mid-turn, it registers its
+/// workstream ID here and blocks cleanly on `wait_answer`. Clicking a choice button in the
+/// Desktop/TUI or running `bloodcode conductor answer <id> --choice <N>` delivers the answer
+/// straight to the paused child process stdin with zero restart and zero lost context.
+namespace server.conductor
+
+@derive(Eq, Show)
+pub struct PendingAnswer {
+    pub choice: u64 = 0
+    pub text: str = ""
+}
+
+priv struct PendingState {
+    waiting: Set<str> = Set.new()
+    answers: Map<str, PendingAnswer> = Map.new()
+}
+
+pub linear struct PendingBridge {
+    priv inner: std.sync.Shared<std.sync.Mutex<PendingState>>
+}
+
+pub fn PendingBridge.new() -> PendingBridge {
+    PendingBridge { inner: std.sync.Shared.new_mutex(PendingState {}) }
+}
+
+pub fn PendingBridge.share(b: PendingBridge) -> PendingBridge {
+    PendingBridge { inner: b.inner.share() }
+}
+
+pub fn PendingBridge.release(move b: PendingBridge) {
+    let PendingBridge { inner } = move b
+    std.sync.Shared.release_mutex(move inner)
+}
+
+/// Marks `ws_id` as actively paused waiting for a human answer.
+pub fn PendingBridge.register(b: PendingBridge, ws_id: str) {
+    b.inner.with_mutex { mut st =>
+        let _ = st.answers.remove(ws_id)
+        let _ = st.waiting.insert(ws_id.clone())
+    }
+}
+
+/// Delivers an answer to a live paused worker. Returns `true` if a live worker was waiting.
+pub fn PendingBridge.deliver(b: PendingBridge, ws_id: str, choice: u64, text: str) -> bool {
+    b.inner.with_mutex { mut st =>
+        if !st.waiting.contains(ws_id) { return false }
+        st.answers.insert(ws_id.clone(), PendingAnswer { choice, text: text.clone() })
+        true
+    }
+}
+
+/// Cancels any live waiter for `ws_id` (e.g. on `conductor.stop`).
+pub fn PendingBridge.cancel(b: PendingBridge, ws_id: str) {
+    b.inner.with_mutex { mut st =>
+        let _ = st.waiting.remove(ws_id)
+        let _ = st.answers.remove(ws_id)
+    }
+}
+
+/// Waits up to `timeout_ns` for `deliver(ws_id, ...)` to supply an answer.
+pub fn PendingBridge.wait_answer(b: PendingBridge, ws_id: str, timeout_ns: u64) -> Option<PendingAnswer> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    while true {
+        let (done, ans): (bool, Option<PendingAnswer>) = b.inner.with_mutex { mut st =>
+            if st.answers.remove(ws_id) is .Some(a) {
+                let _ = st.waiting.remove(ws_id)
+                return (true, .Some(a))
+            }
+            if !st.waiting.contains(ws_id) {
+                return (true, .None)
+            }
+            (false, .None)
+        }
+        if done { return ans }
+        if std.sys.Clock.now() >= deadline {
+            b.cancel(ws_id)
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(40i64))
+    }
+    .None
+}
