@@ -709,6 +709,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.export` · `path`: the Markdown file that was written. A file that is there already is never replaced. With `inline` no file is … | x | x | x |
 | `session.find` · `sessions` in which that was said, at most 50, the last used first: `id`, and `text`, the place in one line | x | x | x |
 | `session.force` · The messages that wait go to the model at its next step, before any command that waits, and nothing is stopped for them: the commands … | x | x | x |
+| `session.force_stop` · The same, and the model's step is given up for them: only that step, and only while a message still waits | x | x | x |
 | `session.fork` · Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy | x | x | x |
 | `session.goal` · Works toward it until a check finds it met. Without `text`, gives the goal up | x | x | x |
 | `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | x | x | x |
