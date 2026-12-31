@@ -1,0 +1,452 @@
+/// JSON-RPC 2.0 dispatcher for Conductor / 3-Layer Nested Duet methods:
+///   - `conductor.spawn`, `conductor.sub`, `conductor.state`, `conductor.peek`, `conductor.config`, `conductor.drivers`, `conductor.gate`
+///   - `manifest.list`, `manifest.search`, `manifest.merge`
+///   - `router.send`, `router.undo`
+///   - `inbox.list`, `inbox.next`, `inbox.merge`
+///   - `memory.append`, `memory.list`, `memory.recall`, `memory.sync`
+namespace server.conductor
+
+/// Handles synchronous/fast Conductor RPC methods and returns JSON result.
+/// Expensive LLM routing (`router.send` fallback) and `langserve diff` gate (`conductor.gate`)
+/// can be run directly on a helper thread via `route_message` / `run_gate`.
+pub fn handle_rpc(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    live_sessions: Vec<str>,
+    method: str,
+    p: std.json.Value,
+    now: u64,
+) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    match method {
+        "manifest.list" => {
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            serde.to_value(store.two_tier())
+        }
+        "manifest.search" => {
+            let query = p.text("query").to_owned()
+            let limit = p.num("limit")
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            serde.to_value(store.search(query, if limit == 0 { 10 } else { limit }))
+        }
+        "inbox.list" => {
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            serde.to_value(store.inbox())
+        }
+        "inbox.next" => {
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            let items = store.inbox()
+            if items.is_empty() { serde.none() } else { serde.to_value(items[0].clone()) }
+        }
+        "conductor.spawn" | "conductor.sub" => {
+            let req = serde.from_value<protocol.SpawnRequest>(p) catch { e => fail protocol.RpcError.bad("$method: ${serde.text(e)}") }
+            if method == "conductor.sub" && text.trim(req.parent_id) == "" {
+                fail protocol.RpcError.bad("conductor.sub requires \"parent_id\"")
+            }
+            let ws = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.spawn(req, now)
+            })?
+            serde.to_value(ws)
+        }
+        "conductor.state" => {
+            let id = p.text("id").to_owned()
+            let state_raw = text.lower(p.text("state").to_owned())
+            let state: protocol.WorkerState = match state_raw {
+                "idle" => .Idle
+                "working" => .Working
+                "needs_human" | "blocked" => .NeedsHuman
+                "ready_for_review" | "review" => .ReadyForReview
+                "done" => .Done
+                "failed" => .Failed
+                "stopped" => .Stopped
+                _ => fail protocol.RpcError.bad("unknown state \"$state_raw\"")
+            }
+            let reason = p.text("reason").to_owned()
+            let handoff = p.text("handoff").to_owned()
+            let ws = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.set_state(id, state, reason, handoff, now)
+            })?
+            if (state is .Done || handoff != "") && handoff != "" {
+                memory.capture_handoff(home, ws.clone(), handoff, now)
+            }
+            serde.to_value(ws)
+        }
+        "conductor.peek" => {
+            let id = p.text("id").to_owned()
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
+            let lines: Vec<str> = []
+            if w.waiting_reason != "" { lines.push("Waiting: ${w.waiting_reason}") }
+            if w.handoff != "" { lines.push("Handoff: ${w.handoff}") }
+            if !w.files_touched.is_empty() { lines.push("Files: ${std.text.join(w.files_touched, ", ")}") }
+            if lines.is_empty() { lines.push("Goal: ${w.goal}") }
+            serde.to_value(protocol.PeekCard { workstream: w, lines, active_tool: "" })
+        }
+        "conductor.config" => {
+            let spec = p.text("spec").to_owned()
+            let effort = p.text("effort").to_owned()
+            let store = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                if spec != "" {
+                    let (driver, model) = match protocol.parse_driver_spec(spec) { .Ok(pair) => pair, .Err(e) => fail protocol.RpcError.bad(e) }
+                    let cfg = protocol.ConductorConfig {
+                        driver,
+                        model,
+                        effort: if effort != "" { effort.clone() } else { store.state.config.effort.clone() },
+                        hot_cap: store.state.config.hot_cap,
+                        langserve_gate: store.state.config.langserve_gate,
+                        memory_budget_chars: store.state.config.memory_budget_chars,
+                    }
+                    store.set_config(cfg, now)?
+                }
+                store
+            })?
+            serde.to_value(store.state.config)
+        }
+        "conductor.drivers" => {
+            let all: Vec<protocol.DriverKind> = [.Copilot, .OpenCode, .Claude, .Agy, .Codex]
+            let items: Vec<std.json.Value> = []
+            let path_env = env.lookup("PATH") ?? ""
+            for d in all {
+                items.push(serde.obj([
+                    ("driver", serde.string(d.name())),
+                    ("available", serde.flag(drivers.is_available_in(d, path_env))),
+                ]))
+            }
+            serde.obj([("drivers", serde.list(items))])
+        }
+        "conductor.gate" => {
+            let id = p.text("id").to_owned()
+            let (ws, enabled) = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                (store.get(id), store.state.config.langserve_gate)
+            })
+            let .Some(w) = ws else { fail protocol.RpcError.bad("workstream #$id not found") }
+            if w.depth != 1 {
+                return serde.to_value(protocol.GateStatus.None)
+            }
+            let status = if enabled { gate.run_with_env(w.cwd, env.lookup("PATH") ?? "", env.lookup("HOME") ?? "") } else { protocol.GateStatus.Unavailable }
+            let updated = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                match status {
+                    .Bounced { errors, summary } => {
+                        let next = w.bounce_count.saturating_add(1)
+                        let _ = try store.set_gate(w.id, status.clone(), 1, now)
+                        if next >= protocol.MAX_GATE_BOUNCES {
+                            store.set_state(w.id, .NeedsHuman, "langserve diff failed $next times: $summary", "", now)?
+                        } else {
+                            store.set_state(w.id, .Working, gate.bounce_prompt(errors, summary, next), "", now)?
+                        }
+                    }
+                    _ => {
+                        let _ = try store.set_gate(w.id, status.clone(), 0, now)
+                        store.set_state(w.id, .ReadyForReview, "", "", now)?
+                    }
+                }
+            })?
+            serde.obj([
+                ("gate", serde.to_value(status)),
+                ("workstream", serde.to_value(updated)),
+            ])
+        }
+        "router.send" => {
+            let msg = p.text("message").to_owned()
+            let receipt = route_message(shelf, home, live_sessions, msg, p.flag("dry_run"), now)?
+            serde.to_value(receipt)
+        }
+        "router.undo" => {
+            let receipt = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                let .Some(prev) = store.last_undoable_receipt() else {
+                    fail protocol.RpcError.bad("no receipt to undo")
+                }
+                store.mark_receipt_undone(prev.receipt_id)?
+                let r = protocol.RouteReceipt {
+                    action: .Undo,
+                    target_id: prev.target_id.clone(),
+                    breadcrumb: prev.breadcrumb.clone(),
+                    reply: "Undid receipt #${prev.receipt_id} (was → #${prev.target_id}). Resend with @id <message> to reroute.",
+                    can_undo: false,
+                    at: now,
+                }
+                store.record_receipt(r)?
+            })?
+            serde.to_value(receipt)
+        }
+        "memory.append" => {
+            let kind_s = p.text("kind").to_owned()
+            let .Some(kind) = protocol.MemoryKind.parse(kind_s) else {
+                fail protocol.RpcError.bad("memory kind must be lesson, decision, or handoff")
+            }
+            let entry = protocol.MemoryEntry {
+                id: p.text("id").to_owned(),
+                kind,
+                repo: p.text("repo").to_owned(),
+                anchor_path: p.text("anchor_path").to_owned(),
+                anchor_symbol: p.text("anchor_symbol").to_owned(),
+                git_sha: p.text("git_sha").to_owned(),
+                text: p.text("text").to_owned(),
+                source_workstream: p.text("source_workstream").to_owned(),
+                created_at: now,
+            }
+            if entry.git_sha == "" && p.text("cwd") != "" {
+                entry.git_sha = memory.current_sha(p.text("cwd").to_owned())
+            }
+            let saved = shelf.held(|| try memory.append(home, entry.clone()))?
+            serde.to_value(saved)
+        }
+        "memory.list" => {
+            let all = shelf.held(|| memory.load(home))
+            serde.to_value(all)
+        }
+        "memory.recall" => {
+            let repo = p.text("repo").to_owned()
+            let cwd = p.text("cwd").to_owned()
+            let symbol = p.text("symbol").to_owned()
+            let goal = p.text("goal").to_owned()
+            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
+            let budget = p.num("budget_chars")
+            let all = shelf.held(|| memory.load(home))
+            // Refresh git drift counts for matching entries when cwd is provided.
+            if cwd != "" {
+                for e in mut all {
+                    if e.git_sha != "" && (repo == "" || e.repo == repo) {
+                        e.drift_commits = memory.drift_since(cwd, e.git_sha, e.anchor_path)
+                    }
+                }
+            }
+            let top = memory.recall(all, repo, paths, symbol, goal, budget, protocol.DEFAULT_MEMORY_MAX_ITEMS)
+            serde.obj([
+                ("entries", serde.to_value(top.clone())),
+                ("injection", serde.string(memory.format_injection(goal, top))),
+            ])
+        }
+        "memory.sync" => {
+            let incoming = serde.from_value<Vec<protocol.MemoryEntry>>(p.under("entries")) catch { e => fail protocol.RpcError.bad("memory.sync: ${serde.text(e)}") }
+            let added = shelf.held(|| memory.merge_remote(home, incoming))
+            serde.obj([("added", serde.num(added))])
+        }
+        _ => fail protocol.RpcError { code: protocol.RpcError.NO_METHOD, message: "There is no method $method." },
+    }
+}
+
+/// Runs 0 ms fast-path routing first, falling back to the configured stateless Layer 0 Conductor LLM.
+pub fn route_message(
+    shelf: server.Shelf,
+    home: str,
+    live_sessions: Vec<str>,
+    msg: str,
+    dry_run: bool,
+    now: u64,
+) -> protocol.RouteReceipt needs { rt.World } fails { protocol.RpcError } {
+    let start = std.sys.Clock.now()
+    let (fp, cfg, manifest, warm_hits, mem_block) = shelf.held(|| {
+        let store = Store.load(home, live_sessions)
+        let fp = router.parse_fast_path(msg, store)
+        let manifest = store.two_tier()
+        let warm_hits = store.search(msg, 5)
+        let entries = memory.load(home)
+        let recalled = memory.recall(entries, "", [], "", msg, manifest.conductor.memory_budget_chars, protocol.DEFAULT_MEMORY_MAX_ITEMS)
+        let mem_block = memory.format_injection("", recalled)
+        (fp, manifest.conductor.clone(), manifest, warm_hits, mem_block)
+    })
+
+    // 1. Handle 0 ms deterministic fast-path
+    match fp {
+        .Error(why) => fail protocol.RpcError.bad(why)
+        .Direct { target_id, message } => {
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let store = Store.load(home, live_sessions)
+                    let .Some(w) = store.get(target_id) else { fail protocol.RpcError.bad("workstream #$target_id not found") }
+                    let crumb = store.breadcrumb(w.id)
+                    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .Direct, target_id: w.id.clone(), breadcrumb: crumb, host: w.host.clone(),
+                        driver: w.driver, model: w.model.clone(), message: message.clone(), can_undo: true, latency_ms: ms, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .Peek { target_id } => {
+            let store = shelf.held(|| Store.load(home, live_sessions))
+            let .Some(w) = store.get(target_id) else { fail protocol.RpcError.bad("workstream #$target_id not found") }
+            let lines = "state=${w.state.label()} drv=${protocol.format_driver_spec(w.driver, w.model)} host=${w.host}"
+            if w.waiting_reason != "" { lines.push("\nwaiting: ${w.waiting_reason}") }
+            if w.handoff != "" { lines.push("\nhandoff: ${w.handoff}") }
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let st = Store.load(home, live_sessions)
+                    st.record_receipt(protocol.RouteReceipt {
+                        action: .Peek, target_id: w.id.clone(), breadcrumb: store.breadcrumb(w.id),
+                        host: w.host.clone(), driver: w.driver, model: w.model.clone(), reply: lines.clone(),
+                        can_undo: false, latency_ms: ms, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .Config { driver, model, effort } => {
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let store = Store.load(home, live_sessions)
+                    let next_cfg = protocol.ConductorConfig {
+                        driver, model: model.clone(),
+                        effort: if effort != "" { effort.clone() } else { store.state.config.effort.clone() },
+                        hot_cap: store.state.config.hot_cap,
+                        langserve_gate: store.state.config.langserve_gate,
+                        memory_budget_chars: store.state.config.memory_budget_chars,
+                    }
+                    store.set_config(next_cfg, now)?
+                    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .Config, driver, model: model.clone(), can_undo: false, latency_ms: ms, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .Undo => {
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let store = Store.load(home, live_sessions)
+                    let .Some(prev) = store.last_undoable_receipt() else { fail protocol.RpcError.bad("no receipt to undo") }
+                    store.mark_receipt_undone(prev.receipt_id)?
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .Undo, target_id: prev.target_id.clone(), breadcrumb: prev.breadcrumb.clone(),
+                        reply: "Undid receipt #${prev.receipt_id} (was → #${prev.target_id}). Resend with @id <msg> to reroute.",
+                        can_undo: false, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .Inbox => {
+            let items = shelf.held(|| Store.load(home, live_sessions).inbox())
+            let lines = ""
+            for i in 0..std.num.min(items.len(), 10) {
+                let it = items[i]
+                lines.push("[${it.tier.rank()}] #${it.workstream_id} ${it.breadcrumb} @ ${it.host}: ${text.cut(it.summary, 80)}\n")
+            }
+            return protocol.RouteReceipt { action: .Answered, reply: if lines == "" { "Inbox is empty." } else { lines }, at: now }
+        }
+        .Next => {
+            let items = shelf.held(|| Store.load(home, live_sessions).inbox())
+            if items.is_empty() { return protocol.RouteReceipt { action: .Answered, reply: "Conveyor Belt is clear.", at: now } }
+            let top = items[0]
+            return protocol.RouteReceipt { action: .Peek, target_id: top.workstream_id.clone(), breadcrumb: top.breadcrumb.clone(), host: top.host.clone(), driver: top.driver, reply: top.summary.clone(), at: now }
+        }
+        .SpawnLead { title, driver, model, host } => {
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let store = Store.load(home, live_sessions)
+                    let w = store.spawn(protocol.SpawnRequest { title: title.clone(), goal: title.clone(), driver, model: model.clone(), host: host.clone() }, now)?
+                    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .SpawnLead, target_id: w.id.clone(), breadcrumb: w.title.clone(), host: w.host.clone(),
+                        driver: w.driver, model: w.model.clone(), can_undo: true, latency_ms: ms, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .SpawnSub { parent_id, title, driver, model, host } => {
+            let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+                try {
+                    let store = Store.load(home, live_sessions)
+                    let w = store.spawn(protocol.SpawnRequest { parent_id: parent_id.clone(), title: title.clone(), goal: title.clone(), driver, model: model.clone(), host: host.clone() }, now)?
+                    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .SpawnSub, target_id: w.id.clone(), breadcrumb: store.breadcrumb(w.id), host: w.host.clone(),
+                        driver: w.driver, model: w.model.clone(), can_undo: true, latency_ms: ms, at: now,
+                    })?
+                }
+            })
+            return res?
+        }
+        .Remember { kind, text: body } => {
+            let saved = shelf.held(|| try memory.append(home, protocol.MemoryEntry { kind, text: body.clone(), created_at: now }))?
+            return protocol.RouteReceipt { action: .Answered, reply: "Saved ${saved.kind.label()} ${saved.id}", at: now }
+        }
+        .None => {}
+    }
+
+    // 2. Stateless LLM routing over two-tier manifest + warm search + memory
+    let prompt = router.build_prompt(msg, manifest, warm_hits, mem_block)
+    if dry_run {
+        return protocol.RouteReceipt { action: .Answered, reply: prompt, at: now }
+    }
+    let res = drivers.send_once(cfg.driver, cfg.model, cfg.effort, "", prompt, "")
+    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+    if !res.ok {
+        return protocol.RouteReceipt { action: .Clarify, reply: "Conductor (${protocol.format_driver_spec(cfg.driver, cfg.model)}) error: ${res.error}", latency_ms: ms, at: now }
+    }
+    let .Some(dec) = router.parse_decision(res.text) else {
+        return protocol.RouteReceipt { action: .Answered, reply: text.cut(res.text, 600), latency_ms: ms, at: now }
+    }
+
+    let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
+        try {
+            let store = Store.load(home, live_sessions)
+            match text.lower(dec.action) {
+                "route" => {
+                    if store.get(dec.target_id) is .Some(w) {
+                        store.record_receipt(protocol.RouteReceipt {
+                            action: .Routed, target_id: w.id.clone(), breadcrumb: store.breadcrumb(w.id),
+                            host: w.host.clone(), driver: w.driver, model: w.model.clone(), message: msg.clone(),
+                            can_undo: true, latency_ms: ms, at: now,
+                        })?
+                    } else {
+                        protocol.RouteReceipt { action: .Clarify, reply: "Model chose unknown #${dec.target_id}.", latency_ms: ms, at: now }
+                    }
+                }
+                "spawn_lead" => {
+                    let drv = protocol.DriverKind.parse(dec.driver) ?? cfg.driver
+                    let title = if dec.title != "" { dec.title.clone() } else { text.cut(msg, 60) }
+                    let w = store.spawn(protocol.SpawnRequest { title, goal: msg.clone(), host: dec.host.clone(), driver: drv }, now)?
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .SpawnLead, target_id: w.id.clone(), breadcrumb: w.title.clone(),
+                        host: w.host.clone(), driver: w.driver, model: w.model.clone(), message: msg.clone(),
+                        can_undo: true, latency_ms: ms, at: now,
+                    })?
+                }
+                "spawn_sub" => {
+                    let drv = protocol.DriverKind.parse(dec.driver) ?? cfg.driver
+                    let title = if dec.title != "" { dec.title.clone() } else { text.cut(msg, 60) }
+                    let w = store.spawn(protocol.SpawnRequest { parent_id: dec.target_id.clone(), title, goal: msg.clone(), host: dec.host.clone(), driver: drv }, now)?
+                    store.record_receipt(protocol.RouteReceipt {
+                        action: .SpawnSub, target_id: w.id.clone(), breadcrumb: store.breadcrumb(w.id),
+                        host: w.host.clone(), driver: w.driver, model: w.model.clone(), message: msg.clone(),
+                        can_undo: true, latency_ms: ms, at: now,
+                    })?
+                }
+                "reject_depth" => protocol.RouteReceipt {
+                    action: .Answered, target_id: dec.target_id.clone(),
+                    reply: "Cannot spawn under #${dec.target_id}: hard nesting depth cap is ${protocol.MAX_WORKSTREAM_DEPTH}.",
+                    latency_ms: ms, at: now,
+                },
+                "peek" => {
+                    if store.get(dec.target_id) is .Some(w) {
+                        protocol.RouteReceipt {
+                            action: .Peek, target_id: w.id.clone(), breadcrumb: store.breadcrumb(w.id),
+                            host: w.host.clone(), driver: w.driver, model: w.model.clone(),
+                            reply: if w.handoff != "" { w.handoff.clone() } else { w.waiting_reason.clone() },
+                            latency_ms: ms, at: now,
+                        }
+                    } else {
+                        protocol.RouteReceipt { action: .Clarify, reply: "Workstream #${dec.target_id} not found.", latency_ms: ms, at: now }
+                    }
+                }
+                "clarify" => protocol.RouteReceipt {
+                    action: .Clarify, candidates: dec.candidates.clone(), reply: dec.reply.clone(), latency_ms: ms, at: now,
+                },
+                _ => protocol.RouteReceipt { action: .Answered, reply: dec.reply.clone(), latency_ms: ms, at: now },
+            }
+        }
+    })
+    res?
+}

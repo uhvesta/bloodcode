@@ -133,7 +133,49 @@ fn Hub.change_note(mut h: Hub, session: str, c: protocol.NoteChange, named: str)
         h.reviews[i].threads = before
         fail e
     } }
-    if said is .Some(id) { h.put_question(session, id) }
+    if said is .Some(id) {
+        h.put_question(session, id)
+        // Auto-capture a 1-line git-anchored lesson into Conductor memory on human review feedback.
+        if c is .Add { at, text: note_text, root, .. } {
+            let cwd = if root != "" { root.clone() } else { h.reviews[i].root.clone() }
+            let repo = std.path.file_name(cwd) ?? ""
+            let home = h.s.home.clone()
+            let now = agent.now_ms()
+            let path = at.file.clone()
+            let msg = note_text.clone()
+            let ws = session.clone()
+            h.shelf.held(|| {
+                let _ = try server.conductor.memory.append(home, protocol.MemoryEntry {
+                    id: "lesson-$ws-$now",
+                    kind: .Lesson,
+                    repo: repo.clone(),
+                    anchor_path: path.clone(),
+                    text: msg.clone(),
+                    source_workstream: ws.clone(),
+                    created_at: now,
+                })
+            })
+        } else if c is .Reply { text: note_text, .. } && h.reviews[i].at(id) is .Some(j) {
+            let cwd = if h.reviews[i].threads[j].root != "" { h.reviews[i].threads[j].root.clone() } else { h.reviews[i].root.clone() }
+            let repo = std.path.file_name(cwd) ?? ""
+            let home = h.s.home.clone()
+            let now = agent.now_ms()
+            let path = h.reviews[i].threads[j].at.file.clone()
+            let msg = note_text.clone()
+            let ws = session.clone()
+            h.shelf.held(|| {
+                let _ = try server.conductor.memory.append(home, protocol.MemoryEntry {
+                    id: "lesson-$ws-$now",
+                    kind: .Lesson,
+                    repo: repo.clone(),
+                    anchor_path: path.clone(),
+                    text: msg.clone(),
+                    source_workstream: ws.clone(),
+                    created_at: now,
+                })
+            })
+        }
+    }
     h.tell_notes(session)
 }
 
@@ -245,7 +287,7 @@ fn Hub.in_pull(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json
             // The terminal that asks has read the list to find the name, and is no window.
             if h.peers.at(peer) is .Some(i) { h.peers.all[i].pulls = false }
             if !h.peers.all.any({ x => x.pulls }) { fail protocol.RpcError.failed("No window of Bloodcode is open to take it.") }
-            h.tell_all(.Piped { pull: pull.clone(), name: p.text("name").to_owned(), text: p.text("text").to_owned() })
+            h.send_to(protocol.event_line("", protocol.Happened.of(.Piped { pull: pull.clone(), name: p.text("name").to_owned(), text: p.text("text").to_owned() })), { x => x.pulls })
             h.agree(peer, id)
         }
         "page" => {
@@ -280,7 +322,7 @@ fn Hub.in_pull(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json
             if protocol.local_of(pull) is .None { fail protocol.RpcError.failed("It is on GitHub already.") }
             h.away(peer, id, .PullPublish { name: pull, mark: p.text("mark").to_owned(), drafts: p.flag("drafts") })
         }
-        "tell" => h.reply(peer, id, .Ok(serde.obj([("told", serde.texts(h.tell_above(peer, pull)))])))
+        "tell" => if h.who_is(peer) is .Some(who) { h.help(.TellAbove { who, id: id.clone(), name: pull }) }
         _ => fail no_method("pull.$name")
     }
 }
@@ -339,13 +381,11 @@ fn Hub.has_conflicts(mut h: Hub, session: str, into: str, files: Vec<str>) needs
     let _ = try h.give(0, session, .Prompt { text: words, queue: true })
 }
 
-/// Tells the agents of those that stand on this one now, and not once their turn is over, to take in
-/// what is new in it. Gives the names of those that heard it. A chat that isn't open hears nothing: a
-/// local one follows without its agent.
-priv fn Hub.tell_above(mut h: Hub, peer: u64, name: str) -> Vec<str> needs { rt.World } {
-    let known = prs.all(h.shelf, h.s.home, h.env)
+/// Computes the prompts for stacked pull requests above `name` on a helper thread.
+fn prompts_above(shelf: Shelf, home: str, env: Map<str, str>, name: str) -> Vec<(str, str, str)> needs { rt.World } {
+    let known = prs.all(shelf, home, env)
     let by = protocol.grouped(known)
-    let told: Vec<str> = []
+    let out: Vec<(str, str, str)> = []
     let seen: Vec<str> = [name.clone()]
     // The lowest first, each with the one right under it.
     let below: Vec<protocol.Pull> = known.filter({ p => p.name == name })
@@ -356,17 +396,28 @@ priv fn Hub.tell_above(mut h: Hub, peer: u64, name: str) -> Vec<str> needs { rt.
                 if seen.contains(p.name) || next.any({ n => n.name == p.name }) || protocol.needs_first(by, p) != .Some(b.name.clone()) { continue }
                 next.push(p.clone())
                 seen.push(p.name.clone())
-                if p.to == b.to || !(h.at(p.to) is .Some(i) && h.live[i].open()) { continue }
+                if p.to == b.to { continue }
                 let on = if b.is_local() { b.head.clone() } else { "origin/${b.head}" }
                 let first = if b.is_local() { "" } else { "git fetch, then " }
                 let after = if p.is_local() { "" } else { " It is on GitHub, so ask before you push over what is there." }
                 let words = "${b.number()}, \"${b.title}\", has changed, and your ${p.number()}, \"${p.title}\", stands on it. Take that in now, before you go on: commit what you have on ${p.head}, ${first}git rebase $on, keep what both sides mean, and send your change again.$after"
-                if (try h.give(peer, p.to, .Prompt { text: words, queue: false })) is .Ok(_) { told.push(p.name.clone()) }
+                out.push((p.name.clone(), p.to.clone(), words))
             }
         }
         below = next
     }
-    told
+    out
+}
+
+/// Sends the stacked PR prompts computed by [[prompts_above]] to open sessions and replies to the caller.
+fn Hub.told_above(mut h: Hub, who: u64, id: std.json.Value, prompts: Vec<(str, str, str)>) needs { rt.World } {
+    let peer = h.peers.of(who) ?? 0
+    let told: Vec<str> = []
+    for (name, to, words) in prompts {
+        if !(h.at(to) is .Some(i) && h.live[i].open()) { continue }
+        if (try h.give(peer, to, .Prompt { text: words.clone(), queue: false })) is .Ok(_) { told.push(name.clone()) }
+    }
+    if peer != 0 { h.reply(peer, id, .Ok(serde.obj([("told", serde.texts(told))]))) }
 }
 
 /// Has local pull requests follow what they stand on, if any has to.

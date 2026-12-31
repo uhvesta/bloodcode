@@ -124,6 +124,9 @@ linear struct App {
     /// What is on the disk of each machine, and what those were asked for it.
     disk: term.DiskView = term.DiskView {}
     disk_asks: Vec<(u64, str, term.DiskAsk)> = []
+    /// Conductor Duet Omni-Convo overlay + in-flight RPC tracking.
+    conductor: term.ConductorView = term.ConductorView {}
+    conductor_asks: Vec<(u64, str)> = []
     /// Whether the machine that the window is on can be asked, and ever could.
     there: bool = false
     was_there: bool = false
@@ -165,6 +168,7 @@ linear struct App {
     watch: Option<term.Reader> = .None
     crew: rt.Crew
     launched: term.Launched
+    pending_resize: Option<(u64, u64)> = .None
 }
 
 /// What all of this needs.
@@ -186,7 +190,8 @@ pub fn term.theme_of(env: Map<str, str>, name: str, own: bool, colorblind: bool,
         theme = theme.over(b, exact)
     }
     let kind = env.lookup("TERM") ?? ""
-    if depth == "" && kind != "" && !kind.contains("256") { theme = theme.with_few() }
+    let rich = kind.contains("256") || kind.contains("kitty") || kind.contains("foot") || kind.contains("alacritty") || kind.contains("ghostty") || kind.contains("wezterm") || kind.contains("tmux")
+    if depth == "" && kind != "" && !rich { theme = theme.with_few() }
     if colorblind { theme.without_red_and_green(light, exact) } else { theme }
 }
 
@@ -281,8 +286,8 @@ priv fn App.end(move a: App) -> Option<term.Left> needs { term.Needs } fails { t
     a.let_go()
     let App {
         both, on, fails, mail, fleet, signals, crew, launched, tty, keys, watch
-        st: _, env: _, shared: _, tree: _, window: _, out: _, said: _, from: _, told_time: _, zone: _, machines: _, fleet_view: _, disk: _, disk_asks: _, there: _, was_there: _, kept: _, wanted: _, asked: _, shows: _, showings: _
-        gathers: _, counts: _, trek: _, notices: _, titled: _, leaving: _, writes: _, pages: _, dyer: _, status: _, background: _, given: _, ide: _
+        st: _, env: _, shared: _, tree: _, window: _, out: _, said: _, from: _, told_time: _, zone: _, machines: _, fleet_view: _, disk: _, disk_asks: _, conductor: _, conductor_asks: _, there: _, was_there: _, kept: _, wanted: _, asked: _, shows: _, showings: _
+        gathers: _, counts: _, trek: _, notices: _, titled: _, leaving: _, writes: _, pages: _, dyer: _, status: _, background: _, given: _, ide: _, pending_resize: _
     } = move a
     // These are gone by now.
     if move tty is .Some(t) { term.Held.leave(move t) }
@@ -400,9 +405,10 @@ priv fn App.turn(mut a: App) needs { term.Needs } {
         let now = std.sys.Clock.now()
         if dirty && (pressed && !more || now >= drawn + pace) {
             a.draw()
+            let after_draw = std.sys.Clock.now()
             a.carry_out()
             drawn = std.sys.Clock.now()
-            pace = std.num.max(FRAME, (drawn - now) * (SHARE - 1))
+            pace = std.num.clamp((after_draw - now) * (SHARE - 1), FRAME, 250 * rt.MILLI)
             dirty = false
             pressed = false
         }
@@ -478,10 +484,7 @@ priv fn App.take(mut a: App, move l: term.Letter) needs { term.Needs } {
 
 priv fn App.typed(mut a: App, move e: term.Event) needs { term.Needs } {
     if e is .Resize(w, h) {
-        a.out.clear()
-        a.window.fit(w, h, mut a.out)
-        a.window.now.album.again(mut a.out)
-        a.put_out()
+        a.pending_resize = .Some((w, h))
         return
     }
     let act = a.input(e)
@@ -508,6 +511,28 @@ priv fn App.input(mut a: App, move e: term.Event) -> term.Act needs { term.Needs
         if e is .Key(k) { a.disk.key(k, now) }
         if e is .Mouse(m) { a.disk.mouse(m, now) }
         a.disk_does()
+        return .Nothing
+    }
+    if e is .Key(k) && k.has(term.CONTROL) {
+        if k.code is .Char('0') {
+            a.conductor.open = true
+            let _ = a.conductor.go_home()
+            a.conductor_refresh()
+            return .Nothing
+        }
+        if (k.code is .Char('^') || k.code is .Char('6')) && !a.conductor.stack.is_empty() && !a.conductor.open {
+            let act = a.conductor.pop_out()
+            a.conductor_do(act)
+            a.conductor.open = true
+            a.conductor_refresh()
+            return .Nothing
+        }
+    }
+    if a.conductor.open {
+        if e is .Key(k) {
+            let act = a.conductor.key(k)
+            a.conductor_do(act)
+        }
         return .Nothing
     }
     let to: Option<view.places.Place> = match e { .Key(k) => term.place_of(k), .Mouse(m) if !a.of_tree() && !a.both.shows_pull() => a.both.on_place(m), _ => .None }
@@ -563,10 +588,14 @@ fn App.draw(mut a: App) needs { std.sys.Stdio, std.sys.Fs, dye.Sys } {
     let title = if a.both.main.chat.title == "" { "bloodcode: $folder" } else { "${text.one_line(a.both.main.chat.title)} ($folder)" }
     a.out.clear()
     a.out.push_str(term.BEGIN_FRAME)
+    if std.mem.replace(mut a.pending_resize, .None) is .Some((w, h)) {
+        a.window.fit(w, h, mut a.out)
+        a.window.now.album.again(mut a.out)
+    }
     if title != a.titled {
         let shown = ""
         for c in title.chars() { if c >= 32 && (c < 127 || c > 159) { shown.push_char(c) } }
-        a.out.push_str(term.title_code(shown))
+        a.out.push_str(term.through_tmux(a.env, term.title_code(shown)))
         a.titled = title
     }
     a.both.main.waiting = a.tree.waiting()
@@ -593,6 +622,7 @@ fn App.draw(mut a: App) needs { std.sys.Stdio, std.sys.Fs, dye.Sys } {
 /// Puts all that shows into the window, and says where the caret is.
 priv fn App.lay(mut a: App) -> Option<term.Position> {
     let at = if a.fleet_view.is_open() { a.fleet_view.draw(a.machines, a.on, a.st.cwd, a.st.user_home, a.both.main.chat.has_talk(), mut a.window.now, a.both.main.theme) }
+        else if a.conductor.open { a.conductor.draw(mut a.window.now, a.both.main.theme) }
         else if a.disk.is_open() { a.disk.draw(mut a.window.now, a.both.main.theme, a.both.main.chat.now) }
         else if a.of_tree() { a.tree.draw(mut a.window.now, a.both.main.theme) } else { a.both.draw(mut a.window.now) }
     if a.machines.asks() { at = a.machines.draw(mut a.window.now, a.both.main.theme) }

@@ -218,7 +218,9 @@ priv fn Client.held_up<M: ?Discard + std.Portable + Hears>(c: Client<M>, within:
     if r is .None {
         c.common.with_mutex { mut s =>
             s.give_up { to => to is .Wait(n) && n == nr }
-            s.wake(nr, .Err(Error { code: TIMED_OUT, message: "timed out after ${(within ?? 0) / 1_000_000_000}s" }))
+            let ns = within ?? 0
+            let dur = if ns < 1_000_000_000 { "${ns / 1_000_000}ms" } else { "${ns / 1_000_000_000}s" }
+            s.wake(nr, .Err(Error { code: TIMED_OUT, message: "timed out after $dur" }))
         }
         // It may have come just now.
         r = (try ch.recv()).ok()
@@ -288,22 +290,28 @@ pub fn Client.events<M: ?Discard + std.Portable + Hears>(c: Client<M>, session: 
         for h in s.routes[i].held { if h is .Event { event, .. } && until.contains(event.event_type) { return true } }
         false
     }
+    let my_nr: u64 = 0
     if !there {
         let _ = try c.held_up(.Some(within), false) { mut s, nr =>
+            my_nr = nr
             let i = s.at(session.id, session.token)
             if i is .None { return s.wake(nr, .Ok(.Null)) }
             let i = i ?? 0
             // It may have come since.
             for h in s.routes[i].held { if h is .Event { event, .. } && until.contains(event.event_type) { return s.wake(nr, .Ok(.Null)) } }
+            let prev = s.routes[i].waiting
             s.routes[i].until = until.clone()
             s.routes[i].waiting = nr
+            if prev != 0 { s.wake(prev, .Ok(.Null)) }
         }
     }
     c.common.with_mutex { mut s =>
         let out: Vec<SessionEvent> = []
         let .Some(i) = s.at(session.id, session.token) else { return out }
-        s.routes[i].until = []
-        s.routes[i].waiting = 0
+        if my_nr != 0 && s.routes[i].waiting == my_nr {
+            s.routes[i].until = []
+            s.routes[i].waiting = 0
+        }
         let rest: Vec<Heard> = []
         let done = false
         for h in s.routes[i].held {
@@ -373,7 +381,9 @@ pub fn Client.answer_permit<M: ?Discard + std.Portable + Hears>(c: Client<M>, as
     let v = serde.obj([("requestId", serde.string(ask.request)), ("result", serde.to_value(r)), ("sessionId", serde.string(ask.session))])
     let said = serde.encode(v)
     c.common.with_mutex { mut s =>
-        if s.stage != .Up || ask.kind != .Permit || s.at(ask.session, ask.token) is .None { return }
+        let .Some(i) = s.at(ask.session, ask.token) else { return }
+        if s.stage != .Up || ask.kind != .Permit || !s.routes[i].open_permits.contains(ask.request) { return }
+        s.routes[i].open_permits.retain { r => r != ask.request }
         let _ = s.ask("session.permissions.handlePendingPermissionRequest", said, ask.session, .Nobody, .Done)
     }
 }
@@ -381,7 +391,9 @@ pub fn Client.answer_permit<M: ?Discard + std.Portable + Hears>(c: Client<M>, as
 pub fn Client.answer_form<M: ?Discard + std.Portable + Hears>(c: Client<M>, ask: Ask, r: ElicitationResult) {
     let said = serde.encode(form_params(ask.session, ask.request, r))
     c.common.with_mutex { mut s =>
-        if s.stage != .Up || ask.kind != .Form || s.at(ask.session, ask.token) is .None { return }
+        let .Some(i) = s.at(ask.session, ask.token) else { return }
+        if s.stage != .Up || ask.kind != .Form || !s.routes[i].open_forms.contains(ask.request) { return }
+        s.routes[i].open_forms.retain { r => r != ask.request }
         let _ = s.ask("session.ui.handlePendingElicitation", said, ask.session, .Nobody, .Form { request: ask.request.clone() })
     }
 }
@@ -466,6 +478,9 @@ priv struct Route {
     tools: Vec<str>
     /// The tool calls that have no answer.
     open: Vec<str> = []
+    /// The permission and elicitation requests that have no answer.
+    open_permits: Vec<str> = []
+    open_forms: Vec<str> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -728,12 +743,12 @@ priv fn State.settle<M: ?Discard + std.Portable + Hears>(mut s: State<M>, move p
         }
         .Tool { request } => {
             // The runtime still waits for the call to be answered.
-            if r is .Err(e) && s.stage == .Up && s.route_of(session) is .Some {
+            if r is .Err(e) && s.stage == .Up && s.at(session, token) is .Some {
                 let _ = s.ask("session.tools.handlePendingToolCall", serde.encode(tool_error(session, request, text(e))), session, .Nobody, .Done)
             }
         }
         .Form { request } => {
-            if r is .Err && s.stage == .Up && s.route_of(session) is .Some {
+            if r is .Err && s.stage == .Up && s.at(session, token) is .Some {
                 let _ = s.ask("session.ui.handlePendingElicitation", serde.encode(form_params(session, request, ElicitationResult { action: "cancel" })), session, .Nobody, .Done)
             }
         }
@@ -765,11 +780,17 @@ priv fn State.happen<M: ?Discard + std.Portable + Hears>(mut s: State<M>, at: u6
         match e.event_type {
             // The first that answers a call has it.
             "external_tool.completed" => s.routes[at].open.retain { r => r != request }
+            "permission.completed" => s.routes[at].open_permits.retain { r => r != request }
+            "elicitation.completed" => s.routes[at].open_forms.retain { r => r != request }
             // A hook may have decided it.
-            "permission.requested" if !e.data.flag("resolvedByHook") =>
+            "permission.requested" if !e.data.flag("resolvedByHook") && !s.routes[at].open_permits.contains(request) => {
+                s.routes[at].open_permits.push(request.clone())
                 s.hear(at, .Permit { who: who.clone(), id: request.clone(), ask: Ask { kind: .Permit, session: who.clone(), token, request: request.clone() } })
-            "elicitation.requested" =>
+            }
+            "elicitation.requested" if !s.routes[at].open_forms.contains(request) => {
+                s.routes[at].open_forms.push(request.clone())
                 s.hear(at, .Form { who: who.clone(), id: request.clone(), ask: Ask { kind: .Form, session: who.clone(), token, request: request.clone() } })
+            }
             "external_tool.requested" if !e.data.says("hasHandler", false) && s.routes[at].tools.contains(e.data.text("toolName")) && !s.routes[at].open.contains(request) => {
                 let call = e.data.text("toolCallId").to_owned()
                 if call == "" {

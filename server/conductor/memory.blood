@@ -1,0 +1,190 @@
+/// Zero-ceremony git-anchored auto-memory stored at `$BLOODCODE_HOME/memory.jsonl`.
+/// Strictly 3 kinds ONLY: `lesson`, `decision`, `handoff`.
+/// Ranks entries by repo/path/symbol relevance with cached git drift decay and enforces a
+/// hard ~400-token (1,600 char) injection budget across all 5 runtime backends.
+namespace server.conductor.memory
+
+priv const FILE: str = "memory.jsonl"
+priv const MOST_ENTRIES: u64 = 10_000
+
+pub fn path_of(home: str) -> str { std.path.join(home, FILE) }
+
+/// Loads all valid memory entries from `$BLOODCODE_HOME/memory.jsonl`.
+pub fn load(home: str) -> Vec<protocol.MemoryEntry> needs { std.sys.Fs } {
+    let out: Vec<protocol.MemoryEntry> = []
+    let .Some(raw) = agent.text_of_file(path_of(home)) else { return out }
+    for line in text.lines(raw) {
+        let trimmed = text.trim(line)
+        if trimmed == "" { continue }
+        if (try serde.decode<protocol.MemoryEntry>(trimmed)).ok() is .Some(e) && text.trim(e.text) != "" {
+            out.push(e.clone())
+        }
+    }
+    out
+}
+
+/// Captures one entry into the append-only JSONL ledger (deduped by `id` if provided).
+pub fn append(home: str, move entry: protocol.MemoryEntry) -> protocol.MemoryEntry needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let clean = text.cut(text.one_line(text.trim(entry.text)), 400)
+    if clean == "" { fail protocol.RpcError.bad("memory text cannot be empty") }
+    entry.text = clean
+    if entry.id == "" {
+        entry.id = "mem-${entry.created_at}-${entry.kind.label()}-${entry.source_workstream}"
+    }
+    rt.make_dirs(home, 0o700) catch { e => fail protocol.RpcError.failed("memory dir: ${rt.io_told(e)}") }
+    let path = path_of(home)
+    // Compact when file grows very large.
+    if (try rt.stat(path)) is .Ok(st) && st.len > 4 * 1024 * 1024 {
+        let all = load(home)
+        let start = all.len().saturating_sub(MOST_ENTRIES / 2)
+        let kept = ""
+        for i in start..all.len() { kept.push("${serde.encode(all[i])}\n") }
+        agent.write_whole(path, kept) catch { e => fail protocol.RpcError.failed("memory compact: ${rt.io_told(e)}") }
+    }
+    let fd = rt.open_mode(path, .Append, 0o600) catch { e => fail protocol.RpcError.failed("memory open: ${rt.io_told(e)}") }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${serde.encode(entry)}\n") catch { e => fail protocol.RpcError.failed("memory write: ${rt.io_told(e)}") }
+    entry
+}
+
+/// Resolves current HEAD git SHA for `cwd` (empty string if not a git repo).
+pub fn current_sha(cwd: str) -> str needs { rt.World } {
+    if cwd == "" { return "" }
+    let p = rt.Program { args: ["git", "rev-parse", "--short=12", "HEAD"], dir: cwd.clone() }
+    let r = (try p.run()).ok() ?? return ""
+    if r.ok { text.trim(r.out).to_owned() } else { "" }
+}
+
+/// Counts commits touching `anchor_path` between `git_sha` and HEAD for drift decay.
+pub fn drift_since(cwd: str, git_sha: str, anchor_path: str) -> u64 needs { rt.World } {
+    if cwd == "" || git_sha == "" { return 0 }
+    let args: Vec<str> = ["git", "rev-list", "--count", "$git_sha..HEAD"]
+    if anchor_path != "" { args.push("--"); args.push(anchor_path.clone()) }
+    let p = rt.Program { args, dir: cwd.clone() }
+    let r = (try p.run()).ok() ?? return 0
+    if !r.ok { return 0 }
+    (try std.num.parse_u64(text.trim(r.out))).ok() ?? 0
+}
+
+/// Scores, applies drift decay, and selects the top matching entries strictly within `budget_chars`.
+pub fn recall(
+    entries: Vec<protocol.MemoryEntry>,
+    repo: str,
+    paths: Vec<str>,
+    symbol: str,
+    parent_goal: str,
+    budget_chars: u64,
+    max_items: u64,
+) -> Vec<protocol.MemoryEntry> {
+    let cap_chars = if budget_chars == 0 { protocol.DEFAULT_MEMORY_BUDGET_CHARS } else { budget_chars }
+    let cap_items = if max_items == 0 { protocol.DEFAULT_MEMORY_MAX_ITEMS } else { max_items }
+    let repo_low = text.lower(repo)
+    let sym_low = text.lower(symbol)
+    let goal_toks = server.conductor.tokenize(parent_goal)
+    let scored: Vec<(f64, protocol.MemoryEntry)> = []
+    for e in entries {
+        let base: f64 = 0.0
+        if repo_low != "" && text.lower(e.repo) == repo_low { base += 4.0 }
+        if e.anchor_path != "" {
+            for p in paths {
+                if p == e.anchor_path || p.ends_with("/${e.anchor_path}") || e.anchor_path.ends_with("/$p") {
+                    base += 6.0
+                    break
+                }
+            }
+        }
+        if sym_low != "" && e.anchor_symbol != "" && text.lower(e.anchor_symbol) == sym_low {
+            base += 5.0
+        }
+        if !goal_toks.is_empty() {
+            let etoks = server.conductor.tokenize(e.text)
+            for t in goal_toks {
+                if etoks.contains(t) { base += 1.0 }
+            }
+        }
+        if e.kind is .Lesson { base += 0.5 }
+        if base <= 0.0 && repo_low != "" { continue }
+        let decay = 1.0 / (1.0 + 0.15 * e.drift_commits.to_f64())
+        scored.push((base * decay, e.clone()))
+    }
+    scored.sort_by { a, b =>
+        if a.0 > b.0 { return .Less }
+        if a.0 < b.0 { return .Greater }
+        b.1.created_at.cmp(a.1.created_at)
+    }
+    let out: Vec<protocol.MemoryEntry> = []
+    let used: u64 = 0
+    for (_, e) in scored {
+        if out.len() >= cap_items { break }
+        let line_len = e.text.len() + e.anchor_path.len() + 24
+        if used + line_len > cap_chars && !out.is_empty() { break }
+        used += line_len
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Renders the compact `<memory>` injection block passed to any of the 5 runtime backends.
+pub fn format_injection(parent_goal: str, entries: Vec<protocol.MemoryEntry>) -> str {
+    if parent_goal == "" && entries.is_empty() { return "" }
+    let out = ""
+    if parent_goal != "" {
+        out.push("<goal>${text.cut(text.one_line(parent_goal), 240)}</goal>\n")
+    }
+    if !entries.is_empty() {
+        out.push("<memory>\n")
+        for e in entries {
+            let anchor = if e.anchor_path != "" { " ${e.anchor_path}" } else { "" }
+            out.push("- [${e.kind.label()}$anchor] ${e.text}\n")
+        }
+        out.push("</memory>\n")
+    }
+    out
+}
+
+/// Auto-captures a 1-line handoff entry on finish / `Ctrl-^` pop-out.
+pub fn capture_handoff(home: str, w: protocol.Workstream, text_val: str, now: u64) needs { rt.World } {
+    if text.trim(text_val) == "" { return }
+    let sha = current_sha(w.cwd)
+    let anchor = if !w.files_touched.is_empty() { w.files_touched[0].clone() } else { "" }
+    let _ = try append(home, protocol.MemoryEntry {
+        id: "handoff-${w.id}-$now",
+        kind: .Handoff,
+        repo: w.repo.clone(),
+        anchor_path: anchor,
+        git_sha: sha,
+        text: text_val.clone(),
+        source_workstream: w.id.clone(),
+        created_at: now,
+    })
+}
+
+/// Auto-captures a 1-line lesson from a human review comment.
+pub fn capture_review_lesson(home: str, repo: str, cwd: str, path: str, comment: str, ws_id: str, now: u64) needs { rt.World } {
+    if text.trim(comment) == "" { return }
+    let sha = current_sha(cwd)
+    let _ = try append(home, protocol.MemoryEntry {
+        id: "lesson-$ws_id-$now",
+        kind: .Lesson,
+        repo: repo.clone(),
+        anchor_path: path.clone(),
+        git_sha: sha,
+        text: comment.clone(),
+        source_workstream: ws_id.clone(),
+        created_at: now,
+    })
+}
+
+/// Merges remote Fleet memory entries into the local ledger, deduped by `id`.
+pub fn merge_remote(home: str, incoming: Vec<protocol.MemoryEntry>) -> u64 needs { std.sys.Fs, rt.Errnos, rt.Owner } {
+    if incoming.is_empty() { return 0 }
+    let existing = load(home)
+    let ids: Set<str> = Set.new()
+    for e in existing { ids.insert(e.id.clone()) }
+    let added: u64 = 0
+    for e in incoming {
+        if e.id != "" && ids.contains(e.id) { continue }
+        if (try append(home, e.clone())).is_ok() { added += 1 }
+    }
+    added
+}

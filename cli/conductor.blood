@@ -1,0 +1,161 @@
+/// `bloodcode conductor`: CLI front-end for the production 3-layer nested Conductor / Duet system.
+/// Subcommands talk to the running `bloodcode serve` daemon over JSON-RPC 2.0 (starting it on demand).
+namespace cli.conductor
+
+pub fn run(h: cli.Here, args: Vec<str>, json_out: bool) needs { cli.Front } fails { cli.Stop } {
+    let sub = if args.is_empty() { "status" } else { args[0].clone() }
+    let rest: Vec<str> = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    let c = client.join(.Here { home: h.config.home.clone(), program: cli.server.program() }, .None, false, "") catch { e => fail cli.fell(e.text()) }
+    let res: Result<str, cli.Stop> = try { dispatch(c, h.cwd, sub, rest, json_out)? }
+    client.Client.end(move c)
+    match res {
+        .Ok(out) => if out != "" { cli.put(text.trim_end(out).to_owned()) }
+        .Err(why) => fail why.clone()
+    }
+}
+
+priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out: bool) -> str needs { rt.World } fails { cli.Stop } {
+    match sub {
+        "status" | "list" => {
+            let v = c.call("manifest.list", serde.none()) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let m = serde.from_value<protocol.TwoTierManifest>(v) catch { e => fail cli.fell(serde.text(e)) }
+            let out = "Conductor: ${protocol.format_driver_spec(m.conductor.driver, m.conductor.model)} (effort=${m.conductor.effort}) | ${m.hot.len()} hot / ${m.warm_count} warm / ${m.total_count} total\n"
+            for w in m.hot {
+                let subs = if w.sub_count > 0 { " [${w.sub_count} sub${if w.blocked_subs > 0 { ", ${w.blocked_subs} blocked" } else { "" }}]" } else { "" }
+                out.push("  #${w.id} (L${w.depth}) [${w.state.label()}] ${w.title} · ${protocol.format_driver_spec(w.driver, w.model)} @ ${w.host}$subs\n")
+            }
+            out
+        }
+        "send" => {
+            let msg = std.text.join(rest, " ")
+            if text.trim(msg) == "" { fail cli.misused("usage: bloodcode conductor send <message>") }
+            let v = c.call("router.send", serde.obj([("message", serde.string(msg))])) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let r = serde.from_value<protocol.RouteReceipt>(v) catch { e => fail cli.fell(serde.text(e)) }
+            r.format_line()
+        }
+        "inbox" | "queue" => {
+            let v = c.call("inbox.list", serde.none()) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let items = serde.from_value<Vec<protocol.InboxItem>>(v) catch { e => fail cli.fell(serde.text(e)) }
+            if items.is_empty() { return "Conveyor Belt is clear." }
+            let out = ""
+            for it in items {
+                let gate_tag = match it.gate { .Passed => " [langserve ✓]", .Bounced { errors, .. } => " [gate $errors!]", _ => "" }
+                out.push("[T${it.tier.rank()}] #${it.workstream_id} ${it.breadcrumb} @ ${it.host}$gate_tag — ${it.summary}\n")
+            }
+            out
+        }
+        "next" => {
+            let v = c.call("inbox.next", serde.none()) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            if v is .Null { return "Conveyor Belt is clear." }
+            let it = serde.from_value<protocol.InboxItem>(v) catch { e => fail cli.fell(serde.text(e)) }
+            "[T${it.tier.rank()}] #${it.workstream_id} ${it.breadcrumb} @ ${it.host} (${it.cwd}) — ${it.summary}"
+        }
+        "peek" => {
+            if rest.is_empty() { fail cli.misused("usage: bloodcode conductor peek <id>") }
+            let v = c.call("conductor.peek", serde.obj([("id", serde.string(rest[0].clone()))])) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let card = serde.from_value<protocol.PeekCard>(v) catch { e => fail cli.fell(serde.text(e)) }
+            "${card.workstream.target_label()} [${card.workstream.state.label()}]\n${std.text.join(card.lines, "\n")}"
+        }
+        "spawn" | "sub" => {
+            let is_sub = sub == "sub"
+            let parent_id = ""
+            let title_parts = rest.clone()
+            if is_sub {
+                if rest.len() < 2 { fail cli.misused("usage: bloodcode conductor sub <parent_id> <title> [--driver d:m] [--host h]") }
+                parent_id = rest[0].clone()
+                title_parts = rest.slice(1, rest.len())
+            }
+            let driver = protocol.DriverKind.Copilot
+            let model = ""
+            let host = "local"
+            let words: Vec<str> = []
+            let i: u64 = 0
+            while i < title_parts.len() {
+                if title_parts[i] == "--driver" && i + 1 < title_parts.len() {
+                    let (d, m) = match protocol.parse_driver_spec(title_parts[i + 1]) { .Ok(p) => p, .Err(e) => fail cli.misused(e) }
+                    driver = d; model = m; i += 2
+                } else if title_parts[i] == "--host" && i + 1 < title_parts.len() {
+                    host = title_parts[i + 1].clone(); i += 2
+                } else {
+                    words.push(title_parts[i].clone()); i += 1
+                }
+            }
+            let title = std.text.join(words, " ")
+            if text.trim(title) == "" { fail cli.misused("title is required") }
+            let req = protocol.SpawnRequest { parent_id, title: title.clone(), goal: title, cwd: cwd.clone(), host, driver, model }
+            let v = c.call(if is_sub { "conductor.sub" } else { "conductor.spawn" }, serde.to_value(req)) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let w = serde.from_value<protocol.Workstream>(v) catch { e => fail cli.fell(serde.text(e)) }
+            "Spawned ${w.target_label()}"
+        }
+        "search" => {
+            let q = std.text.join(rest, " ")
+            if text.trim(q) == "" { fail cli.misused("usage: bloodcode conductor search <query>") }
+            let v = c.call("manifest.search", serde.obj([("query", serde.string(q)), ("limit", serde.num(15))])) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let hits = serde.from_value<Vec<protocol.ManifestSearchHit>>(v) catch { e => fail cli.fell(serde.text(e)) }
+            if hits.is_empty() { return "No matching workstreams." }
+            let out = ""
+            for h in hits {
+                out.push("#${h.workstream.id} (score=${h.score}, ${h.matched}) [${h.workstream.state.label()}] ${h.workstream.title}\n")
+            }
+            out
+        }
+        "config" => {
+            let params = if rest.is_empty() { serde.none() } else {
+                let obj = serde.obj([("spec", serde.string(rest[0].clone()))])
+                if rest.len() > 1 { serde.put_key(mut obj, "effort", serde.string(rest[1].clone())) }
+                obj
+            }
+            let v = c.call("conductor.config", params) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let cfg = serde.from_value<protocol.ConductorConfig>(v) catch { e => fail cli.fell(serde.text(e)) }
+            "Conductor: ${protocol.format_driver_spec(cfg.driver, cfg.model)} (effort=${cfg.effort}, hot_cap=${cfg.hot_cap}, langserve_gate=${cfg.langserve_gate})"
+        }
+        "drivers" => {
+            let v = c.call("conductor.drivers", serde.none()) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let out = ""
+            for d in v.list("drivers") {
+                out.push("  ${d.text("driver")}: ${if d.flag("available") { "installed" } else { "missing" }}\n")
+            }
+            out
+        }
+        "gate" => {
+            if rest.is_empty() { fail cli.misused("usage: bloodcode conductor gate <workstream_id>") }
+            let v = c.call("conductor.gate", serde.obj([("id", serde.string(rest[0].clone()))])) catch { e => fail cli.fell(e.text()) }
+            std.json.format_pretty(std.json.encode(v)) ?? ""
+        }
+        "undo" => {
+            let v = c.call("router.undo", serde.none()) catch { e => fail cli.fell(e.text()) }
+            let r = serde.from_value<protocol.RouteReceipt>(v) catch { e => fail cli.fell(serde.text(e)) }
+            r.format_line()
+        }
+        "memory" => {
+            if rest.is_empty() || rest[0] == "list" {
+                let v = c.call("memory.list", serde.none()) catch { e => fail cli.fell(e.text()) }
+                if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+                let all = serde.from_value<Vec<protocol.MemoryEntry>>(v) catch { e => fail cli.fell(serde.text(e)) }
+                let out = ""
+                for e in all { out.push("[${e.kind.label()}] ${e.repo} ${e.anchor_path}: ${e.text}\n") }
+                if out == "" { "No memory entries yet." } else { out }
+            } else if rest[0] == "add" && rest.len() >= 3 {
+                let v = c.call("memory.append", serde.obj([
+                    ("kind", serde.string(rest[1].clone())),
+                    ("text", serde.string(std.text.join(rest.slice(2, rest.len()), " "))),
+                    ("cwd", serde.string(cwd)),
+                ])) catch { e => fail cli.fell(e.text()) }
+                let e = serde.from_value<protocol.MemoryEntry>(v) catch { err => fail cli.fell(serde.text(err)) }
+                "Saved [${e.kind.label()}] ${e.id}"
+            } else {
+                fail cli.misused("usage: bloodcode conductor memory [list | add <lesson|decision|handoff> <text>]")
+            }
+        }
+        _ => fail cli.misused("unknown conductor command \"$sub\" (try status, send, inbox, next, peek, spawn, sub, search, config, drivers, gate, undo, memory)")
+    }
+}

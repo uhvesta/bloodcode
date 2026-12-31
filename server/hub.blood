@@ -74,6 +74,8 @@ enum Note {
     Leave(Vec<str>)
     /// A shell of the user's wrote something, or is over.
     Shell { id: str }
+    /// Stacked PR prompts computed on a helper thread.
+    TellAbove { who: u64, id: std.json.Value, prompts: Vec<(str, str, str)> }
     /// The program was told to end.
     Stop
 }
@@ -262,9 +264,21 @@ priv fn Hub.run(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<
     let said = slot.chan<Note>(notes)
     let happened = slot.chan<agent.Report>(reports)
     let ways: Vec<std.sync.WaitSource> = []
-    if doors.listener is .Some(fd) { if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) { ways.push(src) } }
-    if doors.port is .Some(p) { if (try slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) { ways.push(src) } }
-    h.serve(mut slot, said, happened, ways, doors)
+    let listener_idx: Option<u64> = .None
+    let port_idx: Option<u64> = .None
+    if doors.listener is .Some(fd) {
+        if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
+            listener_idx = .Some(2 + ways.len())
+            ways.push(src)
+        }
+    }
+    if doors.port is .Some(p) {
+        if (try slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
+            port_idx = .Some(2 + ways.len())
+            ways.push(src)
+        }
+    }
+    h.serve(mut slot, said, happened, ways, listener_idx, port_idx, doors)
     // From here on nobody is taken in. One that knocks meanwhile, such as a client that was just let
     // go of, would wait for an answer, and not every system tells it when the door is taken away.
     for src in ways { let _ = try slot.remove(src) }
@@ -278,7 +292,7 @@ priv fn Hub.run(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<
     let _ = slot.remove_chan<agent.Report>(move happened)
 }
 
-priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>, ways: Vec<std.sync.WaitSource>, doors: Doors) needs { rt.World } {
+priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>, ways: Vec<std.sync.WaitSource>, listener_idx: Option<u64>, port_idx: Option<u64>, doors: Doors) needs { rt.World } {
     let sources: Vec<std.sync.WaitSource> = [said.source(), happened.source()]
     for src in ways { sources.push(src) }
     let alone = std.sys.Clock.now()
@@ -334,8 +348,8 @@ priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSour
         let now = std.sys.Clock.now()
         let until = std.sync.wait_clock_ns() + if due > now { due - now } else { 0 }
         let ready = rt.wait_any(mut slot, sources, .Some(until)) catch { _ => break }
-        if ready == .Some(2) { if doors.listener is .Some(l) { if (try rt.Sockets.accept(l)) is .Ok(fd) { h.welcome(move fd, false) } } }
-        if ready == .Some(3) { if doors.port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) {
+        if listener_idx is .Some(idx) && ready == .Some(idx.to_u32()) { if doors.listener is .Some(l) { if (try rt.Sockets.accept(l)) is .Ok(fd) { h.welcome(move fd, false) } } }
+        if port_idx is .Some(idx) && ready == .Some(idx.to_u32()) { if doors.port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) {
             // On a Mac it wouldn't, as its listener doesn't.
             let _ = try std.sys.Net.set_nonblocking(fd, false)
             h.welcome(move fd, true)
@@ -366,6 +380,7 @@ priv fn Hub.round(mut h: Hub) needs { rt.World } {
     for id in over { h.drop_peer(id) }
     if !over.is_empty() { h.sweep() }
     h.gone.sweep()
+    h.helpers.sweep()
     h.press()
     h.look_at_servers()
     h.look_at_pulls()
@@ -443,6 +458,7 @@ fn Hub.take(mut h: Hub, n: Note) needs { rt.World } {
         .Stored { says } => h.tell_all(.Storage { says: says.clone() })
         .Leave(ids) => h.leave_old(ids)
         .Shell { id } => h.shell_wrote(id)
+        .TellAbove { who, id, prompts } => h.told_above(who, id, prompts)
         .Stop => h.stopping = true
     }
 }
@@ -733,6 +749,15 @@ priv fn Hub.begins(mut h: Hub, peer: u64, begin: protocol.link.Begin) needs { rt
     let before: Option<Peer> = if old is .Some(id) { h.peers.take(id) } else { .None }
     if old is .Some(old) {
         for i in 0..h.later.len() { if h.later[i].0 == old { h.later[i].0 = peer } }
+        for i in 0..h.leaving.len() { if h.leaving[i].0 == old { h.leaving[i].0 = peer } }
+        for i in 0..h.packing.len() { if h.packing[i].peer == old { h.packing[i].peer = peer } }
+        for i in 0..h.moving.len() { if h.moving[i].peer == old { h.moving[i].peer = peer } }
+        for i in 0..h.live.len_linear() {
+            for j in 0..h.live[i].wait.len() { if h.live[i].wait[j] == old { h.live[i].wait[j] = peer } }
+            for j in 0..h.live[i].asks.len() { if h.live[i].asks[j].0 == old { h.live[i].asks[j].0 = peer } }
+            for j in 0..h.live[i].wants_steps.len() { if h.live[i].wants_steps[j].0 == old { h.live[i].wants_steps[j].0 = peer } }
+            for j in 0..h.live[i].late.len() { if h.live[i].late[j].0 == old { h.live[i].late[j].0 = peer } }
+        }
         h.pulls.moved(old, peer)
         h.shells.moved(old, peer)
     }
@@ -772,11 +797,7 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
             h.reply(peer, id, .Ok(serde.to_value(info)))
             return
         }
-        "file.put" => {
-            let at = folder.put_file(h.s.home, p.text("name").to_owned(), p.text("data").to_owned())?
-            h.reply(peer, id, .Ok(serde.obj([("path", serde.string(at))])))
-            return
-        }
+        "file.put" => .PutFile { name: p.text("name").to_owned(), data: p.text("data").to_owned() }
         "server.stop" => {
             let working = false
             for i in 0..h.live.len_linear() { if h.live[i].working() { working = true } }
@@ -919,6 +940,12 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
             else if text.strip_prefix(method, "storage.") is .Some(name) { h.in_storage(peer, id, name.to_owned(), p)? }
             else if text.strip_prefix(method, "shell.") is .Some(name) { h.in_shell(peer, id, name.to_owned(), p)? }
             else if text.strip_prefix(method, "session.") is .Some(name) { h.in_session(peer, id, name.to_owned(), p)? }
+            else if method.starts_with("conductor.") || method.starts_with("manifest.") || method.starts_with("router.") || method.starts_with("inbox.") || method.starts_with("memory.") {
+                let .Some(who) = h.who_is(peer) else { return }
+                let live: Vec<str> = []
+                for i in 0..h.live.len_linear() { live.push(h.live[i].id.clone()) }
+                h.help(.Conductor { who, id: id.clone(), method: method.clone(), p: p.clone(), live })
+            }
             else { fail no_method(method) }
             return
         }
@@ -1096,9 +1123,9 @@ priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: 
             page
         }
     }
-    said.past = all.len()
     // That is no part of what was said before, and stays where a glance turns out to be wrong.
     all.retain { it => !it.event.follows() }
+    said.past = all.len()
     let since: Vec<str> = if said.glance { [protocol.event_line(session, it) for it in h.live[i].since() if !it.event.follows()] } else { [] }
     h.reply(peer, id, .Ok(serde.to_value(said)))
     for it in all { h.send(peer, protocol.event_line(session, it)) }
@@ -1146,6 +1173,7 @@ priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>
     if !all_peers.is_empty() {
         // They know nothing of pages.
         for e in events {
+            if e.follows() { continue }
             let line = protocol.event_line(session, protocol.Happened.of(e.clone()))
             for peer in all_peers { h.send(peer, line) }
         }

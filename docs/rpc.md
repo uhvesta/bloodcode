@@ -455,3 +455,27 @@ title}` says which session a call started. In the session that is told something
 to a further session always asks. Nothing comes back by itself: no answer, no usage, no stop.
 
 Whoever asked for `session.list` gets the event `sessions`, with an empty `session`, whenever that list says something else. The same people get `settings` when a setting was changed.
+
+## Conductor, 3-Layer Nested Duet, Conveyor Belt & Memory
+
+All Conductor methods execute off the Hub thread and persist atomically under `$BLOODCODE_HOME/conductor/` (`manifest.json` + append-only `events.jsonl`) and `$BLOODCODE_HOME/memory.jsonl`.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `manifest.list` | — | Bounded `TwoTierManifest` (`hot` capped at `hot_cap`, `warm_count`, `total_count`, `conductor` config) |
+| `manifest.search` | `query`, `limit` (default 10) | Weighted token-scored `Vec<ManifestSearchHit>` across hot, warm, and archived workstreams |
+| `inbox.list` | — | Flat 3-tier priority Conveyor Belt (`UnblockNow` from any layer, `ReadyForReview` from Layer 1 only with `GateStatus`, `DoneDigest`) |
+| `inbox.next` | — | Top priority `InboxItem` or `null` |
+| `conductor.spawn` | `SpawnRequest` | Creates a Layer 1 lead workstream (canonical ID `"1".."N"`) |
+| `conductor.sub` | `SpawnRequest` (`parent_id` required) | Creates a Layer 2/3 sub-worker (`"4.1"`, `"4.2.1"`); hard-rejects depth > 3 |
+| `conductor.state` | `id`, `state`, `reason`, `handoff` | Transitions state (`idle`/`working`/`needs_human`/`ready_for_review`/`done`/`failed`/`stopped`) and auto-captures 1-line `handoff` memory |
+| `conductor.peek` | `id` | Compact inline `PeekCard` snapshot without waking the worker |
+| `conductor.config` | `spec` (`driver:model`), `effort` | Gets or hot-swaps the Layer 0 Conductor backend/model (`copilot`, `opencode`, `claude`, `agy`, `codex`) with zero lost workstream state |
+| `conductor.drivers` | — | Reports availability of all 5 pluggable runtime drivers on this host |
+| `conductor.gate` | `id` | Runs the silent `langserve diff` pre-review gate on a Layer 1 workstream (auto-bounces up to 3 times before escalating to `needs_human`) |
+| `router.send` | `message`, `dry_run` | Runs 0 ms fast-path (`@4.2`, `/peek`, `/conductor`, `/undo`, `/spawn`, `/sub`, `/inbox`, `/next`, `/remember`) or stateless LLM routing over the two-tier manifest + memory, returning an undoable `RouteReceipt` |
+| `router.undo` | — | Records an undo receipt for the most recent undoable routing decision |
+| `memory.append` | `kind` (`lesson`/`decision`/`handoff`), `text`, `repo`, `anchor_path`, `anchor_symbol`, `cwd` | Appends one git-anchored entry to `~/.bloodcode/memory.jsonl` |
+| `memory.list` | — | All persisted memory entries |
+| `memory.recall` | `repo`, `cwd`, `paths`, `symbol`, `goal`, `budget_chars` | Returns drift-decayed top entries within `budget_chars` (~400 tokens) plus formatted `<memory>` injection block |
+| `memory.sync` | `entries` | Deduplicated Fleet merge of remote `memory.jsonl` entries |

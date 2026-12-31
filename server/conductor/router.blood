@@ -1,0 +1,160 @@
+/// Stateless Omni-Input Router for Layer 0 Conductor.
+/// - 0 ms deterministic fast-path: `@4`, `@4.2`, `@4.2.1`, `@name`, `/peek <id>` / `show me #4.2`,
+///   `/conductor <driver:model>`, `/undo`, `/spawn`, `/sub`, `/inbox`, `/next`, `/remember`.
+/// - LLM-backed fallback over the bounded two-tier manifest + top-K warm `manifest.search` +
+///   compact `<memory>` block, producing structured undoable `RouteReceipt`s.
+namespace server.conductor.router
+
+/// Result of attempting the 0 ms deterministic fast-path before calling any LLM.
+@derive(Eq, Show)
+pub enum FastPath {
+    None
+    Direct { target_id: str, message: str }
+    Peek { target_id: str }
+    Config { driver: protocol.DriverKind, model: str, effort: str }
+    Undo
+    Inbox
+    Next
+    SpawnLead { title: str, driver: protocol.DriverKind, model: str, host: str }
+    SpawnSub { parent_id: str, title: str, driver: protocol.DriverKind, model: str, host: str }
+    Remember { kind: protocol.MemoryKind, text: str }
+    Error(str)
+}
+
+/// Parses an Omni-Convo message for deterministic 0 ms commands and dotted `@id.sub` bypasses.
+pub fn parse_fast_path(raw: str, store: server.conductor.Store) -> FastPath {
+    let s = text.trim(raw).to_owned()
+    if s == "" { return .Error("empty message") }
+
+    // 1. Explicit dotted or named `@target ...` bypass (0 ms)
+    if s.starts_with("@") {
+        let (tok, rest) = text.first_word(s[1..].clone())
+        let clean = tok
+        while clean.ends_with(":") || clean.ends_with(",") { clean = clean[0..clean.len() - 1].clone() }
+        let msg = text.trim(rest).to_owned()
+        if msg == "" { return .Peek { target_id: clean } }
+        if protocol.workstream_depth(clean) > 0 {
+            if store.index_of(clean) is .Some(_) {
+                return .Direct { target_id: protocol.normalize_ws_id(clean), message: msg }
+            }
+            return .Error("workstream #$clean not found")
+        }
+        // Try matching by unique title/repo substring
+        let hits = store.search(clean, 5)
+        if hits.len() == 1 {
+            return .Direct { target_id: hits[0].workstream.id.clone(), message: msg }
+        }
+        if hits.is_empty() {
+            return .Error("no workstream matching @$clean")
+        }
+        let ids: Vec<str> = []
+        for h in hits { ids.push("#${h.workstream.id} ${h.workstream.title}") }
+        return .Error("@$clean is ambiguous: ${std.text.join(ids, ", ")}")
+    }
+
+    // 2. `/peek <id>` or `"show me #<id>"`
+    if text.strip_prefix(s, "/peek ") is .Some(arg) {
+        return .Peek { target_id: protocol.normalize_ws_id(arg.to_owned()) }
+    }
+    let low = text.lower(s)
+    if text.strip_prefix(low, "show me ") is .Some(arg) {
+        let id = protocol.normalize_ws_id(arg.to_owned())
+        if protocol.workstream_depth(id) > 0 {
+            return .Peek { target_id: id }
+        }
+    }
+
+    // 3. `/conductor <driver:model> [effort]`
+    if text.strip_prefix(s, "/conductor ") is .Some(arg) {
+        let (spec, eff) = text.first_word(arg.to_owned())
+        match protocol.parse_driver_spec(spec) {
+            .Ok((driver, model)) => return .Config { driver, model, effort: text.trim(eff).to_owned() }
+            .Err(why) => return .Error(why)
+        }
+    }
+
+    // 4. `/undo`, `/inbox`, `/next`
+    if low == "/undo" || low == "/reroute" { return .Undo }
+    if low == "/inbox" || low == "/queue" { return .Inbox }
+    if low == "/next" { return .Next }
+
+    // 5. `/remember lesson|decision|handoff <text>`
+    if text.strip_prefix(s, "/remember ") is .Some(arg) {
+        let (kstr, body) = text.first_word(arg.to_owned())
+        let .Some(kind) = protocol.MemoryKind.parse(kstr) else {
+            return .Error("memory kind must be lesson, decision, or handoff")
+        }
+        let body_s = text.trim(body).to_owned()
+        if body_s == "" { return .Error("memory text cannot be empty") }
+        return .Remember { kind, text: body_s }
+    }
+
+    // 6. `/spawn <title>` or `/sub <parent_id> <title>`
+    if text.strip_prefix(s, "/spawn ") is .Some(arg) {
+        return .SpawnLead { title: text.trim(arg).to_owned(), driver: store.state.config.driver, model: "", host: "local" }
+    }
+    if text.strip_prefix(s, "/sub ") is .Some(arg) {
+        let (pid, title) = text.first_word(arg.to_owned())
+        let t = text.trim(title).to_owned()
+        if t == "" { return .Error("usage: /sub <parent_id> <title>") }
+        return .SpawnSub { parent_id: protocol.normalize_ws_id(pid), title: t, driver: store.state.config.driver, model: "", host: "local" }
+    }
+
+    .None
+}
+
+/// Builds the bounded, stateless Layer 0 routing prompt from the two-tier manifest,
+/// top-K warm search matches, and compact `<memory>` block.
+pub fn build_prompt(
+    user_message: str,
+    manifest: protocol.TwoTierManifest,
+    warm_hits: Vec<protocol.ManifestSearchHit>,
+    memory_block: str,
+) -> str {
+    let out = "You are the stateless Layer 0 Conductor Router.\n"
+    out.push("Workstreams use dotted IDs (\"1\" = Layer 1 Lead, \"4.2\" = Layer 2 sub-worker, \"4.2.1\" = Layer 3 leaf helper).\n")
+    out.push("HARD RULE: Max nesting depth is 3. Return action=\"reject_depth\" if asked to spawn under depth 3.\n")
+    out.push("Respond with ONLY one JSON object (no markdown, no prose):\n")
+    out.push("{\"action\":\"route|spawn_lead|spawn_sub|answer|clarify|peek|config|reject_depth\",\"target_id\":\"id\",\"driver\":\"\",\"host\":\"\",\"title\":\"\",\"reply\":\"\"}\n\n")
+    out.push("HOT WORKSTREAMS (${manifest.hot.len()} inline, ${manifest.warm_count} warm):\n")
+    for w in manifest.hot {
+        let extra = ""
+        if w.waiting_reason != "" { extra.push(" WAIT:${text.cut(w.waiting_reason, 80)}") }
+        if w.handoff != "" { extra.push(" HANDOFF:${text.cut(w.handoff, 80)}") }
+        if w.sub_count > 0 { extra.push(" subs=${w.sub_count}") }
+        out.push("- #${w.id} d=${w.depth} [${w.state.label()}] ${w.title} | repo=${w.repo} host=${w.host} drv=${protocol.format_driver_spec(w.driver, w.model)}$extra\n")
+    }
+    if !warm_hits.is_empty() {
+        out.push("\nWARM SEARCH MATCHES:\n")
+        for h in warm_hits {
+            let w = h.workstream
+            out.push("- #${w.id} d=${w.depth} [${w.state.label()}] ${w.title} | repo=${w.repo} host=${w.host} HANDOFF:${text.cut(w.handoff, 80)}\n")
+        }
+    }
+    if memory_block != "" {
+        out.push("\n$memory_block")
+    }
+    out.push("\nUSER MESSAGE: $user_message\nJSON:")
+    out
+}
+
+/// Parsed LLM router decision.
+@derive(serde.Json, Eq, Show)
+pub struct Decision {
+    pub action: str = ""
+    pub target_id: str = ""
+    pub driver: str = ""
+    pub host: str = ""
+    pub title: str = ""
+    pub reply: str = ""
+    pub candidates: Vec<str> = []
+}
+
+/// Extracts the first JSON object from a model reply and decodes it as `Decision`.
+pub fn parse_decision(raw: str) -> Option<Decision> {
+    let trimmed = text.trim(raw)
+    let start = (try trimmed.find("{")).ok() ?? return .None
+    let end = (try trimmed.rfind("}")).ok() ?? return .None
+    if end < start { return .None }
+    (try serde.decode<Decision>(trimmed[start..end + 1].clone())).ok()
+}

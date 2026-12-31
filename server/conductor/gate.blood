@@ -1,0 +1,84 @@
+/// Silent `langserve diff` pre-review gate.
+/// Before a Layer 1 workstream enters the human Review Queue, runs `langserve diff` in its
+/// worktree off the Hub thread. If new errors or broken callers appear, auto-bounces diagnostics
+/// back to the worker (up to `MAX_GATE_BOUNCES = 3`) before escalating to `NeedsHuman`.
+namespace server.conductor.gate
+
+priv const GATE_TIMEOUT_NS: u64 = 60 * rt.SECOND
+
+/// Finds a runnable `langserve` binary on PATH (returns empty string if unavailable).
+pub fn find_langserve() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    let home = std.sys.Env.var("HOME") ?? ""
+    find_langserve_in(path_env, home)
+}
+
+pub fn find_langserve_in(path_env: str, home: str) -> str needs { std.sys.Fs } {
+    for dir in std.text.split_views(path_env, ":") {
+        if dir == "" { continue }
+        let cand = std.path.join(dir.to_owned(), "langserve")
+        if (try std.sys.Fs.exists(cand)).ok() ?? false { return cand }
+    }
+    if home != "" {
+        let fallback = std.path.join(home, ".local/bin/langserve")
+        if (try std.sys.Fs.exists(fallback)).ok() ?? false { return fallback }
+    }
+    ""
+}
+
+/// Parses `langserve diff` output into a structured `GateStatus`.
+pub fn parse_output(exit_code: i32, stdout: str, stderr: str) -> protocol.GateStatus {
+    let combined = "${stdout}\n${stderr}"
+    let errors: u64 = 0
+    let first_err = ""
+    for line in text.lines(combined) {
+        let l = text.trim(line).to_owned()
+        let low = text.lower(l)
+        if low.contains("0 new error") || low.contains("0 error") || low.contains("no new error") || low.contains("no error") {
+            continue
+        }
+        if low.starts_with("error") || low.contains(": error:") || low.contains("broken caller") || low.contains("new error") {
+            errors += 1
+            if first_err == "" { first_err = text.cut(l, 200) }
+        }
+    }
+    if exit_code == 0 && errors == 0 {
+        .Passed
+    } else {
+        let count = if errors > 0 { errors } else { 1 }
+        let summary = if first_err != "" { first_err } else { text.cut(text.first_line(text.trim(combined), 200), 200) }
+        .Bounced { errors: count, summary }
+    }
+}
+
+/// Runs `langserve diff` in `cwd`. Returns `.Unavailable` cleanly when `langserve` is not installed.
+pub fn run(cwd: str) -> protocol.GateStatus needs { rt.World, std.sys.Env } {
+    run_with_env(cwd, std.sys.Env.var("PATH") ?? "", std.sys.Env.var("HOME") ?? "")
+}
+
+pub fn run_with_env(cwd: str, path_env: str, home: str) -> protocol.GateStatus needs { rt.World } {
+    if cwd == "" { return .Unavailable }
+    let bin = find_langserve_in(path_env, home)
+    if bin == "" { return .Unavailable }
+    let cmd = std.sys.argv_command([bin, "diff"])
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = GATE_TIMEOUT_NS
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) {
+        .Ok(c) => move c
+        .Err(_) => return .Unavailable
+    }
+    let out = match try std.sys.IoChild.close(move child) {
+        .Ok(o) => o
+        .Err(_) => return .Unavailable
+    }
+    if out.timed_out {
+        return .Bounced { errors: 1, summary: "langserve diff timed out after 60s" }
+    }
+    let code: i32 = match out.status { .Code { code } => code.to_i32(), _ => -1 }
+    parse_output(code, std.text.from_utf8_lossy(out.stdout), std.text.from_utf8_lossy(out.stderr))
+}
+
+/// Builds the auto-bounce feedback prompt sent silently back to a Layer 1 worker.
+pub fn bounce_prompt(errors: u64, summary: str, attempt: u8) -> str {
+    "Silent pre-review gate (`langserve diff`) caught $errors issue(s) (attempt $attempt/${protocol.MAX_GATE_BOUNCES}):\n$summary\nFix these before resubmitting for review."
+}

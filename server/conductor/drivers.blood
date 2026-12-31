@@ -1,0 +1,256 @@
+/// Uniform pluggable runtime driver used for BOTH Layer 0 Conductor routing AND
+/// Layer 1/2/3 worker sessions across all 5 backends:
+///   1. `copilot`  — bloodcode native session / CLI (`bloodcode --model M --effort E -p ...`)
+///   2. `opencode` — OpenCode CLI (`opencode run --format json`) / `OPENCODE_SERVER_URL` SDK / PTY
+///   3. `claude`   — Claude Code CLI (`claude -p --output-format stream-json --verbose`) / PTY with `--append-system-prompt`
+///   4. `agy`      — Antigravity CLI (`agy --output-format json -p ...`) / local Conversations API / PTY
+///   5. `codex`    — Codex CLI (`codex exec --json -m M -c model_reasoning_effort=E ...`) / PTY
+///
+/// 4 uniform verbs: `open`, `send`, `attach`, `stop`.
+/// 4 uniform events: `working`, `needs_human`, `ready_for_review`, `done`.
+namespace server.conductor.drivers
+
+priv const DEFAULT_TIMEOUT_NS: u64 = 90 * rt.SECOND
+priv const MAX_OUTPUT_BYTES: u64 = 256 * 1024
+
+@derive(serde.Json, Copy, Eq, Hash, Show)
+pub enum DriverEvent {
+    Working
+    NeedsHuman
+    ReadyForReview
+    Done
+}
+
+/// Command specification returned by `open_command` / `attach_command` for persistent PTY sessions
+/// (via `server.Shells`).
+@derive(Eq, Show)
+pub struct LaunchSpec {
+    pub program: str
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+}
+
+/// Result of a structured single-shot invocation (used by Layer 0 Conductor & headless workers).
+@derive(Eq, Show)
+pub struct TurnResult {
+    pub ok: bool = false
+    pub event: DriverEvent = .Done
+    pub text: str = ""
+    pub error: str = ""
+    pub latency_ms: u64 = 0
+}
+
+/// Builds the interactive PTY command to `open` or `attach` a persistent worker session,
+/// injecting the compact `<goal>` + `<memory>` block across every backend that supports it.
+pub fn open_command(
+    driver: protocol.DriverKind,
+    model: str,
+    effort: str,
+    session_id: str,
+    memory_block: str,
+) -> LaunchSpec {
+    match driver {
+        .Copilot => {
+            let args: Vec<str> = []
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if effort != "" { args.push("--effort"); args.push(effort.clone()) }
+            if session_id != "" { args.push("--resume"); args.push(session_id.clone()) }
+            if memory_block != "" { args.push("-i"); args.push(memory_block.clone()) }
+            LaunchSpec { program: "bloodcode", args }
+        }
+        .OpenCode => {
+            let args: Vec<str> = []
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if session_id != "" { args.push("--session"); args.push(session_id.clone()) }
+            if memory_block != "" { args.push("--prompt"); args.push(memory_block.clone()) }
+            LaunchSpec { program: "opencode", args }
+        }
+        .Claude => {
+            let args: Vec<str> = []
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if effort != "" { args.push("--effort"); args.push(effort.clone()) }
+            if session_id != "" { args.push("--resume"); args.push(session_id.clone()) }
+            if memory_block != "" { args.push("--append-system-prompt"); args.push(memory_block.clone()) }
+            LaunchSpec { program: "claude", args }
+        }
+        .Agy => {
+            let args: Vec<str> = []
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if effort != "" && !model.contains("(") { args.push("--effort"); args.push(effort.clone()) }
+            if session_id != "" { args.push("--conversation"); args.push(session_id.clone()) }
+            if memory_block != "" { args.push("-i"); args.push(memory_block.clone()) }
+            LaunchSpec { program: "agy", args }
+        }
+        .Codex => {
+            let args: Vec<str> = []
+            if model != "" { args.push("-m"); args.push(model.clone()) }
+            if effort != "" { args.push("-c"); args.push("model_reasoning_effort=$effort") }
+            if session_id != "" { args.push("resume"); args.push(session_id.clone()) }
+            if memory_block != "" { args.push(memory_block.clone()) }
+            LaunchSpec { program: "codex", args }
+        }
+    }
+}
+
+/// Builds the non-interactive single-shot command for Layer 0 Conductor routing or Layer 3
+/// leaf helper tasks.
+pub fn prompt_command(
+    driver: protocol.DriverKind,
+    model: str,
+    effort: str,
+    prompt: str,
+    memory_block: str,
+) -> LaunchSpec {
+    let full = if memory_block == "" { prompt.clone() } else { "$memory_block\n$prompt" }
+    match driver {
+        .Copilot => {
+            let args: Vec<str> = []
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if effort != "" { args.push("--effort"); args.push(effort.clone()) }
+            args.push("-p")
+            args.push(full)
+            LaunchSpec { program: "bloodcode", args }
+        }
+        .OpenCode => {
+            let args: Vec<str> = ["run", "--format", "json"]
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            args.push(full)
+            LaunchSpec { program: "opencode", args }
+        }
+        .Claude => {
+            let args: Vec<str> = ["-p", "--output-format", "stream-json", "--verbose"]
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if effort != "" { args.push("--effort"); args.push(effort.clone()) }
+            if memory_block != "" { args.push("--append-system-prompt"); args.push(memory_block.clone()) }
+            args.push(prompt.clone())
+            LaunchSpec { program: "claude", args }
+        }
+        .Agy => {
+            let args: Vec<str> = ["--output-format", "json"]
+            if model != "" { args.push("--model"); args.push(model.clone()) }
+            if effort != "" && !model.contains("(") { args.push("--effort"); args.push(effort.clone()) }
+            args.push("-p")
+            args.push(full)
+            LaunchSpec { program: "agy", args }
+        }
+        .Codex => {
+            let args: Vec<str> = ["exec", "--skip-git-repo-check", "--json"]
+            if model != "" { args.push("-m"); args.push(model.clone()) }
+            if effort != "" { args.push("-c"); args.push("model_reasoning_effort=$effort") }
+            args.push(full)
+            LaunchSpec { program: "codex", args }
+        }
+    }
+}
+
+/// Checks whether a backend CLI binary is installed on the host.
+pub fn is_available(driver: protocol.DriverKind) -> bool needs { std.sys.Env, std.sys.Fs } {
+    is_available_in(driver, std.sys.Env.var("PATH") ?? "")
+}
+
+pub fn is_available_in(driver: protocol.DriverKind, path_env: str) -> bool needs { std.sys.Fs } {
+    let name = open_command(driver, "", "", "", "").program
+    if (try std.sys.Fs.exists(name)).ok() ?? false { return true }
+    for dir in std.text.split_views(path_env, ":") {
+        if dir == "" { continue }
+        let cand = std.path.join(dir.to_owned(), name)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false { return true }
+    }
+    false
+}
+
+/// Executes a single-shot prompt via the selected driver (used by the stateless Router and
+/// single-shot leaf helpers), returning parsed output text and latency.
+pub fn send_once(
+    driver: protocol.DriverKind,
+    model: str,
+    effort: str,
+    cwd: str,
+    prompt: str,
+    memory_block: str,
+) -> TurnResult needs { rt.World } {
+    let spec = prompt_command(driver, model, effort, prompt, memory_block)
+    let cmd = std.sys.argv_command([spec.program.clone()])
+    for a in spec.args { cmd.args.push(a.clone()) }
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    cmd.timeout_ns = DEFAULT_TIMEOUT_NS
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }) {
+        .Ok(c) => move c
+        .Err(e) => {
+            return TurnResult { ok: false, event: .NeedsHuman, error: "${driver.name()} failed to start: ${rt.io_told(e)}" }
+        }
+    }
+    let out = match try std.sys.IoChild.close(move child) {
+        .Ok(o) => o
+        .Err(e) => return TurnResult { ok: false, event: .NeedsHuman, error: "${driver.name()} wait failed: ${rt.io_told(e)}" },
+    }
+    let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+    if out.timed_out {
+        return TurnResult { ok: false, event: .NeedsHuman, error: "${driver.name()} timed out after ${DEFAULT_TIMEOUT_NS / rt.SECOND}s", latency_ms: ms }
+    }
+    let raw_out = text.cut(std.text.from_utf8_lossy(out.stdout), MAX_OUTPUT_BYTES)
+    let raw_err = text.cut(std.text.from_utf8_lossy(out.stderr), 4096)
+    let code: i32 = match out.status { .Code { code } => code.to_i32(), _ => -1 }
+    if code != 0 {
+        return TurnResult {
+            ok: false,
+            event: .NeedsHuman,
+            text: raw_out,
+            error: if text.trim(raw_err) != "" { text.trim(raw_err).to_owned() } else { "exit $code" },
+            latency_ms: ms,
+        }
+    }
+    let extracted = extract_reply_text(driver, raw_out)
+    let event = classify_event(extracted)
+    TurnResult { ok: true, event, text: extracted, latency_ms: ms }
+}
+
+/// Extracts final assistant text from CLI JSON/stream-json/NDJSON output.
+pub fn extract_reply_text(driver: protocol.DriverKind, raw: str) -> str {
+    let trimmed = text.trim(raw).to_owned()
+    if trimmed == "" { return "" }
+    match driver {
+        .Copilot => trimmed.clone()
+        .Agy => {
+            if (try serde.decode<std.json.Value>(trimmed)).ok() is .Some(v) {
+                let r = v.text("result")
+                if r != "" { return r.to_owned() }
+                let t = v.text("text")
+                if t != "" { return t.to_owned() }
+            }
+            trimmed.clone()
+        }
+        .Claude | .OpenCode | .Codex => {
+            // Walk JSONL stream from the end to find the final assistant message/result.
+            let last_text = ""
+            for line in text.lines(trimmed) {
+                let l = text.trim(line)
+                if !l.starts_with("{") { continue }
+                let .Some(v) = (try serde.decode<std.json.Value>(l)).ok() else { continue }
+                let res = v.text("result")
+                if res != "" { last_text = res.to_owned(); continue }
+                let txt = v.text("text")
+                if txt != "" { last_text = txt.to_owned(); continue }
+                let msg = v.under("item")
+                if !(msg is .Null) {
+                    let it = msg.text("text")
+                    if it != "" { last_text = it.to_owned() }
+                }
+            }
+            if last_text != "" { last_text } else { trimmed.clone() }
+        }
+    }
+}
+
+/// Maps worker output text to one of the 4 uniform runtime events.
+pub fn classify_event(text_val: str) -> DriverEvent {
+    let low = text.lower(text_val)
+    if low.contains("needs_human") || low.contains("permission required") || low.contains("please confirm") || low.contains("approve") {
+        return .NeedsHuman
+    }
+    if low.contains("ready_for_review") || low.contains("ready for review") {
+        return .ReadyForReview
+    }
+    .Done
+}

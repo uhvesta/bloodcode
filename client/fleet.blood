@@ -217,17 +217,18 @@ pub fn Fleet.mend<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str) ne
 priv fn Fleet.wish<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, w: Wish) needs { rt.World } {
     if !f.has(name) { return }
     let asker = f.asker(name)
-    let way = f.way(name)
     let ours: Option<Asker> = if asker is .Some(a) { .Some(a.share()) } else { .None }
-    let old: Option<Asker> = f.inner.with_mutex { mut i =>
+    let (way, old): (Option<Way>, Option<Asker>) = f.inner.with_mutex { mut i =>
         for n in 0..i.all.len_linear() {
             if i.all[n].name != name { continue }
-            if way is .Some { return std.mem.replace(mut i.all[n].asker, move ours) }
+            if i.all[n].way is .Some(c) {
+                return (.Some(c.share()), std.mem.replace(mut i.all[n].asker, move ours))
+            }
             i.all[n].wish = .Some(w)
             let _ = i.all[n].words.send(.Knock)
-            return std.mem.replace(mut i.all[n].then, move ours)
+            return (.None, std.mem.replace(mut i.all[n].then, move ours))
         }
-        move ours
+        (.None, move ours)
     }
     if move old is .Some(a) { Asker.release(move a) }
     match move way {
@@ -303,6 +304,71 @@ pub fn Fleet.ask<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, met
     id
 }
 
+/// Aggregates Conveyor Belt inbox items across all connected machines (`local` + SSH Fleet hosts),
+/// tagged by host and sorted by priority tier, priority, and timestamp.
+pub fn Fleet.conductor_inbox<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, within: Option<u64>) -> Vec<protocol.InboxItem> needs { rt.World } {
+    let out: Vec<protocol.InboxItem> = []
+    for name in f.names() {
+        if !f.is_up(name) { continue }
+        let host = if name == "" { "local" } else { name.clone() }
+        let val = f.call(name, "inbox.list", serde.obj([]), within) catch { _ => continue }
+        let items = (try serde.from_value<Vec<protocol.InboxItem>>(val)).ok() ?? []
+        for it in items {
+            let tagged = it.clone()
+            if tagged.host == "" || tagged.host == "local" { tagged.host = host.clone() }
+            if !tagged.id.contains(":") { tagged.id = "$host:${tagged.workstream_id}" }
+            out.push(tagged)
+        }
+    }
+    out.sort_by { a, b =>
+        let tr = a.tier.rank().cmp(b.tier.rank())
+        if tr != .Equal { return tr }
+        b.at.cmp(a.at)
+    }
+    out
+}
+
+/// Aggregates two-tier Conductor manifests across all connected machines (`local` + SSH Fleet hosts).
+pub fn Fleet.conductor_manifests<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, within: Option<u64>) -> Vec<(str, protocol.TwoTierManifest)> needs { rt.World } {
+    let out: Vec<(str, protocol.TwoTierManifest)> = []
+    for name in f.names() {
+        if !f.is_up(name) { continue }
+        let host = if name == "" { "local" } else { name.clone() }
+        let val = f.call(name, "manifest.list", serde.obj([]), within) catch { _ => continue }
+        if (try serde.from_value<protocol.TwoTierManifest>(val)).ok() is .Some(m) {
+            out.push((host, m))
+        }
+    }
+    out
+}
+
+/// Synchronizes append-only `memory.jsonl` entries across all connected machines (deduped by id).
+/// Returns total newly merged entries across all hosts.
+pub fn Fleet.conductor_sync_memory<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, within: Option<u64>) -> u64 needs { rt.World } {
+    let up: Vec<str> = []
+    let combined: Vec<protocol.MemoryEntry> = []
+    let seen: Set<str> = Set.new()
+    for name in f.names() {
+        if !f.is_up(name) { continue }
+        up.push(name.clone())
+        let val = f.call(name, "memory.list", serde.obj([]), within) catch { _ => continue }
+        let entries = (try serde.from_value<Vec<protocol.MemoryEntry>>(val)).ok() ?? []
+        for e in entries {
+            if e.id != "" && seen.contains(e.id) { continue }
+            if e.id != "" { seen.insert(e.id.clone()) }
+            combined.push(e.clone())
+        }
+    }
+    if combined.is_empty() { return 0 }
+    let payload = serde.obj([("entries", serde.to_value(combined))])
+    let added: u64 = 0
+    for name in up {
+        let res = f.call(name, "memory.sync", payload.clone(), within) catch { _ => continue }
+        added += res.num("added")
+    }
+    added
+}
+
 /// The same for one that waits for the answer, for so many nanoseconds at most. Only for threads
 /// that may.
 pub fn Fleet.call<M: ?Discard + std.Portable + Hears>(f: Fleet<M>, name: str, method: str, params: std.json.Value, within: Option<u64>) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
@@ -357,23 +423,26 @@ priv fn Mine.run<M: ?Discard + std.Portable + Hears>(move m: Mine<M>) needs { rt
     loop {
         let .Some(a) = rt.next(m.asks, .None) else { break }
         let set = a.set.clone()
-        let known: Option<protocol.SettingsView> = m.fleet.inner.with_mutex { mut i =>
-            if set is .Some((key, value)) && i.settings is .Some(all) {
-                let new = all.clone()
-                for s in mut new.settings { if s.key == key { s.value = value.clone() } }
-                i.settings = .Some(new)
-            }
-            i.settings.clone()
-        }
         if set is .Some((key, value)) {
-            let of = Sent { sets: true }
-            if m.fleet.way("") is .Some(w) {
-                // The answer has the number of nobody.
-                w.ask("settings.set", serde.obj([("key", serde.string(key)), ("value", serde.string(value))]), of)
-                Way.release(move w)
+            let reply: Result<protocol.SettingsView, str> = match m.fleet.way("") {
+                .Some(w) => {
+                    let r = try w.call_for<protocol.SettingsView>("settings.set", serde.obj([("key", serde.string(key)), ("value", serde.string(value))]), .Some(WHO))
+                    Way.release(move w)
+                    match r {
+                        .Ok(v) => {
+                            m.fleet.inner.with_mutex { mut i => i.settings = .Some(v.clone()) }
+                            .Ok(v)
+                        }
+                        .Err(e) => .Err(e.message.clone())
+                    }
+                }
+                .None => .Err("The local server isn't connected.")
             }
-            let _ = a.back.send(.Ok(protocol.SettingsView { path: "", settings: [] }))
-        } else { let _ = a.back.send(match known { .Some(v) => .Ok(v), .None => .Err("The settings of this machine aren't known yet.") }) }
+            let _ = a.back.send(reply)
+        } else {
+            let known = m.fleet.inner.with_mutex { mut i => i.settings.clone() }
+            let _ = a.back.send(match known { .Some(v) => .Ok(v), .None => .Err("The settings of this machine aren't known yet.") })
+        }
         OwnAsk.release(move a)
     }
     Mine.end(move m)

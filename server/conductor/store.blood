@@ -1,0 +1,421 @@
+/// Persistent, crash-recoverable two-tier workstream manifest store for the Conductor.
+/// Stored atomically at `$BLOODCODE_HOME/conductor/manifest.json` with an append-only
+/// `events.jsonl` WAL under `server.Shelf`. Scales cleanly from 1 to 1,000+ nested workstreams
+/// with a hard nesting depth cap of 3.
+namespace server.conductor
+
+priv const DIR: str = "conductor"
+priv const MANIFEST_FILE: str = "manifest.json"
+priv const EVENTS_FILE: str = "events.jsonl"
+priv const MOST_RECEIPTS: u64 = 100
+priv const MOST_EVENTS_BYTES: u64 = 8 * 1024 * 1024
+
+@derive(serde.Json, Eq, Show)
+pub struct PersistedState {
+    pub version: u64 = 1
+    pub next_root_id: u64 = 1
+    pub next_receipt_id: u64 = 1
+    pub config: protocol.ConductorConfig = protocol.ConductorConfig {}
+    pub workstreams: Vec<protocol.Workstream> = []
+    pub receipts: Vec<protocol.RouteReceipt> = []
+    pub next_child: Map<str, u64> = Map.new()
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct EventRecord {
+    pub seq: u64 = 0
+    pub at: u64 = 0
+    pub kind: str = ""
+    pub workstream_id: str = ""
+    pub detail: str = ""
+}
+
+/// In-memory indexed view over `PersistedState`, backed by atomic disk writes.
+pub struct Store {
+    pub home: str
+    pub state: PersistedState = PersistedState {}
+}
+
+pub fn dir_of(home: str) -> str { std.path.join(home, DIR) }
+pub fn manifest_path(home: str) -> str { std.path.join(dir_of(home), MANIFEST_FILE) }
+pub fn events_path(home: str) -> str { std.path.join(dir_of(home), EVENTS_FILE) }
+
+/// Loads manifest from disk, recovers from missing/corrupt state cleanly, and reconciles
+/// orphaned active workers (those whose `session_id` is not in `live_sessions`).
+pub fn Store.load(home: str, live_sessions: Vec<str>) -> Store needs { std.sys.Fs, rt.Errnos, rt.Owner } {
+    let s = PersistedState {}
+    if agent.text_of_file(manifest_path(home)) is .Some(raw) {
+        if (try serde.decode<PersistedState>(raw)).ok() is .Some(parsed) {
+            s = parsed
+        }
+    }
+    let store = Store { home: home.clone(), state: s }
+    // Crash recovery: reconcile active states against live sessions.
+    let changed = false
+    for w in mut store.state.workstreams {
+        if w.host == "" { w.host = "local" }
+        if w.state is .Working && !w.is_remote() && w.session_id != "" && !live_sessions.contains(w.session_id) {
+            w.state = .Stopped
+            w.waiting_reason = "recovered after server restart"
+            changed = true
+        }
+    }
+    store.recount_all()
+    if changed {
+        let _ = try store.save()
+    }
+    store
+}
+
+/// Atomically persists `manifest.json` (creates directory with mode 0700 if missing).
+pub fn Store.save(s: Store) needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let dir = dir_of(s.home)
+    rt.make_dirs(dir, 0o700) catch { e => fail protocol.RpcError.failed("conductor dir: ${rt.io_told(e)}") }
+    agent.write_whole(manifest_path(s.home), serde.encode(s.state)) catch { e => fail protocol.RpcError.failed("conductor save: ${rt.io_told(e)}") }
+}
+
+/// Appends one compact JSONL event record for auditability & crash diagnostics.
+pub fn Store.append_event(s: Store, kind: str, ws_id: str, detail: str, now: u64) needs { std.sys.Fs } {
+    let dir = dir_of(s.home)
+    if (try rt.make_dirs(dir, 0o700)).is_err() { return }
+    let path = events_path(s.home)
+    if (try rt.stat(path)) is .Ok(st) && st.len > MOST_EVENTS_BYTES {
+        let bak = "$path.prev"
+        let _ = try std.sys.Fs.rename(path, bak)
+    }
+    let rec = EventRecord { seq: s.state.version, at: now, kind: kind.clone(), workstream_id: ws_id.clone(), detail: text.cut(detail, 500) }
+    let fd = (try rt.open_mode(path, .Append, 0o600)).ok() ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.write_all(fd, "${serde.encode(rec)}\n")
+}
+
+/// Recomputes `sub_count` and `blocked_subs` rollups bottom-up across all 3 layers.
+pub fn Store.recount_all(mut s: Store) {
+    for w in mut s.state.workstreams {
+        w.sub_count = 0
+        w.blocked_subs = 0
+    }
+    for i in 0..s.state.workstreams.len() {
+        let pid = s.state.workstreams[i].parent_id.clone()
+        let blocked = s.state.workstreams[i].state is .NeedsHuman
+        if pid == "" { continue }
+        if s.index_of(pid) is .Some(pi) {
+            s.state.workstreams[pi].sub_count += 1
+            if blocked { s.state.workstreams[pi].blocked_subs += 1 }
+            let gpid = s.state.workstreams[pi].parent_id.clone()
+            if gpid != "" && s.index_of(gpid) is .Some(gi) && blocked {
+                s.state.workstreams[gi].blocked_subs += 1
+            }
+        }
+    }
+}
+
+pub fn Store.index_of(s: Store, raw_id: str) -> Option<u64> {
+    let id = protocol.normalize_ws_id(raw_id)
+    for i in 0..s.state.workstreams.len() {
+        if s.state.workstreams[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Store.get(s: Store, raw_id: str) -> Option<protocol.Workstream> {
+    let .Some(i) = s.index_of(raw_id) else { return .None }
+    .Some(s.state.workstreams[i].clone())
+}
+
+/// Allocates the next canonical dotted ID, enforcing the hard depth cap of 3.
+pub fn Store.alloc_id(mut s: Store, parent_raw: str) -> (str, str, u8) fails { protocol.RpcError } {
+    let pid = protocol.normalize_ws_id(parent_raw)
+    if pid == "" {
+        let id = "${s.state.next_root_id}"
+        s.state.next_root_id += 1
+        return (id, "", 1)
+    }
+    let .Some(pi) = s.index_of(pid) else { fail protocol.RpcError.bad("parent workstream #$pid not found") }
+    let parent_depth = s.state.workstreams[pi].depth
+    if parent_depth >= protocol.MAX_WORKSTREAM_DEPTH {
+        fail protocol.RpcError.bad("nesting depth cap reached: #$pid is already layer ${protocol.MAX_WORKSTREAM_DEPTH} (leaf helpers cannot spawn children)")
+    }
+    let n = (try s.state.next_child.get(pid)).ok() ?? 1
+    s.state.next_child.insert(pid.clone(), n + 1)
+    ("$pid.$n", pid, parent_depth + 1)
+}
+
+/// Creates a new Layer 1 lead or Layer 2/3 sub-worker, persists atomically, and returns it.
+pub fn Store.spawn(mut s: Store, req: protocol.SpawnRequest, now: u64) -> protocol.Workstream needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    if text.trim(req.title) == "" { fail protocol.RpcError.bad("workstream title cannot be empty") }
+    let (id, parent_id, depth) = s.alloc_id(req.parent_id)?
+    let host = if text.trim(req.host) == "" { "local" } else { text.trim(req.host).to_owned() }
+    let w = protocol.Workstream {
+        id: id.clone(),
+        parent_id: parent_id.clone(),
+        depth,
+        title: text.trim(req.title).to_owned(),
+        goal: text.trim(req.goal).to_owned(),
+        repo: text.trim(req.repo).to_owned(),
+        cwd: text.trim(req.cwd).to_owned(),
+        branch: text.trim(req.branch).to_owned(),
+        host,
+        driver: req.driver,
+        model: text.trim(req.model).to_owned(),
+        effort: text.trim(req.effort).to_owned(),
+        state: .Idle,
+        priority: std.num.clamp(req.priority.to_u64(), 1, 5).to_u8(),
+        created_at: now,
+        updated_at: now,
+    }
+    s.state.workstreams.push(w.clone())
+    s.state.version += 1
+    s.recount_all()
+    s.save()?
+    s.append_event("spawn", id, w.title, now)
+    w
+}
+
+/// Updates lifecycle state and optional reason/handoff for a workstream.
+pub fn Store.set_state(mut s: Store, raw_id: str, state: protocol.WorkerState, reason: str, handoff: str, now: u64) -> protocol.Workstream needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let .Some(i) = s.index_of(raw_id) else { fail protocol.RpcError.bad("workstream #$raw_id not found") }
+    s.state.workstreams[i].state = state
+    s.state.workstreams[i].waiting_reason = reason.clone()
+    if handoff != "" { s.state.workstreams[i].handoff = text.cut(handoff, 400) }
+    s.state.workstreams[i].updated_at = now
+    s.state.version += 1
+    s.recount_all()
+    s.save()?
+    let id = s.state.workstreams[i].id.clone()
+    s.append_event(state.label(), id, if reason != "" { reason } else { handoff }, now)
+    s.state.workstreams[i].clone()
+}
+
+pub fn Store.set_gate(mut s: Store, raw_id: str, gate: protocol.GateStatus, bounce_delta: u8, now: u64) -> protocol.Workstream needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let .Some(i) = s.index_of(raw_id) else { fail protocol.RpcError.bad("workstream #$raw_id not found") }
+    s.state.workstreams[i].review_gate = gate.clone()
+    if bounce_delta > 0 {
+        s.state.workstreams[i].bounce_count = s.state.workstreams[i].bounce_count.saturating_add(bounce_delta)
+    }
+    s.state.workstreams[i].updated_at = now
+    s.state.version += 1
+    s.save()?
+    s.state.workstreams[i].clone()
+}
+
+pub fn Store.attach_session(mut s: Store, raw_id: str, session_id: str, now: u64) needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let .Some(i) = s.index_of(raw_id) else { fail protocol.RpcError.bad("workstream #$raw_id not found") }
+    s.state.workstreams[i].session_id = session_id.clone()
+    s.state.workstreams[i].updated_at = now
+    s.state.version += 1
+    s.save()?
+}
+
+pub fn Store.record_file(mut s: Store, raw_id: str, path: str, now: u64) needs { std.sys.Fs } {
+    let .Some(i) = s.index_of(raw_id) else { return }
+    if path == "" { return }
+    if !s.state.workstreams[i].files_touched.contains(path) {
+        if s.state.workstreams[i].files_touched.len() >= 32 {
+            let _ = s.state.workstreams[i].files_touched.try_remove(0)
+        }
+        s.state.workstreams[i].files_touched.push(path.clone())
+    }
+    s.state.workstreams[i].updated_at = now
+}
+
+/// Computes the canonical breadcrumb string: e.g. "payments › idempotency › migration".
+pub fn Store.breadcrumb(s: Store, raw_id: str) -> str {
+    let parts: Vec<str> = []
+    let cur = protocol.normalize_ws_id(raw_id)
+    let guard: u8 = 0
+    while cur != "" && guard <= protocol.MAX_WORKSTREAM_DEPTH {
+        let .Some(i) = s.index_of(cur) else { break }
+        parts.push(s.state.workstreams[i].title.clone())
+        cur = s.state.workstreams[i].parent_id.clone()
+        guard += 1
+    }
+    parts.reverse()
+    std.text.join(parts, " › ")
+}
+
+/// Bounded two-tier manifest projection so prompt size stays O(1) from 1 to 1,000+ workstreams.
+pub fn Store.two_tier(s: Store) -> protocol.TwoTierManifest {
+    let cap = if s.state.config.hot_cap == 0 { protocol.DEFAULT_HOT_CAP } else { s.state.config.hot_cap }
+    let ranked: Vec<protocol.Workstream> = []
+    for w in s.state.workstreams {
+        if !w.archived { ranked.push(w.clone()) }
+    }
+    ranked.sort_by { a, b =>
+        let ra = hot_rank(a.state)
+        let rb = hot_rank(b.state)
+        if ra != rb { return ra.cmp(rb) }
+        b.updated_at.cmp(a.updated_at)
+    }
+    let hot: Vec<protocol.Workstream> = []
+    let keep = std.num.min(ranked.len(), cap)
+    for i in 0..keep { hot.push(ranked[i].clone()) }
+    let total = s.state.workstreams.len()
+    let warm_count = total.saturating_sub(hot.len())
+    protocol.TwoTierManifest { hot, warm_count, total_count: total, conductor: s.state.config.clone() }
+}
+
+priv fn hot_rank(st: protocol.WorkerState) -> u8 {
+    match st {
+        .NeedsHuman => 0
+        .ReadyForReview => 1
+        .Working => 2
+        .Failed => 3
+        .Idle => 4
+        .Done => 5
+        .Stopped => 6
+    }
+}
+
+/// Tokenizes text into lowercase alphanumeric terms >= 2 chars for fast warm search.
+pub fn tokenize(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let low = text.lower(s)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if ok { cur.push_byte(b) }
+        else if cur.len() >= 2 {
+            if !out.contains(cur) { out.push(cur.clone()) }
+            cur = ""
+        } else { cur = "" }
+    }
+    if cur.len() >= 2 && !out.contains(cur) { out.push(cur) }
+    out
+}
+
+/// Searches ALL workstreams (hot + warm + archived) by weighted token overlap.
+pub fn Store.search(s: Store, query: str, limit: u64) -> Vec<protocol.ManifestSearchHit> {
+    let qtoks = tokenize(query)
+    if qtoks.is_empty() { return [] }
+    let hits: Vec<protocol.ManifestSearchHit> = []
+    let low_q = text.lower(text.trim(query).to_owned())
+    for w in s.state.workstreams {
+        let score: u64 = 0
+        let matched: Vec<str> = []
+        if w.id == protocol.normalize_ws_id(query) { score += 50; matched.push("id") }
+        let title_low = text.lower(w.title)
+        if low_q != "" && title_low.contains(low_q) { score += 20; matched.push("title") }
+        let repo_toks = tokenize(w.repo)
+        let title_toks = tokenize(w.title)
+        let body_toks = tokenize("${w.goal} ${w.branch} ${w.handoff} ${w.waiting_reason} ${std.text.join(w.files_touched, " ")}")
+        for t in qtoks {
+            if title_toks.contains(t) { score += 8; if !matched.contains(t) { matched.push(t.clone()) } }
+            else if repo_toks.contains(t) { score += 5; if !matched.contains(t) { matched.push(t.clone()) } }
+            else if body_toks.contains(t) { score += 3; if !matched.contains(t) { matched.push(t.clone()) } }
+        }
+        if score > 0 {
+            hits.push(protocol.ManifestSearchHit { workstream: w.clone(), score, matched: std.text.join(matched, ",") })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.score != b.score { return b.score.cmp(a.score) }
+        b.workstream.updated_at.cmp(a.workstream.updated_at)
+    }
+    if limit > 0 && hits.len() > limit { hits.slice(0, limit) } else { hits }
+}
+
+/// Flat 3-tier priority Conveyor Belt across ALL nesting layers and machines.
+/// Rule: UnblockNow from ANY layer (1/2/3); ReadyForReview from Layer 1 ONLY; DoneDigest from any layer.
+pub fn Store.inbox(s: Store) -> Vec<protocol.InboxItem> {
+    let out: Vec<protocol.InboxItem> = []
+    for w in s.state.workstreams {
+        if w.archived { continue }
+        let tier_opt: Option<protocol.InboxTier> = match w.state {
+            .NeedsHuman => .Some(.UnblockNow)
+            .ReadyForReview if w.depth == 1 => .Some(.ReadyForReview)
+            .Done => .Some(.DoneDigest)
+            _ => .None
+        }
+        let .Some(tier) = tier_opt else { continue }
+        let summary = if w.waiting_reason != "" { w.waiting_reason.clone() }
+            else if w.handoff != "" { w.handoff.clone() }
+            else { w.goal.clone() }
+        out.push(protocol.InboxItem {
+            id: "${w.host}:${w.id}",
+            workstream_id: w.id.clone(),
+            tier,
+            breadcrumb: s.breadcrumb(w.id),
+            host: if w.host == "" { "local" } else { w.host.clone() },
+            cwd: w.cwd.clone(),
+            driver: w.driver,
+            summary,
+            gate: w.review_gate.clone(),
+            depth: w.depth,
+            at: w.updated_at,
+        })
+    }
+    out.sort_by { a, b =>
+        let ra = a.tier.rank()
+        let rb = b.tier.rank()
+        if ra != rb { return ra.cmp(rb) }
+        b.at.cmp(a.at)
+    }
+    out
+}
+
+/// Appends a receipt to the ring buffer (capped at `MOST_RECEIPTS`) and returns it with assigned ID.
+pub fn Store.record_receipt(mut s: Store, move r: protocol.RouteReceipt) -> protocol.RouteReceipt needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    r.receipt_id = s.state.next_receipt_id
+    s.state.next_receipt_id += 1
+    let saved = r.clone()
+    s.state.receipts.push(r)
+    if s.state.receipts.len() > MOST_RECEIPTS {
+        let _ = s.state.receipts.try_remove(0)
+    }
+    s.state.version += 1
+    s.save()?
+    saved
+}
+
+pub fn Store.last_undoable_receipt(s: Store) -> Option<protocol.RouteReceipt> {
+    let i = s.state.receipts.len()
+    while i > 0 {
+        i -= 1
+        if s.state.receipts[i].can_undo { return .Some(s.state.receipts[i].clone()) }
+    }
+    .None
+}
+
+/// Clears `can_undo` on a previously undone receipt so repeated `/undo` calls don't replay it.
+pub fn Store.mark_receipt_undone(mut s: Store, receipt_id: u64) needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let found = false
+    for r in mut s.state.receipts {
+        if r.receipt_id == receipt_id && r.can_undo {
+            r.can_undo = false
+            found = true
+            break
+        }
+    }
+    if found {
+        s.state.version += 1
+        s.save()?
+    }
+}
+
+pub fn Store.set_config(mut s: Store, cfg: protocol.ConductorConfig, now: u64) needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    s.state.config = cfg.clone()
+    s.state.version += 1
+    s.save()?
+    s.append_event("config", "", protocol.format_driver_spec(cfg.driver, cfg.model), now)
+}
+
+/// Merges remote Fleet workstream summaries into a unified view without overwriting local state.
+pub fn merge_fleet_inbox(local_items: Vec<protocol.InboxItem>, remote_items: Vec<protocol.InboxItem>) -> Vec<protocol.InboxItem> {
+    let out: Vec<protocol.InboxItem> = []
+    let seen: Set<str> = Set.new()
+    for it in local_items {
+        if !seen.contains(it.id) { seen.insert(it.id.clone()); out.push(it.clone()) }
+    }
+    for it in remote_items {
+        if !seen.contains(it.id) { seen.insert(it.id.clone()); out.push(it.clone()) }
+    }
+    out.sort_by { a, b =>
+        let ra = a.tier.rank()
+        let rb = b.tier.rank()
+        if ra != rb { return ra.cmp(rb) }
+        b.at.cmp(a.at)
+    }
+    out
+}
