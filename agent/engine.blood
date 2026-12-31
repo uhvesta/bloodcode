@@ -226,10 +226,7 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
     let c = std.mem.replace(mut kit.settings, .None) ?? user
     let lent = c.borrow_settings(kit.lent, kit.used)
     let config = c.path()
-    let .Some(program) = find_runtime(c, s.env) else {
-        let setup = setup_line(s.env, (try std.sys.Process.self_path()).ok())
-        fail cant("${protocol.NO_RUNTIME} Run `$setup` in a terminal to fetch it, or set \"runtime\" in $config to its path.")
-    }
+    let program = find_runtime(c, s.env) ?? ""
     let key = c.provider_key(s.env) catch { e => fail cant("${e.text()}.") }
     let provider = provider_of(c.provider, key)
     if provider is .None && !c.provider.is_null() { fail cant("$config: \"provider\" needs a \"base_url\".") }
@@ -270,6 +267,10 @@ fn begun(how: Start) -> agent.engine.Begun needs { rt.World } fails { CantStart 
     let (led_model, led_effort) = if led is .Some(p) { (p.model.clone(), p.effort.clone()) } else { ("", "") }
     let (first, second) = if beside { (s.like_model.clone(), c.model.clone()) } else { (c.model.clone(), s.like_model.clone()) }
     let model = first_of_all([s.model.clone(), old.model.clone(), of_agent.clone(), led_model.clone(), first, second])
+    if program == "" && !agent.engine.ext.is_external(model) {
+        let setup = setup_line(s.env, (try std.sys.Process.self_path()).ok())
+        fail cant("${protocol.NO_RUNTIME} Run `$setup` in a terminal to fetch it, or set \"runtime\" in $config to its path.")
+    }
     if provider is .Some(_) && model == "" { fail cant("With a \"provider\" of your own, name the \"model\" too, in $config or with --model.") }
     // An effort goes with the model it was picked for.
     let effort = if s.effort != "" { s.effort.clone() }
@@ -462,6 +463,10 @@ pub linear enum Said {
     Serves { who: str, call: str }
     /// The models that there are, as text.
     Listed { who: str, what: agent.models.Wanted, list: Result<str, str> }
+    /// Streaming event from an external native backend (`claude:*`, `codex:*`, `agy:*`, `opencode:*`).
+    ExtEvent(protocol.Event)
+    /// Completion of an external native backend turn.
+    ExtDone { backend: str, native_id: str, user_text: str, answer_text: str, aborted: bool, error: str }
 }
 
 impl copilot.Hears for Said {
@@ -488,6 +493,7 @@ fn Said.drop(move s: Said) {
         .Served { .. } => {}
         .Serves { .. } => {}
         .Listed { .. } => {}
+        .ExtEvent(_) | .ExtDone { .. } => {}
     }
 }
 
@@ -521,6 +527,10 @@ fn Said.replied(who: str, ask: agent.Ask, move result: Result<std.json.Value, st
 
 /// And from whoever has the models.
 fn Said.listed(who: str, what: agent.models.Wanted, list: Result<str, str>) -> Said { .Listed { who: who.clone(), what: what.clone(), list: list.clone() } }
+fn Said.ext_event(move ev: protocol.Event) -> Said { .ExtEvent(ev) }
+fn Said.ext_done(backend: str, native_id: str, user_text: str, answer_text: str, aborted: bool, error: str) -> Said {
+    .ExtDone { backend: backend.clone(), native_id: native_id.clone(), user_text: user_text.clone(), answer_text: answer_text.clone(), aborted, error: error.clone() }
+}
 
 /// What whoever has the MCP servers hears.
 fn take_in(mut k: agent.serving.Keeper, move m: Said) needs { rt.World } {
@@ -715,20 +725,27 @@ linear struct Engine {
     ended: bool = false
     /// It had its first place on a runtime.
     begun: bool = false
+    /// Persisted native session IDs & cross-backend handoff history (`external.json`).
+    ext_store: agent.engine.ext.ExternalStore = agent.engine.ext.ExternalStore {}
+    ext_ctrl: Option<agent.engine.ext.ExtCtrl> = .None
+    ext_busy: bool = false
+    ext_last_user: str = ""
 }
 
 fn Engine.new(move b: Begun, move common: agent.Common, move mail: rt.Mail<Said>, move out: std.sync.Sink<agent.Report>) -> Engine needs { rt.World } {
     let Begun { core, on, env, provider, own_limit, hook_dirs, kit, c, origin, created, used, owed, agent: named, files, rests, notes } = move b
+    let ext_store = agent.engine.ext.ExternalStore.load(c.home, core.session)
     Engine {
         core, c, on, env, common: move common, rests: Rests.after(rests), provider, mcp: kit.mcp.clone(), own_limit, hook_dirs, kit, origin, created, used, owed, agent: named,
-        from: std.sys.Clock.now(), mail: move mail, out: move out, crew: rt.Crew.new(), helpers: rt.Crew.new(), jobs: Vec.new_linear<Running>(), files, notes,
+        from: std.sys.Clock.now(), mail: move mail, out: move out, crew: rt.Crew.new(), helpers: rt.Crew.new(), jobs: Vec.new_linear<Running>(), files, notes, ext_store,
     }
 }
 
 /// It never began.
 fn Engine.give_up(move e: Engine) {
-    let Engine { common, runtime, mail, out, crew, helpers, jobs, came, .. } = move e
+    let Engine { common, runtime, mail, out, crew, helpers, jobs, came, ext_ctrl, .. } = move e
     if move came is .Some(m) { Said.drop(move m) }
+    if move ext_ctrl is .Some(ec) { agent.engine.ext.ExtCtrl.release(move ec) }
     if move runtime is .Some(l) { let _ = agent.Lease.release(move l) }
     agent.Common.release(move common)
     for m in move rt.Mail.close(move mail) { Said.drop(move m) }
@@ -770,9 +787,26 @@ priv fn live_on(move here: Vec<Engine>) -> Vec<Engine> needs { rt.World } {
 priv fn Engine.lives(mut e: Engine) -> bool needs { rt.World } {
     if !e.begun {
         for n in move std.mem.replace(mut e.notes, []) { e.tell(.Note { text: n }) }
-        e.begun = e.first_place()
-        if !e.begun { return false }
-        e.begin()
+        if agent.engine.ext.is_external(e.core.model) {
+            if e.core.profile is .None {
+                if (try e.core.opts.profiles.get(agent.FIRST)).ok() is .Some(p) { e.core.wear(p.to_owned()) }
+            }
+            e.begun = true
+            e.tell(.Ready {
+                model: e.core.model.clone(),
+                effort: e.core.effort.clone(),
+                cwd: e.core.ground.cwd.clone(),
+                resumed: e.core.resumes(),
+                mode: e.core.mode,
+                permissions: e.core.permissions,
+                lent: [],
+            })
+            e.begin_files()
+        } else {
+            e.begun = e.first_place()
+            if !e.begun { return false }
+            e.begin()
+        }
     }
     e.run()
     if !e.ended && !e.left { return true }
@@ -785,8 +819,9 @@ priv fn Engine.close(move e: Engine) needs { rt.World } {
     let (id, begun) = (e.core.session.clone(), e.begun)
     let out = e.out.share()
     // What the helpers still say nobody hears.
-    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, came, .. } = move e
+    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, came, ext_ctrl, .. } = move e
     if move came is .Some(m) { Said.drop(move m) }
+    if move ext_ctrl is .Some(ec) { agent.engine.ext.ExtCtrl.release(move ec) }
     Vec.drain_with(move jobs) { move j => let_go_of_job(move j) }
     let late = unheard
     for m in move rt.Mail.close(move mail) { if m is .Command(c) { late.push(c.clone()) }; Said.drop(move m) }
@@ -856,7 +891,7 @@ priv const STAYS_READY: u64 = rt.SECOND
 priv const LIGHTER: u64 = rt.SECOND
 
 /// Nothing is at work here, not even on a runtime.
-priv fn Engine.is_asleep(e: Engine) -> bool { e.runtime is .None && !e.rests.placing && e.jobs.is_empty() && !e.file_at_work && e.rests.calls.is_empty() }
+priv fn Engine.is_asleep(e: Engine) -> bool { e.runtime is .None && !e.ext_busy && !e.rests.placing && e.jobs.is_empty() && !e.file_at_work && e.rests.calls.is_empty() }
 
 priv fn Engine.begin(mut e: Engine) needs { rt.World } {
     for t in e.owed.said.clone() { e.know_images(t) }
@@ -923,6 +958,10 @@ priv fn Engine.run(mut e: Engine) needs { rt.World } {
 /// Brings everything to its end that is under way.
 priv fn Engine.wind_up(mut e: Engine) needs { rt.World } {
     e.ended = true
+    if std.mem.replace(mut e.ext_ctrl, .None) is .Some(ec) {
+        ec.abort()
+        agent.engine.ext.ExtCtrl.release(move ec)
+    }
     e.end_turns()
     e.stop_jobs("ended with the chat") { _ => true }
     e.finish_files()
@@ -1001,6 +1040,26 @@ fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
         .Served { who, call, given } => e.was_served(who, call, given)
         .Serves { who, call } => e.still_serves(who, call)
         .Listed { who, what, list } => e.listed(who, what, list)
+        .ExtEvent(ev) => e.tell(ev)
+        .ExtDone { backend, native_id, user_text, answer_text, aborted, error } => {
+            if std.mem.replace(mut e.ext_ctrl, .None) is .Some(ec) { agent.engine.ext.ExtCtrl.release(move ec) }
+            e.ext_busy = false
+            e.in_turn = false
+            if native_id != "" && agent.engine.ext.parse_model("$backend:") is .Some((b, _)) {
+                e.ext_store.set_native_id(b, native_id)
+            }
+            if user_text != "" && answer_text != "" {
+                e.ext_store.record_turn(backend, user_text, answer_text)
+            }
+            e.ext_store.save(e.c.home, e.core.session)
+            if e.core.title == "" && user_text != "" {
+                e.core.title = text.cut(text.one_line(user_text), 60)
+                e.tell(.Title { text: e.core.title.clone() })
+            }
+            if error != "" { e.error(error) }
+            if e.core.title != "" { e.save() }
+            e.tell(.Idle { aborted })
+        }
         // These are for whoever has the servers.
         .Order(o) => agent.serving.Order.drop(move o)
         .Housed { place, lease } => Said.drop(.Housed { place, lease: move lease })
@@ -1076,6 +1135,7 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
     match c {
         .Run { name, args } => e.run_named(name, args)
         .Answer { id, decision, feedback, rule, keep } => {
+            if e.ext_ctrl is .Some(ec) && ec.answer_permission(id, decision, feedback) { return }
             // The question may be a sub-agent's; what is always allowed holds for all.
             let of: Option<(str, str)> = .None
             for s in e.subs { if of is .None && s.core.asked(id) is .Some(tool) { of = .Some((s.core.session.clone(), tool)) } }
@@ -1088,7 +1148,8 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
             let answer = protocol.Command.Answer { id: id.clone(), decision: once, feedback: feedback.clone(), rule: "", keep }
             e.with(who) { mut core, now, mut fx => core.command(answer.clone(), now, mut fx) }
         }
-        .Reply { id, .. } => {
+        .Reply { id, text: reply_txt, .. } => {
+            if e.ext_ctrl is .Some(ec) && ec.answer_question(id, reply_txt) { return }
             // A tool of a sub-agent may have asked.
             let who = e.core.session.clone()
             for s in e.subs { if s.core.asks_user(id) { who = s.core.session.clone(); break } }
@@ -1105,11 +1166,68 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
         .Halt { agent: call } => e.halt_sub(call)
         .Within { agent: call, command } => e.within_sub(call, command)
         .Points | .Places | .Fork { .. } | .Plan { .. } | .Rewind { .. } | .Diff { .. } => e.travel(c)
+        .Abort => {
+            if e.ext_ctrl is .Some(ec) {
+                ec.abort()
+                return
+            }
+            e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+        }
+        .Model { id, effort } => {
+            let to_ext = agent.engine.ext.is_external(id)
+            let from_ext = agent.engine.ext.is_external(e.core.model)
+            if to_ext {
+                e.core.model = id.clone()
+                e.core.effort = effort.clone()
+                e.tell(.ModelChanged { id: id.clone(), effort: effort.clone(), waited: false })
+                if e.core.title != "" { e.save() }
+                return
+            }
+            if from_ext {
+                e.core.model = id.clone()
+                e.core.effort = effort.clone()
+                e.ext_store.pending_copilot_handoff = true
+                e.ext_store.save(e.c.home, e.core.session)
+                if e.runtime is .None && e.on.program != "" {
+                    if e.first_place() { e.begin() }
+                } else {
+                    e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+                }
+                e.tell(.ModelChanged { id: id.clone(), effort: effort.clone(), waited: false })
+                if e.core.title != "" { e.save() }
+                return
+            }
+            e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
+        }
+        .Models { .. } if e.runtime is .None => {
+            let who = e.core.session.clone()
+            let merged = agent.engine.ext.merge_models_json("{\"models\":[]}", e.env.lookup("PATH") ?? "")
+            e.post(Said.listed(who, .Core(.Models { more: false }), .Ok(merged)))
+        }
+        .Compact { focus, .. } if agent.engine.ext.is_external(e.core.model) => {
+            if agent.engine.ext.parse_model(e.core.model) is .Some((b, mname)) {
+                match b {
+                    .Claude | .Codex => e.start_ext_turn(b, mname, "", true, focus)
+                    _ => e.note("Compaction is managed automatically by ${agent.engine.ext.backend_name(b)}.")
+                }
+            }
+        }
         .Prompt { text: said, queue, .. } => {
+            e.ext_last_user = said.clone()
+            if agent.engine.ext.parse_model(e.core.model) is .Some((b, mname)) {
+                e.start_ext_turn(b, mname, said, false, "")
+                return
+            }
             if e.renews && e.renews_soon() { return e.after_renew.push(c.clone()) }
             e.know_images(said)
             e.look_at_servers()
             let with = e.also_named(said, "")
+            if e.ext_store.pending_copilot_handoff {
+                e.ext_store.pending_copilot_handoff = false
+                e.ext_store.save(e.c.home, e.core.session)
+                let h = e.ext_store.handoff_for("copilot")
+                if h != "" { with = "$h\n$with" }
+            }
             e.with_core { mut core, now, mut fx => core.prompt(said, with, queue, now, mut fx) }
         }
         .Mcp | .McpSwitch { .. } => e.servers(c)
@@ -1262,6 +1380,10 @@ fn Engine.apply(mut e: Engine, who: str, move fx: agent.Fx) needs { rt.World } {
         e.may_change(who, v)
         // A message that was only now sent says no time of its own.
         let new = v is .User { .. } && !past
+        if mine && v is .Answer { text: ans_txt } && e.ext_last_user != "" {
+            e.ext_store.record_turn("copilot", e.ext_last_user, ans_txt)
+            e.ext_store.save(e.c.home, e.core.session)
+        }
         e.show(who, move v)
         if new && mine { e.tell(.Sent { at: agent.now_ms() }) }
     }
@@ -1609,6 +1731,65 @@ priv fn Engine.start_again(mut e: Engine, without: Vec<str>) needs { rt.World } 
         .Err(why) => {
             e.error(why.text)
             e.ended = true
+        }
+    }
+}
+
+priv linear struct ExtTurnJob {
+    req: agent.engine.ext.TurnRequest
+    ctrl: agent.engine.ext.ExtCtrl
+    to: std.sync.Sink<Said>
+}
+
+priv fn Engine.start_ext_turn(mut e: Engine, backend: agent.engine.ext.Backend, model_name: str, prompt: str, compact_only: bool, compact_focus: str) needs { rt.World } {
+    if e.ext_busy {
+        e.note("Wait for the current turn to finish (or press Esc to abort).")
+        return
+    }
+    e.ext_busy = true
+    e.in_turn = true
+    e.used = agent.now_ms()
+    if !compact_only && prompt != "" {
+        e.tell(.User { text: prompt.clone() })
+        e.tell(.Sent { at: e.used })
+    }
+    e.tell(.Busy)
+    let bname = agent.engine.ext.backend_name(backend)
+    let handoff = e.ext_store.handoff_for(bname)
+    let sys_prompt = e.core.system()
+    if e.core.word_of_aim() is .Some(aim) {
+        if sys_prompt != "" { sys_prompt.push("\n\n$aim") } else { sys_prompt = aim }
+    }
+    let mcp_cfg = if backend is .Claude {
+        agent.engine.ext.write_mcp_config(e.c.home, e.core.session, e.mcp, e.core.servers.off, e.env)
+    } else { "" }
+    let ctrl = agent.engine.ext.ExtCtrl.new()
+    let child_ctrl = ctrl.share()
+    if std.mem.replace(mut e.ext_ctrl, .Some(move ctrl)) is .Some(old) { agent.engine.ext.ExtCtrl.release(move old) }
+    let req = agent.engine.ext.TurnRequest {
+        backend,
+        model: model_name.clone(),
+        effort: e.core.effort.clone(),
+        native_id: e.ext_store.native_id(backend),
+        cwd: e.core.ground.cwd.clone(),
+        home: e.c.home.clone(),
+        session_id: e.core.session.clone(),
+        prompt: prompt.clone(),
+        system_prompt: sys_prompt,
+        system_extra: handoff,
+        mcp_config_path: mcp_cfg,
+        compact_only,
+        compact_focus: compact_focus.clone(),
+    }
+    let job = ExtTurnJob { req, ctrl: move child_ctrl, to: e.mail.sink() }
+    match std.sys.Thread.spawn(move job, rt.named("ext-turn"), { move j =>
+        let ExtTurnJob { req, ctrl, to } = move j
+        agent.engine.ext.run_turn(req, move ctrl, move to)
+    }) {
+        .Ok(t) => e.helpers.keep(move t)
+        .Err(err) => {
+            let ExtTurnJob { req, ctrl, to } = rt.arg_of(move err)
+            agent.engine.ext.run_turn(req, move ctrl, move to)
         }
     }
 }

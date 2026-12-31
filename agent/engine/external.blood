@@ -1,0 +1,916 @@
+/// First-class, on-the-fly hot-swappable native subscription backends for normal Bloodcode
+/// TUI & Desktop sessions (`claude:*`, `codex:*`, `agy:*`, `opencode:*`):
+///   - `claude:*`   -> Claude Agent SDK bidirectional `stream-json` stdio
+///   - `codex:*`    -> `codex app-server --stdio` JSON-RPC 2.0
+///   - `agy:*`      -> `agy acp --stdio` Agent Client Protocol
+///   - `opencode:*` -> `opencode acp` Agent Client Protocol
+///
+/// Streams native Bloodcode `protocol.Event`s (`Delta`, `Thinking`, `ToolStart`, `ToolOutput`,
+/// `ToolEnd`, `Permission`, `Settled`, `Question`, `Answered`, `Usage`, `Answer`, `Idle`),
+/// persists native session IDs + cross-backend handoff history in `external.json`, and supports
+/// switching backends mid-conversation via `/model` with zero lost context.
+namespace agent.engine.ext
+
+priv const PROBE_TIMEOUT_NS: u64 = 15 * rt.SECOND
+priv const TURN_TIMEOUT_NS: u64 = 180 * rt.SECOND
+priv const PERM_TIMEOUT_NS: u64 = 300 * rt.SECOND
+priv const MAX_HISTORY_TURNS: u64 = 12
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Backend {
+    Claude
+    Codex
+    Agy
+    OpenCode
+}
+
+pub fn backend_name(b: Backend) -> str {
+    match b {
+        .Claude => "claude"
+        .Codex => "codex"
+        .Agy => "agy"
+        .OpenCode => "opencode"
+    }
+}
+
+/// Parses a prefixed model ID (`claude:sonnet`, `codex:gpt-5.4`, `agy:gemini-3-pro`,
+/// `opencode:default`, or bare `claude`/`codex`/`agy`/`opencode`) into `(Backend, model_name)`.
+/// Plain Copilot model IDs return `.None`.
+pub fn parse_model(model_id: str) -> Option<(Backend, str)> {
+    let clean = text.trim(model_id).to_owned()
+    if clean == "" { return .None }
+    let low = text.lower(clean.clone())
+    if text.split_once(clean, ":") is .Some((left, right)) {
+        let b: Backend = match text.lower(text.trim(left).to_owned()) {
+            "claude" => .Claude
+            "codex" => .Codex
+            "agy" | "antigravity" => .Agy
+            "opencode" => .OpenCode
+            _ => return .None
+        }
+        let m = text.trim(right).to_owned()
+        return .Some((b, if text.lower(m.clone()) == "default" { "" } else { m }))
+    }
+    match low {
+        "claude" => .Some((.Claude, ""))
+        "codex" => .Some((.Codex, ""))
+        "agy" | "antigravity" => .Some((.Agy, ""))
+        "opencode" => .Some((.OpenCode, ""))
+        _ => .None
+    }
+}
+
+pub fn is_external(model_id: str) -> bool { parse_model(model_id) is .Some(_) }
+
+priv fn has_bin(name: str, path_env: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.exists(name)).ok() ?? false { return true }
+    for dir in std.text.split_views(path_env, ":") {
+        if dir == "" { continue }
+        let cand = std.path.join(dir.to_owned(), name)
+        if (try std.sys.Fs.exists(cand)).ok() ?? false { return true }
+    }
+    false
+}
+
+priv fn model_entry(id: str, name: str, ctx: u64, efforts: Vec<str>, def_eff: str) -> std.json.Value {
+    let eff_vals: Vec<std.json.Value> = [serde.string(e) for e in efforts]
+    serde.obj([
+        ("id", serde.string(id)),
+        ("name", serde.string(name)),
+        ("capabilities", serde.obj([
+            ("limits", serde.obj([("max_prompt_tokens", serde.num(ctx)), ("max_context_window_tokens", serde.num(ctx))])),
+        ])),
+        ("supportedReasoningEfforts", serde.list(eff_vals)),
+        ("defaultReasoningEffort", serde.string(def_eff)),
+        ("billing", serde.obj([])),
+    ])
+}
+
+/// Returns `ModelInfo`-compatible JSON objects for all installed native subscription backends.
+pub fn installed_models_json(path_env: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    if has_bin("claude", path_env) {
+        out.push(model_entry("claude:sonnet", "Claude Sonnet (Plan · SDK)", 200_000, ["low", "medium", "high", "max"], "medium"))
+        out.push(model_entry("claude:opus", "Claude Opus (Plan · SDK)", 200_000, ["low", "medium", "high", "max"], "high"))
+        out.push(model_entry("claude:haiku", "Claude Haiku (Plan · SDK)", 200_000, ["low", "medium", "high"], "low"))
+    }
+    if has_bin("codex", path_env) {
+        out.push(model_entry("codex:gpt-5.4", "Codex GPT-5.4 (Plan · app-server)", 400_000, ["low", "medium", "high"], "medium"))
+        out.push(model_entry("codex:gpt-5.4-mini", "Codex GPT-5.4 Mini (Plan · app-server)", 400_000, ["low", "medium", "high"], "low"))
+    }
+    if has_bin("agy", path_env) {
+        out.push(model_entry("agy:gemini-3-pro", "AGY Gemini 3 Pro (Plan · ACP)", 1_000_000, ["low", "medium", "high"], "medium"))
+        out.push(model_entry("agy:gemini-3-flash", "AGY Gemini 3 Flash (Plan · ACP)", 1_000_000, ["low", "medium", "high"], "low"))
+    }
+    if has_bin("opencode", path_env) {
+        out.push(model_entry("opencode:default", "OpenCode (ACP)", 200_000, [], ""))
+    }
+    out
+}
+
+/// Appends installed native subscription backend models into a `models.list` JSON payload.
+pub fn merge_models_json(raw_list: str, path_env: str) -> str needs { std.sys.Fs } {
+    let extra = installed_models_json(path_env)
+    if extra.is_empty() { return raw_list.clone() }
+    let root = (try serde.decode<std.json.Value>(raw_list)).ok() ?? serde.obj([("models", serde.list([]))])
+    let models: Vec<std.json.Value> = []
+    let seen: Set<str> = Set.new()
+    for m in root.list("models") {
+        let mid = m.text("id").to_owned()
+        if mid != "" { let _ = seen.insert(mid) }
+        models.push(m.to_owned())
+    }
+    for m in extra {
+        let mid = m.text("id").to_owned()
+        if mid != "" && !seen.contains(mid) {
+            let _ = seen.insert(mid)
+            models.push(m.clone())
+        }
+    }
+    serde.encode(serde.obj([("models", serde.list(models))]))
+}
+
+// ── Persisted Cross-Backend Session State ──────────────────────────────────────────────────
+
+@derive(serde.Json, Eq, Show)
+pub struct TurnPair {
+    pub backend: str = ""
+    pub user: str = ""
+    pub assistant: str = ""
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct ExternalStore {
+    pub claude_id: str = ""
+    pub codex_id: str = ""
+    pub agy_id: str = ""
+    pub opencode_id: str = ""
+    pub last_backend: str = ""
+    pub history: Vec<TurnPair> = []
+    pub pending_copilot_handoff: bool = false
+}
+
+priv fn store_path(home: str, session_id: str) -> str {
+    std.path.join(agent.session_dir(home, session_id), "external.json")
+}
+
+pub fn ExternalStore.load(home: str, session_id: str) -> ExternalStore needs { std.sys.Fs } {
+    if session_id == "" { return ExternalStore {} }
+    let .Some(raw) = agent.text_of_file(store_path(home, session_id)) else { return ExternalStore {} }
+    (try serde.decode<ExternalStore>(raw)).ok() ?? ExternalStore {}
+}
+
+pub fn ExternalStore.save(s: ExternalStore, home: str, session_id: str) needs { std.sys.Fs, rt.Errnos, rt.Owner } {
+    if session_id == "" { return }
+    let dir = agent.session_dir(home, session_id)
+    let _ = try rt.make_dirs(dir, 0o700)
+    let _ = try agent.write_whole(store_path(home, session_id), serde.encode(s))
+}
+
+pub fn ExternalStore.native_id(s: ExternalStore, b: Backend) -> str {
+    match b {
+        .Claude => s.claude_id.clone()
+        .Codex => s.codex_id.clone()
+        .Agy => s.agy_id.clone()
+        .OpenCode => s.opencode_id.clone()
+    }
+}
+
+pub fn ExternalStore.set_native_id(mut s: ExternalStore, b: Backend, id: str) {
+    if id == "" { return }
+    match b {
+        .Claude => s.claude_id = id.clone()
+        .Codex => s.codex_id = id.clone()
+        .Agy => s.agy_id = id.clone()
+        .OpenCode => s.opencode_id = id.clone()
+    }
+}
+
+pub fn ExternalStore.record_turn(mut s: ExternalStore, backend: str, user: str, assistant: str) {
+    s.last_backend = backend.clone()
+    s.history.push(TurnPair {
+        backend: backend.clone(),
+        user: text.cut(text.trim(user).to_owned(), 800),
+        assistant: text.cut(text.trim(assistant).to_owned(), 800),
+    })
+    while s.history.len() > MAX_HISTORY_TURNS {
+        let _ = s.history.try_remove(0)
+    }
+}
+
+/// Formats a compact `<conversation_handoff>` block when switching from another backend mid-chat.
+pub fn ExternalStore.handoff_for(s: ExternalStore, target_backend: str) -> str {
+    if s.last_backend == "" || s.last_backend == target_backend || s.history.is_empty() { return "" }
+    let out = "<conversation_handoff from=\"${s.last_backend}\">\n"
+    out.push("The user switched backends mid-conversation. Recent turns:\n")
+    let start = s.history.len().saturating_sub(6)
+    for i in start..s.history.len() {
+        let t = s.history[i]
+        out.push("[${t.backend}] User: ${text.one_line(t.user)}\n")
+        out.push("[${t.backend}] Assistant: ${text.one_line(t.assistant)}\n")
+    }
+    out.push("</conversation_handoff>\n")
+    out
+}
+
+// ── Live Turn Control Bridge ───────────────────────────────────────────────────────────────
+
+priv struct ExtCtrlState {
+    aborted: bool = false
+    pid: u64 = 0
+    perm_id: str = ""
+    perm_reply: Option<(protocol.Decision, str)> = .None
+    q_id: str = ""
+    q_reply: Option<str> = .None
+}
+
+pub linear struct ExtCtrl {
+    priv inner: std.sync.Shared<std.sync.Mutex<ExtCtrlState>>
+}
+
+pub fn ExtCtrl.new() -> ExtCtrl {
+    ExtCtrl { inner: std.sync.Shared.new_mutex(ExtCtrlState {}) }
+}
+
+pub fn ExtCtrl.share(c: ExtCtrl) -> ExtCtrl {
+    ExtCtrl { inner: c.inner.share() }
+}
+
+pub fn ExtCtrl.release(move c: ExtCtrl) {
+    let ExtCtrl { inner } = move c
+    std.sync.Shared.release_mutex(move inner)
+}
+
+pub fn ExtCtrl.set_pid(c: ExtCtrl, pid: u64) {
+    c.inner.with_mutex { mut st => st.pid = pid }
+}
+
+pub fn ExtCtrl.abort(c: ExtCtrl) needs { rt.World } {
+    let pid: u64 = c.inner.with_mutex { mut st =>
+        st.aborted = true
+        st.pid
+    }
+    if pid > 0 { rt.Terminals.hang_up(pid.to_i32()) }
+}
+
+pub fn ExtCtrl.is_aborted(c: ExtCtrl) -> bool {
+    c.inner.with_mutex { mut st => st.aborted }
+}
+
+pub fn ExtCtrl.ask_permission(c: ExtCtrl, id: str) -> Option<(protocol.Decision, str)> needs { std.sys.Clock } {
+    c.inner.with_mutex { mut st =>
+        st.perm_id = id.clone()
+        st.perm_reply = .None
+    }
+    let deadline = std.sys.Clock.now() + PERM_TIMEOUT_NS
+    while true {
+        let (done, res): (bool, Option<(protocol.Decision, str)>) = c.inner.with_mutex { mut st =>
+            if st.aborted { return (true, .None) }
+            if std.mem.replace(mut st.perm_reply, .None) is .Some(r) {
+                st.perm_id = ""
+                return (true, .Some(r))
+            }
+            (false, .None)
+        }
+        if done { return res }
+        if std.sys.Clock.now() >= deadline {
+            c.inner.with_mutex { mut st => st.perm_id = "" }
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(30i64))
+    }
+    .None
+}
+
+pub fn ExtCtrl.answer_permission(c: ExtCtrl, id: str, decision: protocol.Decision, feedback: str) -> bool {
+    c.inner.with_mutex { mut st =>
+        if st.perm_id == "" || (id != "" && st.perm_id != id) { return false }
+        st.perm_reply = .Some((decision, feedback.clone()))
+        true
+    }
+}
+
+pub fn ExtCtrl.ask_question(c: ExtCtrl, id: str) -> Option<str> needs { std.sys.Clock } {
+    c.inner.with_mutex { mut st =>
+        st.q_id = id.clone()
+        st.q_reply = .None
+    }
+    let deadline = std.sys.Clock.now() + PERM_TIMEOUT_NS
+    while true {
+        let (done, res): (bool, Option<str>) = c.inner.with_mutex { mut st =>
+            if st.aborted { return (true, .None) }
+            if std.mem.replace(mut st.q_reply, .None) is .Some(r) {
+                st.q_id = ""
+                return (true, .Some(r))
+            }
+            (false, .None)
+        }
+        if done { return res }
+        if std.sys.Clock.now() >= deadline {
+            c.inner.with_mutex { mut st => st.q_id = "" }
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(30i64))
+    }
+    .None
+}
+
+pub fn ExtCtrl.answer_question(c: ExtCtrl, id: str, text_val: str) -> bool {
+    c.inner.with_mutex { mut st =>
+        if st.q_id == "" || (id != "" && st.q_id != id) { return false }
+        st.q_reply = .Some(text_val.clone())
+        true
+    }
+}
+
+// ── MCP Config Builder ─────────────────────────────────────────────────────────────────────
+
+/// Writes a Claude-compatible `--mcp-config` JSON file containing enabled Bloodcode MCP servers
+/// plus `bloodcode-conductor` (`bloodcode conductor mcp`) when available.
+pub fn write_mcp_config(home: str, session_id: str, mcp: std.json.Value, off: agent.ServersOff, env: Map<str, str>) -> str needs { std.sys.Fs, rt.Errnos, rt.Owner } {
+    let servers: Vec<(str, std.json.Value)> = []
+    if mcp is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys.get(i).clone()
+            if off.has(name) { continue }
+            servers.push((name, values.get(i).clone()))
+        }
+    }
+    let bc_bin = env.lookup("BLOODCODE_BIN") ?? ""
+    if bc_bin == "" {
+        let path_env = env.lookup("PATH") ?? ""
+        for dir in std.text.split_views(path_env, ":") {
+            if dir == "" { continue }
+            let cand = std.path.join(dir.to_owned(), "bloodcode")
+            if (try std.sys.Fs.exists(cand)).ok() ?? false { bc_bin = cand; break }
+        }
+    }
+    if bc_bin != "" && !servers.any({ p => p.0 == "bloodcode-conductor" }) {
+        servers.push(("bloodcode-conductor", serde.obj([
+            ("command", serde.string(bc_bin)),
+            ("args", serde.list([serde.string("conductor"), serde.string("mcp")])),
+        ])))
+    }
+    if servers.is_empty() { return "" }
+    let dir = agent.session_dir(home, session_id)
+    let _ = try rt.make_dirs(dir, 0o700)
+    let path = std.path.join(dir, "ext_mcp.json")
+    let doc = serde.obj([("mcpServers", serde.obj(servers))])
+    if (try agent.write_whole(path, serde.encode(doc))).is_ok() { path } else { "" }
+}
+
+// ── Streaming Structured Turn Runners ──────────────────────────────────────────────────────
+
+pub struct TurnRequest {
+    pub backend: Backend
+    pub model: str = ""
+    pub effort: str = ""
+    pub native_id: str = ""
+    pub cwd: str = ""
+    pub home: str = ""
+    pub session_id: str = ""
+    pub prompt: str = ""
+    /// Full Bloodcode system prompt (replaces backend default via `--system-prompt` / `baseInstructions`).
+    pub system_prompt: str = ""
+    /// Cross-backend `<conversation_handoff>` context when switching backends mid-chat.
+    pub system_extra: str = ""
+    pub mcp_config_path: str = ""
+    pub compact_only: bool = false
+    pub compact_focus: str = ""
+}
+
+priv fn read_line_within(mut child: std.sys.IoChild, mut lines: protocol.Lines, until: u64, ctrl: ExtCtrl) -> Option<str> needs { std.sys.Clock } {
+    let r#buf = std.bytes.Bytes.new()
+    while true {
+        if ctrl.is_aborted() { return .None }
+        let ready = lines.take()
+        if !ready.is_empty() { return .Some(ready[0].clone()) }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        r#buf.clear()
+        let wait_ns = std.num.min(until - now, 250 * rt.MILLI)
+        match try child.read_stdout_within(mut r#buf, wait_ns) {
+            .Ok(0) => return .None
+            .Ok(_) => lines.feed(r#buf)
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+priv fn emit(to: std.sync.Sink<agent.engine.Said>, move ev: protocol.Event) {
+    agent.engine.say(to, agent.engine.Said.ext_event(ev))
+}
+
+priv fn finish(move to: std.sync.Sink<agent.engine.Said>, move ctrl: ExtCtrl, backend: str, native_id: str, user_text: str, answer_text: str, aborted: bool, error: str) {
+    ExtCtrl.release(move ctrl)
+    agent.engine.tell(move to, agent.engine.Said.ext_done(backend, native_id, user_text, answer_text, aborted, error))
+}
+
+pub fn run_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
+    match req.backend {
+        .Claude => run_claude_turn(req, move ctrl, move to)
+        .Codex => run_codex_turn(req, move ctrl, move to)
+        .Agy | .OpenCode => run_acp_turn(req, move ctrl, move to)
+    }
+}
+
+// ── 1. Claude Agent SDK Bidirectional stream-json ──────────────────────────────────────────
+
+/// Builds the `claude` Agent SDK CLI arguments, using `--system-prompt` for full replacement
+/// when `req.system_prompt` is provided.
+pub fn build_claude_args(req: TurnRequest) -> Vec<str> {
+    let args: Vec<str> = [
+        "claude", "-p",
+        "--input-format", "stream-json",
+        "--output-format", "stream-json",
+        "--include-partial-messages",
+        "--forward-subagent-text",
+        "--permission-prompts", "host",
+        "--permission-prompt-tool", "stdio",
+        "--verbose",
+    ]
+    if req.model != "" { args.push("--model"); args.push(req.model.clone()) }
+    if req.effort != "" { args.push("--effort"); args.push(req.effort.clone()) }
+    if req.native_id != "" { args.push("--resume"); args.push(req.native_id.clone()) }
+    if req.system_prompt != "" {
+        let full_sys = if req.system_extra != "" { "${req.system_prompt}\n\n${req.system_extra}" } else { req.system_prompt.clone() }
+        args.push("--system-prompt")
+        args.push(full_sys)
+    } else if req.system_extra != "" {
+        args.push("--append-system-prompt")
+        args.push(req.system_extra.clone())
+    }
+    if req.mcp_config_path != "" { args.push("--mcp-config"); args.push(req.mcp_config_path.clone()) }
+    args
+}
+
+priv fn run_claude_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
+    let cmd = std.sys.argv_command(build_claude_args(req))
+    if req.cwd != "" { cmd.cwd = req.cwd.clone() }
+
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return finish(move to, move ctrl, "claude", req.native_id, req.prompt, "", false, "claude SDK start failed: ${rt.io_told(e)}")
+    }
+    ctrl.set_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let until = start + TURN_TIMEOUT_NS
+    let active_sid = req.native_id.clone()
+
+    let init_req = "{\"type\":\"control_request\",\"request_id\":\"init-1\",\"request\":{\"subtype\":\"initialize\"}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "claude", active_sid, req.prompt, "", false, "claude initialize write failed")
+    }
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) {
+            let sid = v.text("session_id").to_owned()
+            if sid != "" { active_sid = sid }
+            if v.text("type") == "control_response" { break }
+        }
+    }
+
+    let user_content = if req.compact_only {
+        if text.trim(req.compact_focus) != "" { "/compact ${req.compact_focus}" } else { "/compact" }
+    } else {
+        req.prompt.clone()
+    }
+    let user_msg = serde.encode(serde.obj([
+        ("type", serde.string("user")),
+        ("message", serde.obj([("role", serde.string("user")), ("content", serde.string(user_content))])),
+    ]))
+    if (try child.write_all("$user_msg\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "claude", active_sid, req.prompt, "", false, "claude user message write failed")
+    }
+
+    let streamed = ""
+    let last_asst = ""
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else {
+            let ab = ctrl.is_aborted()
+            std.sys.IoChild.abort(move child)
+            let err = if ab { "" } else { "claude SDK turn timed out" }
+            return finish(move to, move ctrl, "claude", active_sid, req.prompt, if streamed != "" { streamed } else { last_asst }, ab, err)
+        }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        let sid = v.text("session_id").to_owned()
+        if sid != "" { active_sid = sid }
+        let ev_type = v.text("type").to_owned()
+
+        if ev_type == "stream_event" {
+            let ev = v.under("event")
+            if ev.text("type") == "content_block_delta" {
+                let d = ev.under("delta")
+                let dt = d.text("type")
+                if dt == "text_delta" {
+                    let chunk = d.text("text").to_owned()
+                    if chunk != "" {
+                        streamed.push(chunk.clone())
+                        emit(to, .Delta { text: chunk })
+                    }
+                } else if dt == "thinking_delta" {
+                    let th = d.text("thinking").to_owned()
+                    if th != "" { emit(to, .Thinking { text: th }) }
+                }
+            }
+        } else if ev_type == "assistant" {
+            let content = v.under("message").under("content")
+            if content.is_array() {
+                for i in 0..content.len() {
+                    let .Some(blk) = content.at_view(i) else { continue }
+                    let bt = blk.text("type")
+                    if bt == "tool_use" {
+                        let tid = blk.text("id").to_owned()
+                        let tname = blk.text("name").to_owned()
+                        let targs = text.cut(serde.encode(blk.under("input")), 240)
+                        emit(to, .ToolStart { id: tid, tool: tname, args: targs })
+                    } else if bt == "text" {
+                        let t = blk.text("text").to_owned()
+                        if t != "" { last_asst = t }
+                    }
+                }
+            }
+        } else if ev_type == "user" {
+            let content = v.under("message").under("content")
+            if content.is_array() {
+                for i in 0..content.len() {
+                    let .Some(blk) = content.at_view(i) else { continue }
+                    if blk.text("type") == "tool_result" {
+                        let tid = blk.text("tool_use_id").to_owned()
+                        let is_err = blk.flag("is_error")
+                        let out_s = text.cut(blk.text("content").to_owned(), 400)
+                        emit(to, .ToolEnd { id: tid, ok: !is_err, output: out_s, ms: 0 })
+                    }
+                }
+            }
+        } else if ev_type == "control_request" {
+            let req_id = v.text("request_id").to_owned()
+            let inner = v.under("request")
+            let sub = inner.text("subtype").to_owned()
+            if sub != "" && sub != "initialize" {
+                let tool = inner.text("tool_name").to_owned()
+                if tool == "" { tool = sub.clone() }
+                let inp = inner.under("input")
+                let detail = inp.text("command").to_owned()
+                if detail == "" { detail = inp.text("file_path").to_owned() }
+                if detail == "" { detail = text.cut(serde.encode(inp), 160) }
+                emit(to, .Permission { ask: Box.new(protocol.PermissionAsk { id: req_id.clone(), call: req_id.clone(), tool: tool.clone(), detail, why: "Claude Agent SDK requests tool permission" }) })
+                let ans = ctrl.ask_permission(req_id.clone())
+                let allowed = ans is .Some((dec, _)) && !(dec is .Deny)
+                let resp_inner = if allowed {
+                    let upd = if inp is .Null { serde.obj([]) } else { inp.clone() }
+                    serde.obj([("behavior", serde.string("allow")), ("updatedInput", upd)])
+                } else {
+                    let fb = if ans is .Some((_, f)) && f != "" { f } else { "Denied by user" }
+                    serde.obj([("behavior", serde.string("deny")), ("message", serde.string(fb))])
+                }
+                let resp = serde.encode(serde.obj([
+                    ("type", serde.string("control_response")),
+                    ("response", serde.obj([
+                        ("subtype", serde.string("success")),
+                        ("request_id", serde.string(req_id.clone())),
+                        ("response", resp_inner),
+                    ])),
+                ]))
+                let _ = try child.write_all("$resp\n")
+                emit(to, .Settled { id: req_id, allowed })
+            }
+        } else if ev_type == "result" {
+            let ok = !v.flag("is_error") && v.text("subtype") != "error"
+            let res_txt = v.text("result").to_owned()
+            let final_txt = if res_txt != "" { res_txt } else if streamed != "" { streamed } else { last_asst }
+            let u = v.under("usage")
+            let inp_t = u.num("input_tokens")
+            let out_t = u.num("output_tokens")
+            let cache_t = u.num("cache_read_input_tokens")
+            if inp_t > 0 || out_t > 0 {
+                emit(to, .Usage { context: inp_t + cache_t, limit: 200_000, compact_at: 0, input: inp_t, output: out_t, cached: cache_t, millicredits: 0, requests: 1, untold: 1 })
+            }
+            if final_txt != "" && ok {
+                emit(to, .Answer { text: final_txt.clone() })
+            }
+            std.sys.IoChild.abort(move child)
+            return finish(move to, move ctrl, "claude", active_sid, req.prompt, final_txt.clone(), false, if ok { "" } else if final_txt != "" { final_txt } else { "claude SDK error" })
+        }
+    }
+    let ab = ctrl.is_aborted()
+    std.sys.IoChild.abort(move child)
+    finish(move to, move ctrl, "claude", active_sid, req.prompt, streamed, ab, "")
+}
+
+// ── 2. Codex app-server --stdio JSON-RPC 2.0 ───────────────────────────────────────────────
+
+/// Builds `codex app-server` `thread/start` / `thread/resume` params with `baseInstructions`
+/// for full system prompt replacement and `developerInstructions` for cross-backend handoff.
+pub fn build_codex_thread_params(req: TurnRequest) -> std.json.Value {
+    let use_cwd = if req.cwd != "" { req.cwd.clone() } else { "." }
+    let tparams = serde.obj([
+        ("cwd", serde.string(use_cwd)),
+        ("approvalPolicy", serde.string("on-request")),
+        ("sandbox", serde.string("workspace-write")),
+    ])
+    if req.model != "" { serde.put_key(mut tparams, "model", serde.string(req.model.clone())) }
+    if req.system_prompt != "" { serde.put_key(mut tparams, "baseInstructions", serde.string(req.system_prompt.clone())) }
+    if req.system_extra != "" { serde.put_key(mut tparams, "developerInstructions", serde.string(req.system_extra.clone())) }
+    if req.native_id != "" { serde.put_key(mut tparams, "threadId", serde.string(req.native_id.clone())) }
+    tparams
+}
+
+priv fn run_codex_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
+    let cmd = std.sys.argv_command(["codex", "app-server", "--stdio"])
+    if req.cwd != "" { cmd.cwd = req.cwd.clone() }
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return finish(move to, move ctrl, "codex", req.native_id, req.prompt, "", false, "codex app-server start failed: ${rt.io_told(e)}")
+    }
+    ctrl.set_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let until = start + TURN_TIMEOUT_NS
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "codex", req.native_id, req.prompt, "", false, "codex initialize write failed")
+    }
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 1 { break }
+    }
+    let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n")
+
+    let tparams = build_codex_thread_params(req)
+    let tmethod = if req.native_id != "" { "thread/resume" } else { "thread/start" }
+    let treq = serde.encode(serde.obj([("jsonrpc", serde.string("2.0")), ("id", serde.num(2)), ("method", serde.string(tmethod)), ("params", tparams)]))
+    if (try child.write_all("$treq\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "codex", req.native_id, req.prompt, "", false, "codex thread open failed")
+    }
+    let active_tid = req.native_id.clone()
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 2 {
+            let tid = v.under("result").under("thread").text("id").to_owned()
+            if tid != "" { active_tid = tid }
+            break
+        }
+    }
+    if active_tid == "" {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "codex", active_tid, req.prompt, "", false, "codex app-server returned no thread id")
+    }
+
+    if req.compact_only {
+        let creq = serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")),
+            ("id", serde.num(3)),
+            ("method", serde.string("thread/compact/start")),
+            ("params", serde.obj([("threadId", serde.string(active_tid.clone()))])),
+        ]))
+        let _ = try child.write_all("$creq\n")
+        while true {
+            let .Some(line) = read_line_within(mut child, mut lines, start + 30 * rt.SECOND, ctrl) else { break }
+            if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && (v.num("id") == 3 || v.text("method") == "thread/compacted") { break }
+        }
+        emit(to, .Note { text: "Compacted Codex thread." })
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "codex", active_tid, "", "", false, "")
+    }
+
+    let turn_params = serde.obj([
+        ("threadId", serde.string(active_tid.clone())),
+        ("input", serde.list([serde.obj([("type", serde.string("text")), ("text", serde.string(req.prompt.clone()))])])),
+    ])
+    if req.model != "" { serde.put_key(mut turn_params, "model", serde.string(req.model.clone())) }
+    if req.effort != "" { serde.put_key(mut turn_params, "effort", serde.string(req.effort.clone())) }
+    let turn_req = serde.encode(serde.obj([("jsonrpc", serde.string("2.0")), ("id", serde.num(3)), ("method", serde.string("turn/start")), ("params", turn_params)]))
+    if (try child.write_all("$turn_req\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, "codex", active_tid, req.prompt, "", false, "codex turn/start write failed")
+    }
+
+    let collected = ""
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else {
+            let ab = ctrl.is_aborted()
+            std.sys.IoChild.abort(move child)
+            return finish(move to, move ctrl, "codex", active_tid, req.prompt, collected, ab, if ab { "" } else { "codex turn timed out" })
+        }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        let m = v.text("method").to_owned()
+        let p = v.under("params")
+        match m {
+            "item/agentMessage/delta" => {
+                let d = p.text("delta").to_owned()
+                if d != "" {
+                    collected.push(d.clone())
+                    emit(to, .Delta { text: d })
+                }
+            }
+            "item/reasoning/textDelta" | "item/reasoning/summaryTextDelta" => {
+                let d = p.text("delta").to_owned()
+                if d != "" { emit(to, .Thinking { text: d }) }
+            }
+            "item/started" => {
+                let it = p.under("item")
+                let iid = it.text("id").to_owned()
+                let itype = it.text("type").to_owned()
+                if itype == "commandExecution" || itype == "fileChange" || itype == "mcpToolCall" {
+                    let detail = it.text("command").to_owned()
+                    if detail == "" { detail = it.text("tool").to_owned() }
+                    emit(to, .ToolStart { id: iid, tool: itype, args: detail })
+                }
+            }
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                let d = p.text("delta").to_owned()
+                if d != "" { emit(to, .ToolOutput { id: p.text("itemId").to_owned(), text: d }) }
+            }
+            "item/completed" => {
+                let it = p.under("item")
+                let itype = it.text("type").to_owned()
+                if itype == "commandExecution" || itype == "fileChange" || itype == "mcpToolCall" {
+                    let ok = it.text("status") != "failed"
+                    emit(to, .ToolEnd { id: it.text("id").to_owned(), ok, output: text.cut(it.text("aggregatedOutput").to_owned(), 400), ms: 0 })
+                }
+            }
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "item/permissions/requestApproval" | "execCommandApproval" | "applyPatchApproval" => {
+                let req_id = v.under("id")
+                let pid = serde.encode(req_id)
+                let detail = p.text("command").to_owned()
+                if detail == "" { detail = p.text("reason").to_owned() }
+                if detail == "" { detail = p.text("grantRoot").to_owned() }
+                emit(to, .Permission { ask: Box.new(protocol.PermissionAsk { id: pid.clone(), call: pid.clone(), tool: m.clone(), detail, why: "Codex requests approval" }) })
+                let ans = ctrl.ask_permission(pid.clone())
+                let dec = match ans {
+                    .Some((.Always, _)) => "acceptForSession"
+                    .Some((.Once, _)) => "accept"
+                    _ => "decline"
+                }
+                let resp = serde.encode(serde.obj([
+                    ("jsonrpc", serde.string("2.0")),
+                    ("id", req_id.clone()),
+                    ("result", serde.obj([("decision", serde.string(dec))])),
+                ]))
+                let _ = try child.write_all("$resp\n")
+                emit(to, .Settled { id: pid, allowed: dec != "decline" })
+            }
+            "item/tool/requestUserInput" => {
+                let req_id = v.under("id")
+                let pid = serde.encode(req_id)
+                let qs = p.list("questions")
+                let qid = if !qs.is_empty() { qs[0].text("id").to_owned() } else { "default" }
+                let qtxt = if !qs.is_empty() { qs[0].text("question").to_owned() } else { "Codex requests input" }
+                let choices: Vec<protocol.Choice> = []
+                if !qs.is_empty() {
+                    for o in qs[0].list("options") { choices.push(protocol.Choice.new(o.text("label").to_owned(), o.text("description").to_owned())) }
+                }
+                emit(to, .Question { id: pid.clone(), text: qtxt, choices, fields: [], server: "codex" })
+                let reply_s = ctrl.ask_question(pid.clone()) ?? ""
+                let resp = serde.encode(serde.obj([
+                    ("jsonrpc", serde.string("2.0")),
+                    ("id", req_id.clone()),
+                    ("result", serde.obj([("answers", serde.obj([(qid, serde.obj([("answers", serde.list([serde.string(reply_s.clone())]))]))]))])),
+                ]))
+                let _ = try child.write_all("$resp\n")
+                emit(to, .Answered { id: pid, text: reply_s })
+            }
+            "turn/completed" => {
+                let turn = p.under("turn")
+                let st = text.lower(turn.text("status").to_owned())
+                let err = turn.under("error").text("message").to_owned()
+                let ok = st != "failed" && st != "cancelled" && err == ""
+                if ok && collected != "" { emit(to, .Answer { text: collected.clone() }) }
+                std.sys.IoChild.abort(move child)
+                return finish(move to, move ctrl, "codex", active_tid, req.prompt, collected, false, if ok { "" } else if err != "" { err } else { "codex turn $st" })
+            }
+            _ => {}
+        }
+    }
+    let ab = ctrl.is_aborted()
+    std.sys.IoChild.abort(move child)
+    finish(move to, move ctrl, "codex", active_tid, req.prompt, collected, ab, "")
+}
+
+// ── 3. ACP (agy acp --stdio / opencode acp) ────────────────────────────────────────────────
+
+priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
+    let bname = backend_name(req.backend)
+    let cmd = match req.backend {
+        .Agy => std.sys.argv_command(["agy", "acp", "--stdio"])
+        _ => std.sys.argv_command(["opencode", "acp"])
+    }
+    if req.cwd != "" { cmd.cwd = req.cwd.clone() }
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return finish(move to, move ctrl, bname, req.native_id, req.prompt, "", false, "$bname acp start failed: ${rt.io_told(e)}")
+    }
+    ctrl.set_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let until = start + TURN_TIMEOUT_NS
+
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, bname, req.native_id, req.prompt, "", false, "$bname acp initialize failed")
+    }
+    let _ = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl)
+
+    let use_cwd = if req.cwd != "" { req.cwd.clone() } else { "." }
+    let sess_req = if req.native_id != "" {
+        serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")), ("id", serde.num(2)), ("method", serde.string("session/load")),
+            ("params", serde.obj([("sessionId", serde.string(req.native_id.clone())), ("cwd", serde.string(use_cwd)), ("mcpServers", serde.list([]))])),
+        ]))
+    } else {
+        serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")), ("id", serde.num(2)), ("method", serde.string("session/new")),
+            ("params", serde.obj([("cwd", serde.string(use_cwd)), ("mcpServers", serde.list([]))])),
+        ]))
+    }
+    let _ = try child.write_all("$sess_req\n")
+    let active_sid = req.native_id.clone()
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 2 {
+            let sid = v.under("result").text("sessionId").to_owned()
+            if sid != "" { active_sid = sid }
+            break
+        }
+    }
+    if active_sid == "" {
+        std.sys.IoChild.abort(move child)
+        return finish(move to, move ctrl, bname, active_sid, req.prompt, "", false, "$bname acp returned no sessionId")
+    }
+
+    let full = req.prompt.clone()
+    let prefix = ""
+    if req.native_id == "" && req.system_prompt != "" {
+        prefix.push("<system_instructions>\n${req.system_prompt}\n</system_instructions>\n")
+    }
+    if req.system_extra != "" { prefix.push("${req.system_extra}\n") }
+    if prefix != "" { full = "$prefix$full" }
+    let preq = serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")), ("id", serde.num(3)), ("method", serde.string("session/prompt")),
+        ("params", serde.obj([
+            ("sessionId", serde.string(active_sid.clone())),
+            ("prompt", serde.list([serde.obj([("type", serde.string("text")), ("text", serde.string(full))])])),
+        ])),
+    ]))
+    let _ = try child.write_all("$preq\n")
+
+    let collected = ""
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else {
+            let ab = ctrl.is_aborted()
+            std.sys.IoChild.abort(move child)
+            return finish(move to, move ctrl, bname, active_sid, req.prompt, collected, ab, if ab { "" } else { "$bname acp turn timed out" })
+        }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        let m = v.text("method").to_owned()
+        if m == "session/update" {
+            let upd = v.under("params").under("update")
+            let chunk = upd.under("content").text("text").to_owned()
+            if chunk == "" { chunk = upd.text("delta").to_owned() }
+            if chunk != "" {
+                collected.push(chunk.clone())
+                emit(to, .Delta { text: chunk })
+            }
+        } else if m == "session/request_permission" {
+            let req_id = v.under("id")
+            let pid = serde.encode(req_id)
+            let p = v.under("params")
+            let title = p.under("toolCall").text("title").to_owned()
+            if title == "" { title = "Permission required" }
+            emit(to, .Permission { ask: Box.new(protocol.PermissionAsk { id: pid.clone(), call: pid.clone(), tool: bname.clone(), detail: title, why: "$bname requests permission" }) })
+            let ans = ctrl.ask_permission(pid.clone())
+            let opts = p.list("options")
+            let allowed = ans is .Some((dec, _)) && !(dec is .Deny)
+            let opt_id = if allowed && !opts.is_empty() {
+                let idx: u64 = if ans is .Some((.Always, _)) && opts.len() > 1 { 1 } else { 0 }
+                let oid = opts[idx].text("optionId").to_owned()
+                if oid == "" { opts[idx].text("id").to_owned() } else { oid }
+            } else { "" }
+            let outcome = if opt_id != "" {
+                serde.obj([("outcome", serde.string("selected")), ("optionId", serde.string(opt_id))])
+            } else {
+                serde.obj([("outcome", serde.string("cancelled"))])
+            }
+            let resp = serde.encode(serde.obj([("jsonrpc", serde.string("2.0")), ("id", req_id.clone()), ("result", serde.obj([("outcome", outcome)]))]))
+            let _ = try child.write_all("$resp\n")
+            emit(to, .Settled { id: pid, allowed })
+        } else if v.num("id") == 3 {
+            let err = v.under("error").text("message").to_owned()
+            if err == "" && collected != "" { emit(to, .Answer { text: collected.clone() }) }
+            std.sys.IoChild.abort(move child)
+            return finish(move to, move ctrl, bname, active_sid, req.prompt, collected, false, err)
+        }
+    }
+    let ab = ctrl.is_aborted()
+    std.sys.IoChild.abort(move child)
+    finish(move to, move ctrl, bname, active_sid, req.prompt, collected, ab, "")
+}
