@@ -1,0 +1,249 @@
+/// Official Agent Client Protocol (ACP) JSON-RPC 2.0 stdio client for subscription-backed
+/// agents ONLY (`agy acp --stdio` with `oauth-personal` Google subscription, and `opencode acp`
+/// with native OpenCode subscription). Never forces ACP on `claude` or `codex` so their native
+/// subscriptions and context windows are never downgraded.
+namespace server.conductor.acp
+
+priv const PROBE_TIMEOUT_NS: u64 = 10 * rt.SECOND
+priv const TURN_TIMEOUT_NS: u64 = 90 * rt.SECOND
+
+@derive(serde.Json, Eq, Show)
+pub struct AcpInfo {
+    pub name: str = ""
+    pub version: str = ""
+    pub supports_resume: bool = false
+    pub subscription_auth: bool = false
+    pub auth_methods: Vec<str> = []
+}
+
+/// Returns `true` ONLY for backends whose native ACP server uses subscription quota.
+pub fn uses_subscription_acp(d: protocol.DriverKind) -> bool {
+    match d {
+        .Agy | .OpenCode => true
+        .Copilot | .Claude | .Codex => false
+    }
+}
+
+/// Returns the `(program, args)` to launch a backend's native ACP stdio server.
+pub fn acp_command(d: protocol.DriverKind) -> Option<(str, Vec<str>)> {
+    match d {
+        .Agy => .Some(("agy", ["acp", "--stdio"]))
+        .OpenCode => .Some(("opencode", ["acp"]))
+        _ => .None
+    }
+}
+
+/// Parses an ACP `initialize` JSON-RPC `result` object into `AcpInfo`.
+pub fn parse_initialize_result(res: std.json.Value) -> AcpInfo {
+    let info = res.under("agentInfo")
+    let name = info.text("name").to_owned()
+    let version = info.text("version").to_owned()
+    let caps = res.under("agentCapabilities")
+    let sess_caps = caps.under("sessionCapabilities")
+    let supports_resume = caps.flag("loadSession") || caps.flag("load_session") || !(sess_caps.under("resume") is .Null) || !(sess_caps.under("load") is .Null)
+    let auth_methods: Vec<str> = []
+    let sub_auth = false
+    let methods = res.list("authMethods")
+    for m in methods {
+        let mid = m.text("id").to_owned()
+        if mid != "" {
+            auth_methods.push(mid.clone())
+            let low = text.lower(mid)
+            if low.contains("oauth") || low.contains("personal") || low.contains("login") || low.contains("google") {
+                sub_auth = true
+            }
+        }
+    }
+    if auth_methods.is_empty() { sub_auth = true }
+    AcpInfo { name, version, supports_resume, subscription_auth: sub_auth, auth_methods }
+}
+
+/// Extracts streamed assistant text from an ACP `session/update` notification `params` object.
+pub fn parse_update_chunk(params: std.json.Value) -> str {
+    let upd = params.under("update")
+    if !(upd is .Null) {
+        let c = upd.under("content")
+        let t1 = c.text("text")
+        if t1 != "" { return t1.to_owned() }
+        let d1 = upd.text("delta")
+        if d1 != "" { return d1.to_owned() }
+        let t2 = upd.text("text")
+        if t2 != "" { return t2.to_owned() }
+    }
+    let c2 = params.under("content")
+    let t3 = c2.text("text")
+    if t3 != "" { return t3.to_owned() }
+    ""
+}
+
+/// Extracts `(question, choices)` from an ACP `session/request_permission` request `params` object.
+pub fn parse_permission_request(params: std.json.Value) -> (str, Vec<str>) {
+    let tc = params.under("toolCall")
+    let q = tc.text("title").to_owned()
+    if q == "" { q = params.text("title").to_owned() }
+    if q == "" { q = "Permission required" }
+    let choices: Vec<str> = []
+    for opt in params.list("options") {
+        let lbl = opt.text("name").to_owned()
+        if lbl == "" { lbl = opt.text("label").to_owned() }
+        if lbl == "" { lbl = opt.text("kind").to_owned() }
+        if lbl != "" && !choices.contains(lbl) { choices.push(lbl) }
+    }
+    if choices.is_empty() { choices = ["Allow once", "Always allow", "Reject"] }
+    (q, choices)
+}
+
+priv fn read_line_within(mut child: std.sys.IoChild, mut lines: protocol.Lines, until: u64) -> Option<str> needs { std.sys.Clock } {
+    let r#buf = std.bytes.Bytes.new()
+    while true {
+        let ready = lines.take()
+        if !ready.is_empty() { return .Some(ready[0].clone()) }
+        let now = std.sys.Clock.now()
+        if now >= until { return .None }
+        r#buf.clear()
+        let n = child.read_stdout_within(mut r#buf, until - now) catch { _ => return .None }
+        if n == 0 { return .None }
+        lines.feed(r#buf)
+    }
+    .None
+}
+
+/// Probes an ACP server via a real `initialize` handshake and returns its capabilities & auth info.
+pub fn probe(d: protocol.DriverKind, cwd: str) -> Result<AcpInfo, str> needs { rt.World } {
+    let .Some((prog, args)) = acp_command(d) else { return .Err("${d.name()} does not use subscription ACP") }
+    let cmd = std.sys.argv_command([prog])
+    for a in args { cmd.args.push(a.clone()) }
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("failed to start ${d.name()} acp: ${rt.io_told(e)}")
+    }
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return .Err("failed to write ACP initialize")
+    }
+    let lines = protocol.Lines.new()
+    let until = std.sys.Clock.now() + PROBE_TIMEOUT_NS
+    let raw = read_line_within(mut child, mut lines, until)
+    std.sys.IoChild.abort(move child)
+    let .Some(line) = raw else { return .Err("${d.name()} acp timed out waiting for initialize") }
+    let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { return .Err("invalid ACP JSON response") }
+    .Ok(parse_initialize_result(v.under("result")))
+}
+
+/// Executes one structured turn over ACP (`initialize` -> `session/new` or `session/load` ->
+/// `session/prompt`), streaming `session/update` chunks and propagating `session/request_permission`.
+pub fn run_turn(
+    d: protocol.DriverKind,
+    session_id: str,
+    cwd: str,
+    prompt: str,
+    memory_block: str,
+    on_pid: u64 -> (),
+) -> server.conductor.drivers.TurnResult needs { rt.World } {
+    let .Some((prog, args)) = acp_command(d) else {
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "${d.name()} does not support subscription ACP" }
+    }
+    let cmd = std.sys.argv_command([prog])
+    for a in args { cmd.args.push(a.clone()) }
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "${d.name()} acp start failed: ${rt.io_told(e)}" }
+    }
+    on_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let until = start + TURN_TIMEOUT_NS
+
+    // 1. initialize
+    let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
+    if (try child.write_all(init_req)).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "ACP initialize write failed" }
+    }
+    let _ = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS)
+
+    // 2. session/load (if resuming) or session/new
+    let use_cwd = if cwd != "" { cwd.clone() } else { "." }
+    let sess_req = if session_id != "" {
+        serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")),
+            ("id", serde.num(2)),
+            ("method", serde.string("session/load")),
+            ("params", serde.obj([("sessionId", serde.string(session_id.clone())), ("cwd", serde.string(use_cwd.clone())), ("mcpServers", serde.list([]))])),
+        ]))
+    } else {
+        serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")),
+            ("id", serde.num(2)),
+            ("method", serde.string("session/new")),
+            ("params", serde.obj([("cwd", serde.string(use_cwd.clone())), ("mcpServers", serde.list([]))])),
+        ]))
+    }
+    if (try child.write_all("$sess_req\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "ACP session open failed" }
+    }
+    let active_sid = session_id.clone()
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 2 {
+            let sid = v.under("result").text("sessionId").to_owned()
+            if sid != "" { active_sid = sid }
+            break
+        }
+    }
+    if active_sid == "" {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "ACP server returned no sessionId" }
+    }
+
+    // 3. session/prompt
+    let full = if memory_block == "" { prompt.clone() } else { "$memory_block\n$prompt" }
+    let prompt_req = serde.encode(serde.obj([
+        ("jsonrpc", serde.string("2.0")),
+        ("id", serde.num(3)),
+        ("method", serde.string("session/prompt")),
+        ("params", serde.obj([
+            ("sessionId", serde.string(active_sid.clone())),
+            ("prompt", serde.list([serde.obj([("type", serde.string("text")), ("text", serde.string(full))])])),
+        ])),
+    ]))
+    if (try child.write_all("$prompt_req\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, error: "ACP session/prompt write failed" }
+    }
+
+    let collected = ""
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until) else {
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, text: collected, session_id: active_sid, error: "ACP turn timed out", latency_ms: ms }
+        }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        let m = v.text("method").to_owned()
+        if m == "session/update" {
+            let chunk = parse_update_chunk(v.under("params"))
+            if chunk != "" { collected.push(chunk) }
+        } else if m == "session/request_permission" {
+            let (q, choices) = parse_permission_request(v.under("params"))
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            return server.conductor.drivers.TurnResult { ok: true, event: .NeedsHuman, text: q, session_id: active_sid, choices, latency_ms: ms }
+        } else if v.num("id") == 3 {
+            std.sys.IoChild.abort(move child)
+            let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
+            if !(v.under("error") is .Null) {
+                let err_msg = v.under("error").text("message").to_owned()
+                return server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, text: collected, session_id: active_sid, error: if err_msg != "" { err_msg } else { "ACP prompt error" }, latency_ms: ms }
+            }
+            let ev = server.conductor.drivers.classify_event(collected)
+            return server.conductor.drivers.TurnResult { ok: true, event: ev, text: collected, session_id: active_sid, latency_ms: ms }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    server.conductor.drivers.TurnResult { ok: false, event: .NeedsHuman, session_id: active_sid, error: "ACP stream ended" }
+}

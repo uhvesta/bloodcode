@@ -9,6 +9,14 @@ namespace server.conductor
 /// Handles synchronous/fast Conductor RPC methods and returns JSON result.
 /// Expensive LLM routing (`router.send` fallback) and `langserve diff` gate (`conductor.gate`)
 /// can be run directly on a helper thread via `route_message` / `run_gate`.
+/// Background action to execute on the Hub's helper thread *after* the JSON-RPC reply is sent.
+pub enum BgAction {
+    None
+    WorkerTurn { ws_id: str, message: str }
+    PtySteps { shell_id: str, steps: Vec<Vec<u8>>, min_ms: u64, max_ms: u64 }
+    AttachShell { shell_id: str, ws_id: str, driver: protocol.DriverKind }
+}
+
 pub fn handle_rpc(
     shelf: server.Shelf,
     home: str,
@@ -21,8 +29,8 @@ pub fn handle_rpc(
     handle_rpc_async(shelf, home, env, live_sessions, method, p, now)?.0
 }
 
-/// Like `handle_rpc`, also returning an optional `(ws_id, message)` background worker turn to run
-/// on the caller's helper thread *after* the JSON-RPC reply has been sent.
+/// Like `handle_rpc`, also returning an optional `BgAction` (background worker turn or jittered
+/// live PTY keystroke sequence) to run on the caller's helper thread after replying.
 pub fn handle_rpc_async(
     shelf: server.Shelf,
     home: str,
@@ -31,8 +39,8 @@ pub fn handle_rpc_async(
     method: str,
     p: std.json.Value,
     now: u64,
-) -> (std.json.Value, Option<(str, str)>) needs { rt.World } fails { protocol.RpcError } {
-    let bg: Option<(str, str)> = .None
+) -> (std.json.Value, BgAction) needs { rt.World } fails { protocol.RpcError } {
+    let bg: BgAction = .None
     let val = handle_rpc_inner(shelf, home, env, live_sessions, method, p, now, mut bg)?
     (val, bg)
 }
@@ -45,7 +53,7 @@ priv fn handle_rpc_inner(
     method: str,
     p: std.json.Value,
     now: u64,
-    mut bg: Option<(str, str)>,
+    mut bg: BgAction,
 ) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
     match method {
         "manifest.list" => {
@@ -89,7 +97,7 @@ priv fn handle_rpc_inner(
             })?
             if spawn_req.start && !ws.is_remote() {
                 let first_msg = if text.trim(ws.goal) != "" { ws.goal.clone() } else { ws.title.clone() }
-                bg = .Some((ws.id.clone(), first_msg))
+                bg = .WorkerTurn { ws_id: ws.id.clone(), message: first_msg }
             }
             serde.to_value(ws)
         }
@@ -118,7 +126,7 @@ priv fn handle_rpc_inner(
                     let store = Store.load(home, live_sessions)
                     try store.set_state(w.id.clone(), .Working, "", "", now)
                 })?
-                bg = .Some((w.id.clone(), msg))
+                bg = .WorkerTurn { ws_id: w.id.clone(), message: msg }
                 serde.to_value(working)
             }
         }
@@ -142,13 +150,113 @@ priv fn handle_rpc_inner(
             let store = shelf.held(|| Store.load(home, live_sessions))
             let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
             let cmd = protocol.open_command_line(w.driver, w.model, w.effort, w.session_id)
+            let hooks_path = ""
+            if w.driver is .Claude {
+                let bc_bin = env.lookup("BLOODCODE_BIN") ?? (try rt.on_path("bloodcode", env.lookup("PATH") ?? "")).ok() ?? ""
+                if (try tui.write_claude_hooks_file_with(home, w.id, bc_bin)) is .Ok(hp) {
+                    hooks_path = hp.clone()
+                    cmd.push(" --settings ${protocol.shell_quote(hp)}")
+                }
+            }
             serde.obj([
                 ("id", serde.string(w.id)),
+                ("tier", serde.num(w.driver.tier().to_u64())),
                 ("command", serde.string(cmd)),
+                ("hooks_path", serde.string(hooks_path)),
                 ("cwd", serde.string(w.cwd)),
                 ("host", serde.string(w.host)),
                 ("session_id", serde.string(w.session_id)),
             ])
+        }
+        "conductor.attach_shell" => {
+            let id = p.text("id").to_owned()
+            let shell_id = p.text("shell_id").to_owned()
+            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.attach_shell requires \"id\"") }
+            let ws = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.attach_shell(id, shell_id, now)
+            })?
+            if ws.shell_id != "" {
+                bg = .AttachShell { shell_id: ws.shell_id.clone(), ws_id: ws.id.clone(), driver: ws.driver }
+            }
+            serde.to_value(ws)
+        }
+        "conductor.tui_send" => {
+            let id = p.text("id").to_owned()
+            let msg = p.text("message").to_owned()
+            if text.trim(id) == "" || text.trim(msg) == "" {
+                fail protocol.RpcError.bad("conductor.tui_send requires \"id\" and \"message\"")
+            }
+            let ws_opt = shelf.held(|| Store.load(home, live_sessions).get(id))
+            let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$id not found") }
+            let updated = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.clear_question(w.id.clone(), .Working, now)
+            })?
+            if w.shell_id != "" {
+                let (body, enter) = tui.encode_submission(msg, true)
+                bg = .PtySteps { shell_id: w.shell_id.clone(), steps: [body, enter], min_ms: tui.PASTE_ENTER_MIN_MS, max_ms: tui.PASTE_ENTER_MAX_MS }
+            } else {
+                bg = .WorkerTurn { ws_id: w.id.clone(), message: msg }
+            }
+            serde.to_value(updated)
+        }
+        "conductor.answer" => {
+            let id = p.text("id").to_owned()
+            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.answer requires \"id\"") }
+            let choice_opt: Option<u64> = if p.get_view("choice") is .Some(_) && p.num("choice") > 0 { .Some(p.num("choice")) } else { .None }
+            let text_reply = p.text("text").to_owned()
+            let ws_opt = shelf.held(|| Store.load(home, live_sessions).get(id))
+            let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$id not found") }
+            let updated = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.clear_question(w.id.clone(), .Working, now)
+            })?
+            if w.shell_id != "" {
+                let steps = tui.encode_answer_steps(choice_opt, text_reply, true)
+                bg = .PtySteps { shell_id: w.shell_id.clone(), steps, min_ms: tui.KEY_PACE_MIN_MS, max_ms: tui.KEY_PACE_MAX_MS }
+            } else {
+                let ans = if text_reply != "" { text_reply } else if choice_opt is .Some(n) { "Choice #$n" } else { "Approved" }
+                bg = .WorkerTurn { ws_id: w.id.clone(), message: ans }
+            }
+            serde.to_value(updated)
+        }
+        "conductor.hook_event" => {
+            let id = p.text("id").to_owned()
+            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.hook_event requires \"id\"") }
+            let ev = p.text("event").to_owned()
+            let prompt = p.text("prompt").to_owned()
+            let transcript = p.text("transcript_path").to_owned()
+            let choices = serde.texts_of(p.under("choices"))
+            let raw = p.text("raw").to_owned()
+            if ev == "" && raw != "" {
+                if tui.parse_hook_event(raw) is .Some((pev, pprompt, pchoices, ptrans)) {
+                    ev = pev
+                    if prompt == "" { prompt = pprompt }
+                    if choices.is_empty() { choices = pchoices }
+                    if transcript == "" { transcript = ptrans }
+                }
+            }
+            if ev == "PermissionRequest" || ev == "Notification" {
+                let q = if prompt != "" { prompt } else { "Needs human input" }
+                let ch: Vec<str> = if !choices.is_empty() { choices } else if ev == "PermissionRequest" { ["Allow once", "Always allow", "Deny"] } else { [] }
+                let ws = shelf.held(|| {
+                    let store = Store.load(home, live_sessions)
+                    try store.set_question(id, q, ch, now)
+                })?
+                serde.to_value(ws)
+            } else if ev == "Stop" {
+                let reply = if transcript != "" { tui.read_claude_transcript_last_reply(transcript) } else { prompt.clone() }
+                let ws = shelf.held(|| {
+                    let store = Store.load(home, live_sessions)
+                    let st = if (store.get(id.clone()).map({ move w => w.depth }) ?? 1) == 1 { protocol.WorkerState.ReadyForReview } else { protocol.WorkerState.Done }
+                    try store.finish_turn(id, "", st, "", reply.clone(), now)
+                })?
+                if reply != "" { memory.capture_handoff(home, ws.clone(), text.cut(text.one_line(reply), 300), now) }
+                serde.to_value(ws)
+            } else {
+                fail protocol.RpcError.bad("unknown hook event \"$ev\"")
+            }
         }
         "conductor.state" => {
             let id = p.text("id").to_owned()
@@ -263,11 +371,28 @@ priv fn handle_rpc_inner(
             for d in all {
                 items.push(serde.obj([
                     ("driver", serde.string(d.name())),
+                    ("tier", serde.num(d.tier().to_u64())),
+                    ("acp_subscription", serde.flag(acp.uses_subscription_acp(d))),
                     ("available", serde.flag(drivers.is_available_in(d, path_env))),
                     ("allowed", serde.flag(cfg.allows(d))),
                 ]))
             }
             serde.obj([("drivers", serde.list(items))])
+        }
+        "conductor.acp_probe" => {
+            let d_raw = p.text("driver").to_owned()
+            let .Some(dk) = protocol.DriverKind.parse(d_raw) else {
+                fail protocol.RpcError.bad("unknown driver \"$d_raw\"")
+            }
+            let info = match acp.probe(dk, p.text("cwd").to_owned()) {
+                .Ok(i) => i
+                .Err(e) => fail protocol.RpcError.failed(e)
+            }
+            serde.obj([
+                ("driver", serde.string(dk.name())),
+                ("info", serde.to_value(info)),
+                ("agy_native_available", serde.flag(dk is .Agy && agy_native.is_available(env))),
+            ])
         }
         "conductor.gate" => {
             let id = p.text("id").to_owned()
@@ -337,7 +462,7 @@ priv fn handle_rpc_inner(
             if !dry && !no_dispatch && receipt.target_id != "" && (receipt.action is .Direct | .Routed | .SpawnLead | .SpawnSub) {
                 let send_msg = if receipt.message != "" { receipt.message.clone() } else { msg.clone() }
                 if send_msg != "" && (receipt.host == "" || receipt.host == "local") {
-                    bg = .Some((receipt.target_id.clone(), send_msg))
+                    bg = .WorkerTurn { ws_id: receipt.target_id.clone(), message: send_msg }
                 }
             }
             serde.to_value(receipt)
@@ -966,11 +1091,99 @@ pub fn dispatch_worker_sync(
     }
     let fin: Result<protocol.Workstream, protocol.RpcError> = shelf.held(|| {
         let store = Store.load(home, [])
-        try store.finish_turn(w.id.clone(), res.session_id.clone(), next_state, reason, res.text.clone(), done_at)
+        let done_w = try store.finish_turn(w.id.clone(), res.session_id.clone(), next_state, reason.clone(), res.text.clone(), done_at)
+        if next_state is .NeedsHuman && !res.choices.is_empty() {
+            return try store.set_question(w.id.clone(), if reason != "" { reason } else { res.text.clone() }, res.choices.clone(), done_at)
+        }
+        done_w
     })
     let updated = fin?
     if res.ok && res.text != "" {
         memory.capture_handoff(home, updated.clone(), text.cut(text.one_line(res.text), 300), done_at)
     }
     updated
+}
+
+/// Applies an automatic live VT shadow-screen transition (`NeedsHuman` / `Busy` / `IdlePrompt`)
+/// emitted by a `TuiMonitor` on an attached Conductor PTY.
+pub fn apply_screen_event(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    ws_id: str,
+    state: tui.ScreenState,
+    snippet: str,
+    now: u64,
+) -> bool needs { rt.World } {
+    match state {
+        .NeedsHuman { question, choices } => {
+            let r = shelf.held(|| {
+                let store = Store.load(home, [])
+                try store.set_question(ws_id, question, choices, now)
+            })
+            r.is_ok()
+        }
+        .Busy => {
+            let changed = false
+            let _ = shelf.held(|| {
+                let store = Store.load(home, [])
+                if store.get(ws_id.clone()) is .Some(w) && !(w.state is .Working) {
+                    if (try store.clear_question(ws_id, .Working, now)).is_ok() { changed = true }
+                }
+            })
+            changed
+        }
+        .IdlePrompt => {
+            let (ws_opt, cfg) = shelf.held(|| {
+                let store = Store.load(home, [])
+                (store.get(ws_id.clone()), store.state.config.clone())
+            })
+            let .Some(w) = ws_opt else { return false }
+            let reply = snippet.clone()
+            if w.driver is .Codex {
+                let codex_reply = tui.find_latest_codex_session_reply(env.lookup("HOME") ?? "", w.cwd)
+                if codex_reply != "" { reply = codex_reply }
+            }
+            let (next_state, reason): (protocol.WorkerState, str) = if w.depth == 1 {
+                if cfg.langserve_gate && w.cwd != "" {
+                    let status = gate.run_with_env(w.cwd, env.lookup("PATH") ?? "", env.lookup("HOME") ?? "")
+                    match status {
+                        .Bounced { errors, summary } => {
+                            let next_b = w.bounce_count.saturating_add(1)
+                            let _ = shelf.held(|| {
+                                let st = Store.load(home, [])
+                                try st.set_gate(w.id.clone(), status.clone(), 1, now)
+                            })
+                            if next_b >= protocol.MAX_GATE_BOUNCES {
+                                (.NeedsHuman, "langserve diff failed $next_b times: $summary")
+                            } else {
+                                (.Working, gate.bounce_prompt(errors, summary, next_b))
+                            }
+                        }
+                        _ => {
+                            let _ = shelf.held(|| {
+                                let st = Store.load(home, [])
+                                try st.set_gate(w.id.clone(), status.clone(), 0, now)
+                            })
+                            (.ReadyForReview, "")
+                        }
+                    }
+                } else {
+                    (.ReadyForReview, "")
+                }
+            } else {
+                (.Done, "")
+            }
+            let updated = shelf.held(|| {
+                let store = Store.load(home, [])
+                try store.finish_turn(w.id.clone(), "", next_state, reason, reply.clone(), now)
+            })
+            if updated is .Ok(u) {
+                if reply != "" { memory.capture_handoff(home, u, text.cut(text.one_line(reply), 300), now) }
+                return true
+            }
+            false
+        }
+        .Unknown => false
+    }
 }

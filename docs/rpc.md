@@ -471,10 +471,15 @@ All Conductor methods execute off the Hub thread and persist atomically under `$
 | `conductor.state` | `id`, `state`, `reason`, `handoff` | Transitions state (`idle`/`working`/`needs_human`/`ready_for_review`/`done`/`failed`/`stopped`) and auto-captures 1-line `handoff` memory |
 | `conductor.peek` | `id` | Compact inline `PeekCard` snapshot without waking the worker |
 | `conductor.config` | `spec` (`driver:model`), `effort`, `max_depth`, `allowed_drivers` | Gets or updates Layer 0 Conductor backend/model, tunable `max_depth` (`0` = unlimited or `1..12`), and `allowed_drivers` allowlist (bidirectionally synced with `settings.json`) |
-| `conductor.drivers` | — | Reports installation (`available`) and allowlist (`allowed`) status of all 5 pluggable runtime drivers on this host |
+| `conductor.drivers` | — | Reports installation (`available`), allowlist (`allowed`), hybrid `tier`, and `acp_subscription` status of all 5 pluggable runtime drivers on this host |
+| `conductor.acp_probe` | `driver`, `cwd` | Runs a live ACP `initialize` handshake for subscription-backed ACP drivers (`agy`, `opencode`) and reports capabilities + `agy_native_available` |
 | `conductor.send` | `id`, `message`, `sync` | Dispatches a real structured turn to a worker backend (`bloodcode`/`claude`/`opencode`/`agy`/`codex`), capturing `session_id`, `last_reply`, handoff, and lifecycle state (sync or background) |
 | `conductor.stop` | `id` | Terminates an in-flight worker process (`pid`) and marks the workstream `stopped` |
-| `conductor.open_cmd` | `id` | Returns the resumed interactive TUI launch command line (`claude --resume ...`, `bloodcode --resume ...`, etc.) for a workstream |
+| `conductor.open_cmd` | `id` | Returns the resumed interactive TUI launch command line (`claude --resume ... --settings <hooks>`, `bloodcode --resume ...`, etc.) and driver tier (`1`/`2`/`3`) |
+| `conductor.attach_shell` | `id`, `shell_id` | Binds a live `server.Shells` PTY ID to a workstream for direct bracketed-paste, jittered keystroke delivery, and automatic live `vt.Terminal` shadow-screen parsing |
+| `conductor.tui_send` | `id`, `message` | Sends a prompt directly into an attached live TUI PTY using bracketed paste + CSPRNG jittered pause (`65–195ms`) + `\r` (falling back to headless resume if detached) |
+| `conductor.answer` | `id`, `choice`, `text` | Answers a propagated `NeedsHuman` permission/question prompt (writes jittered keystrokes into live PTY or resumes headless turn) |
+| `conductor.hook_event` | `id`, `event` (or `raw`), `prompt`, `choices`, `transcript_path` | Ingests Claude Code native hook callbacks (`PermissionRequest`, `Notification`, `Stop` — either pre-parsed or raw JSON from `bloodcode conductor hook <id>`) to propagate structured choices or clean JSONL transcript replies |
 | `conductor.gate` | `id` | Runs the silent `langserve diff` pre-review gate on a Layer 1 workstream (auto-bounces up to 3 times before escalating to `needs_human`) |
 | `conductor.link` | `id`, `deliverable`, `pr_name`, `pr_url`, `pr_state`, `intent_id`, `session_id`, `branch`, `steps_done`, `steps_total` | Links deliverable/outcome, PR, intent, session, branch, and checklist progress metadata to a workstream |
 | `conductor.board` | — | Returns a unified `BoardSnapshot` auto-joining `manifest`, `inbox`, `sessions`, `outcomes` (Intents + Layer 1 deliverables), and `pulls` (local + GitHub PRs) |

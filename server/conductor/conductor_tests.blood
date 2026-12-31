@@ -163,3 +163,117 @@ test "tunable conductor_max_depth allows deep nesting, unlimited mode, and sub-s
         assert stopped.text("state") == "stopped"
     }
 }
+
+test "3-tier TUI engine: CSPRNG jitter, vt.Terminal 2D grid parsing, bracketed paste, and Claude hooks" {
+    provide { rt.Real } {
+        // 1. OS CSPRNG truly random jitter stays within bounds and is non-constant
+        let seen: Set<u64> = Set.new()
+        for _ in 0..32 {
+            let d = server.conductor.tui.jittered_ms(server.conductor.tui.PASTE_ENTER_MIN_MS, server.conductor.tui.PASTE_ENTER_MAX_MS)
+            assert d >= 65 && d <= 195
+            seen.insert(d)
+        }
+        assert seen.len() > 1
+
+        // 2. vt.Terminal 2D grid parses real ANSI-colored Claude permission box + bracketed paste mode
+        let scr = server.conductor.tui.TuiScreen.new(100, 24)
+        scr.feed(std.bytes.of_str("\x1b[?2004h\x1b[2J\x1b[H\x1b[1;33mDo you want to proceed?\x1b[0m\r\n❯ 1. Yes\r\n  2. Yes, always allow\r\n  3. No\r\nEsc to cancel\r\n").view_of())
+        assert scr.bracketed_paste()
+        let st = server.conductor.tui.classify_screen(.Claude, scr)
+        assert st is .NeedsHuman { choices, .. } && choices == ["Yes", "Yes, always allow", "No"]
+
+        // 3. Codex [y/n] approval prompt -> NeedsHuman(["Yes", "No"])
+        let scr2 = server.conductor.tui.TuiScreen.new(100, 24)
+        scr2.feed(std.bytes.of_str("Allow command `npm test`? [y/n]\r\n").view_of())
+        let st2 = server.conductor.tui.classify_screen(.Codex, scr2)
+        assert st2 is .NeedsHuman { choices, .. } && choices == ["Yes", "No"]
+
+        // 4. Busy spinner -> Busy; Idle prompt -> IdlePrompt
+        let scr3 = server.conductor.tui.TuiScreen.new(100, 24)
+        scr3.feed(std.bytes.of_str("⠋ Thinking...\r\n").view_of())
+        assert server.conductor.tui.classify_screen(.Claude, scr3) == .Busy
+        let scr4 = server.conductor.tui.TuiScreen.new(100, 24)
+        scr4.feed(std.bytes.of_str("❯ \r\n").view_of())
+        assert server.conductor.tui.classify_screen(.Claude, scr4) == .IdlePrompt
+
+        // 5. Bracketed paste encoding separates paste body from \r enter
+        let (body, enter) = server.conductor.tui.encode_submission("line1\nline2", true)
+        assert std.text.from_utf8_lossy(body) == "\x1b[200~line1\nline2\x1b[201~" && enter == [13u8]
+        let steps = server.conductor.tui.encode_answer_steps(.Some(2), "", true)
+        assert steps.len() == 2 && std.text.from_utf8_lossy(steps[0]) == "2" && steps[1] == [13u8]
+
+        // 6. Claude hooks file + PermissionRequest -> NeedsHuman -> answer -> Stop transcript reply
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let shelf = server.Shelf.new()
+        defer server.Shelf.release(move shelf)
+        let ws = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.spawn", serde.to_value(protocol.SpawnRequest { title: "Claude task", driver: .Claude }), 1)?
+        let wid = ws.text("id").to_owned()
+        let open_info = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.open_cmd", serde.obj([("id", serde.string(wid.clone()))]), 2)?
+        assert open_info.num("tier") == 2 && open_info.text("command").contains("--settings")
+        let asked = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.hook_event", serde.obj([("id", serde.string(wid.clone())), ("event", serde.string("PermissionRequest")), ("prompt", serde.string("Allow bash(npm test)?"))]), 3)?
+        assert asked.text("state") == "needs_human" && serde.texts_of(asked.under("pending_choices")).len() == 3
+        let _ = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.attach_shell", serde.obj([("id", serde.string(wid.clone())), ("shell_id", serde.string("shell-99"))]), 4)?
+        let (ans_val, bg) = server.conductor.handle_rpc_async(shelf, home, Map.new(), [], "conductor.answer", serde.obj([("id", serde.string(wid.clone())), ("choice", serde.num(1))]), 5)?
+        assert ans_val.text("state") == "working" && bg is .PtySteps { shell_id, .. } && shell_id == "shell-99"
+        let tpath = std.path.join(home, "transcript.jsonl")
+        agent.write_whole(tpath, "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"All 42 tests pass.\"}]}}\n")?
+        let done_ws = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.hook_event", serde.obj([("id", serde.string(wid)), ("event", serde.string("Stop")), ("transcript_path", serde.string(tpath))]), 6)?
+        assert done_ws.text("state") == "ready_for_review" && done_ws.text("last_reply") == "All 42 tests pass."
+
+        // 7. Subscription-quota ACP policy & wire parsers + agy_native availability
+        assert server.conductor.acp.uses_subscription_acp(.Agy) && server.conductor.acp.uses_subscription_acp(.OpenCode)
+        assert !server.conductor.acp.uses_subscription_acp(.Claude) && !server.conductor.acp.uses_subscription_acp(.Codex)
+        let init_json = "{\"agentInfo\":{\"name\":\"Antigravity ACP Server\",\"version\":\"1.6.7\"},\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"resume\":{}}},\"authMethods\":[{\"id\":\"oauth-personal\",\"name\":\"Continue with Google\"}]}"
+        let info = server.conductor.acp.parse_initialize_result(serde.decode<std.json.Value>(init_json) ?? std.json.Value.Null)
+        assert info.name == "Antigravity ACP Server" && info.version == "1.6.7" && info.supports_resume && info.subscription_auth && info.auth_methods.contains("oauth-personal")
+        let perm_json = "{\"toolCall\":{\"title\":\"Run cargo test\"},\"options\":[{\"name\":\"Allow once\"},{\"name\":\"Always allow\"},{\"name\":\"Reject\"}]}"
+        let (pq, pch) = server.conductor.acp.parse_permission_request(serde.decode<std.json.Value>(perm_json) ?? std.json.Value.Null)
+        assert pq == "Run cargo test" && pch == ["Allow once", "Always allow", "Reject"]
+        let upd_json = "{\"update\":{\"content\":{\"text\":\"Hello from ACP\"}}}"
+        assert server.conductor.acp.parse_update_chunk(serde.decode<std.json.Value>(upd_json) ?? std.json.Value.Null) == "Hello from ACP"
+        let empty_env: Map<str, str> = Map.new()
+        assert !server.conductor.agy_native.is_available(empty_env)
+        let agy_env: Map<str, str> = Map.new()
+        agy_env.insert("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:4400")
+        agy_env.insert("ANTIGRAVITY_CSRF_TOKEN", "tok-123")
+        assert server.conductor.agy_native.is_available(agy_env)
+
+        // 8. Live TuiMonitor lifecycle: startup IdlePrompt suppressed -> Busy -> NeedsHuman -> Busy -> IdlePrompt with snippet
+        let mon = server.conductor.tui.TuiMonitor.new("1", .Claude, 100, 24)
+        mon.feed_with_quiesce(std.bytes.of_str("Welcome to Claude Code\r\n❯ "), 1_000, 500)
+        assert mon.poll_settled(1_200) is .None
+        // Startup IdlePrompt must NOT emit a premature ReadyForReview/Done transition
+        assert mon.poll_settled(1_600) is .None
+        mon.feed_with_quiesce(std.bytes.of_str("\x1b[2J\x1b[H⠋ Thinking... (esc to interrupt)\r\n"), 2_000, 500)
+        let ev_busy = mon.poll_settled(2_600)
+        assert ev_busy is .Some((.Busy, _))
+        mon.feed_with_quiesce(std.bytes.of_str("\x1b[2J\x1b[HDo you want to run bash?\r\n❯ 1. Yes\r\n  2. No\r\n"), 3_000, 500)
+        let ev_ask = mon.poll_settled(3_600)
+        assert ev_ask is .Some((.NeedsHuman { choices, .. }, _)) && choices == ["Yes", "No"]
+        mon.feed_with_quiesce(std.bytes.of_str("\x1b[2J\x1b[H⠙ Running tests... (esc to interrupt)\r\n"), 4_000, 500)
+        assert mon.poll_settled(4_600) is .Some((.Busy, _))
+        mon.feed_with_quiesce(std.bytes.of_str("\x1b[2J\x1b[HFixed the race condition in auth.blood.\r\nAll tests pass.\r\n❯ "), 5_000, 500)
+        let ev_done = mon.poll_settled(5_600)
+        assert ev_done is .Some((.IdlePrompt, snip)) && snip.contains("Fixed the race condition") && !snip.contains("❯")
+
+        // 9. Codex on-disk rollout JSONL reply reader
+        let codex_file = std.path.join(home, "rollout-test.jsonl")
+        agent.write_whole(codex_file, "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/tmp/repo\"}}\n{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Patched mutex.\"}]}}\n{\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\",\"message\":\"Final Codex answer.\"}}\n")?
+        assert server.conductor.tui.read_codex_session_last_reply(codex_file) == "Final Codex answer."
+
+        // 10. Executable Claude hooks file + raw JSON ingestion via conductor.hook_event
+        let cfg_with_bin = server.conductor.tui.write_claude_hooks_file_with(home, "4.2", "/usr/local/bin/bloodcode")?
+        let cfg_text = agent.text_of_file(cfg_with_bin) ?? ""
+        assert cfg_text.contains("conductor hook") && cfg_text.contains("4.2")
+        let ws2 = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.spawn", serde.to_value(protocol.SpawnRequest { title: "Raw hook task", driver: .Claude }), 10)?
+        let wid2 = ws2.text("id").to_owned()
+        let raw_perm = "{\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\",\"message\":\"Run cargo test?\"}"
+        let asked2 = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.hook_event", serde.obj([("id", serde.string(wid2.clone())), ("raw", serde.string(raw_perm))]), 11)?
+        assert asked2.text("state") == "needs_human" && asked2.text("waiting_reason") == "Run cargo test?"
+        let raw_stop = "{\"hook_event_name\":\"Stop\",\"transcript_path\":\"$tpath\"}"
+        let done2 = server.conductor.handle_rpc(shelf, home, Map.new(), [], "conductor.hook_event", serde.obj([("id", serde.string(wid2)), ("raw", serde.string(raw_stop))]), 12)?
+        assert done2.text("state") == "ready_for_review" && done2.text("last_reply") == "All 42 tests pass."
+    }
+}

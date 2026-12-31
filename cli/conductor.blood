@@ -5,12 +5,43 @@ namespace cli.conductor
 pub fn run(h: cli.Here, args: Vec<str>, json_out: bool) needs { cli.Front } fails { cli.Stop } {
     let sub = if args.is_empty() { "status" } else { args[0].clone() }
     let rest: Vec<str> = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    if sub == "hook" {
+        run_hook(h, rest)?
+        return
+    }
     let c = client.join(.Here { home: h.config.home.clone(), program: cli.server.program() }, .None, false, "") catch { e => fail cli.fell(e.text()) }
     let res: Result<str, cli.Stop> = try { dispatch(c, h.cwd, sub, rest, json_out)? }
     client.Client.end(move c)
     match res {
         .Ok(out) => if out != "" { cli.put(text.trim_end(out).to_owned()) }
         .Err(why) => fail why.clone()
+    }
+}
+
+/// Event-driven Claude Code hook receiver: reads raw hook JSON from stdin, appends it to
+/// `$home/conductor/hooks/ws-<id>.events.jsonl`, and pushes `conductor.hook_event` to the
+/// local daemon without blocking Claude if the daemon is offline.
+priv fn run_hook(h: cli.Here, rest: Vec<str>) needs { cli.Front } fails { cli.Stop } {
+    if rest.is_empty() { fail cli.misused("usage: bloodcode conductor hook <workstream_id>") }
+    let ws_id = protocol.normalize_ws_id(rest[0].clone())
+    let raw = cli.read_in() catch { _ => "" }
+    let trimmed = text.trim(raw).to_owned()
+    if trimmed == "" { return }
+    let dir = std.path.join(std.path.join(h.config.home, "conductor"), "hooks")
+    if (try rt.make_dirs(dir, 0o700)).is_ok() {
+        let safe_id = ws_id.replace(".", "_")
+        let events_file = std.path.join(dir, "ws-$safe_id.events.jsonl")
+        if (try rt.open_mode(events_file, .Append, 0o600)) is .Ok(fd) {
+            let _ = try std.sys.Fs.write_all(fd, "$trimmed\n")
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    if (try client.join(.Here { home: h.config.home.clone(), program: cli.server.program() }, .None, false, "")) is .Ok(c) {
+        let _ = try c.call_within("conductor.hook_event", serde.obj([
+            ("id", serde.string(ws_id)),
+            ("raw", serde.string(trimmed)),
+        ]), 1500 * rt.MILLI)
+        client.Client.end(move c)
     }
 }
 
@@ -274,6 +305,31 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             let w = serde.from_value<protocol.Workstream>(v) catch { e => fail cli.fell(serde.text(e)) }
             "Stopped #${w.id} [${w.state.label()}]"
         }
+        "answer" => {
+            if rest.is_empty() { fail cli.misused("usage: bloodcode conductor answer <id> [--choice <N>] [text...]") }
+            let id = protocol.normalize_ws_id(rest[0].clone())
+            let choice: u64 = 0
+            let words: Vec<str> = []
+            let i: u64 = 1
+            while i < rest.len() {
+                if rest[i] == "--choice" && i + 1 < rest.len() {
+                    choice = std.num.parse_u64(rest[i + 1]) catch { _ => 0 }
+                    i += 2
+                } else {
+                    words.push(rest[i].clone())
+                    i += 1
+                }
+            }
+            let payload = serde.obj([
+                ("id", serde.string(id)),
+                ("choice", serde.num(choice)),
+                ("text", serde.string(std.text.join(words, " "))),
+            ])
+            let v = c.call("conductor.answer", payload) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let w = serde.from_value<protocol.Workstream>(v) catch { e => fail cli.fell(serde.text(e)) }
+            "Answered #${w.id} -> [${w.state.label()}]"
+        }
         "inbox" | "queue" => {
             let v = c.call("inbox.list", serde.none()) catch { e => fail cli.fell(e.text()) }
             if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
@@ -400,9 +456,19 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
             for d in v.list("drivers") {
                 let avail = if d.flag("available") { "installed" } else { "missing" }
                 let allow = if d.flag("allowed") { "allowed" } else { "blocked by conductor_drivers" }
-                out.push("  ${d.text("driver")}: $avail ($allow)\n")
+                let tier = d.num("tier")
+                let acp_tag = if d.flag("acp_subscription") { " · ACP sub" } else { "" }
+                out.push("  ${d.text("driver")} [tier $tier$acp_tag]: $avail ($allow)\n")
             }
             out
+        }
+        "probe" => {
+            let drv = if rest.is_empty() { "agy" } else { rest[0].clone() }
+            let v = c.call("conductor.acp_probe", serde.obj([("driver", serde.string(drv)), ("cwd", serde.string(cwd))])) catch { e => fail cli.fell(e.text()) }
+            if json_out { return std.json.format_pretty(std.json.encode(v)) ?? "" }
+            let info = v.under("info")
+            let auths = std.text.join(serde.texts_of(info.under("auth_methods")), ", ")
+            "ACP ${v.text("driver")}: ${info.text("name")} ${info.text("version")} (subscription_auth=${info.flag("subscription_auth")}, resume=${info.flag("supports_resume")}, auth=[$auths], agy_native=${v.flag("agy_native_available")})"
         }
         "gate" => {
             if rest.is_empty() { fail cli.misused("usage: bloodcode conductor gate <workstream_id>") }
@@ -434,6 +500,6 @@ priv fn dispatch(c: client.Client, cwd: str, sub: str, rest: Vec<str>, json_out:
                 fail cli.misused("usage: bloodcode conductor memory [list | add <lesson|decision|handoff> <text>]")
             }
         }
-        _ => fail cli.misused("unknown conductor command \"$sub\" (try board, sessions, deliverables, prs, link, sync, status, send, inbox, next, peek, spawn, sub, search, config, drivers, gate, undo, memory)")
+        _ => fail cli.misused("unknown conductor command \"$sub\" (try board, sessions, deliverables, prs, link, sync, status, send, stop, answer, probe, hook, inbox, next, peek, spawn, sub, search, config, drivers, gate, undo, memory)")
     }
 }
