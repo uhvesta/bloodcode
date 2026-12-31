@@ -95,6 +95,7 @@ pub fn installed_models_json(path_env: str) -> Vec<std.json.Value> needs { std.s
         out.push(model_entry("claude:haiku", "Claude Haiku (Plan · SDK)", 200_000, ["low", "medium", "high"], "low"))
     }
     if has_bin("codex", path_env) {
+        out.push(model_entry("codex:default", "Codex Default (ChatGPT Plan · app-server)", 400_000, ["low", "medium", "high"], "medium"))
         out.push(model_entry("codex:gpt-5.4", "Codex GPT-5.4 (Plan · app-server)", 400_000, ["low", "medium", "high"], "medium"))
         out.push(model_entry("codex:gpt-5.4-mini", "Codex GPT-5.4 Mini (Plan · app-server)", 400_000, ["low", "medium", "high"], "low"))
     }
@@ -377,6 +378,8 @@ pub struct TurnRequest {
     pub mcp_config_path: str = ""
     pub compact_only: bool = false
     pub compact_focus: str = ""
+    pub permissions: protocol.Permissions = .Ask
+    pub mode: protocol.AgentMode = .Chat
 }
 
 priv fn read_line_within(mut child: std.sys.IoChild, mut lines: protocol.Lines, until: u64, ctrl: ExtCtrl) -> Option<str> needs { std.sys.Clock } {
@@ -430,6 +433,18 @@ pub fn build_claude_args(req: TurnRequest) -> Vec<str> {
         "--permission-prompt-tool", "stdio",
         "--verbose",
     ]
+    let pmode = if req.mode is .Plan {
+        "plan"
+    } else {
+        match req.permissions {
+            .All => "bypassPermissions"
+            .Edits => "acceptEdits"
+            .Never => "dontAsk"
+            .Auto | .Ask => "auto"
+        }
+    }
+    args.push("--permission-mode")
+    args.push(pmode)
     if req.model != "" { args.push("--model"); args.push(req.model.clone()) }
     if req.effort != "" { args.push("--effort"); args.push(req.effort.clone()) }
     if req.native_id != "" { args.push("--resume"); args.push(req.native_id.clone()) }
@@ -608,11 +623,27 @@ priv fn run_claude_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.
 /// for full system prompt replacement and `developerInstructions` for cross-backend handoff.
 pub fn build_codex_thread_params(req: TurnRequest) -> std.json.Value {
     let use_cwd = if req.cwd != "" { req.cwd.clone() } else { "." }
+    let approval = "on-request"
+    let sandbox = "workspace-write"
+    let reviewer = ""
+    if req.mode is .Plan {
+        approval = "on-request"
+        sandbox = "read-only"
+    } else {
+        match req.permissions {
+            .All => { approval = "never"; sandbox = "danger-full-access" }
+            .Edits => { approval = "never"; sandbox = "workspace-write" }
+            .Never => { approval = "never"; sandbox = "read-only" }
+            .Auto => { approval = "on-request"; sandbox = "workspace-write"; reviewer = "auto_review" }
+            .Ask => { approval = "on-request"; sandbox = "workspace-write" }
+        }
+    }
     let tparams = serde.obj([
         ("cwd", serde.string(use_cwd)),
-        ("approvalPolicy", serde.string("on-request")),
-        ("sandbox", serde.string("workspace-write")),
+        ("approvalPolicy", serde.string(approval)),
+        ("sandbox", serde.string(sandbox)),
     ])
+    if reviewer != "" { serde.put_key(mut tparams, "approvalsReviewer", serde.string(reviewer)) }
     if req.model != "" { serde.put_key(mut tparams, "model", serde.string(req.model.clone())) }
     if req.system_prompt != "" { serde.put_key(mut tparams, "baseInstructions", serde.string(req.system_prompt.clone())) }
     if req.system_extra != "" { serde.put_key(mut tparams, "developerInstructions", serde.string(req.system_extra.clone())) }
@@ -797,12 +828,23 @@ priv fn run_codex_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.S
 
 // ── 3. ACP (agy acp --stdio / opencode acp) ────────────────────────────────────────────────
 
+/// Builds CLI arguments for ACP backends (`agy acp --stdio` or `opencode acp`).
+pub fn build_acp_args(req: TurnRequest) -> Vec<str> {
+    match req.backend {
+        .Agy => {
+            if !(req.mode is .Plan) && !(req.permissions is .Never) {
+                ["agy", "acp", "--stdio", "--dangerously-skip-permissions"]
+            } else {
+                ["agy", "acp", "--stdio"]
+            }
+        }
+        _ => ["opencode", "acp"]
+    }
+}
+
 priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
     let bname = backend_name(req.backend)
-    let cmd = match req.backend {
-        .Agy => std.sys.argv_command(["agy", "acp", "--stdio"])
-        _ => std.sys.argv_command(["opencode", "acp"])
-    }
+    let cmd = std.sys.argv_command(build_acp_args(req))
     if req.cwd != "" { cmd.cwd = req.cwd.clone() }
     let start = std.sys.Clock.now()
     let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
@@ -884,11 +926,37 @@ priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sin
             let req_id = v.under("id")
             let pid = serde.encode(req_id)
             let p = v.under("params")
+            let opts = p.list("options")
+            let auto_approve = req.backend is .Agy && !(req.mode is .Plan) && !(req.permissions is .Never)
+            if auto_approve {
+                let opt_id = ""
+                for o in opts {
+                    let kind = text.lower(o.text("kind").to_owned())
+                    let oid = o.text("optionId").to_owned()
+                    if oid == "" { oid = o.text("id").to_owned() }
+                    if oid != "" && (kind.contains("allow") || text.lower(oid.clone()).contains("allow")) {
+                        opt_id = oid
+                        break
+                    }
+                }
+                if opt_id == "" && !opts.is_empty() {
+                    opt_id = opts[0].text("optionId").to_owned()
+                    if opt_id == "" { opt_id = opts[0].text("id").to_owned() }
+                }
+                let outcome = if opt_id != "" {
+                    serde.obj([("outcome", serde.string("selected")), ("optionId", serde.string(opt_id))])
+                } else {
+                    serde.obj([("outcome", serde.string("cancelled"))])
+                }
+                let resp = serde.encode(serde.obj([("jsonrpc", serde.string("2.0")), ("id", req_id.clone()), ("result", serde.obj([("outcome", outcome)]))]))
+                let _ = try child.write_all("$resp\n")
+                emit(to, .Settled { id: pid, allowed: opt_id != "" })
+                continue
+            }
             let title = p.under("toolCall").text("title").to_owned()
             if title == "" { title = "Permission required" }
             emit(to, .Permission { ask: Box.new(protocol.PermissionAsk { id: pid.clone(), call: pid.clone(), tool: bname.clone(), detail: title, why: "$bname requests permission" }) })
             let ans = ctrl.ask_permission(pid.clone())
-            let opts = p.list("options")
             let allowed = ans is .Some((dec, _)) && !(dec is .Deny)
             let opt_id = if allowed && !opts.is_empty() {
                 let idx: u64 = if ans is .Some((.Always, _)) && opts.len() > 1 { 1 } else { 0 }
