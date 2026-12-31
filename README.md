@@ -134,7 +134,7 @@ What only reads is a short list: looking at files and folders (`cat`, `ls`, `hea
 |---|---|
 | Enter, Shift-Enter or Ctrl-J | Send, new line |
 | Esc | Closes what you opened. A click anywhere in it closes it too. In a list that was opened from another one it goes back to that one, and from a sub-agent or a command to the chat, while that works on. |
-| Down | At the end of the message: goes to [what is working](#what-is-at-work). Enter opens one, x stops it, and Up from the first one or Esc goes back to typing |
+| Down | At the end of the message: goes to [what is working](#what-is-at-work). Enter opens one, x stops it and then takes it out of the list, and Up from the first one or Esc goes back to typing |
 | Esc twice, Ctrl-C | Close the side chat, or stop the model or a command that you run with `!`. The first Esc only says what the second one stops. What waits is held, and goes along with your next message; only your own stop holds it. With nothing working Esc twice goes back to an earlier message, or empties the box if something is typed, and Up brings that back |
 | `1`, `2`, `3`, or Up, Down and Enter | Answer a question. No letter does: what you type goes to the model with a no, or as your own answer. Only the word yes or ok by itself is a yes |
 | Tab, Left and Right in a question | Add words to the answer, such as what else to do; for how long it holds |

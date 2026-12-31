@@ -338,7 +338,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/delete` · delete this chat for good | x | x | x |
 | `/rename NAME` · name this chat | x | x | x |
 | `/export [FILE]` · write the conversation to a Markdown file | x | x | x |
-| `/tasks` · what is working, each with its kind, what it does and for how long; x stops one, Enter opens the agent, or the command with its output. In the terminal it shows all of the list under the message | x | x | x |
+| `/tasks` · what is working, each with its kind, what it does and for how long; x stops one and takes out one that has ended, Enter opens the agent, or the command with its output. In the terminal it shows all of the list under the message | x | x | x |
 | `/every TIME MESSAGE` · send a message again and again, such as /every 10m | x | x | x |
 | `/after TIME MESSAGE` · send a message once, later | x | x | x |
 | `/schedules` · messages that are sent later | x | x | x |
@@ -454,7 +454,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `Ctrl-U`, `Ctrl-K`, `Ctrl-W` · cut, and Ctrl-Y puts it back | x | x | x |
 | `Tab` · opens a long text that you pasted, which is one pill; Backspace takes it out | x | x | x |
 | `Esc` · closes what you opened, or goes back from a task, which works on; twice it stops the model, or with nothing working goes back to an earlier message | x | x |  |
-| `Down` · from the end of the message goes to what is working: Enter opens one, x stops it, Esc goes back | x | x |  |
+| `Down` · from the end of the message goes to what is working: Enter opens one, x stops it and takes out one that has ended, Esc goes back | x | x |  |
 | `Shift-Tab` · chat, plan or autopilot; at a question about an edit, allows them all | x | x | x |
 | `Ctrl-P` · what runs without asking | x | x | x |
 | `Alt-P` · picks the model | x | x | x |
