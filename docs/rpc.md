@@ -493,7 +493,7 @@ All Conductor methods execute off the Hub thread and persist atomically under `$
 
 ### Unified ticket & review additions
 
-- `intents.change` accepts `priority`, `harness`, `caps`, `labels`, `cancel`, `merge`, `deploy`, and `state` (plus optional `"by"` actor checked server-side so agents cannot set `Ready` or `Done`).
+- `intents.change` accepts `priority`, `harness`, `caps`, `labels`, `cancel`, `merge`, `deploy`, and `state` (12 states including `agent_stopped`, plus optional `"by"` actor checked server-side so agents cannot set `Ready` or `Done` and only the user can resume from `Agent Stopped`).
 - `intents.add` accepts optional `after`, `priority`, `required_harness`, `required_model`, `time_cap_mins`, and `spend_cap_millicredits` when creating a new `Draft` ticket.
 - `notes.change` accepts `edit` (`id`, `index`, `text`) and `delete_comment` (`id`, `index`), and `Spot` includes optional `from` for inclusive multi-line ranges (`from..=line`).
 - New events: `pane_show` (`kind`, `target`, `title`, `ticket_id`, `pin`, `asked`) and `cos_answer` (`id`, `question`, `text`, `thinking`, `done` — user-only `@cos` streaming).
