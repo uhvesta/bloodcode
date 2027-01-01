@@ -1,0 +1,321 @@
+/// The tests of testkit/commands.blood with the real server and runtime behind the chat: what they
+/// assert is looked at there too, and what happens is written down in $BLOODCODE_RECORD, which
+/// scripts/commands.py makes the recordings from.
+namespace cli.real.record
+
+
+priv const PATIENCE: u64 = 60 * rt.SECOND
+
+/// The server and the world it runs in.
+linear struct Live {
+    w: testkit.World
+    server: server.Server
+    fleet: client.Fleet<client.Heard>
+    mail: rt.Mail<client.Heard>
+    /// Whether the server is there.
+    up: bool = false
+    /// The numbers that the fleet and the chat have for what was asked.
+    ids: Vec<(u64, u64)> = []
+    /// What happened, and under which name it is written down. "" is not at all.
+    log: Vec<str> = []
+    name: str
+    /// Since when it waits.
+    since: Option<u64> = .None
+    /// Whether a turn ended or a session became ready since nothing more came the last time: what that
+    /// changed or brought along is told only after it.
+    trails: bool = false
+    /// Whether a session was asked for that hasn't said yet that it is ready. Its runtime is at work then,
+    /// of which nothing is told.
+    opening: bool = false
+}
+
+/// Where the recording goes.
+priv fn record_to() -> str needs { rt.Own } { rt.Own.env().lookup("BLOODCODE_RECORD") ?? "" }
+
+priv fn world(script: testkit.Script) -> Option<testkit.World> needs { rt.World, std.sys.Env } {
+    testkit.World.new(script) catch { e => testkit.stop(rt.io_text(e)) }
+}
+
+priv fn Live.new(move own: testkit.World, name: str) -> Live needs { rt.World } {
+    let w = move own
+    w.set("trusted", serde.texts([w.path("work")]))
+    w.write("home/plugins/kit/plugin.json", "{\"name\": \"kit\"}")
+    w.write("home/plugins/kit/skills/tidy/SKILL.md", "---\ndescription: Tidies up\n---\nTidy.\n")
+    // A kind of chat of one's own.
+    w.write("home/profiles/helper.md", "---\nof: side\ndescription: Helps out\n---\nYou help out.\n\n{tools}\n")
+    let trace = if record_to() == "" { "" } else { "${record_to()}/$name.trace" }
+    let s = server.start(server.Serving { home: w.path("home"), build: "test", trace }, w.env()) catch { e => testkit.stop(e.text()) }
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    let fleet = client.Fleet.new<client.Heard>(w.path("home"), w.path("nowhere/bloodcode"), .None, "", mail.sink())
+    let first = client.connect(w.path("home")) catch { e => testkit.stop<client.Client>(rt.io_text(e)) }
+    fleet.join("", .Here { home: w.path("home"), program: w.path("nowhere/bloodcode") }, .Some(move first), false)
+    Live { w: move w, server: move s, fleet: move fleet, mail: move mail, name: name.clone() }
+}
+
+priv fn Live.end(move b: Live) needs { rt.World } {
+    let Live { w, server: s, fleet, mail, log, name, .. } = move b
+    if record_to() != "" {
+        let head = "#\t${w.path(".")}\t${rt.Own.env().lookup("PATH") ?? ""}\n"
+        rt.write_into("${record_to()}/$name.ops", "$head${std.text.join(log, "\n")}\n") catch { e => testkit.stop<()>(rt.io_text(e)) }
+    }
+    s.stop()
+    client.Fleet.end(move fleet)
+    server.Server.wait(move s)
+    let _ = rt.Mail.close(move mail)
+    testkit.World.end(move w)
+}
+
+priv fn Live.seen(b: Live) -> testkit.commands.Seen needs { rt.World } { testkit.commands.Seen.new(b.w.path("."), rt.Own.env().lookup("PATH") ?? "") }
+
+/// Takes in what there is, for at most a few milliseconds.
+priv fn Live.pump(mut b: Live, mut f: testkit.commands.Seen) -> bool needs { rt.World } {
+    // What is asked before there is a connection would be answered with that.
+    if !b.up { b.up = b.fleet.is_up("") }
+    if b.up {
+        // One look after another that finds nothing new is the same as one.
+        let asks = f.effects()
+        if !asks.is_empty() || b.log.is_empty() || b.log[b.log.len() - 1] != "D" { b.log.push("D") }
+        for (n, method, params) in asks {
+            if method == "session.open" { b.opening = true }
+            b.log.push("?\t$method\t${serde.encode(params)}")
+            let id = b.fleet.ask("", method, params)
+            b.ids.push((id, n))
+        }
+    }
+    let any = false
+    let until = std.sys.Clock.now() + 5 * rt.MILLI
+    while true {
+        let heard = if any { b.mail.ready() } else { b.mail.next(.Some(until)) }
+        let .Some(h) = heard else { return any }
+        any = true
+        match h {
+            .Told { news, .. } => match news {
+                .Happened(s, it) => {
+                    let told = it.to_params()
+                    if told.text("event") == "idle" { b.trails = true }
+                    if told.text("event") == "ready" {
+                        b.opening = false
+                        b.trails = true
+                    }
+                    b.log.push("e\t$s\t${serde.encode(told)}")
+                    f.chat.happened(s, it)
+                }
+                .Stuck(_, why) => testkit.stop<()>("the server can't be reached: $why")
+                _ => {}
+            }
+            .Answer { id, result, .. } => {
+                let .Some(i) = b.ids.find_index({ a => a.0 == id }) else { continue }
+                let n = b.ids[i].1
+                let said: Result<std.json.Value, str> = match result { .Ok(v) => .Ok(v), .Err(e) => .Err(e.message) }
+                b.log.push("a\t$n\t${match said { .Ok(v) => "ok\t${serde.encode(v)}", .Err(e) => "err\t${text.one_line(e)}" }}")
+                f.answered(n, said)
+            }
+            _ => {}
+        }
+    }
+    any
+}
+
+/// What is behind the chat: the real server and the world it runs in.
+priv fn Live.wanted(mut b: Live, mut f: testkit.commands.Seen, w: testkit.commands.Want) -> bool needs { rt.World } {
+    match w {
+        .Wait { done, how } => b.waits(mut f, done, how)
+        .Model { last, needle } => {
+            let said = if last == "all" {
+                let asked = b.w.model.asked()
+                serde.encode(asked[asked.len() - 1])
+            } else { b.w.model.last(last) }
+            b.found(last, needle, said.contains(needle))
+        }
+        .Read { path, needle } => b.found(path, needle, b.w.read(path).contains(needle))
+        .Write { path, text } => {
+            b.w.write(path, text)
+            b.log.push("w\t$path")
+            true
+        }
+    }
+}
+
+priv fn Live.found(mut b: Live, last: str, needle: str, found: bool) -> bool {
+    b.log.push("=\t$last\t${serde.encode(serde.string(needle))}\t${if found { "yes" } else { "no" }}")
+    found
+}
+
+/// One more thing of what comes while it is waited for. `false` once the wait is over.
+priv fn Live.waits(mut b: Live, mut f: testkit.commands.Seen, done: bool, how: testkit.commands.How) -> bool needs { rt.World } {
+    let now = std.sys.Clock.now()
+    let since = b.since ?? now
+    b.since = .Some(since)
+    let over = match how {
+        .Until => {
+            if !done && now > since + PATIENCE { testkit.stop<()>("it never was so\n${testkit.commands.told(f.chat)}") }
+            done
+        }
+        // `since` is when the last thing came.
+        .Settle => f.asked.is_empty() && now >= since + (if b.opening { 2000 } else if b.trails { 150 } else { 40 }) * rt.MILLI
+        .Comes { .. } => done || now >= since + 5 * rt.SECOND
+    }
+    if !over {
+        let any = b.pump(mut f)
+        if any && how == .Settle { b.since = .Some(std.sys.Clock.now()) }
+        // What is pinned shows in no line, but it is there once the server has answered.
+        if !(any && how is .Comes { pin } && pin && f.asked.is_empty()) { return true }
+    }
+    if how == .Settle {
+        b.trails = false
+        b.opening = false
+    }
+    b.since = .None
+    b.log.push(".")
+    false
+}
+
+/// What a thread does in a world of its own.
+@derive(Copy, Eq)
+priv enum What { Typed, Waits, Kinds }
+
+priv linear struct Run { w: testkit.World, what: What, state: str, kind: str, name: str, to: std.sync.Sink<(str, Vec<str>)> }
+
+priv fn run(move r: Run) needs { rt.World } {
+    let Run { w, what, state, kind, name, to } = move r
+    let b = Live.new(move w, name)
+    let f = b.seen()
+    match what {
+        .Typed => {
+            let out = testkit.commands.typed_in({ mut s, w => b.wanted(mut s, w) }, mut f, state)
+            let _ = to.send((state.clone(), out))
+        }
+        .Waits => testkit.commands.waits_there({ mut s, w => b.wanted(mut s, w) }, mut f, state, kind)
+        .Kinds => testkit.commands.kind_there({ mut s, w => b.wanted(mut s, w) }, mut f, kind)
+    }
+    std.sync.Sink.release(move to)
+    b.end()
+}
+
+/// `own` keeps `back` open: it would close for good where all that were begun are over before the next
+/// one is, which may wait long for its seat.
+priv linear struct Runs { crew: rt.Crew, back: std.sync.Channel<(str, Vec<str>)>, own: std.sync.Sink<(str, Vec<str>)> }
+
+priv fn Runs.new() -> Runs {
+    let back: std.sync.Channel<(str, Vec<str>)> = std.sync.Channel.new(0)
+    let own = back.sink()
+    Runs { crew: rt.Crew.new(), back: move back, own: move own }
+}
+
+/// Does it at the same time as the others.
+priv fn Runs.begin(mut all: Runs, move w: testkit.World, what: What, state: str, kind: str, name: str) needs { rt.World } {
+    let r = Run { w: move w, what, state: state.clone(), kind: kind.clone(), name: name.clone(), to: all.back.sink() }
+    match std.sys.Thread.spawn(move r, rt.named("front"), { move r => run(move r) }) {
+        .Ok(t) => all.crew.keep(move t)
+        .Err(e) => run(rt.arg_of(move e))
+    }
+}
+
+/// What came of them, by their states.
+priv fn Runs.end(move all: Runs) -> Map<str, Vec<str>> {
+    let Runs { crew, back, own } = move all
+    rt.Crew.end(move crew)
+    std.sync.Sink.release(move own)
+    let out: Map<str, Vec<str>> = Map.new()
+    for (state, said) in std.sync.Channel.into_vec(move back) { out.insert(state.clone(), said.clone()) }
+    out
+}
+
+priv fn script_of(state: str) -> testkit.Script {
+    let two = [testkit.bash("seq 3 > n.txt; cat n.txt"), testkit.says("Three numbers:\n```\n1 2 3\n```"), testkit.says("They are still there.")]
+    let s = match state {
+        "new" => testkit.Script.new([])
+        "while it works" => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone(), testkit.bash(testkit.commands.LONG)])
+        "while it asks" => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone(), testkit.bash("touch asked")])
+        "while it is summarized" => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone()]).when("summary", [testkit.says("The gist.").after(600 * rt.SECOND)])
+        _ => testkit.Script.new([two[0].clone(), two[1].clone(), two[2].clone()])
+    }
+    s.when("what is this?", [testkit.says("A test.")])
+}
+
+priv fn near(t: Vec<str>, at: u64) -> str {
+    let from = std.num.min(at.saturating_sub(3), t.len())
+    std.text.join([t[i].clone() for i in from..std.num.min(from + 8, t.len())], "\n")
+}
+
+/// `UPDATE_COMMANDS=1` writes `commands.txt` anew; read its diff before you commit it.
+@timeout(ms: 1800000)
+test "every command in every state comes to what commands.txt says, on the real server and runtime" {
+    provide { rt.Real } {
+        let all = Runs.new()
+        for state in testkit.commands.STATES {
+            match world(script_of(state)) {
+                .Some(w) => all.begin(move w, .Typed, state, "", state.replace(" ", "_"))
+                .None => { let _ = Runs.end(move all); return }
+            }
+        }
+        let columns = Runs.end(move all)
+        let now = testkit.commands.written([(columns.lookup(s) ?? []).clone() for s in testkit.commands.STATES])
+        if rt.Own.env().lookup("UPDATE_COMMANDS") is .Some(_) {
+            rt.write_into("cli/commands.txt", now)?
+            return
+        }
+        let (was, is) = (std.sys.Fs.read_text("cli/commands.txt")?.split("\n"), now.split("\n"))
+        for at in 0..std.num.max(was.len(), is.len()) {
+            if at < was.len() && at < is.len() && was[at] == is[at] { continue }
+            testkit.stop<()>("--- it was\n${near(was, at)}\n--- it is\n${near(is, at)}")
+        }
+    }
+}
+
+@timeout(ms: 1800000)
+test "what waits and what each kind of chat can do, on the real server and runtime" {
+    provide { rt.Real } {
+        let all = Runs.new()
+        for (state, short) in [("while it works", "works"), ("while it is summarized", "summary")] {
+            for kind in ["", "side", "intent"] {
+                let script = testkit.Script.new([testkit.says("One."), testkit.bash(testkit.commands.LONG)]).when("summary", [testkit.says("The gist.").after(600 * rt.SECOND)])
+                match world(script) {
+                    .Some(w) => all.begin(move w, .Waits, state, kind, if kind == "" { "waits_$short" } else { "waits_${short}_$kind" })
+                    .None => { let _ = Runs.end(move all); return }
+                }
+            }
+        }
+        for kind in ["side", "intent", "helper"] {
+            let script = testkit.Script.new([testkit.says("One."), testkit.says("Two."), testkit.says("Another two."), testkit.says("Tidied."), testkit.says("On."), testkit.says("Anew.")])
+                .when("summary", [testkit.says("<summary>Said one.</summary>")])
+            match world(script) {
+                .Some(w) => all.begin(move w, .Kinds, "", kind, "kind_$kind")
+                .None => { let _ = Runs.end(move all); return }
+            }
+        }
+        let _ = Runs.end(move all)
+    }
+}
+
+@timeout(ms: 600000)
+test "the scripted runs of the commands, on the real server and runtime" {
+    provide { rt.Real } {
+        let .Some(w) = world(testkit.Script.new([testkit.says("Hello."), testkit.says("Hello again.")])) else { return }
+        let b = Live.new(move w, "setup")
+        let f = b.seen()
+        testkit.commands.setup_is_used({ mut s, w => b.wanted(mut s, w) }, mut f)
+        b.end()
+
+        let .Some(w) = world(testkit.Script.new([testkit.says("Hello."), testkit.says("Hello again.")])) else { return }
+        let b = Live.new(move w, "plugins")
+        let f = b.seen()
+        testkit.commands.plugins_are_looked_after({ mut s, w => b.wanted(mut s, w) }, mut f)
+        b.end()
+
+        let script = testkit.Script.new([
+            testkit.says("1. Look"), testkit.says("Looked."), testkit.says("Nothing is wrong."), testkit.says("It is written."), testkit.says("The gist."), testkit.says("ok")
+        ])
+        let .Some(w) = world(script) else { return }
+        let b = Live.new(move w, "begin_or_leave")
+        let f = b.seen()
+        testkit.commands.begin_or_leave({ mut s, w => b.wanted(mut s, w) }, mut f)
+        b.end()
+
+        let .Some(w) = world(testkit.Script.new([testkit.says("one"), testkit.says("two")])) else { return }
+        let b = Live.new(move w, "put_away")
+        let f = b.seen()
+        testkit.commands.put_away_and_deleted({ mut s, w => b.wanted(mut s, w) }, mut f)
+        b.end()
+    }
+}

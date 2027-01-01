@@ -1,0 +1,244 @@
+/// The core against what the real Copilot runtime said, which scripts/tape.py wrote down in tests of
+/// testkit/. All that the core asks of the runtime has to be what the runtime was asked there. That it
+/// still talks so is looked at by `scripts/tape.py --check`, and the tests in testkit/ stay as they are.
+namespace agent.tape
+
+struct Tape {
+    p: agent.play.Play
+    lines: Vec<std.json.Value>
+    at: u64 = 0
+    /// What the core asked for, by the number that the runtime knew it by.
+    asked: Vec<(u64, agent.Ask)> = []
+    /// Tool calls, by the request that the runtime made for them.
+    tools: Vec<(str, str)> = []
+    /// Answers of the core that weren't on the tape yet.
+    permits: Vec<(str, bool, str)> = []
+    results: Vec<(str, str, bool)> = []
+    /// The commands that it wants to run.
+    jobs: Vec<agent.JobSpec> = []
+    /// What the core said otherwise than it was said there, and how that was.
+    other: Vec<(str, str)> = []
+}
+
+fn Tape.new(whole: str) -> Tape needs { rt.Disk } {
+    let core = agent.Core.new(agent.play.options("/w"), "s", false)
+    core.ground = agent.Ground { cwd: "/w/work", user_home: "/homes/me", roots: ["/w/work"], trusted: true }
+    let lines: Vec<std.json.Value> = []
+    for l in text.lines(whole) { if l != "" { lines.push(serde.parse(l) ?? agent.never("no JSON")) } }
+    let t = Tape { p: agent.play.Play { core }, lines }
+    t.act { mut c, _, mut fx => c.start(mut fx) }
+    t.go()
+    assert t.p.core.ready
+    t
+}
+
+fn Tape.act(mut t: Tape, f: (mut agent.Core, u64, mut agent.Fx) -> ()) needs { rt.Disk } {
+    t.p.act(f)
+    for x in t.p.fx.permits { t.permits.push(x.clone()) }
+    for x in t.p.fx.results { t.results.push(x.clone()) }
+    for x in t.p.fx.jobs { t.jobs.push(x.clone()) }
+}
+
+fn Tape.tell(mut t: Tape, cmd: protocol.Command) needs { rt.Disk } {
+    t.act { mut c, now, mut fx => c.command(cmd.clone(), now, mut fx) }
+    t.go()
+}
+
+fn Tape.say(mut t: Tape, whole: str) needs { rt.Disk } { t.tell(.Prompt { text: whole.clone(), queue: false }) }
+
+/// The oldest command that waits ends so.
+fn Tape.ran(mut t: Tape, whole: str) needs { rt.Disk } {
+    assert !t.jobs.is_empty()
+    let j = t.jobs.remove(0) ?? agent.never("there is one")
+    t.act { mut c, now, mut fx => c.job_done(j.call, j.runner, j.command, agent.JobDone { text: whole.clone(), status: "exit 0", ok: true, ms: 5 }, now, mut fx) }
+    t.go()
+}
+
+fn part(l: std.json.Value, i: u64) -> std.json.Value { if l is .List { items } && i < items.len() { items[i].clone() } else { .Null } }
+
+fn word(l: std.json.Value, i: u64) -> str { (part(l, i).as_str() ?? "").clone() }
+
+/// Goes on until the runtime was asked for something that the core didn't ask for yet, so that it is the
+/// user's turn or that of a command.
+fn Tape.go(mut t: Tape) needs { rt.Disk } {
+    while t.at < t.lines.len() {
+        let l = t.lines[t.at].clone()
+        match word(l, 0) {
+            "<" => {
+                let (kind, id, data) = (word(l, 1), word(l, 2), part(l, 3))
+                if kind == "external_tool.requested" { t.tools.push((data.text("requestId").to_owned(), data.text("toolCallId").to_owned())) }
+                t.act { mut c, now, mut fx => c.event(kind, id, data, now, mut fx) }
+            }
+            "opened" => t.act { mut c, _, mut fx => c.opened(.None, mut fx) }
+            ">" => if !t.was_asked(l) { return }
+            how => {
+                let nr = part(l, 1).as_u64() ?? 0
+                if t.asked.find_index({ a => a.0 == nr }) is .Some(i) {
+                    let ask = t.asked[i].1.clone()
+                    let r: Result<std.json.Value, str> = if how == "!" { .Err(word(l, 2)) } else { .Ok(part(l, 2)) }
+                    t.act { mut c, now, mut fx => c.reply(ask.clone(), r.clone(), now, mut fx) }
+                }
+            }
+        }
+        t.at += 1
+    }
+}
+
+/// Whether the core asked for the same, which is then done with.
+fn Tape.was_asked(mut t: Tape, l: std.json.Value) -> bool needs { rt.Disk } {
+    let (nr, method, params) = (part(l, 1).as_u64() ?? 0, word(l, 2), part(l, 3))
+    match method {
+        "session.permissions.handlePendingPermissionRequest" => {
+            if t.permits.is_empty() { return false }
+            let (id, yes, why) = t.permits.remove(0) ?? agent.never("there is one")
+            assert id == params.text("requestId")
+            t.compare(serde.to_value(agent.permission_result(yes, why)), at(params, "result"))
+        }
+        "session.tools.handlePendingToolCall" => {
+            if t.results.is_empty() { return false }
+            let (call, said, ok) = t.results.remove(0) ?? agent.never("there is one")
+            assert t.tools.any { x => x.0 == params.text("requestId") && x.1 == call }
+            t.compare(serde.to_value(agent.tool_result(said, ok, "/w/work")), at(params, "result"))
+        }
+        _ => {
+            // Whether a turn is over it asks again after a while.
+            if t.p.calls.is_empty() && method == "session.metadata.isProcessing" && t.p.core.next_due() is .Some(due) {
+                if due > t.p.now { t.p.now = due }
+                t.act { mut c, now, mut fx => c.timer(now, mut fx) }
+            }
+            if t.p.calls.is_empty() { return false }
+            let c = t.p.calls.remove(0) ?? agent.never("there is one")
+            assert c.method == method
+            let mine = c.params.clone()
+            serde.drop_key(mut mine, "sessionId")
+            t.compare(mine, params)
+            t.asked.push((nr, c.ask.clone()))
+        }
+    }
+    true
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value { if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+/// Notes what the core says otherwise than it was said there.
+fn Tape.compare(mut t: Tape, got: std.json.Value, want: std.json.Value) {
+    let (got, want) = (serde.encode(copilot.sorted(got)), serde.encode(copilot.sorted(want)))
+    if got != want { t.other.push((got, want)) }
+}
+
+/// What is left, which is nothing once all that was on it was played and the core asked for nothing else.
+fn Tape.left(t: Tape) -> Vec<str> {
+    let out: Vec<str> = ["said $got and not $want" for (got, want) in t.other]
+    for l in t.lines[t.at..] { out.push("never came to ${serde.encode(l)}") }
+    for c in t.p.calls { out.push("asked for ${c.method} too") }
+    for x in t.permits { out.push("answered ${x.0} too") }
+    for x in t.results { out.push("gave what ${x.0} said too") }
+    for j in t.jobs { out.push("wants to run ${j.command} too") }
+    out
+}
+
+/// The folder that the taped session works in.
+fn at_work() -> [u8; 65536] {
+    let d = rt.Files.new()
+    d.folder("/w/work")
+    d.all
+}
+
+test "taped: questions and their answers" {
+    provide { rt.Still, rt.Holds(at_work()) } {
+        let t = Tape.new(agent.tapes.QUESTIONS)
+        t.tell(.Permissions { mode: .Ask })
+        t.say("touch things")
+        let .Some(q) = t.p.asked() else { assert false; return }
+        assert q.detail == "touch denied" && !q.suggest.is_empty() && q.edits
+        t.tell(.Answer { id: q.id, decision: .Deny, feedback: "not that one", rule: "", keep: .Session })
+        let .Some(q) = t.p.asked() else { assert false; return }
+        assert q.detail == "touch one" && t.jobs.is_empty()
+        t.say("be careful")
+        t.tell(.Answer { id: q.id, decision: .Always, feedback: "", rule: "bash(touch:*)", keep: .Session })
+        assert t.jobs[0].command == "touch one"
+        t.ran("")
+        // The rule lets the next one go by itself.
+        assert t.jobs[0].command == "touch two"
+        t.ran("")
+        assert t.p.idles() == 1
+        assert t.left() == []
+    }
+}
+
+test "taped: edits are let go from the question about one" {
+    provide { rt.Still, rt.Holds(at_work()) } {
+        let t = Tape.new(agent.tapes.EDITS)
+        t.tell(.Permissions { mode: .Ask })
+        t.say("change it")
+        let .Some(q) = t.p.asked() else { assert false; return }
+        assert q.edits
+        t.tell(.Answer { id: q.id, decision: .Once, feedback: "", rule: "", keep: .Session })
+        t.tell(.Permissions { mode: .Edits })
+        t.ran("")
+        assert t.jobs[0].command == "mkdir y && rm x"
+        t.ran("")
+        // The next is about a file elsewhere, which edits here don't cover.
+        let .Some(q) = t.p.asked() else { assert false; return }
+        assert q.detail.contains("elsewhere") && !q.edits
+        // There the session was closed, which the engine does.
+        assert t.other == [] && t.jobs.is_empty() && word(t.lines[t.at], 2) == "session.abort"
+    }
+}
+
+test "taped: stopping and steering" {
+    provide { rt.Still, rt.Holds(at_work()) } {
+        let t = Tape.new(agent.tapes.STOPPING)
+        t.tell(.Permissions { mode: .All })
+        t.say("wait")
+        assert t.jobs[0].command == "echo start; sleep 20"
+        t.jobs.clear()
+        t.tell(.Abort)
+        assert t.p.last({ e => e is .Idle { .. } }) == protocol.Event.Idle { aborted: true }
+        t.say("again")
+        t.say("and be quick")
+        t.ran("start\n")
+        assert t.p.last({ e => e is .Idle { .. } }) == protocol.Event.Idle { aborted: false }
+        t.tell(.Shell { command: "echo mine", share: true })
+        t.ran("mine\n")
+        t.say("see that?")
+        assert t.p.idles() == 3
+        assert t.left() == []
+    }
+}
+
+test "taped: autopilot goes on until it is done" {
+    provide { rt.Still, rt.Holds(at_work()) } {
+        let t = Tape.new(agent.tapes.AUTOPILOT)
+        t.tell(.Permissions { mode: .All })
+        t.tell(.Mode { mode: .Autopilot })
+        t.say("do it all")
+        t.ran("more\n")
+        assert t.p.has { e => e is .Landed { how, .. } && how == "done" }
+        assert !t.p.has { e => e is .Answer { text: said } && said.contains("DONE") }
+        assert t.left() == []
+    }
+}
+
+test "taped: the model asks the user" {
+    provide { rt.Still, rt.Holds(at_work()) } {
+        let t = Tape.new(agent.tapes.ASKS)
+        t.say("paint it")
+        let .Question { id, choices, .. } = t.p.last({ e => e is .Question { .. } }) else { assert false; return }
+        assert choices.len() == 2
+        t.tell(protocol.Command.reply(id, "blue"))
+        assert t.p.has { e => e is .Answer { text: said } && said == "Blue it is." }
+        assert t.left() == []
+    }
+}
+
+test "taped: a model that fails is explained" {
+    provide { rt.Still, rt.Holds(at_work()) } {
+        let t = Tape.new(agent.tapes.FAILS)
+        t.say("hello")
+        assert t.p.has { e => e is .Error { text: said, .. } && said.contains("api_key_env") }
+        t.say("again")
+        assert t.p.has { e => e is .Answer { text: said } && said == "fine now" }
+        assert t.left() == []
+    }
+}

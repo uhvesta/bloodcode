@@ -1,0 +1,417 @@
+/// The lines of the engine's own thread that call the steps, which the stage of the tests does without.
+/// Each test is whole sessions with `cli/played_runtime.py` as the runtime, where a message says what
+/// the model is to do.
+namespace agent.real.engine
+
+/// A session that is open, with all that it told so far.
+linear struct Chat {
+    a: agent.Agent
+    mail: rt.Mail<agent.Report>
+    seen: Vec<protocol.Happened> = []
+    wants: Vec<agent.Want> = []
+    past: u64 = 0
+}
+
+fn start_in(dir: str) -> agent.Start needs { rt.World } fails { std.sys.IoError } {
+    let runtime = rt.canonical("cli/played_runtime.py")?
+    let provider = serde.obj([("type", serde.string("openai")), ("base_url", serde.string("http://127.0.0.1:1/v1")), ("wire_api", serde.string("completions")), ("api_key_env", serde.string("SCRIPTED_KEY"))])
+    let config = serde.obj([("model", serde.string("scripted")), ("runtime", serde.string(runtime)), ("provider", provider), ("permissions", serde.string("all"))])
+    for name in ["home", "work", "tmp"] { rt.make_dirs(std.path.join(dir, name), 0o755)? }
+    rt.write_into(std.path.join(dir, "home/config.json"), serde.encode(config))?
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", dir.clone()), ("BLOODCODE_HOME", std.path.join(dir, "home")), ("COPILOT_HOME", std.path.join(dir, "copilot")), ("SCRIPTED_KEY", "none"), ("PATH", "/usr/bin:/bin"), ("TMPDIR", std.path.join(dir, "tmp"))] { env.insert(k.clone(), v.clone()) }
+    agent.Start { env, cwd: std.path.join(dir, "work") }
+}
+
+fn Chat.open(how: agent.Start, common: agent.Common) -> Chat needs { rt.World } {
+    let mail: rt.Mail<agent.Report> = rt.Mail.new()
+    let a = match try agent.start(how, common, mail.sink()) { .Ok(a) => move a, .Err(e) => agent.never(e.why) }
+    Chat { a, mail: move mail }
+}
+
+/// Takes what comes until there is an event that `fits` holds for, which was not looked at before.
+fn Chat.until(mut c: Chat, what: str, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } {
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    loop {
+        while c.past < c.seen.len() {
+            c.past += 1
+            if fits(c.seen[c.past - 1].event) { return c.seen[c.past - 1].event.clone() }
+        }
+        match c.mail.next(.Some(until)) {
+            // The end of a turn counts only where it is the session's own.
+            .Some(.Happened { h, .. }) => if !(h.event is .Idle { .. }) || h.agent is .None { c.seen.push(h.clone()) }
+            .Some(.Wants { want, .. }) => c.wants.push(want.clone())
+            .Some(_) => {}
+            .None => { agent.never<()>("$what never came. ${c.told()}") }
+        }
+    }
+}
+
+priv fn Chat.told(c: Chat) -> str { std.text.join(c.seen.map { h => serde.encode(h.event) }, "\n") }
+
+priv fn Chat.saw(c: Chat, fits: protocol.Event -> bool) -> bool { c.seen.any({ h => fits(h.event) }) }
+
+/// The last so far that `fits` holds for.
+priv fn Chat.found(c: Chat, what: str, fits: protocol.Event -> bool) -> protocol.Event {
+    let out: Option<protocol.Event> = .None
+    for h in c.seen { if fits(h.event) { out = .Some(h.event.clone()) } }
+    out ?? agent.never<protocol.Event>("$what never came. ${c.told()}")
+}
+
+/// Waits until it wants another session to do `what`, and gives the call.
+priv fn Chat.errand(mut c: Chat, what: str) -> str needs { rt.World } {
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    loop {
+        for w in c.wants { if w is .Errand(x) && x.text == what { return x.call.clone() } }
+        match c.mail.next(.Some(until)) {
+            .Some(.Happened { h, .. }) => if !(h.event is .Idle { .. }) || h.agent is .None { c.seen.push(h.clone()) }
+            .Some(.Wants { want, .. }) => c.wants.push(want.clone())
+            .Some(_) => {}
+            .None => { agent.never<()>("$what was not asked for. ${c.told()}") }
+        }
+    }
+}
+
+fn Chat.say(c: Chat, whole: str) { let _ = c.a.command(.Prompt { text: whole.clone(), queue: false }) }
+
+fn Chat.tell(c: Chat, move what: protocol.Command) { let _ = c.a.command(what) }
+
+fn Chat.idle(mut c: Chat) needs { rt.World } { let _ = c.until("the end of the turn") { e => e is .Idle { .. } } }
+
+/// Ends it, and gives all that it told.
+/// Has the session end, and waits until it says that it is over.
+fn Chat.over(mut c: Chat) needs { rt.World } {
+    agent.Agent.leave(c.a)
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    loop {
+        match c.mail.next(.Some(until)) {
+            .Some(.Happened { h, .. }) => c.seen.push(h.clone())
+            .Some(.Wants { want, .. }) => c.wants.push(want.clone())
+            .Some(.Ended { .. }) => return
+            .Some(_) => {}
+            .None => { agent.never<()>("it never ended. ${c.told()}") }
+        }
+    }
+}
+
+fn Chat.close(move c: Chat) -> (Vec<protocol.Happened>, Vec<agent.Want>) needs { rt.World } {
+    let Chat { a, mail, seen, wants, past: _ } = move c
+    agent.Agent.close(move a)
+    for r in move rt.Mail.close(move mail) {
+        match r {
+            .Happened { h, .. } => seen.push(h.clone())
+            .Wants { want, .. } => wants.push(want.clone())
+            _ => {}
+        }
+    }
+    (seen, wants)
+}
+
+fn file(dir: str, name: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(dir, name)) ?? "gone" }
+
+test "files are copied around each turn, shown to who looks on, put back and taken along" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = start_in(t.path())?
+        let work = start.cwd.clone()
+        let home = t.join("home")?
+        rt.write_into(std.path.join(work, "mine"), "old\n")?
+        let common = agent.Common.staying(0)
+        let s = Chat.open(start.clone(), common)
+        s.tell(.Pair { on: true })
+        s.say(r#"do [[["write",{"path":"a","content":"one\n"}]],[["bash",{"command":"echo two > b"}]]]"#)
+        s.idle()
+        // What the model writes while it writes it, what each call wrote and what the command changed.
+        assert s.saw { e => e is .Writing { tool, .. } && tool == "write" }
+        let _ = s.until("the turn's files") { e => e is .Changed { files, .. } && files.map({ f => f.path.clone() }) == ["a", "b"] }
+        assert s.saw { e => e is .Wrote { files, .. } && files.any({ f => f.path == "a" }) }
+        assert s.saw { e => e is .Altered { what } && what.view().files.map({ f => f.path.clone() }) == ["b"] }
+        s.tell(.Points)
+        let .Points { list, .. } = s.until("the points") { e => e is .Points { .. } } else { assert false; return }
+        let at = list[0].id.clone()
+        assert list[0].files.len() == 2
+        s.tell(.Diff { turn: at.clone(), since: false })
+        let _ = s.until("the diff") { e => e is .Diff { text, .. } && text.contains("+two") }
+
+        // The files go back, and then forth again.
+        s.tell(.Plan { at: at.clone() })
+        let _ = s.until("the plan") { e => e is .Plan { files, .. } && files.len() == 2 }
+        s.tell(.Rewind { at: at.clone(), talk: false, files: true, mine: false })
+        let _ = s.until("the files put back") { e => e is .Note { text } && text.contains("2 files were put back") }
+        assert (file(work, "a"), file(work, "b"), file(work, "mine")) == ("gone", "gone", "old\n")
+        s.tell(.Plan { at: agent.turns.BACK })
+        let _ = s.until("the plan back") { e => e is .Plan { at: back, files, .. } && back == agent.turns.BACK && files.len() == 2 }
+        s.tell(.Rewind { at: agent.turns.BACK, talk: false, files: true, mine: false })
+        let _ = s.until("the files back") { e => e is .Note { text } && text.contains("2 files were put back") }
+        assert (file(work, "a"), file(work, "b")) == ("one\n", "two\n")
+
+        // A second turn, and the conversation goes back to before it while its files are being copied.
+        s.say(r#"do [[["write",{"path":"c","content":"three\n"}]]]"#)
+        s.idle()
+        s.tell(.Points)
+        let .Points { list, .. } = s.until("two points") { e => e is .Points { list, .. } && list.len() == 2 } else { assert false; return }
+        s.tell(.Rewind { at: list[1].id.clone(), talk: true, files: false, mine: false })
+        let .Moved { to, .. } = s.until("the copy") { e => e is .Moved { .. } } else { assert false; return }
+        // It is written down before anybody hears of it.
+        assert agent.load_session(home, to) is .Some(_)
+        let _ = s.close()
+
+        // The one that was left is gone back to from the copy.
+        let s = Chat.open(agent.Start { resume: to.clone(), ..start.clone() }, common)
+        let _ = s.until("ready") { e => e is .Ready { .. } }
+        s.tell(.Places)
+        let _ = s.until("what was left") { e => e is .Places { list } && list.len() == 1 }
+        s.tell(.Rewind { at: agent.turns.BACK, talk: true, files: false, mine: false })
+        let _ = s.until("back again") { e => e is .Moved { how, .. } && how == agent.turns.BACK }
+        s.say(r#"do [[["write",{"path":"d","content":"four\n"}]]]"#)
+        s.idle()
+        // Closing waits for the copy after the turn.
+        let id = s.a.id.clone()
+        let _ = s.close()
+        let turns = agent.turns.Turns.load(home, id).0.turns
+        assert !turns.is_empty() && turns[turns.len() - 1].after.tree != ""
+        agent.Common.end(move common)
+    }
+}
+
+test "sub agents are handed work, talked to, stopped and let go of by the session's thread" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = start_in(t.path())?
+        let t_dir = t.path().clone()
+        let home = t.join("home")?
+        let common = agent.Common.staying(0)
+        rt.make_dirs(std.path.join(t.path(), "home/hooks"), 0o755) catch { e => assert false }
+        let s = Chat.open(start, common)
+        s.say(r#"do [[["agent",{"task":"do [[[\"bash\",{\"command\":\"echo sub\"}]]]","title":"first"}]]]"#)
+        s.idle()
+        let .Child { call, child, handed, .. } = s.found("the sub-agent") { e => e is .Child { .. } } else { assert false; return }
+        assert handed
+        assert s.saw { e => e is .Agent { title, model, used, .. } && title == "first" && model == "scripted" && used.requests > 0 }
+        // Its answer is what the call gave, with which the model went on.
+        assert s.seen.any({ h => h.agent is .None && h.event is .Answer { text } && text == "Done." })
+        // Its record says that it is done, and it can be asked more.
+        let record = agent.load_session(home, child) ?? agent.SessionInfo {}
+        assert record.origin.call == call && record.origin.done
+        s.tell(.Say { agent: call.clone(), text: "once more" })
+        let _ = s.until("its second answer") { e => e is .Answer { text } && text == "I heard." }
+        // And whoever started it hears what it said.
+        s.tell(.Report { agent: call.clone() })
+        s.idle()
+        // It goes on by itself, which lets go of it here.
+        let _ = s.a.word(.Release { session: child.clone() })
+        s.tell(.Usage)
+        let _ = s.until("the spending") { e => e is .Spending { .. } }
+
+        // One in the background is stopped by its name, and one that is waited for with the turn.
+        s.say(r#"do [[["agent",{"task":"do [[[\"bash\",{\"command\":\"sleep 30\"}]]]","title":"second","background":true}]]]"#)
+        s.idle()
+        let .ToolStart { id: running, .. } = s.until("its command") { e => e is .ToolStart { tool, args, .. } && tool == "bash" && args.contains("sleep 30") } else { assert false; return }
+        let .Agent { call: second, .. } = s.found("its card") { e => e is .Agent { title, .. } && title == "second" } else { assert false; return }
+        // What waits for it can be taken back from it.
+        s.tell(.Say { agent: second.clone(), text: "hold on" })
+        s.tell(.Within { agent: second.clone(), command: .TakeBack { id: 0, to: 1 } })
+        let _ = s.until("it is taken back") { e => e is .TakenBack { text, .. } && text == "hold on" }
+        s.tell(.Halt { agent: second.clone() })
+        let _ = s.until("its command stopped") { e => e is .ToolEnd { id, ok, .. } && id == running && !ok }
+        let _ = s.until("it stopped by the user") { e => e is .Tasks { ended, .. } && ended.any({ x => x.call == second && x.status.contains("stopped by the user") }) }
+        s.say(r#"do [[["agent",{"task":"do [[[\"bash\",{\"command\":\"sleep 31\"}]]]","title":"third"}]]]"#)
+        let _ = s.until("its command") { e => e is .ToolStart { args, .. } && args.contains("sleep 31") }
+        s.tell(.Abort)
+        let _ = s.until("the stop") { e => e is .Idle { aborted } && aborted }
+
+        // A question of a sub-agent's, and what is always allowed then holds for all.
+        s.tell(.Permissions { mode: .Ask })
+        s.say(r#"do [[["agent",{"task":"do [[[\"bash\",{\"command\":\"touch asked\"}]]]","title":"asks"}]]]"#)
+        let .Permission { ask: wanted } = s.until("its question") { e => e is .Permission { .. } } else { assert false; return }
+        s.tell(.Answer { id: wanted.view().id.clone(), decision: .Always, feedback: "", rule: "bash(touch:*)", keep: .Session })
+        s.idle()
+        let asked = s.seen.map({ h => h.event.clone() }).len()
+        s.say(r#"do [[["bash",{"command":"touch too"}]]]"#)
+        s.idle()
+        assert (!s.seen[asked..].any({ h => h.event is .Permission { .. } }))
+        s.tell(.Permissions { mode: .All })
+
+        // Six work at once, and others wait: one that is stopped never begins, and one begins when
+        // there is a place.
+        let one = r#"["agent",{"task":"do [[[\"bash\",{\"command\":\"sleep 33\"}]]]","title":"many"}]"#
+        let eight = std.text.join([one.clone() for _ in 0..8], ",")
+        let from = s.past
+        s.say("do [[$eight]]")
+        let calls: Vec<str> = []
+        while calls.len() < 8 {
+            let e = s.until("eight calls") { e => e is .ToolStart { tool, .. } && tool == "agent" }
+            if e is .ToolStart { id, .. } { calls.push(id.clone()) }
+        }
+        // They and their calls come mixed.
+        s.past = from
+        let begun: Vec<str> = []
+        while begun.len() < 5 {
+            let e = s.until("five at work") { e => e is .Child { title, .. } && title == "many" }
+            if e is .Child { call, .. } { begun.push(call.clone()) }
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+        s.tell(.Usage)
+        let _ = s.until("what arrived so far") { e => e is .Spending { .. } }
+        for h in s.seen { if h.event is .Child { call, title, .. } && title == "many" && !begun.contains(call) { begun.push(call.clone()) } }
+        let waiting: Vec<str> = []
+        for c in calls { if !begun.contains(c) { waiting.push(c.clone()) } }
+        assert waiting.len() >= 2
+        let (never, next) = (waiting[waiting.len() - 1].clone(), waiting[0].clone())
+        s.tell(.Halt { agent: never.clone() })
+        let _ = s.until("the one that waited") { e => e is .ToolEnd { id, output, .. } && id == never && output == agent.core.BY_USER }
+        s.tell(.Halt { agent: begun[0].clone() })
+        let _ = s.until("the next begins") { e => e is .Child { call, .. } && call == next }
+        // One goes on in the background, and is ended by its name there.
+        s.tell(.Background { call: begun[1].clone() })
+        let .Tasks { list, .. } = s.until("it goes on") { e => e is .Tasks { list, .. } && list.any({ x => x.call == begun[1] }) } else { assert false; return }
+        for x in list { if x.call == begun[1] { s.tell(.Kill { id: x.id.clone() }) } }
+        let _ = s.until("it is ended") { e => e is .Tasks { ended, .. } && ended.any({ x => x.call == begun[1] }) }
+        s.tell(.Abort)
+        s.idle()
+
+        // Only a chat that has grown is copied for a question on the side.
+        s.say("a grown chat")
+        s.idle()
+        // One that still works when the session ends stays a session.
+        s.say(r#"do [[["agent",{"task":"do [[[\"bash\",{\"command\":\"sleep 32\"}]]]","title":"fourth"}]]]"#)
+        let _ = s.until("its command") { e => e is .ToolStart { args, .. } && args.contains("sleep 32") }
+        let .Child { child: last, .. } = s.found("the fourth") { e => e is .Child { .. } } else { assert false; return }
+        // A question on the side is asked in a copy, which the end of the session waits for.
+        s.tell(.Btw { text: "slowly, why?" })
+        s.over()
+        let opened = agent.text_of_file(std.path.join(t_dir, "copilot/opened")) ?? ""
+        let forks = std.text.lines(opened)
+        forks.retain { l => l.starts_with("fork ") }
+        assert forks.len() == 1 && forks[0].starts_with("fork bloodcode's copy ")
+        let copy = std.text.split(forks[0], " ")[std.text.split(forks[0], " ").len() - 1].clone()
+        assert (agent.text_of_file(std.path.join(t_dir, "copilot/calls")) ?? "").contains("session.delete $copy")
+        let (all, wants) = s.close()
+        assert wants.any({ w => w is .Gone { session } && session == child })
+        assert agent.load_session(home, last) is .Some(_)
+        for l in std.text.lines(opened) { if l.starts_with("create ") { assert l.ends_with("/home/hooks") } }
+        assert opened.contains("create $child ")
+        agent.Common.end(move common)
+    }
+}
+
+/// Has the model run a command, and gives its call once it is at work.
+fn Chat.running(mut c: Chat, dir: str, command: str) -> str needs { rt.World } {
+    let on = std.path.join(dir, "work/on")
+    let _ = try rt.remove_file(on)
+    let line = serde.encode(serde.string("touch on; $command"))
+    c.say("do [[[\"bash\",{\"command\":$line}]]]")
+    let e = c.until("$command") { e => e is .ToolStart { args, .. } && args.contains(command) }
+    for _ in 0..500 { if rt.exists(on) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    if e is .ToolStart { id, .. } { id } else { "" }
+}
+
+priv fn calls(dir: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(dir, "copilot/calls")) ?? "" }
+
+test "commands go on or are ended, and a session rests, loses its runtime, hears of others and is deleted" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = agent.Start { rests: .Some(100 * rt.MILLI), sessions: true, ..start_in(t.path())? }
+        let (dir, home) = (t.path().clone(), t.join("home")?)
+        let common = agent.Common.staying(0)
+        let s = Chat.open(start.clone(), common)
+        let id = s.a.id.clone()
+
+        // In the background, by name, and stopped by it.
+        s.say(r#"do [[["bash",{"command":"sleep 30","background":true}]]]"#)
+        s.idle()
+        s.tell(.Kill { id: "bg-1" })
+        let _ = s.until("the command ended") { e => e is .Tasks { ended, .. } && ended.any({ x => x.status.contains("stopped by the user") }) }
+        // One that the turn waits for goes on in the background for a message, and a stop ends another.
+        let call = s.running(dir, "sleep 31")
+        s.say("and")
+        s.tell(.Force)
+        let _ = s.until("it goes on behind") { e => e is .Tasks { list, .. } && list.any({ x => x.call == call }) }
+        s.idle()
+        let _ = s.running(dir, "sleep 0.4; touch late")
+        s.tell(.Abort)
+        s.idle()
+        s.tell(.Kill { id: call })
+        let _ = s.until("that one ended too") { e => e is .Tasks { list, .. } && list.is_empty() }
+
+        // Nothing is at work, so it leaves its runtime, and is opened again for what is said.
+        std.sys.Clock.sleep(std.time.millis(600))
+        // What was stopped did not go on.
+        assert !rt.exists(std.path.join(start.cwd, "late"))
+        // As a turn begins, the session is listed in Copilot CLI again.
+        let note = std.path.join(dir, "copilot/session-state/$id/.detached")
+        let _ = try rt.write_into(note, "")
+        let before = calls(dir)
+        s.tell(.Stir)
+        for _ in 0..500 { if calls(dir) != before { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert calls(dir)[before.len()..].clone() == "session.resume $id\n"
+        s.say("back")
+        s.idle()
+        assert !rt.exists(note)
+        assert s.saw { e => e is .Sent { .. } }
+        // What is kept for later is done once all before it is.
+        s.tell(.Later { line: "later", then: [.Usage], to: 0 })
+        let _ = s.until("what was kept") { e => e is .Spending { .. } }
+        // A second model is asked about a command, and what that took counts.
+        s.tell(.Permissions { mode: .Auto })
+        s.say(r#"do [[["bash",{"command":"sw_vers"}]]]"#)
+        let .Permission { ask: judged } = s.until("the question") { e => e is .Permission { .. } } else { assert false; return }
+        s.tell(.Answer { id: judged.view().id.clone(), decision: .Once, feedback: "", rule: "", keep: .Session })
+        s.idle()
+        s.tell(.Usage)
+        let _ = s.until("the checks") { e => e is .Spending { spending } && serde.encode(serde.to_value(spending)).contains("\"checks\"") }
+        s.tell(.Permissions { mode: .All })
+
+        // Another session's runtime dies in the turn of both: what was at work stops, and they go on.
+        let other = Chat.open(agent.Start { rests: .None, ..start.clone() }, common)
+        other.say("hello")
+        other.idle()
+        let gone = s.running(dir, "sleep 33")
+        other.say(r#"do ["die"]"#)
+        let _ = s.until("its command stopped") { e => e is .ToolEnd { id: ended, ok, output, .. } && ended == gone && !ok && output == agent.core.BY_RUNTIME }
+        s.idle()
+        other.idle()
+        assert !s.saw({ e => e is .Error { .. } }) && !other.saw({ e => e is .Error { .. } })
+        let _ = other.close()
+
+        // What other sessions say to it.
+        let _ = s.a.word(.Called { title: "Named" })
+        let _ = s.until("the title") { e => e is .Title { text } && text == "Named" }
+        let _ = s.a.word(.Says { text: "from elsewhere" })
+        s.idle()
+        s.say(r#"do [[["agent",{"task":"look","session":"new"}]]]"#)
+        let dropped = s.errand("look")
+        s.tell(.Abort)
+        let _ = s.until("it is dropped") { e => e is .ToolEnd { id: ended, ok, .. } && ended == dropped && !ok }
+        s.idle()
+        s.say(r#"do [[["agent",{"task":"over there","session":"new"}]]]"#)
+        let asked = s.errand("over there")
+        let _ = s.a.word(.Back { call: asked.clone(), text: "did it", ok: true, new: .Some(("kid", "Kid")) })
+        let _ = s.until("the session") { e => e is .Child { call, child, .. } && call == asked && child == "kid" }
+        s.idle()
+        s.tell(.McpSwitch { name: "kb", on: false })
+        let _ = s.until("the settings") { e => e is .Settings }
+        let _ = s.close()
+        assert file(home, "config.json").contains("kb")
+        assert (agent.load_session(home, id) ?? agent.SessionInfo {}).title == "Named"
+
+        agent.Common.end(move common)
+
+        // One whose runtime dies again and again ends, and says so.
+        let common = agent.Common.staying(0)
+        let last = Chat.open(agent.Start { rests: .None, ..start.clone() }, common)
+        last.say(r#"do ["doom"]"#)
+        let _ = last.until("the end") { e => e is .Stopped }
+        assert last.saw { e => e is .Error { text, .. } && text.contains("stopped by itself") }
+        let _ = last.close()
+        agent.Common.end(move common)
+
+        // The runtime is started to delete it, and told which.
+        let c = agent.Config.load(start.env) catch { e => { let _ = agent.never<()>(e.text()); return } }
+        let left = agent.delete_sessions(c, start.env, [id.clone()]) catch { e => { let _ = agent.never<()>(e.why); return } }
+        assert left == [] && calls(dir).contains("session.delete $id") && agent.load_session(home, id) is .None
+    }
+}

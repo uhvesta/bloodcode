@@ -75,6 +75,9 @@ struct server.Keeper {
     later: Vec<(str, str)> = []
     /// The environment of whoever had the agents run.
     env: Map<str, str>
+    /// For one who plays the server: the sessions that it makes for intents are `intent-1` and so on,
+    /// and not names of chance.
+    numbered: Option<u64> = .None
     /// Something is different since the clients heard of it.
     news: bool = false
     /// None of them may start, as long as they stay as they are.
@@ -87,8 +90,8 @@ struct server.Keeper {
 /// Whether it goes on by itself once its user has answered.
 fn asks(why: Option<protocol.Why>) -> bool { why is .Some(w) && w.kind is .Question | .Permission }
 
-/// Puts a file aside, under a name that is free and says why.
-fn move_to_free(at: str, why: str) -> str needs { rt.World } fails { std.sys.IoError } {
+/// A name beside a file that is free and says why it was put aside.
+fn free_name(at: str, why: str) -> str needs { rt.World } {
     let bare = if at.ends_with(".json") { at[0..at.len() - 5].clone() } else { at.clone() }
     let to = "$bare.json.$why"
     let n: u64 = 1
@@ -96,6 +99,12 @@ fn move_to_free(at: str, why: str) -> str needs { rt.World } fails { std.sys.IoE
         n += 1
         to = "$bare.json.$why-$n"
     }
+    to
+}
+
+/// Puts a file aside under such a name.
+fn move_to_free(at: str, why: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let to = free_name(at, why)
     std.sys.Fs.rename(at, to)?
     to
 }
@@ -136,10 +145,35 @@ fn server.Keeper.load(home: str, env: Map<str, str>) -> server.Keeper needs { rt
         // An earlier version was used in between. What can't be read now is tried again when the
         // server starts, and nothing here waits for it.
         match try server.old.taken_over(home) {
-            .Ok(more) => { for i in more.all.intents { if kept.all.get(i.id) is .None { kept.all.intents.push(i.clone()) } } }
+            .Ok(more) => kept.adds(more)
             .Err(_) => earlier = false
         }
     }
+    let k = server.Keeper.begun(home, env, kept, broken, waits, earlier)
+    if k.1 { let _ = try k.0.save() }
+    k.0
+}
+
+/// The same of what was read, and whether that is to be written down.
+fn server.Keeper.begun(home: str, env: Map<str, str>, move kept: Kept, move broken: Option<str>, waits: bool, earlier: bool) -> (server.Keeper, bool) needs { rt.World } {
+    let at = std.path.join(home, "intents.json")
+    kept.started(agent.now_ms())
+    // What begins anew has pages from the beginning.
+    if broken is .Some(_) { kept.pages = true; kept.tickets_migrated = true }
+    for id in kept.made.keys_cloned() { if kept.all.get(id) is .None { let _ = kept.made.remove(id) } }
+    let carried = !kept.pages && broken is .None && make_pages(home, at, mut kept)
+    let migrated = kept.pages && !kept.tickets_migrated && broken is .None && migrate_tickets(at, mut kept)
+    let k = server.Keeper { home: home.clone(), at, kept, broken, waits, env: env.clone() }
+    k.refresh()
+    if earlier && k.broken is .None { k.earlier = true }
+    (k, k.earlier || carried || migrated)
+}
+
+/// Takes in the intents of another that aren't here.
+fn Kept.adds(mut kept: Kept, more: Kept) { for i in more.all.intents { if kept.all.get(i.id) is .None { kept.all.intents.push(i.clone()) } } }
+
+/// What becomes of those that were at work when the server that kept this was gone.
+fn Kept.started(mut kept: Kept, now: u64) {
     kept.all.at_once = std.num.max(kept.all.at_once, 1)
     let killed = !kept.ended
     kept.ended = false
@@ -155,7 +189,6 @@ fn server.Keeper.load(home: str, env: Map<str, str>) -> server.Keeper needs { rt
             continue
         }
         // Process died while running: move to Agent Stopped, keeping checkout and chat intact.
-        let now = agent.now_ms()
         let id = kept.all.intents[i].id.clone()
         let _ = kept.killed.remove(id)
         kept.all.intents[i].stage = .NeedsYou
@@ -167,16 +200,26 @@ fn server.Keeper.load(home: str, env: Map<str, str>) -> server.Keeper needs { rt
         })
         kept.all.intents[i].log_event(now, "Bloodcode", "state", "moved it to Agent Stopped: agent process exited")
     }
-    // What begins anew has pages from the beginning.
-    if broken is .Some(_) { kept.pages = true; kept.tickets_migrated = true }
-    for id in kept.made.keys_cloned() { if kept.all.get(id) is .None { let _ = kept.made.remove(id) } }
-    let carried = !kept.pages && broken is .None && make_pages(home, at, mut kept)
-    let migrated = kept.pages && !kept.tickets_migrated && broken is .None && migrate_tickets(at, mut kept)
-    let k = server.Keeper { home: home.clone(), at, kept, broken, waits, env: env.clone() }
-    k.refresh()
-    if earlier && k.broken is .None { k.earlier = true }
-    if k.earlier || carried || migrated { let _ = try k.save() }
-    k
+}
+
+/// Notes that the server ends as it should. Whether there is anything to write down for that.
+fn Kept.ends(mut kept: Kept) -> bool {
+    if !kept.all.intents.any({ i => i.at_work() }) { return false }
+    kept.ended = true
+    kept.killed.clear()
+    true
+}
+
+/// Forgets how often one was killed at work, unless it is still on that.
+fn Kept.moves(mut kept: Kept, id: str, stage: protocol.Stage, why: Option<protocol.Why>) {
+    if stage != .Working && !asks(why) { let _ = kept.killed.remove(id) }
+}
+
+fn put_at(mut t: protocol.Intents, id: str, stage: protocol.Stage, why: Option<protocol.Why>) {
+    if t.find(id) is .Some(i) {
+        t.intents[i].stage = stage
+        t.intents[i].why = why.clone()
+    }
 }
 
 /// Migrates existing intents into unified ticket states, keeping `intents.json.before-tickets` as backup.
@@ -210,15 +253,28 @@ fn server.Keeper.ensure_number(mut k: server.Keeper, id: str) {
 /// Makes pages of what an earlier version kept, whose file stays beside the new one as it was. Whether
 /// all of that could be written down. Otherwise it is tried again the next time.
 priv fn make_pages(home: str, at: str, mut kept: Kept) -> bool needs { rt.World } {
-    let some = kept.all.intents.any({ i => i.text != "" })
+    let made = pages_of(home, at, kept, agent.now_ms())
+    let wrote = (try agent.carry_all(made.changes.clone())).is_ok()
+    kept.paged(made, wrote)
+}
+
+/// The pages of what an earlier version kept, and what is to be written for them, in this order.
+struct Pages { changes: Vec<agent.ToDisk> = [], all: Vec<protocol.Intent> = [], some: bool = false }
+
+fn pages_of(home: str, at: str, kept: Kept, now: u64) -> Pages needs { rt.World } {
+    let made = Pages { all: kept.all.intents.clone(), some: kept.all.intents.any({ i => i.text != "" }) }
     let beside = "$at.before-pages"
-    if some && !rt.exists(beside) && (try std.sys.Fs.read(at)) is .Ok(b) { if (try agent.write_whole(beside, std.text.from_utf8_lossy(b))) is .Err(_) { return false } }
-    let now = agent.now_ms()
-    let all = kept.all.intents.clone()
-    for i in mut all { if !server.carry_over(home, mut i, now) { return false } }
-    kept.all.intents = all
+    if made.some && !rt.exists(beside) && (try std.sys.Fs.read(at)) is .Ok(b) { made.changes.push(.Whole { path: beside, text: std.text.from_utf8_lossy(b) }) }
+    for i in mut made.all { made.changes.append_move(server.carry_over(home, mut i, now)) }
+    made
+}
+
+/// Takes the pages, unless not all of them could be written. Whether there is something to write down.
+fn Kept.paged(mut kept: Kept, made: Pages, wrote: bool) -> bool {
+    if !wrote { return false }
+    kept.all.intents = made.all.clone()
     kept.pages = true
-    some
+    made.some
 }
 
 /// A chat was made an intent, and was like that before.
@@ -231,6 +287,13 @@ fn server.Keeper.pieces(k: server.Keeper, id: str) -> Vec<str> { if k.kept.made.
 
 /// Gives how a chat was before it became an intent, which it no longer is.
 fn server.Keeper.unmade(mut k: server.Keeper, id: str) -> Option<Made> { k.kept.made.remove(id) }
+
+/// The name of the next session that it makes.
+fn server.Keeper.new_id(mut k: server.Keeper) -> str needs { std.sys.Random, std.sys.Clock } {
+    let .Some(n) = k.numbered else { return agent.new_id() }
+    k.numbered = .Some(n + 1)
+    "intent-${n + 1}"
+}
 
 fn server.Keeper.all(k: server.Keeper) -> view protocol.Intents from { k } { if k.off { k.none } else { k.kept.all } }
 
@@ -259,13 +322,10 @@ fn server.Keeper.count(mut k: server.Keeper, id: str, all: u64) -> u64 {
 fn server.Keeper.count_anew(mut k: server.Keeper) { k.kept.used = 0 }
 
 fn server.Keeper.set(mut k: server.Keeper, id: str, stage: protocol.Stage, move why: Option<protocol.Why>) needs { rt.World } {
-    if stage != .Working && !asks(why) { let _ = k.kept.killed.remove(id) }
+    k.kept.moves(id, stage, why)
     // What can't be written is in memory still, and is tried again with the next change.
     let _ = try k.change { mut t =>
-        if t.find(id) is .Some(i) {
-            t.intents[i].stage = stage
-            t.intents[i].why = why.clone()
-        }
+        put_at(mut t, id, stage, why)
         .Ok(())
     }
 }
@@ -298,10 +358,7 @@ fn server.Keeper.tells_due(mut k: server.Keeper, id: str, due: str) -> bool need
 
 /// The server ends as it should, so nothing that is at work can be why.
 fn server.Keeper.ends(mut k: server.Keeper) needs { rt.World } {
-    if !k.kept.all.intents.any({ i => i.at_work() }) { return }
-    k.kept.ended = true
-    k.kept.killed.clear()
-    let _ = try k.save()
+    if k.kept.ends() { let _ = try k.save() }
 }
 
 priv fn server.Keeper.save(mut k: server.Keeper) needs { rt.World } fails { protocol.No } {
@@ -309,15 +366,27 @@ priv fn server.Keeper.save(mut k: server.Keeper) needs { rt.World } fails { prot
     k.news = true
     k.at_rest = false
     for id in k.kept.laid.keys_cloned() { if k.kept.all.get(id) is .None { let _ = k.kept.laid.remove(id) } }
-    agent.write_whole(k.at, serde.encode(k.kept)) catch { e => fail protocol.No { why: "The intents can't be saved: ${rt.io_told(e)}." } }
-    if k.earlier {
-        k.earlier = false
-        server.old.put_away(k.home)
-    }
+    let changes = k.saved()
+    agent.carry_out(changes[0].clone()) catch { e => fail protocol.No { why: "The intents can't be saved: ${rt.io_told(e)}." } }
+    k.earlier = false
+    for change in changes[1..] { if (try agent.carry_out(change.clone())).is_err() { break } }
+}
+
+/// What writes them down. An old todo tree is put away only once they are written.
+fn server.Keeper.saved(k: server.Keeper) -> Vec<agent.ToDisk> needs { rt.World } {
+    let changes: Vec<agent.ToDisk> = [.Whole { path: k.at.clone(), text: serde.encode(k.kept) }]
+    if k.earlier { changes.append_move(server.old.put_away(k.home)) }
+    changes
 }
 
 /// Reads from the sessions where they stand. Some may be gone, and others may stand between.
 fn server.Keeper.refresh(mut k: server.Keeper) needs { rt.World } {
+    for change in k.read_anew() { let _ = try agent.carry_out(change) }
+}
+
+/// The same, and what is then to be written of it.
+fn server.Keeper.read_anew(mut k: server.Keeper) -> Vec<agent.ToDisk> needs { rt.World } {
+    let moved: Vec<agent.ToDisk> = []
     let all: Vec<protocol.Intent> = []
     let above: Map<str, str> = Map.new()
     for i in k.kept.all.intents { above.insert(i.id.clone(), i.parent.clone()) }
@@ -339,12 +408,13 @@ fn server.Keeper.refresh(mut k: server.Keeper) needs { rt.World } {
             if !seen.insert(i.parent.clone()) { break }
             i.parent = up
         }
-        if i.parent != was { let _ = try server.put_under(k.home, i.id, i.parent) }
+        if i.parent != was && (try server.under(k.home, i.id, i.parent)) is .Ok(changes) { moved.append_move(changes) }
     }
     k.kept.all.intents = all
     k.climb()
     k.news = true
     k.at_rest = false
+    moved
 }
 
 /// Adds the sessions without an intent that others stand under.

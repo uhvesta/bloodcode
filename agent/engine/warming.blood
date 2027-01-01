@@ -13,15 +13,30 @@ struct Warmed {
     wall: u64
 }
 
-/// Whether the session waits at that time for something that is at work, and not only for the user. A
-/// command in the background may be a server that never ends, so it counts only for a while.
-priv fn Engine.is_worked_for(e: Engine, at: u64) -> bool needs { rt.World } {
-    let most = e.warmth.background() * rt.SECOND
-    for i in 0..e.jobs.len_linear() { if e.jobs[i].spec.runner is .Model && (e.jobs[i].task is .None || at.saturating_sub(e.jobs[i].from) < most) { return true } }
-    for i in 0..e.subs.len() { if e.subs[i].works() && !e.subs[i].core.asks() { return true } }
+/// A command of the model's, as far as keeping warm goes: whether it is one in the background, and
+/// how many milliseconds it will have run at that time.
+struct AtWork { background: bool, ran: u64 }
+
+/// Whether the session waits for something that is at work, and not only for the user. A command in
+/// the background may be a server that never ends, so it counts only for a while. `subs` are the
+/// calls of the sub-agents, each with whether it works and asks nothing.
+fn worked_for(w: agent.warm.Warmth, core: agent.Core, commands: Vec<AtWork>, subs: Vec<(str, bool)>) -> bool {
+    let most = w.background() * 1000
+    if commands.any({ c => !c.background || c.ran < most }) { return true }
+    if subs.any({ s => s.1 }) { return true }
     // Those of MCP servers run in the runtime.
-    for c in e.core.calls_at_work() { if !e.subs.any({ s => s.spec.call == c }) { return true } }
+    for c in core.calls_at_work() { if !subs.any({ s => s.0 == c }) { return true } }
     false
+}
+
+fn Engine.is_worked_for(e: Engine, at: u64) -> bool needs { rt.World } {
+    let commands: Vec<AtWork> = []
+    for i in 0..e.jobs.len_linear() {
+        if e.jobs[i].spec.runner is .Model { commands.push(AtWork { background: !(e.jobs[i].task is .None), ran: at.saturating_sub(e.jobs[i].from) / rt.MILLI }) }
+    }
+    let subs: Vec<(str, bool)> = []
+    for i in 0..e.subs.len() { subs.push((e.subs[i].spec.call.clone(), e.subs[i].works() && !e.subs[i].core.asks())) }
+    worked_for(e.warmth, e.core, commands, subs)
 }
 
 /// When to look whether to keep it warm. No timer runs while nothing works.
@@ -29,6 +44,48 @@ fn Engine.warms_at(e: Engine) -> Option<u64> needs { rt.World } {
     let .Some(due) = e.warmth.due() else { return .None }
     let at = e.from + due * rt.MILLI
     if e.is_worked_for(at) { .Some(at) } else { .None }
+}
+
+/// The context is so full that a copy would be summarized first.
+priv fn is_full_up(core: agent.Core) -> bool { core.limit > 0 && core.context * 100 >= core.limit * FULLEST }
+
+/// What is to be done when it is time to keep it warm.
+enum Warms {
+    Nothing
+    /// It rests, and is opened again first.
+    Wake
+    /// The request goes out from a copy that is opened so.
+    Ask { ping: agent.warm.Ping, setup: agent.SessionSetup }
+}
+
+/// `away`: it is on no runtime.
+fn warms_now(mut w: agent.warm.Warmth, core: agent.Core, away: bool, now: u64, wall: u64) -> Warms {
+    if core.is_spent() || is_full_up(core) || core.is_moving() { w.forget(); return .Nothing }
+    if away {
+        // One that rests is opened again first, and that is a moment before it is due.
+        if w.due() is .None { return .Nothing }
+        w.waits = true
+        return .Wake
+    }
+    let .Some(ping) = w.take(now, wall) else { return .Nothing }
+    let .Some(setup) = w.setup.clone() else { w.read(ping.answer, .None, now, wall); return .Nothing }
+    // They may have changed since it was opened.
+    setup.model = core.model.clone()
+    setup.effort = core.effort.clone()
+    .Ask { ping, setup }
+}
+
+/// The request is over. Gives the model and what it took, to be charged.
+fn warm_read(mut w: agent.warm.Warmth, ping: agent.warm.Ping, used: Option<std.json.Value>, from: u64, wall: u64) -> Option<(str, protocol.Tally)> {
+    w.read(ping.answer, used, from, wall)
+    let .Some(u) = used else { return .None }
+    .Some((agent.plain_model(u.text("model").to_owned()), agent.tally_of(u)))
+}
+
+/// Goes by what the settings say of the cache. Gives what is to be said of the times.
+fn warm_settings(mut w: agent.warm.Warmth, home: str, keep_warm: Option<bool>) -> Option<str> needs { std.sys.Fs } {
+    if keep_warm is .Some(on) { w.on = on }
+    w.look(home)
 }
 
 priv linear struct Warming { client: copilot.Client<Said>, of: str, ping: agent.warm.Ping, setup: agent.SessionSetup, env: Map<str, str>, from: u64, wall: u64, to: std.sync.Sink<Said> }
@@ -43,38 +100,29 @@ priv fn run_warming(move w: Warming) needs { rt.World } {
 fn Engine.keep_warm(mut e: Engine) needs { rt.World } {
     // It may have been turned off meanwhile.
     e.look_at_servers()
-    let full = e.core.limit > 0 && e.core.context * 100 >= e.core.limit * FULLEST
-    if e.core.is_spent() || full || e.core.is_moving() { return e.warmth.forget() }
-    if e.runtime is .None || e.rests.is_away(e.core.session) {
-        // One that rests is opened again first, and that is a moment before it is due.
-        if e.warmth.due() is .Some(_) {
-            e.warmth.waits = true
+    let (now, wall) = (e.now(), agent.now_ms())
+    let away = e.runtime is .None || e.rests.is_away(e.core.session)
+    match warms_now(mut e.warmth, e.core, away, now, wall) {
+        .Nothing => {}
+        .Wake => {
             let id = e.core.session.clone()
             e.wake(id)
         }
-        return
-    }
-    let (now, wall) = (e.now(), agent.now_ms())
-    let .Some(ping) = e.warmth.take(now, wall) else { return }
-    let .Some(setup) = e.warmth.setup.clone() else { return e.warmth.read(ping.answer, .None, now, wall) }
-    let client = e.client_for_helper()
-    let .Some(client) = move client else { return e.warmth.read(ping.answer, .None, now, wall) }
-    // They may have changed since it was opened.
-    setup.model = e.core.model.clone()
-    setup.effort = e.core.effort.clone()
-    let w = Warming { client: move client, of: e.core.session.clone(), ping, setup, env: e.env.clone(), from: now, wall, to: e.mail.sink() }
-    match std.sys.Thread.spawn(move w, rt.named("warm"), { move w => run_warming(move w) }) {
-        .Ok(t) => e.helpers.keep(move t)
-        .Err(err) => run_warming(rt.arg_of(move err))
+        .Ask { ping, setup } => {
+            let client = e.client_for_helper()
+            let .Some(client) = move client else { return e.warmth.read(ping.answer, .None, now, wall) }
+            let w = Warming { client: move client, of: e.core.session.clone(), ping, setup, env: e.env.clone(), from: now, wall, to: e.mail.sink() }
+            match std.sys.Thread.spawn(move w, rt.named("warm"), { move w => run_warming(move w) }) {
+                .Ok(t) => e.helpers.keep(move t)
+                .Err(err) => run_warming(rt.arg_of(move err))
+            }
+        }
     }
 }
 
 fn Engine.warmed(mut e: Engine, move w: Warmed) needs { rt.World } {
-    let used = w.used.ok()
-    e.warmth.read(w.ping.answer, used, w.from, w.wall)
-    if used is .Some(u) {
-        let model = agent.plain_model(u.text("model").to_owned())
-        e.with_core { mut c, _, mut fx => c.charge(.Warming, model, agent.tally_of(u), mut fx) }
+    if warm_read(mut e.warmth, w.ping, w.used.ok(), w.from, w.wall) is .Some((model, tally)) {
+        e.with_core { mut c, _, mut fx => c.charge(.Warming, model, tally, mut fx) }
     }
 }
 
@@ -99,21 +147,40 @@ priv fn run_asking(move a: SideAsking) needs { rt.World } {
     tell(move to, .OnTheSide(AskedAside { call, got }))
 }
 
-/// Asks in a copy what the core asks on the side, and says whether it does. The runtime's own way of
-/// that has another prompt and no tools, so the provider has nothing of it cached and the whole
-/// conversation is paid for. A short conversation isn't worth a copy, and a full one would be
-/// summarized first.
+/// What a copy of the session is asked in place of this call of the runtime, and how it is opened.
+/// The runtime's own way of a question on the side has another prompt and no tools, so the provider
+/// has nothing of it cached and the whole conversation is paid for. A short conversation isn't worth
+/// a copy, and a full one would be summarized first.
+fn asked_in_copy(w: agent.warm.Warmth, core: agent.Core, c: agent.Outgoing) -> Option<(str, agent.SessionSetup)> {
+    if c.method != "session.ui.ephemeralQuery" || is_full_up(core) || core.context < agent.warm.FEWEST { return .None }
+    let .Some(setup) = w.setup.clone() else { return .None }
+    // They may have changed since it was opened.
+    setup.model = core.model.clone()
+    setup.effort = core.effort.clone()
+    .Some(("${agent.warm.BESIDE}\n\n${c.params.text("question")}", setup))
+}
+
+/// What came of that: what it is charged, and the answer to the call. Without one the runtime is
+/// asked after all.
+struct FromCopy { charge: Option<(agent.For, str, protocol.Tally)> = .None, answer: Option<std.json.Value> = .None }
+
+fn from_copy(ask: agent.Ask, got: Option<agent.warm.Asked>) -> FromCopy {
+    let out = FromCopy {}
+    let .Some(a) = got else { return out }
+    if a.used is .Some(u) {
+        let what: agent.For = if ask is .GoalCheck { .Checks } else if ask is .PillWords(_) | .PillDraft { .Compacting } else { .Talk }
+        out.charge = .Some((what, agent.plain_model(u.text("model").to_owned()), agent.tally_of(u)))
+    }
+    if a.answer != "" { out.answer = .Some(serde.obj([("answer", serde.string(a.answer))])) }
+    out
+}
+
+/// Asks in a copy what the core asks on the side, and says whether it does.
 fn Engine.asks_beside(mut e: Engine, who: str, c: agent.Outgoing) -> bool needs { rt.World } {
-    if c.method != "session.ui.ephemeralQuery" || who != e.core.session { return false }
-    let full = e.core.limit > 0 && e.core.context * 100 >= e.core.limit * FULLEST
-    if full || e.core.context < agent.warm.FEWEST { return false }
-    let .Some(setup) = e.warmth.setup.clone() else { return false }
+    if who != e.core.session { return false }
+    let .Some((question, setup)) = asked_in_copy(e.warmth, e.core, c) else { return false }
     let client = e.client_for_helper()
     let .Some(client) = move client else { return false }
-    // They may have changed since it was opened.
-    setup.model = e.core.model.clone()
-    setup.effort = e.core.effort.clone()
-    let question = "${agent.warm.BESIDE}\n\n${c.params.text("question")}"
     let a = SideAsking { client: move client, of: who.clone(), question, setup, env: e.env.clone(), call: c.clone(), to: e.mail.sink() }
     match std.sys.Thread.spawn(move a, rt.named("beside"), { move a => run_asking(move a) }) {
         .Ok(t) => e.helpers.keep(move t)
@@ -125,15 +192,11 @@ fn Engine.asks_beside(mut e: Engine, who: str, c: agent.Outgoing) -> bool needs 
 fn Engine.asked_beside(mut e: Engine, move b: AskedAside) needs { rt.World } {
     let AskedAside { call, got } = move b
     let who = e.core.session.clone()
-    let got = got.ok()
-    if got is .Some(a) && a.used is .Some(u) {
-        let what: agent.For = if call.ask is .GoalCheck { .Checks } else if call.ask is .PillWords(_) | .PillDraft { .Compacting } else { .Talk }
-        let model = agent.plain_model(u.text("model").to_owned())
-        e.with_core { mut c, _, mut fx => c.charge(what.clone(), model.clone(), agent.tally_of(u), mut fx) }
+    let then = from_copy(call.ask, got.ok())
+    if then.charge is .Some((what, model, tally)) {
+        e.with_core { mut c, _, mut fx => c.charge(what.clone(), model.clone(), tally, mut fx) }
     }
-    if got is .Some(a) && a.answer != "" {
-        return e.replied(who, CallFor { ask: call.ask.clone() }, .Ok(serde.obj([("answer", serde.string(a.answer))])))
-    }
+    if then.answer is .Some(answer) { return e.replied(who, CallFor { ask: call.ask.clone() }, .Ok(answer.clone())) }
     // As the runtime does it, which costs more and always can.
     if e.runtime is .None || e.rests.is_away(who) { return e.call_later(who, call) }
     e.put_to_runtime(who, call)

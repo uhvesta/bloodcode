@@ -46,7 +46,7 @@ The agent runs in a small local server. The terminal window talks to it over RPC
 
 ## Build
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.25, on Linux or macOS.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.30, on Linux or macOS.
 
 ```sh
 blood pkg fetch
@@ -54,6 +54,7 @@ blood build cli.main --release -o build/bloodcode
 cp build/bloodcode ~/.local/bin/      # or anywhere on your PATH
 bloodcode setup     # fetches the Copilot runtime (about 250 MB) into ~/.bloodcode; the first start offers it too
 scripts/looks.py    # no size, corner or gap of the window that is not in desktop/look.blood
+scripts/embed.sh --check  # agent/embedded.blood is what agent/profiles and agent/skills make
 scripts/test.py     # incremental tests side by side (--fast for rapid package iteration, --full for release benchmarks)
 ```
 
@@ -620,7 +621,7 @@ They are in `~/.bloodcode/config.json`, all optional. Lines you add yourself sta
 
 `scripts/colors.sh` builds the grammars that code has its colors from into `build/grammars`, where a program in `build/` finds them. Releases have them beside the program, and without one the code of its language is plain.
 
-Tests that need the runtime take it from `$BLOODCODE_TEST_RUNTIME`. Without it they do nothing, and `scripts/test.py` ends by saying how many it skipped. They use a scripted model, so they need no account and no network. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
+`scripts/test.py` runs the tests that an edit can have changed. Nearly all of them touch nothing of the machine: they play what git, a shell, the disk or the Copilot runtime answered once, so Blood keeps what came of them until their own code changes. Two small sets hold those recordings to the real thing: `scripts/test.py --real` to the machine, and `scripts/honest.py` to the runtime that `$BLOODCODE_TEST_RUNTIME` names, in about a minute. They use a scripted model, so they need no account and no network. `scripts/fast_tests.py` refuses a new test that can't be kept, unless a list says why. `blood run testkit.demo.main` prints the environment to try the window with that model. [docs/porting.md](docs/porting.md) says how the packages came from the Rust app's crates. Windows isn't supported.
 
 ## License
 

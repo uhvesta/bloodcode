@@ -1,224 +1,187 @@
 namespace client
 
-/// A server that takes one connection. It answers each line that comes, but for the method that
-/// `says` names, until the other end is gone. Without a generation it only says that, once.
-priv linear struct Stub { listener: std.os.Fd, says: str, protocol: u64, heard: std.sync.Sink<str> }
-
-priv fn stub(at: str, says: str, protocol: u64, heard: std.sync.Sink<str>) -> std.sys.Thread<()> needs { rt.World } fails { std.sys.IoError } {
-    let listener = rt.Sockets.listen(at, 0o600)?
-    match std.sys.Thread.spawn(Stub { listener: move listener, says: says.clone(), protocol, heard: heard.share() }, rt.named("stub"), { move s => serve(move s) }) {
-        .Ok(t) => move t
-        .Err(e) => { Stub.end(rt.arg_of(move e)); fail std.sys.io(.WouldBlock, at) }
-    }
-}
-
-priv fn Stub.end(move s: Stub) needs { rt.World } {
-    let Stub { listener, says: _, protocol: _, heard } = move s
-    std.sys.Net.close_quiet(move listener)
-    std.sync.Sink.release(move heard)
-}
-
-/// With `says` it says only that, to the first that comes, and is gone.
-priv fn serve(move s: Stub) needs { rt.World } {
-    if (try rt.Sockets.accept(s.listener)) is .Ok(fd) {
-        let lines = protocol.Lines.new()
-        let some = std.bytes.Bytes.new()
-        loop {
-            some.clear()
-            let n = std.sys.Net.recv_upto(fd, mut some, 65536) ?? 0
-            if n == 0 { break }
-            if s.protocol == 0 { let _ = try std.sys.Net.send(fd, s.says); break }
-            lines.feed(some.view_of())
-            for l in lines.take() {
-                let v = serde.parse(l) ?? .Null
-                let method = v.text("method").to_owned()
-                let _ = s.heard.send(method.clone())
-                if method == s.says { continue }
-                let answer = if method == "server.info" { serde.obj([("version", serde.string("9")), ("build", serde.string("x")), ("protocol", serde.num(s.protocol))]) } else { serde.obj([("stopped", serde.flag(false))]) }
-                let _ = try std.sys.Net.send(fd, protocol.reply_line(v.get("id") ?? .Null, answer))
-            }
-        }
-        std.sys.Net.close_quiet(move fd)
-    }
-    Stub.end(move s)
-}
-
-/// What a client says to a server that answers its first line with this.
-priv fn met(answer: str) -> str needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
-    let t = std.r#test.TempDir.new_in("/tmp", "t")?
-    defer t.close_quiet()
-    let m: rt.Mail<str> = rt.Mail.new()
-    defer { let _ = rt.Mail.close(move m) }
-    let heard = m.sink()
-    defer std.sync.Sink.release(move heard)
-    let at = t.join("s") ?? ""
-    let server = stub(at, answer, 0, heard)?
-    defer std.sys.Thread.join(move server)
-    match try join(.Socket(at.clone()), .None, false, "") {
-        .Ok(c) => { Client.end(move c); "" }
-        .Err(e) => e.text().replace(at, "THERE")
-    }
-}
-
-/// What comes of asking a server of this generation, which won't stop.
-priv fn found(generation: u64, again: bool) -> str needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
-    let t = std.r#test.TempDir.new_in("/tmp", "t")?
-    defer t.close_quiet()
-    let m: rt.Mail<str> = rt.Mail.new()
-    defer { let _ = rt.Mail.close(move m) }
-    let heard = m.sink()
-    defer std.sync.Sink.release(move heard)
-    let server = stub(protocol.socket_path(t.path()), "", generation, heard)?
-    defer std.sys.Thread.join(move server)
-    match try reach_as(t.path(), std.path.join(t.path(), "nowhere"), "", again, { => false }) {
-        .Ok(c) => { let says = c.says() ?? ""; Client.end(move c); "taken: $says" }
-        .Err(e) => e.text()
-    }
-}
+priv fn served(generation: u64) -> protocol.ServerInfo { protocol.ServerInfo { version: "9", build: "x", protocol: generation } }
 
 test "a window leaves the server of a later one" {
-    provide { rt.Real } {
-        // A new window wants its own, which has to wait for what is at work.
-        assert found(protocol.PROTOCOL, false)?.contains("bloodcode 9 has a chat working here")
-        // One that was there before goes on with it, if the two understand each other.
-        assert found(protocol.PROTOCOL, true)?.starts_with("taken: bloodcode 9 runs the chats here now")
-        assert found(protocol.PROTOCOL + 1, true)?.contains("start it anew")
-    }
+    // A new window wants its own, which has to wait for what is at work.
+    assert meets(served(protocol.PROTOCOL), false, false) == .MustStop
+    assert stayed(served(protocol.PROTOCOL)).text().contains("bloodcode 9 has a chat working here")
+    // One that was there before goes on with it, if the two understand each other.
+    assert meets(served(protocol.PROTOCOL), true, false) is .Takes(.Some(says)) && says.starts_with("bloodcode 9 runs the chats here now")
+    assert meets(served(protocol.PROTOCOL + 1), true, false) == .Replaced
+    assert NoServer.Replaced.text().contains("start it anew")
+    // The very same is taken as it is, and one of another build of this version is only a build.
+    assert meets(served(protocol.PROTOCOL), false, true) is .Takes(_)
+    assert stayed(protocol.ServerInfo {}) == .BusyBuild
 }
 
-// A server that can't start is told of in its own words, and long before it is given up.
 test "a server that ends says why" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new_in("/tmp", "t")?
-        defer t.close_quiet()
-        let program = t.join("bloodcode")?
-        rt.write_into(program, "#!/bin/sh\necho 'bloodcode: config.json: it is broken at line 3.' >&2\nexit 1\n")?
-        rt.set_mode(program, 0o700)?
-        let from = std.sys.Clock.now()
-        let why = match try reach(t.path(), program, t.join("log")?) {
-            .Ok(c) => { Client.end(move c); "there is no server" }
-            .Err(e) => e.text()
-        }
-        assert std.sys.Clock.now() - from < START / 2
-        assert why == "The server doesn't start: config.json: it is broken at line 3."
-    }
+    let words = last_line("starting\nbloodcode: config.json: it is broken at line 3.\n \n")
+    assert words == .Some("config.json: it is broken at line 3.")
+    assert why_ended(.Code(1), words) == words
+    assert why_ended(.Code(0), words) is .None && why_ended(.Code(1), .Some("one is running already")) is .None
+    assert why_ended(.Code(1), last_line("\n")) is .None
+    assert NoServer.Refused("config.json: it is broken at line 3.").text() == "The server doesn't start: config.json: it is broken at line 3."
 }
 
 priv fn made(generation: u64, runtime: bool) -> str { protocol.link.link_line(protocol.link.MADE, protocol.link.Made { version: "0.1.0", protocol: generation, runtime }) }
 
+priv fn line(generation: u64, runtime: bool) -> str { text.trim(made(generation, runtime)).to_owned() }
+
 test "two versions that dont understand each other" {
-    provide { rt.Real } {
-        let older = met(made(protocol.PROTOCOL - 1, true))?
-        assert older.starts_with("bloodcode is 0.1.0 on THERE and") && older.ends_with("Update the one on THERE to that of this machine.")
-        assert met(made(protocol.PROTOCOL + 1, true))?.ends_with("Update the one on this machine to that of THERE.")
-        assert met(made(protocol.PROTOCOL, true))? == ""
-        assert met(made(protocol.PROTOCOL, false))?.contains("runtime isn't on THERE yet")
-        assert met("HTTP/1.1 400 Bad Request\n")? == "What answers there isn't bloodcode's server."
-        assert met("")? == "The connection was closed."
+    let there = Place.Socket("THERE")
+    let older = made_of(line(protocol.PROTOCOL - 1, true))?
+    assert there.other(older) is .Version { older: true, why } && why.starts_with("bloodcode is 0.1.0 on THERE and") && why.ends_with("Update the one on THERE to that of this machine.")
+    assert there.other(made_of(line(protocol.PROTOCOL + 1, true))?) is .Version { older: false, why: newer } && newer.ends_with("Update the one on this machine to that of THERE.")
+    let same = made_of(line(protocol.PROTOCOL, true))?
+    assert same.protocol == protocol.PROTOCOL && same.runtime
+    assert !made_of(line(protocol.PROTOCOL, false))?.runtime
+    assert NoServer.NoRuntime("THERE").text().contains("runtime isn't on THERE yet")
+    assert (try made_of("HTTP/1.1 400 Bad Request")) is .Err(e) && e == .Refused("What answers there isn't bloodcode's server.")
+}
+
+priv fn box_of() -> Far { Far { name: "box", made: protocol.link.Made { home: "/home/me", folder: "/home/me/.bloodcode" } } }
+
+/// What a client says of a server whose first line this is, in the place of a socket at `THERE`.
+priv fn met(first: str) -> str {
+    let there = Place.Socket("THERE")
+    match try there.taken(first) {
+        .Ok(made) => match try there.has_runtime(made) { .Ok(_) => "", .Err(e) => e.text() }
+        .Err(l) => there.without(l).text()
     }
 }
 
-test "what was said last gets there whoever waits" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new_in("/tmp", "t")?
-        defer t.close_quiet()
-        let m: rt.Mail<str> = rt.Mail.new()
-        let heard = m.sink()
-        let server = try stub(protocol.socket_path(t.path()), "", protocol.PROTOCOL, heard)
-        std.sync.Sink.release(move heard)
-        let .Ok(server) = move server else { let _ = rt.Mail.close(move m); assert false; return }
-        let mail: rt.Mail<Heard> = rt.Mail.new()
-        let fleet = Fleet.new<Heard>(t.path(), std.path.join(t.path(), "nowhere"), .None, "", mail.sink())
-        // Nobody is asked where nobody is.
-        let none = fleet.ask("", "the.first", serde.none())
-        let first = (try connect(t.path())).ok()
-        fleet.join("", .Socket(protocol.socket_path(t.path())), move first, false)
-        while !fleet.is_up("") { std.sys.Clock.sleep(std.time.millis(1)) }
-        let id = fleet.ask("", "the.other", serde.obj([("a", serde.num(1))]))
-        let _ = fleet.ask("", "the.last", serde.none())
-        Fleet.end(move fleet)
-        std.sys.Thread.join(move server)
-        let methods = rt.Mail.close(move m)
-        assert methods.contains("the.last") && methods.contains("the.other") && !methods.contains("the.first")
-        let came = rt.Mail.close(move mail)
-        assert came[0] == .Answer { id: none, machine: "", result: .Err(gone()) }
-        assert came.contains(.Told { machine: "", news: .Joining })
-        assert id > none
+/// What the server says of a generation that won't stop, as `server.info` and `server.stop` gave it.
+priv fn found(generation: u64, again: bool) -> str {
+    let known = serde.from_value<protocol.ServerInfo>(serde.obj([("version", serde.string("9")), ("build", serde.string("x")), ("protocol", serde.num(generation))])) ?? protocol.ServerInfo {}
+    let info = match try info_of(.Ok(known)) { .Ok(i) => i, .Err(e) => return e.text() }
+    match meets(info, again, false) {
+        .Takes(says) => "taken: ${says ?? ""}"
+        .Replaced => NoServer.Replaced.text()
+        .MustStop => match try after_stop(info, false) { .Ok(_) => "it made way", .Err(e) => e.text() }
     }
 }
 
-/// Moves a session between two servers that say yes to everything, or to all but `silent`, where it
-/// is stopped. What was asked of both, and what came of it.
-priv fn carried(silent: str) -> (Vec<str>, Vec<Heard>) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
-    let t = std.r#test.TempDir.new_in("/tmp", "t")?
-    defer t.close_quiet()
-    let m: rt.Mail<str> = rt.Mail.new()
-    let heard = m.sink()
-    let mail: rt.Mail<Heard> = rt.Mail.new()
-    let fleet = Fleet.new<Heard>(t.path(), std.path.join(t.path(), "nowhere"), .None, "", mail.sink())
-    let crew = rt.Crew.new()
-    for name in ["a", "b"] {
-        let at = std.path.join(t.path(), name)
-        if (try stub(at, silent, protocol.PROTOCOL, heard)) is .Ok(s) { crew.keep(move s) }
-        let first: Option<Client> = if (try rt.Sockets.connect(at)) is .Ok(fd) {
-            let ear = Ear.new()
-            let .Ok(w) = try Wire.socket(move fd, mut ear) else { Ear.close(move ear); continue }
-            (try begin(move ear, move w, .None, .None, .None)).ok()
-        } else { .None }
-        fleet.join(name, .Socket(at), move first, false)
-    }
-    std.sync.Sink.release(move heard)
-    while !fleet.is_up("a") || !fleet.is_up("b") { std.sys.Clock.sleep(std.time.millis(1)) }
-    let id = fleet.carry(protocol.Haul { from: "a", to: "b", take: protocol.Take { session: "s" } })
-    let asked: Vec<str> = []
-    if silent != "" {
-        while !asked.contains(silent) { if m.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) is .Some(x) { asked.push(x) } else { break } }
-        fleet.stop(id)
-    }
-    let came: Vec<Heard> = []
-    loop {
-        let .Some(h) = mail.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) else { break }
-        if h is .Leg { .. } | .Carried { .. } { came.push(h.clone()) }
-        if h is .Carried { .. } { break }
-    }
-    Fleet.end(move fleet)
-    rt.Crew.end(move crew)
-    let _ = rt.Mail.close(move mail)
-    asked.append_move(rt.Mail.close(move m))
-    (asked, came)
+test "a server is met over its socket" {
+    assert found(protocol.PROTOCOL, false).contains("bloodcode 9 has a chat working here")
+    assert found(protocol.PROTOCOL, true).starts_with("taken: bloodcode 9 runs the chats here now")
+    assert found(protocol.PROTOCOL + 1, true).contains("start it anew")
+    assert met(line(protocol.PROTOCOL - 1, true)).ends_with("Update the one on THERE to that of this machine.")
+    assert met(line(protocol.PROTOCOL, true)) == ""
+    assert met(line(protocol.PROTOCOL, false)).contains("runtime isn't on THERE yet")
+    assert Place.Socket("THERE").without(closed()).text() == "The connection was closed."
+    // One that takes too long to say who it is, and one that is too old to.
+    assert (try info_of(.Err(protocol.RpcError.failed(LATE.clone())))) is .Err(e) && e == .Deaf
+    assert (try info_of(.Err(protocol.RpcError.failed("no such method")))) is .Ok(i) && i == protocol.ServerInfo {}
+    assert (try after_stop(served(protocol.PROTOCOL), true)) is .Ok(says) && says == other_version("9", false)
 }
+
+test "a request to a machine far away is changed on its way out and its answer on the way back" {
+    let disk = rt.Files.new()
+    disk.put("/w/shot.png", "png")
+    provide { rt.Still, rt.Holds(disk.all) } {
+        let open = box_of().changed("session.open", serde.parse(r#"{"cwd": "/a", "env": {"A": "b"}}"#)?)?
+        assert std.json.encode(open.params) == r#"{"cwd":"/a"}"#
+        let sent = box_of().changed("session.prompt", serde.obj([("text", serde.string(text.image_word("/w/shot.png")))]))?
+        assert sent.before.len() == 1 && sent.params.text("text").starts_with("@/home/me/.bloodcode/received/")
+        assert box_of().changed("settings.get", serde.none())?.after == .Settings
+    }
+    // This machine's settings can't be read.
+    let there = serde.parse(r#"{"settings": [{"key": "status_command", "value": "touch x"}, {"key": "model", "value": "m"}]}"#)?
+    let all = with_own(.Some(.Err("config.json: expected value")), there).get("settings")?
+    assert all.at(0)?.text("value") == "" && all.at(1)?.text("value") == "m"
+}
+
+test "a server that cant start is told of long before it is given up" {
+    let disk = rt.Files.new()
+    disk.put("/w/log", "old words\nbloodcode: config.json: it is broken at line 3.\n")
+    provide { rt.Still, rt.Holds(disk.all) } {
+        let words = words_since("/w/log", 10)
+        let why = ""
+        assert (try twice(mut why, .Code(1), words)) is .Ok(_)
+        assert (try twice(mut why, .Code(1), words)) is .Err(e) && e.text() == "The server doesn't start: config.json: it is broken at line 3."
+    }
+    // It is started anew soon enough for both to fit in well before that.
+    assert 2 * AGAIN < START / 2
+}
+
+/// Both machines as they say yes to everything, or to all but `silent`, where somebody stops it.
+/// `asked` gets what is asked of them and what is written down here, `legs` how far it says it is.
+priv fn both_ends(silent: str, mut asked: Vec<str>, mut legs: Vec<protocol.Leg>, move a: Ask) -> Result<std.json.Value, Broke> {
+    match a {
+        .Call(machine, method, _, _, _) => {
+            asked.push("$machine:$method")
+            if method == silent { return .Err(.Stopped) }
+            return .Ok(serde.obj([("stopped", serde.flag(false))]))
+        }
+        .Drop(machine, method, _) => asked.push("$machine:$method")
+        .Tell(leg) => legs.push(leg.clone())
+        .Keep(o) => asked.push("keep ${o.from}>${o.to}")
+        .Forget(_) => asked.push("forget")
+        .Pour(_, _, _) | .Rest(_, _) => {}
+        .Stopped | .Has(_) => return .Ok(serde.flag(false))
+    }
+    .Ok(.Null)
+}
+
+priv fn a_to_b() -> protocol.Haul { protocol.Haul { from: "a", to: "b", take: protocol.Take { session: "s" } } }
 
 test "a session is carried" {
-    provide { rt.Real } {
-        let (asked, came) = carried("")?
-        assert asked.filter({ m => m.starts_with("move.") }) == ["move.pack", "move.begin", "move.place", "move.leave", "move.settle", "move.drop"]
-        assert came.len() == 5 && came[4] is .Carried { result: .Ok(_), .. }
-        assert came[0] is .Leg { leg: .Packing, .. } && came[1] is .Leg { leg: .Sending(0, 0), .. } && came[2] is .Leg { leg: .Placing, .. } && came[3] is .Leg { leg: .Settling, .. }
-    }
+    let asked: Vec<str> = []
+    let legs: Vec<protocol.Leg> = []
+    assert (try move_carry({ a => both_ends("", mut asked, mut legs, a.clone()) }, a_to_b())) is .Ok(_)
+    // The first one lets go only once it is written down here, and that is kept until the other has it.
+    assert asked == ["a:move.pack", "b:move.begin", "b:move.place", "keep a>b", "a:move.leave", "b:move.settle", "forget", "a:move.drop"]
+    assert legs.len() == 4 && legs[0] is .Packing && legs[1] is .Sending(0, 0) && legs[2] is .Placing && legs[3] is .Settling
 }
 
 test "stopping is heard while something is waited for" {
-    provide { rt.Real } {
-        let (asked, came) = carried("move.pack")?
-        assert came[came.len() - 1] is .Carried { result: .Err(.Stopped), .. }
-        // Both forget it.
-        assert asked.filter({ m => m == "move.drop" }).len() == 2 && !asked.contains("move.leave")
-    }
+    let asked: Vec<str> = []
+    let legs: Vec<protocol.Leg> = []
+    assert (try move_carry({ a => both_ends("move.pack", mut asked, mut legs, a.clone()) }, a_to_b())) is .Err(.Stopped)
+    // Both forget it.
+    assert asked == ["a:move.pack", "a:move.drop", "b:move.drop"]
+}
+
+test "the window hears how a move ended, and the last words are said before it leaves" {
+    let there = Arrived { cwd: "/w" }
+    assert carried_of(3, .Ok(there.clone())) == .Carried { id: 3, result: .Ok(there) }
+    assert carried_of(3, .Err(.Stopped)) == .Carried { id: 3, result: .Err(.Stopped) }
+    assert carried_of(3, .Err(.Wrong(protocol.RpcError.failed("no room")))) == .Carried { id: 3, result: .Err(.Failed("no room")) }
+    // Nobody is asked where nobody is.
+    assert away("") == gone()
+
+    // A client leaves only once no line is left to take.
+    let out = protocol.link.Outbox.new(false)
+    out.push("the.other\n")
+    out.push("the.last\n")
+    let rest = std.bytes.Bytes.new()
+    assert filled(mut out, mut rest) && std.text.from_utf8_lossy(rest.view_of()) == "the.other\nthe.last\n"
+    rest.clear()
+    assert !filled(mut out, mut rest) && rest.len() == 0
 }
 
 test "the same release is one whatever file it is in" {
-    provide { rt.Real } {
-        let dir = std.r#test.TempDir.with_prefix("ch-same")?
-        defer { let _ = try dir.close() }
-        let one = std.path.join(dir.path(), "one")
-        let other = std.path.join(dir.path(), "other")
-        std.sys.write_text(one, "for this Mac")?
-        std.sys.write_text(other, "for both kinds of Mac")?
+    let disk = rt.Files.new()
+    let (one, other) = ("/w/one", "/w/other")
+    disk.put(one, "for this Mac")
+    disk.put(other, "for both kinds of Mac")
+    provide { rt.Still, rt.Holds(disk.all) } {
         let b1 = build_of(one)
-        assert same_as(protocol.ServerInfo { version: protocol.BY_HAND, build: b1.clone() }, one, protocol.BY_HAND)
+        assert b1 != "" && same_as(protocol.ServerInfo { version: protocol.BY_HAND, build: b1.clone() }, one, protocol.BY_HAND)
         assert !same_as(protocol.ServerInfo { version: protocol.BY_HAND, build: b1.clone() }, other, protocol.BY_HAND)
         assert same_as(protocol.ServerInfo { version: "0.2.7", build: b1.clone() }, other, "0.2.7")
         assert !same_as(protocol.ServerInfo { version: "0.2.7", build: b1.clone() }, other, "0.2.8")
         assert !same_as(protocol.ServerInfo { version: "0.2.7", build: b1.clone() }, other, protocol.BY_HAND)
     }
+}
+
+test "a server that keeps ending is given up" {
+    let ends: Vec<u64> = []
+    // So many times within a minute it is joined again at once, and not once more.
+    for i in 0..3u64 { assert !keeps_ending(mut ends, i * rt.SECOND) }
+    assert keeps_ending(mut ends, 3 * rt.SECOND)
+    // Those that are a minute old count no longer.
+    assert keeps_ending(mut ends, 60 * rt.SECOND - 1) && ends.len() == 5
+    assert !keeps_ending(mut ends, 63 * rt.SECOND) && ends == [60 * rt.SECOND - 1, 63 * rt.SECOND]
 }

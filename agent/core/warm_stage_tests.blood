@@ -1,0 +1,179 @@
+/// What keeps the conversation in the provider's cache while tools work, with the runtime played by
+/// [[agent.mock.Mock]].
+namespace agent.warm.stage
+
+priv const ASKS: str = "Reply with OK and nothing else."
+/// It lasts for two seconds here, and a request goes out after one.
+priv const TIMES: str = "[models.\"script*\"]\nlasts = \"2s\"\nbefore = \"1s\"\n"
+
+priv fn disk(times: str, settings: Vec<(str, std.json.Value)>) -> [u8; 65536] {
+    let d = agent.stage.files(settings)
+    d.put("${agent.stage.HOME}/cache.toml", times)
+    d.all
+}
+
+/// What a model says that has read most of the conversation in its cache.
+priv fn known(s: agent.mock.Say) -> agent.mock.Say { s.tokens(9_000).cached(8_900).costs(20) }
+
+priv fn scripted(asked: agent.mock.Say, all: Vec<agent.mock.Say>) -> agent.mock.Script { agent.mock.Script.new(all.map { s => known(s) }).when(ASKS, [asked.clone()]) }
+
+priv fn is_ping(r: std.json.Value) -> bool {
+    let list = serde.items_of(r.under("messages"))
+    if list.is_empty() { return false }
+    let last = list[list.len() - 1]
+    last.text("role") == "user" && serde.encode(last.under("content")).contains(ASKS)
+}
+
+priv fn pings(st: agent.stage.Stage) -> u64 { st.model.asked.filter({ r => is_ping(r) }).len() }
+
+/// So many go out by the end of a turn with a command that takes so long.
+priv fn go_out(times: str, asked: agent.mock.Say, ms: u64, want: u64, counted: u64) {
+    provide { rt.Still, rt.Holds(disk(times, [])) } {
+        let st = agent.stage.open(scripted(asked, [agent.mock.bash("work"), agent.mock.says("Done.")]))
+        st.runs("work", agent.stage.Ran { ms })
+        let k = agent.stage.keeping(mut st)
+        k.turn(mut st, "go")
+        assert st.done == ["work"]
+        assert st.model.asked.len() - pings(st) == 2
+        assert pings(st) == want
+        assert st.used().session.warming.requests == counted
+    }
+}
+
+test "none goes out where it would save nothing" {
+    let ok = known(agent.mock.says("OK"))
+    go_out("${TIMES}on = false\n", ok, 2_600, 0, 0)
+    go_out("${TIMES}min_tokens = 10000\n", ok, 2_600, 0, 0)
+    go_out("${TIMES}most = 1\n", ok, 2_600, 1, 1)
+    go_out("", ok, 2_600, 0, 0)
+    go_out(TIMES, ok, 200, 0, 0)
+    // With nothing of that in the way one does go.
+    go_out(TIMES, ok, 1_600, 1, 1)
+}
+
+test "one that finds no cache is the last" {
+    go_out(TIMES, agent.mock.says("OK").tokens(9_000).costs(500), 3_400, 1, 1)
+    // Of one that failed nothing is told.
+    go_out(TIMES, agent.mock.Say.fails_with(400, "no"), 3_400, 1, 0)
+    // Where the cache is found, more follow.
+    go_out(TIMES, known(agent.mock.says("OK")), 3_400, 3, 3)
+}
+
+test "a long command keeps the cache and changes nothing" {
+    provide { rt.Still, rt.Holds(disk(TIMES, [])) } {
+        let st = agent.stage.open(scripted(known(agent.mock.says("OK")), [agent.mock.bash("echo one"), agent.mock.bash("sleep 3.5; echo two"), agent.mock.says("Done."), agent.mock.says("Again.")]))
+        st.runs("sleep 3.5; echo two", agent.stage.Ran { ms: 3_500 })
+        let k = agent.stage.keeping(mut st)
+        k.turn(mut st, "go")
+        let talk = st.model.asked.filter { r => !is_ping(r) }
+        let all = st.model.asked.filter { r => is_ping(r) }
+        assert talk.len() == 3
+        assert all.len() == 3
+        // It is the last request to the letter, and one short message.
+        let before = serde.items_of(talk[1].under("messages"))
+        for p in all {
+            let now = serde.items_of(p.under("messages"))
+            assert now.len() == before.len() + 1
+            for i in 0..before.len() { assert serde.encode(now[i]) == serde.encode(before[i]) }
+            for key in ["model", "tools", "tool_choice", "reasoning_effort"] { assert serde.encode(p.under(key)) == serde.encode(talk[1].under(key)) }
+        }
+        let u = st.used()
+        assert u.session.warming.requests == all.len()
+        assert u.session.warming.credits() == .Some(all.len() * 20_000_000)
+        assert u.session.talk.requests == 3
+        // Nobody saw it, and the model never hears of it.
+        assert !st.told().contains("OK")
+        k.turn(mut st, "and now?")
+        let talk = st.model.asked.filter { r => !is_ping(r) }
+        assert !serde.encode(talk[3]).contains(ASKS)
+        let (now, was) = (serde.items_of(talk[3].under("messages")), serde.items_of(talk[2].under("messages")))
+        for i in 0..5 { assert serde.encode(now[i]) == serde.encode(was[i]) }
+        // The copies are gone.
+        assert k.copies_left().is_empty()
+    }
+}
+
+test "a server in the background keeps nothing warm for long" {
+    provide { rt.Still, rt.Holds(disk("background = \"3s\"\n$TIMES", [])) } {
+        let server = agent.mock.call("bash", agent.play.js("{'command': 'sleep 60', 'background': true}"))
+        let st = agent.stage.open(scripted(known(agent.mock.says("OK")), [server, agent.mock.says("It runs."), agent.mock.says("Yes."), agent.mock.bash("sleep 1.6"), agent.mock.says("Done.")]))
+        st.runs("sleep 60", agent.stage.Ran { ms: 60_000 })
+        st.runs("sleep 1.6", agent.stage.Ran { ms: 1_600 })
+        let k = agent.stage.keeping(mut st)
+        k.turn(mut st, "start it")
+        k.wait(mut st, 5_500)
+        let n = pings(st)
+        assert n >= 1 && n <= 3
+        // It costs nothing after a later turn either.
+        k.turn(mut st, "does it run?")
+        k.wait(mut st, 1_500)
+        assert pings(st) == n
+        // What the turn waits for counts as before.
+        k.turn(mut st, "and now?")
+        assert pings(st) == n + 1
+    }
+}
+
+test "the switch holds at once" {
+    let (st, k) = provide { rt.Still, rt.Holds(disk(TIMES, [("keep_warm", serde.flag(false))])) } {
+        let st = agent.stage.open(scripted(known(agent.mock.says("OK")), [agent.mock.bash("sleep 3.4"), agent.mock.says("Done."), agent.mock.says("Again.")]))
+        st.runs("sleep 3.4", agent.stage.Ran { ms: 3_400 })
+        let k = agent.stage.keeping(mut st)
+        st.say("go")
+        let _ = k.until(mut st) { e => e is .ToolStart { .. } }
+        k.wait(mut st, 500)
+        assert pings(st) == 0
+        (move st, move k)
+    }
+    provide { rt.Still, rt.Holds(disk(TIMES, [("keep_warm", serde.flag(true))])) } {
+        // As the server does once the settings changed.
+        k.looks(mut st)
+        k.wait(mut st, 600)
+        assert pings(st) == 1
+    }
+    provide { rt.Still, rt.Holds(disk(TIMES, [("keep_warm", serde.flag(false))])) } {
+        k.looks(mut st)
+        let _ = k.until(mut st) { e => e is .Idle { .. } }
+        assert st.done == ["sleep 3.4"]
+        assert pings(st) == 1
+    }
+}
+
+test "a question keeps nothing warm" {
+    provide { rt.Still, rt.Holds(disk(TIMES, [])) } {
+        let ask = agent.mock.call("ask", agent.play.js("{'questions': [{'question': 'Red or blue?', 'choices': ['Red', 'Blue']}]}"))
+        let st = agent.stage.open(scripted(known(agent.mock.says("OK")), [ask, agent.mock.says("Red it is.")]))
+        let k = agent.stage.keeping(mut st)
+        st.say("go")
+        let e = k.until(mut st) { e => e is .Question { .. } }
+        k.wait(mut st, 2_500)
+        assert e is .Question { id, .. } && id != ""
+        if e is .Question { id, .. } { st.tell(protocol.Command.reply(id, "Red")) }
+        let _ = k.until(mut st) { e => e is .Idle { .. } }
+        assert st.last_asked().contains("Red")
+        // The cache was gone by the time of the answer, so nothing was sent then either.
+        assert pings(st) == 0
+    }
+}
+
+test "a question on the side of a long chat reads what the provider has" {
+    provide { rt.Still, rt.Holds(disk("", [])) } {
+        let st = agent.stage.open(agent.mock.Script.new([known(agent.mock.says("Hello.")), known(agent.mock.says("Because.")), agent.mock.says("Bye.")]))
+        let k = agent.stage.keeping(mut st)
+        // Long enough to be worth a copy.
+        k.turn(mut st, "word ".repeat(6000))
+        k.btw(mut st, "why though?")
+        assert k.until(mut st, { e => e is .Aside { .. } }) == protocol.Event.Aside { question: "why though?", answer: "Because." }
+        let all = st.model.asked.clone()
+        assert all.len() == 2
+        // The same tools and the same words, and then what is asked.
+        let (before, now) = (serde.items_of(all[0].under("messages")), serde.items_of(all[1].under("messages")))
+        assert now.len() == before.len() + 2
+        for i in 0..before.len() { assert serde.encode(now[i]) == serde.encode(before[i]) }
+        assert serde.encode(all[1].under("tools")) == serde.encode(all[0].under("tools"))
+        k.turn(mut st, "bye")
+        assert !serde.encode(st.model.asked[2]).contains("why though?")
+        // The copy is gone.
+        assert k.copies_left().is_empty()
+    }
+}

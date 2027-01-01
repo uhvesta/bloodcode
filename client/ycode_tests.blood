@@ -27,30 +27,12 @@ test "ycode arg and launch args handle local, remote, and mirrored paths" {
     assert client.ycode_launch_args(env, "gpu-box", "/srv/app", "src/a.blood", 18, true) == ["/home/me/.cache/ycode/far/gpu-box/srv/app/src/a.blood:18:1"]
 }
 
-test "ycode door socket knock reuses an open ycode window" {
-    provide { rt.Real } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "ycode")?
-        defer std.r#test.TempDir.close(move dir)?
-        let doors = std.path.join(dir.path(), "ycode")
-        rt.make_dirs(doors, 0o700)?
-        let sock = std.path.join(doors, "12345.sock")
-        let listener = rt.Sockets.listen(sock, 0o600)?
-        defer std.sys.Net.close_quiet(move listener)
-
-        let t = std.sys.Thread.spawn(dir.path(), rt.named("ycode-knock"), { move state_dir =>
-            let env: Map<str, str> = Map.new()
-            env.insert("XDG_STATE_HOME", state_dir)
-            client.knock_ycode(env, "/work/repo/src/main.blood", 42)
-        })
-        let .Ok(t) = move t else { assert false; return }
-        defer { assert std.sys.Thread.join(move t) }
-        let fd = rt.Sockets.accept(listener)?
-        defer std.sys.Net.close_quiet(move fd)
-        let buf = std.bytes.Bytes.new()
-        let _ = std.sys.Net.recv_upto(fd, mut buf, 256)?
-        std.sys.Net.send(fd, "y")?
-        assert buf.to_str()? == "/work/repo/src/main.blood\n42\n1\ngo\n\n"
-    }
+test "a knock says the file and the line, and a window that takes it says yes" {
+    assert client.ycode.knock_words("/work/repo/src/main.blood", 42) == .Some("/work/repo/src/main.blood\n42\n1\ngo\n\n")
+    assert client.ycode.knock_words("/a", 0) == .Some("/a\n0\n0\ngo\n\n")
+    for bad in ["", "a\nb", "a\rb"] { assert client.ycode.knock_words(bad, 1) is .None }
+    assert client.ycode.is_door("12345.sock") && !client.ycode.is_door("12345.lock")
+    assert client.ycode.took_it(std.bytes.of_str("y")) && !client.ycode.took_it(std.bytes.of_str("n")) && !client.ycode.took_it([])
 }
 
 test "a review starts with its file, and a Mac's app is started by the system" {
@@ -70,77 +52,42 @@ test "a patch has the name of its change" {
     assert client.patch_name(" / ") == "changes.patch"
 }
 
-/// Starts a stand-in for ycode that writes down what it was given, and waits for that.
-priv fn given(home: str, r: protocol.YcodeReview) -> (str, Vec<str>) needs { rt.World } {
-    let said = std.path.join(home, "said")
-    let _ = try std.sys.Fs.remove(said)
-    let env = rt.Own.env()
-    env.insert("HOME", home.clone())
-    env.insert("TMPDIR", home.clone())
-    env.insert("DISPLAY", ":0")
-    env.remove("SSH_CONNECTION")
-    env.remove("XDG_CACHE_HOME")
-    env.insert("BLOODCODE_YCODE", std.path.join(home, "ycode"))
-    let says = client.review_with(env, r) catch { e => return (e.why.clone(), []) }
-    let until = std.sys.Clock.now() + 10 * rt.SECOND
-    while !rt.exists(said) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
-    let got = (std.sys.Fs.read_text(said) ?? "").split("\n")
-    let _ = got.try_pop()
-    (says, got)
-}
-
-test "the changes of a checkout, a patch and another machine's go to ycode" {
-    provide { rt.Real } {
-        let dir = std.r#test.TempDir.new_in("/tmp", "y")?
-        defer std.r#test.TempDir.close(move dir)?
-        let home = dir.path()
-        let shop = std.path.join(home, "shop")
-        rt.make_dirs(shop, 0o700)?
-        rt.write_into(std.path.join(shop, "a.py"), std.bytes.of_str("x"))?
-        // It makes the copy as ycode does, and tells all at once.
-        rt.write_into(std.path.join(home, "ycode"), std.bytes.of_str("#!/bin/sh\ncase $$1 in box:*) mkdir -p \"$home/.cache/ycode/far/box/w/shop/.git\"; echo \"$$1\" > \"$home/copied\"; exit;; esac\npwd > \"$home/new\"; for a in \"$$@\"; do echo \"$$a\" >> \"$home/new\"; done\nmv \"$home/new\" \"$home/said\"\n"))?
-        rt.set_mode(std.path.join(home, "ycode"), 0o700)?
-
-        let live = protocol.YcodeReview { root: shop.clone(), file: "a.py", line: 12, since: "origin/main", name: "shop", patch: "diff" }
-        let (says, got) = given(home, live)
-        assert says == "Opening the changes of shop in ycode."
-        assert got == ["/", "review", "origin/main", shop.clone(), "--open", "$shop/a.py:12:1"]
+test "what is started for the changes of a checkout, a patch and another machine's" {
+    let d = rt.Files.new()
+    d.program("/w/ycode", "")
+    d.folder("/w/shop")
+    d.put("/w/shop/a.py", "x")
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", "/w/h"), ("TMPDIR", "/w"), ("DISPLAY", ":0"), ("BLOODCODE_YCODE", "/w/ycode")] { env.insert(k.clone(), v.clone()) }
+    let word = "0123456789abcdef"
+    let live = protocol.YcodeReview { root: "/w/shop", file: "a.py", line: 12, since: "origin/main", name: "shop", patch: "diff" }
+    let far = protocol.YcodeReview { host: "box", root: "/w/shop", since: "HEAD", name: "shop" }
+    let there = "/w/h/.cache/ycode/far/box/w/shop"
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert (try client.ycode.review_planned(env, live, word)) is .Ok(s) && s.says == "Opening the changes of shop in ycode." && s.argv == ["/w/ycode", "review", "origin/main", "/w/shop", "--open", "/w/shop/a.py:12:1"]
         // A file that this change takes away isn't there to begin with.
-        let gone = given(home, protocol.YcodeReview { file: "b.py", ..live.clone() }).1
-        assert gone == ["/", "review", "origin/main", shop.clone()]
-
-        let (says, got) = given(home, protocol.YcodeReview { root: shop.clone(), file: "a.py", name: "acme/shop#142", patch: "diff --git a/a b/a\n" })
-        assert says == "Opening acme/shop#142 in ycode, as a patch: it isn't what is checked out."
-        assert got.len() == 4 && got[1] == "review" && got[3] == shop
-        assert got[2].ends_with("/acme-shop#142.patch")
-        assert std.sys.Fs.read_text(got[2])? == "diff --git a/a b/a\n"
-
-        let far = protocol.YcodeReview { host: "box", root: "/w/shop", since: "HEAD", name: "shop" }
-        let there = "$home/.cache/ycode/far/box/w/shop"
-        let (says, got) = given(home, far)
-        assert says == "ycode copies box:/w/shop first, then it opens the changes."
-        assert std.sys.Fs.read_text("$home/copied")? == "box:/w/shop\n"
-        assert got == ["/", "review", "HEAD", there.clone()]
-        let (says, got) = given(home, far)
-        assert says == "Opening the changes of shop in ycode."
-        assert got == ["/", "review", "HEAD", there]
-        assert given(home, protocol.YcodeReview { root: shop }).0 == "Nothing is changed."
+        assert (try client.ycode.review_planned(env, protocol.YcodeReview { file: "b.py", ..live.clone() }, word)) is .Ok(s) && s.argv == ["/w/ycode", "review", "origin/main", "/w/shop"]
+        let patch = protocol.YcodeReview { root: "/w/shop", file: "a.py", name: "acme/shop#142", patch: "diff --git a/a b/a\n" }
+        assert (try client.ycode.review_planned(env, patch, word)) is .Ok(s) && s.says == "Opening acme/shop#142 in ycode, as a patch: it isn't what is checked out." && s.argv == ["/w/ycode", "review", "/w/bloodcode-0123456789ab/acme-shop#142.patch", "/w/shop"] && s.write == .Some(("/w/bloodcode-0123456789ab/acme-shop#142.patch", "diff --git a/a b/a\n")) && client.ycode.apart(s.argv).cwd == "/"
+        // The other machine's isn't copied yet, so ycode does that first.
+        assert (try client.ycode.review_planned(env, far, word)) is .Ok(s) && s.says == "ycode copies box:/w/shop first, then it opens the changes." && s.argv == client.ycode_after_copy("/w/ycode", "box:/w/shop", ["/w/ycode", "review", "HEAD", there.clone()])
+        assert (try client.ycode.review_planned(env, protocol.YcodeReview { root: "/w/shop" }, word)) is .Err(e) && e.why == "Nothing is changed."
+    }
+    d.folder("$there/.git")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert (try client.ycode.review_planned(env, far, word)) is .Ok(s) && s.says == "Opening the changes of shop in ycode." && s.argv == ["/w/ycode", "review", "HEAD", there]
     }
 }
 
 test "ycode themes of the user are read, ycode's own folder over Xcode's" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        assert client.ycode_themes("").is_empty() && client.ycode_themes(t.path()).is_empty()
-        let xcode = t.join("Library/Developer/Xcode/UserData/FontAndColorThemes")?
-        let own = t.join(".config/ycode/themes")?
-        rt.make_dirs(xcode, 0o755)?
-        rt.make_dirs(own, 0o755)?
-        rt.write_into(std.path.join(xcode, "Night.xccolortheme"), "xcode")?
-        rt.write_into(std.path.join(xcode, "Day.xccolortheme"), "day")?
-        rt.write_into(std.path.join(own, "Night.xccolortheme"), "ycode")?
-        rt.write_into(std.path.join(own, "notes.txt"), "no")?
-        assert client.ycode_themes(t.path()) == [("Day", "day"), ("Night", "ycode")]
+    let d = rt.Files.new()
+    let (xcode, own) = ("/w/h/Library/Developer/Xcode/UserData/FontAndColorThemes", "/w/h/.config/ycode/themes")
+    d.put("$xcode/Night.xccolortheme", "xcode")
+    d.put("$xcode/Day.xccolortheme", "day")
+    d.put("$own/Night.xccolortheme", "ycode")
+    d.put("$own/notes.txt", "no")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert client.ycode_themes("").is_empty() && client.ycode_themes("/w").is_empty()
+        assert client.ycode_themes("/w/h") == [("Day", "day"), ("Night", "ycode")]
     }
 }

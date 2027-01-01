@@ -1,313 +1,497 @@
-/// The server with real sessions: the Copilot runtime and a scripted model.
+/// The server, played as [[server.tests.Play]] says, and what it decides about its socket and files.
 namespace server.tests
 
-@timeout(ms: 60000)
-test "a new server ends what a killed one left running" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new_in("/tmp", "t")?
-        defer t.close_quiet()
-        rt.make_dirs(t.join("running")?, 0o700)?
-        let notes = t.join("running")?
-        let left = std.sys.spawn_io(std.sys.argv_command(["sleep", "60"]), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
-        let _ = try rt.write_into(std.path.join(notes, "${left.pid()}"), "2147483647 ${agent.now_ms()}")
-        let s = server.start(server.Serving { home: t.path() }, rt.Own.env()) catch { e => { std.sys.IoChild.abort(move left); testkit.stop<()>(e.text()); return } }
-        wait_for("it is ended") { => !((try left.try_wait()) is .Ok(.None)) }
-        let how = std.sys.IoChild.wait(move left) catch { _ => .Code { code: 0 } }
-        check(!(how is .Code { code: 0 }), "it ended by itself")
-        front_at(t.path()).drop()
-        s.stop()
-        server.Server.wait(move s)
-    }
-}
-
-@timeout(ms: 120000)
 test "two sessions keep apart" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([says("1"), says("2"), says("3")])) else { return }
-        let f = r.front()
-        let a = f.talked(r.new_session(), "apple")
-        let b = f.begin(r.new_session())
-        assert a != b
-        f.turn(b, "banana")
-        f.turn(a, "cherry")
-        let asked = r.w.model.asked()
-        assert !serde.encode(asked[1]).contains("apple")
-        let last = serde.encode(asked[2])
-        assert last.contains("apple") && last.contains("cherry") && !last.contains("banana")
-        assert f.sessions().map({ s => (s.title.clone(), s.open) }) == [("apple", true), ("banana", true)]
-        r.end(f)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let a = p.talked(f, p.new_session(), "apple")
+    let b = p.begin(f, p.new_session())
+    assert a != b
+    // What is said in one goes to its own engine and to no other.
+    p.turn(f, b, "banana")
+    assert p.given(a).is_empty()
+    p.turn(f, a, "cherry")
+    assert p.given(b).is_empty()
+    assert p.sessions(f).map({ s => (s.title.clone(), s.open) }) == [("apple", true), ("banana", true)]
+    p.end(f)
 }
 
 /// A client that joins a session at work sees what happened, and the session outlives the client
 /// that opened it.
-@timeout(ms: 120000)
 test "joining a session at work" {
-    provide { rt.Real } {
-        let .Some(r) = rig_with(script([bash("echo joined"), says("ok")]), .None, { mut w =>
-            w.set("permissions", serde.string("ask"))
-            w.set("ask", json("[\"bash(echo:*)\"]"))
-        }) else { return }
-        let f = r.front()
-        assert mode_of(protocol.socket_path(r.w.path("home"))) == 0o600
-        let id = f.begin(r.new_session())
-        f.say(id, "go")
-        let _ = f.asked()
-        f.drop()
-        let g = r.front()
-        assert g.open_as(r.again(id)).joined
-        assert g.until({ e => e is .User }).1 == .User { text: "go" }
-        g.command(id, once(g.asked().0, .Once))
-        let end = g.until({ e => e is .ToolEnd }).1
-        assert end is .ToolEnd { output, .. } && output.starts_with("joined")
-        let _ = g.idle()
-        r.end(g)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let id = p.begin(f, p.new_session())
+    p.say(f, id, "go")
+    p.emit(id, .Busy)
+    p.emit(id, .User { text: "go" })
+    p.emit(id, .ToolStart { id: "1", tool: "bash", args: "{\"command\":\"echo joined\"}" })
+    p.emit(id, protocol.Event.permission("7", "1", "bash", "echo joined", "", [], false))
+    let _ = p.until(f, { e => e is .Permission { .. } })
+    p.drop(f)
+    assert !p.leaves(id)
+    let g = p.front()
+    assert p.open_as(g, p.again(id)).joined
+    assert p.until(g, { e => e is .User }).1 == .User { text: "go" }
+    let asked = p.until(g, { e => e is .Permission { .. } }).1
+    assert asked is .Permission { ask } && ask.view().id == "7"
+    let _ = p.given(id)
+    p.command(g, id, once("7", .Once))
+    assert p.given(id).any { c => c is .Answer { id: q, .. } && q == "7" }
+    p.emit(id, .ToolEnd { id: "1", ok: true, output: "joined\n", ms: 1 })
+    let end = p.until(g, { e => e is .ToolEnd }).1
+    assert end is .ToolEnd { output, .. } && output.starts_with("joined")
+    p.emit(id, .Idle { aborted: false })
+    let _ = p.idle(g)
+    p.end(g)
 }
 
 /// Who leaves doesn't take the session, nor its turn, from another window.
-@timeout(ms: 120000)
 test "closing one window leaves the other alone" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([bash("sleep 1"), says("done"), says("two")])) else { return }
-        let f = r.front()
-        let id = f.begin(r.new_session())
-        let g = r.front()
-        assert g.open_as(r.again(id)).joined
-        f.say(id, "go")
-        let _ = g.until { e => e is .ToolStart }
-        f.close(id)
-        assert g.until({ e => e is .Stopped || e is .Idle }).1 == .Idle { aborted: false }
-        g.close(id)
-        let _ = g.until { e => e is .Stopped }
-        f.drop()
-        r.end(g)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let id = p.begin(f, p.new_session())
+    let g = p.front()
+    assert p.open_as(g, p.again(id)).joined
+    p.say(f, id, "go")
+    assert p.given(id).any { c => c is .Prompt { text, .. } && text == "go" }
+    // What the engine reports for a command that takes a while and an answer after it.
+    p.emit(id, .Busy)
+    p.emit(id, .User { text: "go" })
+    p.emit(id, .ToolStart { id: "1", tool: "bash", args: "{\"command\":\"sleep 1\"}" })
+    let _ = p.until(g, { e => e is .ToolStart })
+    p.close(f, id)
+    assert !p.leaves(id)
+    p.emit(id, .ToolEnd { id: "1", ok: true, output: "", ms: 1000 })
+    p.emit(id, .Answer { text: "done" })
+    p.emit(id, .Idle { aborted: false })
+    assert p.until(g, { e => e is .Stopped || e is .Idle }).1 == .Idle { aborted: false }
+    p.close(g, id)
+    assert p.leaves(id)
+    p.emit(id, .Stopped)
+    p.ended(id)
+    let _ = p.until(g, { e => e is .Stopped })
+    assert p.hub.live.is_empty()
+    p.drop(f)
+    p.end(g)
 }
 
 priv fn waits(e: protocol.Event, n: u64) -> bool { e is .Queue { list, .. } && list.len() == n }
+/// What an engine reports to wait.
+priv fn waiting(all: Vec<str>) -> protocol.Event {
+    let list: Vec<protocol.Queued> = []
+    for text in all { list.push(protocol.Queued { id: list.len() + 1, text: text.clone() }) }
+    .Queue { list, held: false }
+}
 priv fn later(line: str) -> protocol.Command { .Later { line: line.clone(), then: [], to: 0 } }
 
 /// What waits shows in both windows. Each takes back into its own, and does what it was asked itself.
-@timeout(ms: 120000)
 test "two windows share what waits" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([bash("sleep 1"), says("ok"), bash("sleep 1"), says("fine")])) else { return }
-        let f = r.front()
-        let id = f.begin(r.new_session())
-        let g = r.front()
-        let _ = g.open(r.again(id))
-        f.say(id, "go")
-        let _ = f.until { e => e is .ToolStart }
-        f.say(id, "paint it")
-        g.say(id, "red")
-        let _ = f.until { e => e is .Queue { list, .. } && !list.is_empty() && list[0].text == "paint it\nred" }
-        let _ = g.until { e => e is .Queue { list, .. } && !list.is_empty() && list[0].text == "paint it\nred" }
-        g.command(id, .TakeBack { id: 0, to: 0 })
-        let back = g.until({ e => e is .TakenBack }).1
-        assert back is .TakenBack { text, .. } && text == "paint it\nred"
-        let _ = f.until { e => waits(e, 0) }
-        // Each has a command that it does itself. The one of a window that leaves holds nobody up.
-        f.command(id, later("/rewind"))
-        g.command(id, later("/undo"))
-        f.say(id, "go on")
-        let _ = g.until { e => waits(e, 3) }
-        g.leave(id)
-        let _ = f.until { e => waits(e, 2) }
-        let e = f.until({ e => e is .Due }).1
-        let due: u64 = if e is .Due { id: due, line, .. } { check(line == "/rewind", line); due } else { 0 }
-        f.command(id, .Done { id: due })
-        let _ = f.until { e => e == .User { text: "go on" } }
-        let _ = f.idle()
-        assert !f.saw({ e => e is .TakenBack || (e is .Due { line, .. } && line != "/rewind") })
-        g.drop()
-        r.end(f)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let id = p.begin(f, p.new_session())
+    let g = p.front()
+    let _ = p.open(g, p.again(id))
+    p.say(f, id, "go")
+    p.emit(id, .Busy)
+    p.emit(id, .ToolStart { id: "1", tool: "bash", args: "{\"command\":\"sleep 1\"}" })
+    let _ = p.until(f, { e => e is .ToolStart })
+    p.say(f, id, "paint it")
+    p.say(g, id, "red")
+    let given = p.given(id)
+    assert given.any { c => c is .Prompt { text, .. } && text == "paint it" } && given.any { c => c is .Prompt { text, .. } && text == "red" }
+    // The engine joins the two, and all windows see what waits.
+    p.emit(id, waiting(["paint it\nred"]))
+    let _ = p.until(f, { e => e is .Queue { list, .. } && !list.is_empty() && list[0].text == "paint it\nred" })
+    let _ = p.until(g, { e => e is .Queue { list, .. } && !list.is_empty() && list[0].text == "paint it\nred" })
+    p.command(g, id, .TakeBack { id: 0, to: 0 })
+    // The server says who asked, and what comes back goes there alone.
+    assert p.given(id) == [.TakeBack { id: 0, to: p.who(g) }]
+    p.emit(id, .TakenBack { id: 0, text: "paint it\nred", to: p.who(g) })
+    let back = p.until(g, { e => e is .TakenBack }).1
+    assert back is .TakenBack { text, .. } && text == "paint it\nred"
+    p.emit(id, waiting([]))
+    let _ = p.until(f, { e => waits(e, 0) })
+    // Each has a command that it does itself. The one of a window that leaves holds nobody up.
+    p.command(f, id, later("/rewind"))
+    p.command(g, id, later("/undo"))
+    assert p.given(id) == [.Later { line: "/rewind", then: [], to: p.who(f) }, .Later { line: "/undo", then: [], to: p.who(g) }]
+    p.say(f, id, "go on")
+    p.emit(id, waiting(["/rewind", "/undo", "go on"]))
+    let _ = p.until(g, { e => waits(e, 3) })
+    let _ = p.given(id)
+    let left = p.who(g)
+    p.leave(g, id)
+    assert p.given(id) == [.Gone { to: left }]
+    p.emit(id, waiting(["/rewind", "go on"]))
+    let _ = p.until(f, { e => waits(e, 2) })
+    p.emit(id, .Due { id: 3, line: "/rewind", to: p.who(f) })
+    let e = p.until(f, { e => e is .Due }).1
+    let due: u64 = if e is .Due { id: due, line, .. } && line == "/rewind" { due } else { agent.never("not the rewind") }
+    p.command(f, id, .Done { id: due })
+    assert p.given(id) == [.Done { id: 3 }]
+    p.emit(id, .User { text: "go on" })
+    let _ = p.until(f, { e => e == .User { text: "go on" } })
+    p.emit(id, .Idle { aborted: false })
+    let _ = p.idle(f)
+    assert !p.saw(f, { e => e is .TakenBack || (e is .Due { line, .. } && line != "/rewind") })
+    p.drop(g)
+    p.end(f)
 }
 
 /// It works on what waits when its only window leaves, but for what that was to do.
-@timeout(ms: 120000)
 test "what waits is done without a window" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([bash("sleep 1"), says("ok"), says("fine")])) else { return }
-        let f = r.front()
-        let id = f.begin(r.new_session())
-        f.say(id, "go")
-        let _ = f.until { e => e is .ToolStart }
-        f.command(id, later("/clear"))
-        f.command(id, .Prompt { text: "and then", queue: true })
-        f.leave(id)
-        wait_for("it is said") { => r.w.model.asked().len() >= 3 }
-        assert r.w.model.last("user").contains("and then")
-        r.end(f)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let id = p.begin(f, p.new_session())
+    p.say(f, id, "go")
+    p.emit(id, .Busy)
+    p.emit(id, .ToolStart { id: "1", tool: "bash", args: "{\"command\":\"sleep 1\"}" })
+    let _ = p.until(f, { e => e is .ToolStart })
+    p.command(f, id, later("/clear"))
+    p.command(f, id, .Prompt { text: "and then", queue: true })
+    let given = p.given(id)
+    assert given.any { c => c is .Prompt { text, queue, .. } && text == "and then" && queue }
+    let left = p.who(f)
+    p.emit(id, waiting(["/clear", "and then"]))
+    p.leave(f, id)
+    // The command was for the window to do, so it is dropped. The engine isn't told to end, and it
+    // goes on with the message.
+    assert p.given(id) == [.Gone { to: left }]
+    assert !p.leaves(id)
+    p.emit(id, waiting([]))
+    p.emit(id, .User { text: "and then" })
+    p.emit(id, .Idle { aborted: false })
+    assert p.leaves(id)
+    p.end(f)
 }
 
 /// It is closed for good before it is opened again, however soon that is asked for.
-@timeout(ms: 120000)
 test "closing and opening again at once" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([bash("echo 1 > a"), says("one"), says("two")])) else { return }
-        let f = r.front()
-        let id = f.talked(r.new_session(), "first")
-        f.close(id)
-        let o = f.open_as(r.again(id))
-        assert o.session == id && !o.joined
-        f.ready()
-        f.turn(id, "second")
-        let asked = r.w.model.asked()
-        assert serde.encode(asked[asked.len() - 1]).contains("first")
-        assert f.count({ _, e => e is .Stopped }) == 1
-        let path = f.ok("session.export", params([("session", id.clone()), ("path", "")])).text("path")
-        check(path.ends_with("work/first.md"), path)
-        assert f.no("session.export", params([("session", id.clone()), ("path", "")])).contains("already")
-        r.end(f)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let id = p.talked(f, p.new_session(), "first")
+    p.close(f, id)
+    assert p.leaves(id)
+    // Asked for at once, it is answered when the engine that had it is over.
+    let n = p.send(f, "session.open", serde.to_value(p.again(id)))
+    assert p.started.len() == 1
+    p.ended(id)
+    let o = serde.from_value<protocol.Opened>(p.answer(f, n) catch { e => agent.never(e.message) }) catch { e => agent.never<protocol.Opened>(serde.text(e)) }
+    assert o.session == id && !o.joined
+    assert p.started.len() == 2 && p.started[1].1.resume == id
+    p.emit(id, .Ready { model: "claude-sonnet-4.5", effort: "", cwd: WORK, resumed: true, mode: .Chat, permissions: .Ask, lent: [] })
+    // It says what it is called when it takes a session up.
+    p.emit(id, .Title("first"))
+    p.ready(f)
+    p.turn(f, id, "second")
+    assert p.count(f, { _, e => e is .Stopped }) == 1
+    let n = p.send(f, "session.export", params([("session", id.clone()), ("path", "")]))
+    p.exports()
+    let path = (p.answer(f, n) catch { e => agent.never(e.message) }).text("path").to_owned()
+    assert path.ends_with("work/first.md")
+    let written = p.read(path) ?? ""
+    assert written.contains("first") && written.contains("second")
+    let n = p.send(f, "session.export", params([("session", id.clone()), ("path", "")]))
+    p.exports()
+    assert p.answer_no(f, n).contains("already")
+    p.end(f)
 }
 
-@timeout(ms: 120000)
-test "a folder has to be trusted" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([says("hi"), says("hi")])) else { return }
-        r.w.write("work/.agents/skills/greet/SKILL.md", "---\nname: greet\ndescription: How to greet\n---\nBe kind.\n")
-        r.w.write("work/AGENTS.md", "Always say please.\n")
-        let f = r.front()
-        for trusted in [false, true] {
-            let info = f.folder(if trusted { "folder.trust" } else { "folder.info" }, r.w.path("work"))
-            assert info.trusted == trusted && info.has_files && info.skills.len() == 4 + (if trusted { 1 } else { 0 })
-            let _ = f.talked(r.new_session(), "hello")
-            let system = r.w.model.last("system")
-            assert system.contains("- greet: How to greet") == trusted
-            assert system.contains("Always say please.") == trusted
-        }
-        r.end(f)
-    }
-}
-
-@timeout(ms: 60000)
 test "requests that cant be done say why" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new_in("/tmp", "t")?
-        defer t.close_quiet()
-        let s = server.Serving { home: t.path(), leave: true, build: "test" }
-        let first = server.start(s, rt.Own.env())?
-        let f = front_at(t.path())
-        for (method, code, part) in [
-            ("server.dance", protocol.RpcError.NO_METHOD, "no method"),
-            ("session.prompt", protocol.RpcError.BAD_PARAMS, "\"session\" is missing"),
-            ("folder.info", protocol.RpcError.BAD_PARAMS, "full path"),
-        ] {
-            let .Err(e) = try f.call(method, json("{}")) else { testkit.stop<()>("$method can be done"); continue }
-            check(e.code == code && e.message.contains(part), "$method: ${e.message}")
-        }
-        assert f.no("session.leave", of_session("nobody")) == "The chat nobody isn't open."
-        let info = f.info()
-        assert info.protocol == protocol.PROTOCOL && info.sessions == 0 && info.build == "test"
-        match try server.start(s, rt.Own.env()) {
-            .Err(e) => assert e == .Running
-            .Ok(two) => { two.stop(); server.Server.wait(move two); testkit.stop<()>("two of them run") }
-        }
-        assert f.ok("server.stop", json("{\"force\": false}")).flag("stopped")
-        assert f.next(20 * rt.SECOND) is .None && f.over
-        server.Server.wait(move first)
-        assert (try f.call("server.info", json("{}"))) is .Err(_)
-        f.drop()
+    let p = Play.new()
+    let f = p.front()
+    for (method, code, part) in [
+        ("server.dance", protocol.RpcError.NO_METHOD, "no method"),
+        ("session.prompt", protocol.RpcError.BAD_PARAMS, "\"session\" is missing"),
+        ("folder.info", protocol.RpcError.BAD_PARAMS, "full path"),
+    ] {
+        let n = p.send(f, method, json("{}"))
+        // A folder is a helper's to look at.
+        if method == "folder.info" { p.looks_at_folder() }
+        let e = match try p.answer(f, n) { .Err(e) => e, .Ok(_) => agent.never("$method can be done") }
+        assert e.code == code && e.message.contains(part)
     }
+    assert p.no(f, "session.leave", of_session("nobody")) == "The chat nobody isn't open."
+    let info = serde.from_value<protocol.ServerInfo>(p.ok(f, "server.info", serde.none())) ?? protocol.ServerInfo {}
+    assert info.protocol == protocol.PROTOCOL && info.sessions == 0 && info.build == "test"
+    assert p.ok(f, "server.stop", json("{\"force\": false}")).flag("stopped")
+    assert p.hub.stopping
 }
 
-@timeout(ms: 120000)
 test "sessions are deleted and branches get a folder" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([says("1")])) else { return }
-        let f = r.front()
-        let a = f.talked(r.new_session(), "apple")
-        let delete = serde.obj([("sessions", serde.texts([a.clone()]))])
-        // Somebody else looks at it.
-        let g = r.front()
-        assert g.open_as(r.again(a)).joined
-        let e = f.no("session.delete", delete)
-        check(e.ends_with("is open in another window. Close it there first."), e)
-        check(!e.contains(a), e)
-        g.leave(a)
-        let _ = f.ok("session.delete", delete)
-        assert f.sessions().is_empty()
-        let e = f.no("folder.worktree", params([("cwd", r.w.path("work")), ("name", "x")]))
-        check(e.contains("isn't in a Git repository"), e)
-        g.drop()
-        r.end(f)
-    }
+    let p = Play.new()
+    let f = p.front()
+    let a = p.talked(f, p.new_session(), "apple")
+    let delete = serde.obj([("sessions", serde.texts([a.clone()]))])
+    // Somebody else looks at it.
+    let g = p.front()
+    assert p.open_as(g, p.again(a)).joined
+    let e = p.no(f, "session.delete", delete)
+    assert e.ends_with("is open in another window. Close it there first.")
+    assert !e.contains(a)
+    p.leave(g, a)
+    let n = p.send(f, "session.delete", delete)
+    // Its engine ends first, and then a helper does away with it. The hub refuses nothing now.
+    assert p.leaves(a) && p.jobs_to_delete() == 0
+    p.ended(a)
+    assert p.windows[f].answers.lookup(n) is .None
+    p.deletes(false)
+    assert (try p.answer(f, n)) is .Ok(_)
+    assert p.sessions(f).is_empty()
+    let n = p.send(f, "folder.worktree", params([("cwd", WORK), ("name", "x")]))
+    p.makes_worktree(false)
+    let e = p.answer_no(f, n)
+    assert e.contains("isn't in a Git repository")
+    // In a repository the same request gets its folder.
+    let n = p.send(f, "folder.worktree", params([("cwd", WORK), ("name", "x")]))
+    p.makes_worktree(true)
+    let at = p.answer(f, n) catch { e => agent.never(e.message) }
+    assert at.as_str() == .Some("/w/work.worktrees/x")
+    p.drop(g)
+    p.end(f)
 }
 
 /// Looking at one that was put away changes nothing, and writing in it does.
-@timeout(ms: 120000)
 test "an archived session comes back with what is said in it" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([says("ok"), says("ok"), says("ok")])) else { return }
-        let f = r.front()
-        let id = f.talked(r.new_session(), "hello")
-        let _ = f.ok("session.archive", serde.obj([("session", serde.string(id)), ("on", serde.flag(true))]))
-        let other = r.front()
-        assert other.open(r.again(id)) == id
-        assert f.entry(id).about.standing == .Archived
-        other.say(id, "one more thing")
-        let _ = other.until { e => e is .Note { text } && text.contains("It is back") }
-        let _ = other.idle()
-        assert f.entry(id).about.standing == .Open
-        other.drop()
-        r.end(f)
+    let p = Play.new()
+    let f = p.front()
+    let id = p.talked(f, p.new_session(), "hello")
+    let n = p.send(f, "session.archive", serde.obj([("session", serde.string(id)), ("on", serde.flag(true))]))
+    p.archives()
+    assert (try p.answer(f, n)) is .Ok(_)
+    let other = p.front()
+    assert p.open(other, p.again(id)) == id
+    assert p.entry(f, id).about.standing == .Archived
+    p.say(other, id, "one more thing")
+    let _ = p.until(other, { e => e is .Note { text } && text.contains("It is back") })
+    assert p.given(id).any { c => c is .Prompt { text, .. } && text == "one more thing" }
+    p.emit(id, .Idle { aborted: false })
+    let _ = p.idle(other)
+    assert p.entry(f, id).about.standing == .Open
+    p.drop(other)
+    p.end(f)
+}
+
+fn Play.jobs_to_delete(p: Play) -> u64 {
+    let n: u64 = 0
+    for i in 0..p.jobs.len() { if p.jobs.get(i) is .Some(.Delete { .. }) { n += 1 } }
+    n
+}
+
+/// A helper deletes sessions, whose conversations the runtime keeps no more. `forced`: whether the
+/// window asked for it whatever is lost.
+fn Play.deletes(mut p: Play, forced: bool) {
+    let after: Vec<(u64, server.AfterDelete)> = []
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        match move job {
+            .Delete { who, id, ids, force, open } => {
+                assert force == forced
+                let gone: Vec<str> = []
+                provide { rt.Still, rt.Holds(p.files.all) } {
+                    let lost = server.tree.lost_with(HOME, ids, open)
+                    let r = try server.delete_with(HOME, p.env, ids, force, lost, { _ => .Ok(agent.deleting(HOME, ids, { _ => .Err("session not found: gone") })) })
+                    assert r is .Ok(_)
+                    gone = agent.deleted_with(HOME, ids)
+                    after.push((who, server.after_delete(r, lost, force, who, id)))
+                }
+                // What is forgotten there is gone from the held disk too.
+                for one in gone { p.files.gone(agent.session_dir(HOME, one)) }
+            }
+            other => p.jobs.push_back(move other)
+        }
+    }
+    for (who, what) in after {
+        match what {
+            .Clear(c) => { let _ = p.step(.Take(.Clear(c.clone()))) }
+            .Say { line, moved } => {
+                let _ = p.step(.Take(.Say { who, line: line.clone() }))
+                if moved { let _ = p.step(.Take(.Moved)) }
+            }
+        }
     }
 }
 
-/// What a front end asks of a session while that works, each by the method of its name.
-@timeout(ms: 180000)
-test "a session does what each small method says" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([bash("echo a; sleep 60"), says("One."), bash("touch ../more/made"), says("Two."), bash("sleep 9"), says("Here is where things stand.")])) else { return }
-        let f = r.front()
-        let id = f.begin(r.new_session())
+test "what a delete refuses, what it tries and what it tells" {
+    let d = rt.Files.new()
+    let space = "$HOME/spaces/amber-otter"
+    d.folder(space)
+    d.put("$HOME/sessions/a/session.json", serde.encode(agent.SessionInfo { id: "a", cwd: space.clone(), about: "/w/work" }))
+    d.put("$HOME/sessions/b/session.json", serde.encode(agent.SessionInfo { id: "b", cwd: WORK }))
+    d.put("$HOME/sessions/aside/session.json", serde.encode(agent.SessionInfo { id: "aside", cwd: WORK, origin: agent.Origin { from: "a", how: "side" } }))
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/w")
+    env.insert("BLOODCODE_HOME", HOME.clone())
+    let nothing = protocol.Losses {}
+    let lost = protocol.Losses { losses: ["notes.txt"] }
+    provide { rt.Still, rt.Holds(d.all) } {
+        // What would be lost is said, and nothing is done.
+        let r = try server.delete_with(HOME, env, ["a"], false, lost, { _ => agent.never("the runtime is asked") })
+        assert r is .Err(e) && e.why == "This would be lost: notes.txt." && !e.tried
+        assert server.after_delete(r, lost, false, 1, serde.num(2)) is .Say { line, moved: false } && line.contains("would be lost")
+        // Forced, it goes on to the runtime.
+        let r = try server.delete_with(HOME, env, ["a"], true, lost, { _ => .Ok([]) })
+        assert r is .Ok(_)
 
-        // Commands are asked about, and then everything runs unasked.
-        let _ = f.ok("session.yolo", serde.obj([("session", serde.string(id)), ("on", serde.flag(false))]))
-        let _ = f.until { e => e is .Mode { permissions, .. } && permissions == .Ask }
-        let _ = f.ok("session.yolo", serde.obj([("session", serde.string(id)), ("on", serde.flag(true))]))
-        let _ = f.until { e => e is .Mode { permissions, .. } && permissions == .All }
+        // A runtime that doesn't start, and one that holds on to one: something was tried by then.
+        let r = try server.delete_with(HOME, env, ["a"], false, nothing, { _ => .Err("The runtime doesn't start.") })
+        assert r is .Err(e) && e.why == "The runtime doesn't start." && e.tried
+        let r = try server.delete_with(HOME, env, ["a", "b"], false, nothing, { _ => .Ok(agent.deleting(HOME, ["a", "b"], { id => if id == "b" { .Err("it is busy") } else { .Err("Session not found") } })) })
+        assert r is .Err(e) && e.why == "b can't be deleted: it is busy." && e.tried
+        assert server.after_delete(r, nothing, false, 1, serde.num(2)) is .Say { line, moved: true } && line.contains("it is busy")
 
-        // A command goes on in the background, and the model with it.
-        f.say(id, "go")
-        let (_, e) = f.until { e => e is .ToolStart }
-        let call = if e is .ToolStart { id: c, .. } { c.clone() } else { "" }
-        let _ = f.until { e => e is .ToolOutput }
-        // What waits is taken away.
-        let _ = f.ok("session.prompt", serde.obj([("session", serde.string(id)), ("text", serde.string("never")), ("queue", serde.flag(true))]))
-        let (_, e) = f.until { e => e is .Queue { list, .. } && list.len() == 1 }
-        let waits = if e is .Queue { list, .. } { list[0].id } else { 0 }
-        let _ = f.ok("session.unqueue", serde.obj([("session", serde.string(id)), ("id", serde.num(waits))]))
-        let _ = f.until { e => e is .Queue { list, .. } && list.is_empty() }
-        let _ = f.ok("session.background", serde.obj([("session", serde.string(id)), ("call", serde.string(call))]))
-        let _ = f.until { e => e == .Answer { text: "One." } }
-        let _ = f.idle()
-        assert !f.saw { e => e == .User { text: "never" } }
+        // What stands beside one goes with it. The runtime is asked only of what is written down here.
+        let asked: Vec<str> = []
+        let left = agent.deleting(HOME, ["a", "gone"], { id => { asked.push(id.clone()); .Err("no: $id") } })
+        assert asked == ["a", "aside"]
+        assert left == [("a", "no: a"), ("gone", "there is none"), ("aside", "no: aside")]
 
-        // A folder besides the project's.
-        r.w.write("more/x", "")
-        let _ = f.ok("session.add_dir", serde.obj([("session", serde.string(id)), ("path", serde.string(r.w.path("more")))]))
-        let _ = f.ok("session.yolo", serde.obj([("session", serde.string(id)), ("on", serde.flag(false))]))
-        let _ = f.until { e => e is .Mode { permissions, .. } && permissions == .Ask }
-        f.command(id, .Permissions { mode: .Edits })
-        f.turn(id, "make it")
-        check(rt.exists(r.w.path("more/made")), f.told())
+        // A chat about a change leaves the folder that it tried things in, and no other.
+        assert server.tried_in(HOME, ["a", "b"]) == [space.clone()]
 
-        // The rules in force, with one of the session's own.
-        f.command(id, .Rule { verdict: .Allow, rule: "bash(sleep:*)", keep: .Session, remove: false })
-        let _ = f.ok("session.rules", of_session(id))
-        let _ = f.until { e => e is .Rules { list } && list.any { x => x.rule == "bash(sleep:*)" } }
-
-        // The agent says where things stand.
-        f.say(id, "again")
-        let _ = f.until { e => e is .ToolStart { args, .. } && args == "sleep 9" }
-        let _ = f.ok("session.wrap_up", of_session(id))
-        let _ = f.until { e => e is .Answer { text: t } && t.contains("where things stand") }
-        assert !r.requests("say where things stand").is_empty()
-        r.end(f)
+        // Folders that go once the sessions are gone come before the answer.
+        let r = try server.delete_with(HOME, env, ["b"], false, nothing, { _ => .Ok([]) })
+        let folders = protocol.Losses { folders: [space.clone()] }
+        assert server.after_delete(r, folders, false, 1, serde.num(2)) is .Clear(c) && c.folders == [space] && c.who == 1
+        assert server.after_delete(r, nothing, false, 1, serde.num(2)) is .Say { moved: true, .. }
     }
+}
+
+/// Asks by a method of a session, and gives what its engine was handed for it.
+priv fn Play.small(mut p: Play, f: u64, id: str, method: str, of: Vec<(str, std.json.Value)>) -> Vec<protocol.Command> {
+    let all: Vec<(str, std.json.Value)> = [("session", serde.string(id))]
+    for one in of { all.push(one.clone()) }
+    let _ = p.ok(f, method, serde.obj(all))
+    p.given(id)
+}
+
+/// What a front end asks of a session while that works, each by the method of its name.
+test "a session does what each small method says" {
+    let p = Play.new()
+    let f = p.front()
+    let id = p.begin(f, p.new_session())
+    // Commands are asked about, and then everything runs unasked.
+    assert p.small(f, id, "session.yolo", [("on", serde.flag(false))]) == [.Yolo { on: false }]
+    p.emit(id, .Mode { mode: .Chat, permissions: .Ask })
+    let _ = p.until(f, { e => e is .Mode { permissions, .. } && permissions == .Ask })
+    assert p.small(f, id, "session.yolo", [("on", serde.flag(true))]) == [.Yolo { on: true }]
+    p.emit(id, .Mode { mode: .Chat, permissions: .All })
+    let _ = p.until(f, { e => e is .Mode { permissions, .. } && permissions == .All })
+
+    // A command goes on in the background, and the model with it.
+    p.say(f, id, "go")
+    p.emit(id, .Busy)
+    p.emit(id, .ToolStart { id: "1", tool: "bash", args: "{\"command\":\"echo a; sleep 60\"}" })
+    p.emit(id, .ToolOutput { id: "1", text: "a\n" })
+    let call = if p.until(f, { e => e is .ToolStart }).1 is .ToolStart { id: c, .. } { c.clone() } else { "" }
+    let _ = p.until(f, { e => e is .ToolOutput })
+    let _ = p.given(id)
+    // What waits is taken away.
+    assert p.small(f, id, "session.prompt", [("text", serde.string("never")), ("queue", serde.flag(true))]) == [.Prompt { text: "never", queue: true }]
+    p.emit(id, waiting(["never"]))
+    let (_, e) = p.until(f, { e => e is .Queue { list, .. } && list.len() == 1 })
+    let waits = if e is .Queue { list, .. } { list[0].id } else { 0 }
+    assert p.small(f, id, "session.unqueue", [("id", serde.num(waits))]) == [.Unqueue { id: waits }]
+    p.emit(id, waiting([]))
+    let _ = p.until(f, { e => e is .Queue { list, .. } && list.is_empty() })
+    assert p.small(f, id, "session.background", [("call", serde.string(call))]) == [.Background { call: "1" }]
+    p.emit(id, .Answer { text: "One." })
+    let _ = p.until(f, { e => e == .Answer { text: "One." } })
+    p.emit(id, .Idle { aborted: false })
+    let _ = p.idle(f)
+    assert !p.saw(f, { e => e == .User { text: "never" } })
+
+    // A folder besides the project's.
+    assert p.small(f, id, "session.add_dir", [("path", serde.string("/w/more"))]) == [.AddDir { path: "/w/more" }]
+    assert p.small(f, id, "session.yolo", [("on", serde.flag(false))]) == [.Yolo { on: false }]
+    p.emit(id, .Mode { mode: .Chat, permissions: .Ask })
+    let _ = p.until(f, { e => e is .Mode { permissions, .. } && permissions == .Ask })
+    p.command(f, id, .Permissions { mode: .Edits })
+    assert p.given(id) == [.Permissions { mode: .Edits }]
+    p.turn(f, id, "make it")
+
+    // The rules in force, with one of the session's own.
+    p.command(f, id, .Rule { verdict: .Allow, rule: "bash(sleep:*)", keep: .Session, remove: false })
+    assert p.given(id) == [.Rule { verdict: .Allow, rule: "bash(sleep:*)", keep: .Session, remove: false }]
+    assert p.small(f, id, "session.rules", []) == [.Rules]
+    p.emit(id, .Rules { list: [protocol.Rule { verdict: .Allow, rule: "bash(sleep:*)", keep: .Session }] })
+    let _ = p.until(f, { e => e is .Rules { list } && list.any { x => x.rule == "bash(sleep:*)" } })
+
+    // The agent says where things stand.
+    p.say(f, id, "again")
+    p.emit(id, .Busy)
+    p.emit(id, .ToolStart { id: "3", tool: "bash", args: "sleep 9" })
+    let _ = p.until(f, { e => e is .ToolStart { args, .. } && args == "sleep 9" })
+    let _ = p.given(id)
+    assert p.small(f, id, "session.wrap_up", []) == [.WrapUp]
+    p.emit(id, .Answer { text: "Here is where things stand." })
+    let _ = p.until(f, { e => e is .Answer { text: t } && t.contains("where things stand") })
+    p.end(f)
+}
+
+/// The decisions behind the refusals that a client meets by the socket.
+test "what a request lacks, or asks of a chat that isn't there, is said" {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        let e = server.no_method("server.dance")
+        assert e.code == protocol.RpcError.NO_METHOD && e.message.contains("no method")
+        let .Err(e) = try server.named_session(json("{}")) else { testkit.stop<()>("no session is one"); return }
+        assert e.code == protocol.RpcError.BAD_PARAMS && e.message.contains("\"session\" is missing")
+        assert (try server.named_session(of_session("nobody"))) == .Ok("nobody")
+        let .Err(e) = try server.folder.folder_of("") else { testkit.stop<()>("no folder is one"); return }
+        assert e.code == protocol.RpcError.BAD_PARAMS && e.message.contains("full path")
+        assert (try server.folder.folder_of("/w")) == .Ok("/w")
+        assert server.not_open("nobody").message == "The chat nobody isn't open."
+        let info = server.server_info("test", 7, 0)
+        assert info.protocol == protocol.PROTOCOL && info.sessions == 0 && info.build == "test" && info.pid == 7
+        assert server.stops(false, false) && server.stops(true, true) && !server.stops(false, true)
+    }
+}
+
+test "a chat that is seen elsewhere or at work isn't deleted" {
+    let e = server.delete_refused("apple", false, true) ?? protocol.RpcError.failed("")
+    assert e.message == "\"apple\" is open in another window. Close it there first."
+    assert (server.delete_refused("", true, true) ?? e).message == "This chat is working. Stop it first."
+    assert server.delete_refused("apple", false, false) is .None
+}
+
+test "a machine where moving isn't on begins no move and ends those begun" {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        for method in ["look", "room", "pack", "begin"] {
+            let e = server.moving_refused(method) { => false } ?? protocol.RpcError.failed("")
+            assert e.code == protocol.RpcError.OFF && e.message.contains("move_sessions")
+            assert server.moving_refused(method) { => true } is .None
+        }
+        for method in ["read", "write", "place", "leave", "settle", "drop", "back"] { assert server.moving_refused(method) { => false } is .None }
+    }
+}
+
+test "a folder's own skills and instructions count once it is trusted" {
+    let d = rt.Files.new()
+    d.put("/w/work/.agents/skills/greet/SKILL.md", "---\nname: greet\ndescription: How to greet\n---\nBe kind.\n")
+    d.put("/w/work/AGENTS.md", "Always say please.\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", "/w/home")
+        for trusted in [false, true] {
+            let info = server.folder.folder(env, "/w/work", trusted) catch { e => testkit.stop(e.message) }
+            assert info.trusted == trusted && info.has_files && info.skills.len() == 4 + (if trusted { 1 } else { 0 })
+            let c = agent.Config.load(env) catch { e => testkit.stop(e.text()) }
+            if trusted { c.trust_project("/w/work") catch { e => testkit.stop<()>(e.text()) } }
+            let system = agent.system_prompt(c, agent.Kit.gather(c, env, "/w/work"), "") catch { e => testkit.stop(e.text) }
+            assert system.contains("- greet: How to greet") == trusted
+            assert system.contains("Always say please.") == trusted
+        }
+    }
+}
+
+test "whoever comes by the port is let in with the whole token only" {
+    let token = "a1b2c3d4"
+    let begin = protocol.link.Begin { link: "x", token: token.clone() }
+    assert server.lets_in(begin, true, token)
+    for wrong in ["x", "1b2c3d4", "${token}x", ""] { assert !server.lets_in(protocol.link.Begin { link: "x", token: wrong.clone() }, true, token) }
+    assert !server.lets_in(protocol.link.Begin { token: token.clone() }, true, token)
+    assert !server.lets_in(protocol.link.Begin { link: "x" }, true, "")
+    // By the socket none is asked for.
+    assert server.lets_in(protocol.link.Begin { link: "x" }, false, token)
 }

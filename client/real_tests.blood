@@ -1,0 +1,480 @@
+/// What only the real system can say: that sockets, threads, files and programs do what the other
+/// tests of `client` take them to do.
+namespace client.real
+
+/// A server that takes one connection. It answers each line that comes, but for the method that
+/// `says` names, until the other end is gone. Without a generation it only says that, once.
+priv linear struct Stub { listener: std.os.Fd, says: str, protocol: u64, heard: std.sync.Sink<str> }
+
+priv fn stub(at: str, says: str, protocol: u64, heard: std.sync.Sink<str>) -> std.sys.Thread<()> needs { rt.World } fails { std.sys.IoError } {
+    let listener = rt.Sockets.listen(at, 0o600)?
+    match std.sys.Thread.spawn(Stub { listener: move listener, says: says.clone(), protocol, heard: heard.share() }, rt.named("stub"), { move s => serve(move s) }) {
+        .Ok(t) => move t
+        .Err(e) => { Stub.end(rt.arg_of(move e)); fail std.sys.io(.WouldBlock, at) }
+    }
+}
+
+priv fn Stub.end(move s: Stub) needs { rt.World } {
+    let Stub { listener, says: _, protocol: _, heard } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Sink.release(move heard)
+}
+
+/// With `says` it says only that, to the first that comes, and is gone.
+priv fn serve(move s: Stub) needs { rt.World } {
+    if (try rt.Sockets.accept(s.listener)) is .Ok(fd) {
+        let lines = protocol.Lines.new()
+        let some = std.bytes.Bytes.new()
+        loop {
+            some.clear()
+            let n = std.sys.Net.recv_upto(fd, mut some, 65536) ?? 0
+            if n == 0 { break }
+            if s.protocol == 0 { let _ = try std.sys.Net.send(fd, s.says); break }
+            lines.feed(some.view_of())
+            for l in lines.take() {
+                let v = serde.parse(l) ?? .Null
+                let method = v.text("method").to_owned()
+                let _ = s.heard.send(method.clone())
+                if method == s.says { continue }
+                let answer = if method == "server.info" { serde.obj([("version", serde.string("9")), ("build", serde.string("x")), ("protocol", serde.num(s.protocol))]) } else { serde.obj([("stopped", serde.flag(false))]) }
+                let _ = try std.sys.Net.send(fd, protocol.reply_line(v.get("id") ?? .Null, answer))
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    Stub.end(move s)
+}
+
+priv fn made(generation: u64) -> str { protocol.link.link_line(protocol.link.MADE, protocol.link.Made { version: "0.1.0", protocol: generation, runtime: true }) }
+
+/// What a client says to a server that answers its first line with this.
+priv fn met(answer: str) -> str needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move m) }
+    let heard = m.sink()
+    defer std.sync.Sink.release(move heard)
+    let at = t.join("s") ?? ""
+    let server = stub(at, answer, 0, heard)?
+    defer std.sys.Thread.join(move server)
+    match try client.join(client.Place.Socket(at.clone()), .None, false, "") {
+        .Ok(c) => { client.Client.end(move c); "" }
+        .Err(e) => e.text().replace(at, "THERE")
+    }
+}
+
+/// What comes of asking a server of this generation, which won't stop.
+priv fn found(generation: u64) -> str needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move m) }
+    let heard = m.sink()
+    defer std.sync.Sink.release(move heard)
+    let server = stub(protocol.socket_path(t.path()), "", generation, heard)?
+    defer std.sys.Thread.join(move server)
+    match try client.reach_as(t.path(), std.path.join(t.path(), "nowhere"), "", false, { => false }) {
+        .Ok(c) => { client.Client.end(move c); "taken" }
+        .Err(e) => e.text()
+    }
+}
+
+/// Moves a session between two servers that say yes to everything, or to all but `silent`, where it
+/// is stopped. What was asked of both, and what came of it.
+priv fn carried(silent: str) -> (Vec<str>, Vec<client.Heard>) needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    let heard = m.sink()
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    let fleet = client.Fleet.new<client.Heard>(t.path(), std.path.join(t.path(), "nowhere"), .None, "", mail.sink())
+    let crew = rt.Crew.new()
+    for name in ["a", "b"] {
+        let at = std.path.join(t.path(), name)
+        if (try stub(at, silent, protocol.PROTOCOL, heard)) is .Ok(s) { crew.keep(move s) }
+        let first: Option<client.Client> = if (try rt.Sockets.connect(at)) is .Ok(fd) {
+            let ear = client.Ear.new()
+            let .Ok(w) = try client.Wire.socket(move fd, mut ear) else { client.Ear.close(move ear); continue }
+            (try client.begin(move ear, move w, .None, .None, .None)).ok()
+        } else { .None }
+        fleet.join(name, client.Place.Socket(at), move first, false)
+    }
+    std.sync.Sink.release(move heard)
+    while !fleet.is_up("a") || !fleet.is_up("b") { std.sys.Clock.sleep(std.time.millis(1)) }
+    let id = fleet.carry(protocol.Haul { from: "a", to: "b", take: protocol.Take { session: "s" } })
+    let asked: Vec<str> = []
+    if silent != "" {
+        while !asked.contains(silent) { if m.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) is .Some(x) { asked.push(x) } else { break } }
+        fleet.stop(id)
+    }
+    let came: Vec<client.Heard> = []
+    loop {
+        let .Some(h) = mail.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) else { break }
+        if h is .Leg { .. } | .Carried { .. } { came.push(h.clone()) }
+        if h is .Carried { .. } { break }
+    }
+    client.Fleet.end(move fleet)
+    rt.Crew.end(move crew)
+    let _ = rt.Mail.close(move mail)
+    asked.append_move(rt.Mail.close(move m))
+    (asked, came)
+}
+
+/// A server is met, a session is carried between two and stopped, and what was said last gets there.
+priv fn servers_are_talked_to() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    assert found(protocol.PROTOCOL)?.contains("bloodcode 9 has a chat working here")
+    assert met(made(protocol.PROTOCOL))? == ""
+    let without = protocol.link.Made { version: "0.1.0", protocol: protocol.PROTOCOL, runtime: false }
+    assert met(protocol.link.link_line(protocol.link.MADE, without))?.contains("runtime isn't on THERE yet")
+    assert met("")? == "The connection was closed."
+
+    let (asked, came) = carried("")?
+    assert asked.filter({ m => m.starts_with("move.") }) == ["move.pack", "move.begin", "move.place", "move.leave", "move.settle", "move.drop"]
+    assert came.len() == 5 && came[4] is .Carried { result: .Ok(_), .. }
+    // Stopping is heard while something is waited for, and both forget it.
+    let (asked, came) = carried("move.pack")?
+    assert came[came.len() - 1] is .Carried { result: .Err(.Stopped), .. }
+    assert asked.filter({ m => m == "move.drop" }).len() == 2 && !asked.contains("move.leave")
+
+    // What was said last gets there whoever waits.
+    let t = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer t.close_quiet()
+    let m: rt.Mail<str> = rt.Mail.new()
+    let heard = m.sink()
+    let server = try stub(protocol.socket_path(t.path()), "", protocol.PROTOCOL, heard)
+    std.sync.Sink.release(move heard)
+    let .Ok(server) = move server else { let _ = rt.Mail.close(move m); assert false; return }
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    let fleet = client.Fleet.new<client.Heard>(t.path(), std.path.join(t.path(), "nowhere"), .None, "", mail.sink())
+    let none = fleet.ask("", "the.first", serde.none())
+    let first = (try client.connect(t.path())).ok()
+    fleet.join("", client.Place.Socket(protocol.socket_path(t.path())), move first, false)
+    while !fleet.is_up("") { std.sys.Clock.sleep(std.time.millis(1)) }
+    let id = fleet.ask("", "the.other", serde.obj([("a", serde.num(1))]))
+    let _ = fleet.ask("", "the.last", serde.none())
+    client.Fleet.end(move fleet)
+    std.sys.Thread.join(move server)
+    let methods = rt.Mail.close(move m)
+    assert methods.contains("the.last") && methods.contains("the.other") && !methods.contains("the.first")
+    let came = rt.Mail.close(move mail)
+    assert came[0] == .Answer { id: none, machine: "", result: .Err(client.gone()) }
+    assert came.contains(.Told { machine: "", news: .Joining })
+    assert id > none
+}
+
+/// The next line that a client sends, but for those that only ask how much is there.
+priv fn next_line(fd: std.os.Fd, mut lines: protocol.Lines, mut got: std.VecDeque<str>) -> str needs { rt.World } {
+    let some = std.bytes.Bytes.new()
+    loop {
+        if got.pop_front() is .Some(l) { if l.contains(protocol.link.PING) { continue }; return l }
+        some.clear()
+        if (std.sys.Net.recv_upto(fd, mut some, 65536) ?? 0) == 0 { return "" }
+        lines.feed(some.view_of())
+        for l in lines.take() { got.push_back(l.clone()) }
+    }
+}
+
+priv fn says_made(known: bool) -> str { protocol.link.link_line(protocol.link.MADE, protocol.link.Made { version: "0.1.0", protocol: protocol.PROTOCOL, known, runtime: true }) }
+
+priv fn event(text: str) -> str { protocol.event_line("s", protocol.Happened { event: .Answer { text: text.clone() } }) }
+
+/// A server far away that hangs up once, with one event out and a request unanswered. `heard` gets
+/// what the client said on each of the two wires.
+priv linear struct Hanging { listener: std.os.Fd, heard: std.sync.Sink<str> }
+
+priv fn hangs_up(move h: Hanging) needs { rt.World } {
+    let Hanging { listener, heard } = move h
+    for wire in 0..2 {
+        let .Ok(fd) = try rt.Sockets.accept(listener) else { break }
+        let (lines, got): (protocol.Lines, std.VecDeque<str>) = (protocol.Lines.new(), std.VecDeque.new())
+        let _ = heard.send(next_line(fd, mut lines, mut got))
+        let _ = try std.sys.Net.send(fd, says_made(wire == 1))
+        let asked = next_line(fd, mut lines, mut got)
+        let _ = heard.send(asked.clone())
+        if wire == 0 {
+            let _ = try std.sys.Net.send(fd, event("before"))
+        } else {
+            let id = (serde.parse(asked) ?? .Null).get("id") ?? .Null
+            let _ = try std.sys.Net.send(fd, "${event("after")}${protocol.reply_line(id, serde.num(7))}")
+            // Until the client has left.
+            while next_line(fd, mut lines, mut got) != "" {}
+        }
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Sink.release(move heard)
+}
+
+/// A wire that is cut is taken up again by the client: it says how much it got, and sends again what
+/// the server didn't get.
+priv fn a_cut_wire_is_resumed() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer t.close_quiet()
+    let at = t.join("s") ?? ""
+    let listener = rt.Sockets.listen(at, 0o600)?
+    let m: rt.Mail<str> = rt.Mail.new()
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    let crew = rt.Crew.new()
+    match std.sys.Thread.spawn(Hanging { listener: move listener, heard: m.sink() }, rt.named("hangs up"), { move h => hangs_up(move h) }) {
+        .Ok(th) => crew.keep(move th)
+        .Err(e) => hangs_up(move rt.arg_of(move e))
+    }
+    let fleet = client.Fleet.new<client.Heard>(t.path(), std.path.join(t.path(), "nowhere"), .None, "", mail.sink())
+    fleet.join("far", client.Place.Socket(at), .None, false)
+    while !fleet.is_up("far") { std.sys.Clock.sleep(std.time.millis(1)) }
+    let id = fleet.ask("far", "a.method", serde.none())
+    let seen: Vec<str> = []
+    while !(seen.contains("answer") && seen.contains("after") && seen.contains("back")) {
+        let .Some(h) = mail.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) else { break }
+        match h {
+            .Told { news: .Happened(_, e), .. } => if e.event is .Answer { text } { seen.push(text.clone()) }
+            .Told { news: .Cut(why, _), .. } => seen.push(if why is .Some(_) { "cut" } else { "back" })
+            .Told { news: .Lost, .. } => seen.push("lost")
+            .Answer { id: of, result: .Ok(v), .. } => if of == id && v.as_u64() == .Some(7) { seen.push("answer") }
+            _ => {}
+        }
+    }
+    client.Fleet.end(move fleet)
+    rt.Crew.end(move crew)
+    let _ = rt.Mail.close(move mail)
+    let said = rt.Mail.close(move m)
+    // Nothing is lost and nothing comes twice.
+    assert seen == ["before", "cut", "back", "after", "answer"]
+    assert said.len() == 4 && said[1].contains("a.method") && said[3] == said[1]
+    let begins = [serde.from_value<protocol.link.Begin>((serde.parse(said[i]) ?? .Null).under("params")) ?? protocol.link.Begin {} for i in [0u64, 2]]
+    assert begins[0].link != "" && begins[1].link == begins[0].link && begins[0].got == 0 && begins[1].got == 1
+}
+
+priv fn line_to(home: str, line: str) -> str needs { rt.World } {
+    let .Ok(fd) = try rt.Sockets.connect(client.desktop_socket(home)) else { return "nobody listens" }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, "$line\n")
+    let out = std.bytes.Bytes.new()
+    while true { let n = std.sys.Net.recv_upto(fd, mut out, 4096) catch { _ => 0 }; if n == 0 { break } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// An open app is asked to show a session and nothing else.
+priv fn the_app_listens() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer dir.close_quiet()
+    let home = dir.path()
+    let s = client.ShowIt { session: "ab-1", cwd: "/w" }
+    let none = client.ask_app(home, s) is .None
+    // One that was killed left this.
+    if (try rt.Sockets.listen(client.desktop_socket(home), 0o600)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+    let m: rt.Mail<client.Heard> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move m) }
+    let to = m.sink()
+    defer std.sync.Sink.release(move to)
+    let until = std.sys.Clock.now() + 15 * rt.SECOND
+    let l = client.listen<client.Heard>(home, to)
+    let there = l is .Some(_)
+    while client.ask_app(home, s) is .None && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let got = m.next(.Some(until))
+    let mode = if (try rt.stat(client.desktop_socket(home))) is .Ok(f) { f.mode & 0o777 } else { 0 }
+    let turned = [line_to(home, l).contains("\"ok\":false") for l in ["{\"prompt\":\"rm\"}", "{\"show\":{}}", "nonsense"]]
+    let more = m.next(.Some(std.sys.Clock.now()))
+    let again = client.ask_app(home, s) is .Some(_)
+    match move l { .Some(l) => client.Listening.end(move l), .None => {} }
+    let gone = client.ask_app(home, s) is .None
+    assert none && there && again && gone
+    assert got == .Some(.Show(s))
+    assert mode == 0o600
+    assert turned == [true, true, true]
+    assert more is .None
+}
+
+priv linear struct Caller { socket: str, words: str, back: std.sync.Sink<Option<client.Hush>> }
+
+priv fn ask(socket: str, words: str, back: std.sync.Sink<Option<client.Hush>>, mut c: rt.Crew) needs { rt.World } {
+    match std.sys.Thread.spawn(Caller { socket: socket.clone(), words: words.clone(), back: back.share() }, rt.named("ssh"), { move j =>
+        let Caller { socket, words, back } = move j
+        let _ = back.send(client.pass_on(socket, words))
+        std.sync.Sink.release(move back)
+    }) {
+        .Ok(t) => c.keep(move t)
+        .Err(e) => { let Caller { back, socket: _, words: _ } = rt.arg_of(move e); std.sync.Sink.release(move back) }
+    }
+}
+
+priv fn asked(m: rt.Mail<client.Heard>) -> client.Question needs { rt.World } {
+    match m.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) {
+        .Some(.Told { machine: "box", news: .Asks(.Asks(q)) }) => q
+        _ => client.Question { id: 0, text: "nothing was asked", kind: .Notice }
+    }
+}
+
+/// A question of `ssh` goes to the window over the socket and its answer back.
+priv fn questions_are_passed_on() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let m: rt.Mail<client.Heard> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move m) }
+    let back: rt.Mail<Option<client.Hush>> = rt.Mail.new()
+    defer { let _ = rt.Mail.close(move back) }
+    let numbers = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move numbers)
+    let crew = rt.Crew.new()
+    defer rt.Crew.end(move crew)
+    let answers = back.sink()
+    defer std.sync.Sink.release(move answers)
+    let soon = std.sys.Clock.now() + 20 * rt.SECOND
+
+    let to = m.sink()
+    defer std.sync.Sink.release(move to)
+    let (asker, t) = client.Asker.begin<client.Heard>("x", "box", numbers, to)?
+    crew.keep(move t)
+    let dir = asker.dir.clone()
+    let socket = "$dir/s"
+    ask(socket, "me@box's password:", answers, mut crew)
+    let q = asked(m)
+    assert asker.waits() && !asker.answer(q.id + 1, .None) && asker.answer(q.id, .Some(client.Hush { says: "yes" }))
+    assert back.next(.Some(soon)) == .Some(.Some(client.Hush { says: "yes" }))
+    assert m.next(.Some(soon)) == .Some(.Told { machine: "box", news: .Asks(.Settled(q.id)) })
+
+    ask(socket, "me@box's password:", answers, mut crew)
+    let p = asked(m)
+    assert asker.answer(p.id, .None)
+    assert back.next(.Some(soon)) == .Some(.None)
+    let _ = m.next(.Some(soon))
+
+    // Nobody is left to wait once the window is gone.
+    ask(socket, "Enter passphrase:", answers, mut crew)
+    let _ = asked(m)
+    client.Asker.release(move asker)
+    assert back.next(.Some(soon)) == .Some(.None)
+    let until = std.sys.Clock.now() + 5 * rt.SECOND
+    while rt.exists(dir) && std.sys.Clock.now() < until { let _ = m.next(.Some(std.sys.Clock.now() + rt.MILLI)) }
+    assert !rt.exists(dir)
+}
+
+/// The door of an open `ycode` window is knocked at.
+priv fn a_window_is_knocked_at() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "ycode")?
+    defer dir.close_quiet()
+    let doors = std.path.join(dir.path(), "ycode")
+    rt.make_dirs(doors, 0o700)?
+    let listener = rt.Sockets.listen(std.path.join(doors, "12345.sock"), 0o600)?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let t = std.sys.Thread.spawn(dir.path(), rt.named("ycode-knock"), { move state_dir =>
+        let env: Map<str, str> = Map.new()
+        env.insert("XDG_STATE_HOME", state_dir)
+        client.knock_ycode(env, "/work/repo/src/main.blood", 42)
+    })
+    let .Ok(t) = move t else { assert false; return }
+    defer { assert std.sys.Thread.join(move t) }
+    let fd = rt.Sockets.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut buf, 256)?
+    std.sys.Net.send(fd, "y")?
+    assert buf.to_str()? == "/work/repo/src/main.blood\n42\n1\ngo\n\n"
+}
+
+test "sockets and threads carry what is said between windows, servers and programs" {
+    provide { rt.Real } {
+        servers_are_talked_to()?
+        a_cut_wire_is_resumed()?
+        the_app_listens()?
+        questions_are_passed_on()?
+        a_window_is_knocked_at()?
+    }
+}
+
+priv fn list() -> std.json.Value { serde.parse(r#"{"sessions": [{"id": "a", "title": "Count", "ago": 1000}]}"#) ?? .Null }
+
+/// What is kept and what was said are written for their user alone.
+priv fn files_are_written() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close_quiet()
+    let d = t.path()
+    client.known.keep(d, "me@box", list())
+    let files = std.sys.Fs.list(t.join("machines")?)?
+    assert files.len() == 1
+    assert std.sys.Fs.stat(std.path.join(t.join("machines")?, files[0].name))?.mode & 0o777 == 0o600
+    client.known.meet(d, "me@box")
+    assert client.known.read(d, "me@box").len() == 1
+    client.known.meet(d, "new")
+    assert client.known.met(d, "new") && client.known.read(d, "new").is_empty()
+    client.known.forget(d, "me@box")
+    assert !client.known.met(d, "me@box")
+    client.known.keep_last(d, "box")
+    assert client.known.last(d) == "box"
+
+    // A history that gets too long is cut, and long messages have files of their own.
+    let (s, h) = client.Said.open(d, "/w")
+    assert h.is_empty()
+    let (long, big) = ("é".repeat(20_000), "a line\n".repeat(20_000))
+    s.add(big)?
+    for _ in 0..14 { s.add(long)? }
+    s.add("last")?
+    assert rt.stat(s.path())?.len < client.said.MOST + 50_000
+    for i in 0..client.said.FILES + 1 { s.add("$i$big")? }
+    let (_, h) = client.Said.open(d, "/w")
+    assert h[h.len() - 1] == "${client.said.FILES}$big" && h[h.len() - 2] == "${client.said.FILES - 1}$big"
+    assert std.sys.Fs.list(std.path.join(std.path.parent(s.path()) ?? "", "long"))?.len() == client.said.FILES
+}
+
+/// A server that ends at once is told of with its words, long before it is given up.
+priv fn a_server_cant_start() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let t = std.r#test.TempDir.new_in("/tmp", "t")?
+    defer t.close_quiet()
+    let program = t.join("bloodcode")?
+    rt.write_into(program, "#!/bin/sh\necho 'bloodcode: config.json: it is broken at line 3.' >&2\nexit 1\n")?
+    rt.set_mode(program, 0o700)?
+    let from = std.sys.Clock.now()
+    let why = match try client.reach(t.path(), program, t.join("log")?) {
+        .Ok(c) => { client.Client.end(move c); "there is no server" }
+        .Err(e) => e.text()
+    }
+    assert std.sys.Clock.now() - from < 4 * rt.SECOND
+    assert why == "The server doesn't start: config.json: it is broken at line 3."
+}
+
+/// Starts a stand-in for ycode that writes down what it was given, and waits for that.
+priv fn given(home: str, r: protocol.YcodeReview) -> (str, Vec<str>) needs { rt.World } {
+    let said = std.path.join(home, "said")
+    let _ = try std.sys.Fs.remove(said)
+    let env = rt.Own.env()
+    env.insert("HOME", home.clone())
+    env.insert("TMPDIR", home.clone())
+    env.insert("DISPLAY", ":0")
+    env.remove("SSH_CONNECTION")
+    env.remove("XDG_CACHE_HOME")
+    env.insert("BLOODCODE_YCODE", std.path.join(home, "ycode"))
+    let says = client.review_with(env, r) catch { e => return (e.why.clone(), []) }
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    while !rt.exists(said) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+    let got = (std.sys.Fs.read_text(said) ?? "").split("\n")
+    let _ = got.try_pop()
+    (says, got)
+}
+
+/// The program that is started runs where nobody's files are, and a shell copies before it opens.
+priv fn ycode_is_started() needs { rt.World, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.new_in("/tmp", "y")?
+    defer dir.close_quiet()
+    let home = dir.path()
+    let shop = std.path.join(home, "shop")
+    rt.make_dirs(shop, 0o700)?
+    // It makes the copy as ycode does, and tells all at once.
+    rt.write_into(std.path.join(home, "ycode"), std.bytes.of_str("#!/bin/sh\ncase $$1 in box:*) mkdir -p \"$home/.cache/ycode/far/box/w/shop/.git\"; echo \"$$1\" > \"$home/copied\"; exit;; esac\npwd > \"$home/new\"; for a in \"$$@\"; do echo \"$$a\" >> \"$home/new\"; done\nmv \"$home/new\" \"$home/said\"\n"))?
+    rt.set_mode(std.path.join(home, "ycode"), 0o700)?
+
+    let (_, got) = given(home, protocol.YcodeReview { root: shop.clone(), file: "a.py", name: "acme/shop#142", patch: "diff --git a/a b/a\n" })
+    assert got.len() == 4 && got[0] == "/" && got[1] == "review" && got[3] == shop
+    assert std.sys.Fs.read_text(got[2])? == "diff --git a/a b/a\n"
+
+    let (_, got) = given(home, protocol.YcodeReview { host: "box", root: "/w/shop", since: "HEAD", name: "shop" })
+    assert std.sys.Fs.read_text("$home/copied")? == "box:/w/shop\n"
+    assert got == ["/", "review", "HEAD", "$home/.cache/ycode/far/box/w/shop"]
+}
+
+test "files are written and programs started as the other tests take them to be" {
+    provide { rt.Real } {
+        files_are_written()?
+        a_server_cant_start()?
+        ycode_is_started()?
+    }
+}

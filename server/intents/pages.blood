@@ -14,23 +14,29 @@ fn read_versions(home: str, id: str) -> protocol.Versions needs { rt.World } {
     serde.decode<protocol.Versions>(whole) ?? protocol.Versions {}
 }
 
-priv fn write_versions(home: str, id: str, v: protocol.Versions) needs { rt.World } fails { std.sys.IoError } {
-    rt.make_dirs(agent.session_dir(home, id), 0o700)?
-    agent.write_whole(versions_path(home, id), serde.encode(v))?
+fn versions_written(home: str, id: str, v: protocol.Versions) -> Vec<agent.ToDisk> { [.Folders { path: agent.session_dir(home, id), mode: 0o700 }, .Whole { path: versions_path(home, id), text: serde.encode(v) }] }
+
+priv fn write_versions(home: str, id: str, v: protocol.Versions) needs { rt.World } fails { std.sys.IoError } { agent.carry_all(versions_written(home, id, v))? }
+
+/// Notes in the versions of a page how it is now, and gives the number of that. Nothing for an empty page that
+/// nobody did anything with, which is no version.
+fn noted(mut v: protocol.Versions, i: protocol.Intent, by: protocol.Hand, did: protocol.Did, to: u64, now: u64) -> Option<u64> {
+    if v.all.is_empty() && i.text == "" && did == .Written { return .None }
+    let n = v.note(by, did, to, i.title, i.text, now)
+    if i.draft { v.ends() }
+    .Some(n)
 }
 
 /// Writes down how the page of an intent is now, and who made that of it.
-fn Hub.notes_version(mut h: Hub, id: str, by: protocol.Hand, did: protocol.Did, to: u64) needs { rt.World } {
+fn Hub.notes_version(mut h: Hub, id: str, by: protocol.Hand, did: protocol.Did, to: u64) needs { Served } {
     let .Some(found) = h.intents.all().of(id) else { return }
     let i = found.to_owned()
     let v = read_versions(h.s.home, id)
-    // An empty page that nobody did anything with is no version.
-    if v.all.is_empty() && i.text == "" && did == .Written { return }
-    let n = v.note(by, did, to, i.title, i.text, agent.now_ms())
-    if i.draft { v.ends() }
+    let .Some(n) = noted(mut v, i, by, did, to, agent.now_ms()) else { return }
     h.follow_page(id)
     // Without the file only its history is missing.
     if (try write_versions(h.s.home, id, v)) is .Err(_) { return }
+    h.post.push_back(.Made(.Whole { path: versions_path(h.s.home, id), text: serde.encode(v) }))
     if i.version != n || i.started != v.started {
         h.edit_intent(id) { mut i =>
             i.version = n
@@ -40,8 +46,8 @@ fn Hub.notes_version(mut h: Hub, id: str, by: protocol.Hand, did: protocol.Did, 
 }
 
 /// What its user stands behind of the page of an intent: how they started it, and what they wrote since.
-fn Hub.stands_behind(h: Hub, i: protocol.Intent) -> str needs { rt.World } {
-    let v = read_versions(h.s.home, i.id)
+fn stands_behind(home: str, i: protocol.Intent) -> str needs { rt.World } {
+    let v = read_versions(home, i.id)
     if v.started == 0 { i.text.clone() } else { v.base }
 }
 
@@ -53,59 +59,74 @@ priv fn clash(i: protocol.Intent, v: protocol.Versions) -> protocol.RpcError {
     protocol.RpcError { code: protocol.RpcError.CLASH, message: "$who ${protocol.SINCE}", data }
 }
 
-/// Turns a change that goes by the versions of a page into the text that it comes to.
-fn Hub.text_of_change(h: Hub, id: str, c: protocol.IntentChange) -> protocol.IntentChange needs { rt.World } fails { protocol.RpcError } {
-    let .Some(i) = h.intents.all().of(id) else { return c.clone() }
-    match c {
+/// Turns a change that goes by the versions of a page into the text that it comes to. Gives with it the folded
+/// texts that are to be kept before the page is so, each with its id.
+fn paged(home: str, i: protocol.Intent, c: protocol.IntentChange) -> (protocol.IntentChange, Vec<(str, str)>) needs { rt.World } fails { protocol.RpcError } {
+    let keep: Vec<(str, str)> = []
+    let id = i.id.clone()
+    let to: protocol.IntentChange = match c {
         .Text { text: new, was } => {
-            if was == 0 || was == i.version { return c.clone() }
-            let v = read_versions(h.s.home, id)
+            if was == 0 || was == i.version { return (c.clone(), []) }
+            let v = read_versions(home, id)
             // That it was started, say, changed nothing of what stands there.
-            if v.get(was) is .Some((_, page)) && page == i.text || protocol.titled(new).1 == i.text { return c.clone() }
+            if v.get(was) is .Some((_, page)) && page == i.text || protocol.titled(new).1 == i.text { return (c.clone(), []) }
             fail clash(i, v)
         }
         .Back { to } => {
-            let .Some((title, page)) = read_versions(h.s.home, id).get(to) else { fail protocol.RpcError.failed("That version isn't there any more.") }
+            let .Some((title, page)) = read_versions(home, id).get(to) else { fail protocol.RpcError.failed("That version isn't there any more.") }
             .Text { text: with_title(title, page), was: 0 }
         }
         .Fold { from, to, label, was } => {
-            if was != 0 && was != i.version && !(read_versions(h.s.home, id).get(was) is .Some((_, page)) && page == i.text) { fail clash(i, read_versions(h.s.home, id)) }
-            let f = fold_away(h.s.home, id, i.text, from, to, label) catch { e => fail failed(e) }
+            if was != 0 && was != i.version && !(read_versions(home, id).get(was) is .Some((_, page)) && page == i.text) { fail clash(i, read_versions(home, id)) }
+            let (f, one, whole) = folded(id, i.text, from, to, label) catch { e => fail failed(e) }
+            keep.push((one.clone(), whole.clone()))
             .Text { text: f.page.clone(), was: 0 }
         }
         .Unfold { id: one } => {
-            let page = put_back(h.s.home, id, i.text, one, 0) catch { e => fail failed(e) }
+            let page = put_back(home, id, i.text, one, 0, mut keep) catch { e => fail failed(e) }
             .Text { text: page ?? i.text.clone(), was: 0 }
         }
         .Take => {
             let .Some(s) = i.suggested else { fail protocol.RpcError.failed("Nothing is suggested any more.") }
-            let v = read_versions(h.s.home, id)
+            let v = read_versions(home, id)
             let was = if v.get(s.was) is .Some((_, page)) { page.clone() } else { i.text.clone() }
             let .Some(page) = protocol.merged(was, i.text, s.text) else { fail clash(i, v) }
             .Text { text: with_title(s.title, page), was: 0 }
         }
         _ => c.clone()
     }
+    (to, move keep)
+}
+
+fn Hub.text_of_change(mut h: Hub, id: str, c: protocol.IntentChange) -> protocol.IntentChange needs { rt.World } fails { protocol.RpcError } {
+    let .Some(found) = h.intents.all().of(id) else { return c.clone() }
+    let i = found.to_owned()
+    let (to, keep) = paged(h.s.home, i, c)?
+    for (one, whole) in keep {
+        write_fold(h.s.home, id, one, whole) catch { e => fail failed(e) }
+        h.wrote_fold(id, one, whole)
+    }
+    to
 }
 
 priv fn with_title(title: str, page: str) -> str { if title == "" || page.starts_with("# ") { page.clone() } else { "# $title\n\n$page" } }
 
 /// The agent of an intent writes its page anew. It goes in where that only ticks points or adds to it,
 /// and otherwise waits for its user. Gives what the agent is told.
-fn Hub.agent_writes(mut h: Hub, id: str, given: str) -> str needs { rt.World } fails { protocol.No } {
+fn Hub.agent_writes(mut h: Hub, id: str, given: str) -> str needs { Served } fails { protocol.No } {
     let .Some(found) = h.intents.all().of(id) else { return "" }
     let i = found.to_owned()
     let n = protocol.NewIntent.trimmed(protocol.NewIntent { text: given.clone() })?
     let title = if n.title == "" { i.title.clone() } else { n.title.clone() }
     let page = protocol.as_page(n.text)
     if page == i.text && title == i.title { return "The page is like that already." }
-    if title == i.title && protocol.adds_only(h.stands_behind(i), page) {
+    if title == i.title && protocol.adds_only(stands_behind(h.s.home, i), page) {
         h.kept_intent(id, { mut i => i.text = page.clone() })?
         h.notes_version(id, .Agent, .Written, 0)
         h.announce()
         return HAS_IT.clone()
     }
-    for f in protocol.folds_in(page) { if h.fold_of(id, f) is .None { fail protocol.No { why: "Nothing is folded away as {{compacted:$f}}. Leave the text as it is there, and say with \"fold\" what you would fold." } } }
+    for f in protocol.folds_in(page) { if fold_among(h.s.home, h.intents.all(), id, f) is .None { fail protocol.No { why: "Nothing is folded away as {{compacted:$f}}. Leave the text as it is there, and say with \"fold\" what you would fold." } } }
     h.suggests(id, title, page)?
     SUGGESTED.clone()
 }
@@ -120,17 +141,26 @@ fn Hub.suggests(mut h: Hub, id: str, title: str, page: str) needs { rt.World } f
 /// What `intents.history` and `intents.version` give.
 fn Hub.history_of(h: Hub, id: str) -> std.json.Value needs { rt.World } { serde.to_value(read_versions(h.s.home, id).list()) }
 
-fn Hub.version_of(h: Hub, id: str, n: u64) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
-    let .Some(one) = read_versions(h.s.home, id).one(n) else { fail protocol.RpcError.failed("That version isn't there any more.") }
-    serde.to_value(one)
+fn Hub.version_of(h: Hub, id: str, n: u64) -> std.json.Value needs { rt.World } fails { protocol.RpcError } { serde.to_value(one_version(h.s.home, id, n)?) }
+
+fn one_version(home: str, id: str, n: u64) -> protocol.OneVersion needs { rt.World } fails { protocol.RpcError } {
+    read_versions(home, id).one(n) ?? fail protocol.RpcError.failed("That version isn't there any more.")
 }
 
 /// Makes a page of what an earlier version of bloodcode kept for a session. What it was, word for word,
 /// is the version before. Doing it again, after it was cut off or an earlier version was used in
-/// between, adds only what is new. Whether it could be written down.
-fn carry_over(home: str, mut i: protocol.Intent, now: u64) -> bool needs { rt.World } {
-    if i.plain { return true }
+/// between, adds only what is new. Gives what is to be written for it.
+fn carry_over(home: str, mut i: protocol.Intent, now: u64) -> Vec<agent.ToDisk> needs { rt.World } {
+    if i.plain { return [] }
     let v = read_versions(home, i.id)
+    let page = carried(mut i, mut v, now)
+    i.text = page
+    if v.all.is_empty() { [] } else { versions_written(home, i.id, v) }
+}
+
+/// Puts into `v`, the versions of an intent, what it has in the words of an earlier version, and says
+/// in `i` which of them it is at. Gives its page as it is from now on.
+fn carried(mut i: protocol.Intent, mut v: protocol.Versions, now: u64) -> str {
     let (head, rest) = protocol.titled(i.text)
     let page = protocol.as_page(if head == "" || head == i.title { rest } else { i.text })
     let known = v.last() is .Some((_, p)) && p == page
@@ -143,10 +173,8 @@ fn carry_over(home: str, mut i: protocol.Intent, now: u64) -> bool needs { rt.Wo
     if !v.all.is_empty() {
         let n = v.all[v.all.len() - 1].n
         if i.draft { v.ends() } else if v.started == 0 { v.started = n; v.base = page.clone() }
-        if (try write_versions(home, i.id, v)) is .Err(_) { return false }
         i.version = n
         i.started = v.started
     }
-    i.text = page
-    true
+    page
 }

@@ -31,7 +31,7 @@ A hundred sessions in one program, each with one turn, on the same machine, both
 | Processor time in 5 s of rest | none | none |
 | An answer from one that rested, on a new runtime | 0.18 s | 0.13 s |
 
-`testkit/leftovers_tests.blood` opens and closes a hundred sessions one after another, some in the middle of their work, and finds as many threads, open files and child processes after the last as after the fifth, and after the end of all as before the first.
+`agent/real_process_tests.blood` opens and closes a hundred sessions one after another, some in the middle of their work, and finds as many threads, open files and child processes after the last as after the fifth, and after the end of all as before the first.
 
 ## A session that goes to another machine
 
@@ -39,7 +39,7 @@ Two small programs, one linked with the Rust core and one with `agent`, each do 
 
 It was done with a checkout with changes of every kind, a repository in it and files with keys, going to a folder that wasn't there, to a clean one of the same repository, to one with changes and to one with commits of its own; a merge under way, a rebase under way, a space with two checkouts of one repository, submodules, an index in two parts without a branch, a folder without Git, the home directory itself, a folder that is gone, and a session that isn't there.
 
-What both said was the same to the byte: the answers to `move.look` and `move.room`, the list at the end of the parcel with all ids of trees and commits and all lengths, `left.json`, the notes and the refusals. So were all files in the home directory that received them, their modes, and what Git says of each repository: status, index, branches, tags and settings. `agent/carry/from_rust` keeps a parcel of the Rust app, which `agent/carry/rust_tests.blood` lays out.
+What both said was the same to the byte: the answers to `move.look` and `move.room`, the list at the end of the parcel with all ids of trees and commits and all lengths, `left.json`, the notes and the refusals. So were all files in the home directory that received them, their modes, and what Git says of each repository: status, index, branches, tags and settings. `agent/carry/from_rust` keeps a parcel of the Rust app, which `agent/real_git_tests.blood` lays out.
 
 Lines are compared by Blood's `diff`, no longer as the crate `similar` does it. Of 1,062 changes to files of ycode and Bloodcode 928 have the same steps. Nearly all of the others mark another one of two equal lines as the changed one.
 

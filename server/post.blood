@@ -1,0 +1,196 @@
+/// What the steps of the hub want done in the world. A step only says it, in [[Hub.post]], and
+/// whoever has the hub does it after the step, in this order: the server with its wires and threads,
+/// a test by playing them.
+namespace server
+
+enum Post {
+    /// A line for the client on this wire.
+    Send { peer: u64, line: str }
+    /// The same, and the wire closes once it is sent.
+    Refuse { peer: u64, line: str }
+    Drop { peer: u64 }
+    /// The wire is gone, but the client may come back by another.
+    Cut { peer: u64 }
+    /// The client said something, and gets its lines from here on.
+    Hears { peer: u64 }
+    /// The client on the wire `peer` goes on with the connection that was on `old`: `first` goes ahead,
+    /// and then the lines from `got` on.
+    Link { peer: u64, old: Option<u64>, first: str, got: u64 }
+    /// The client has `got` lines.
+    Pong { peer: u64, got: u64, line: str }
+    /// What a client says to a session, which comes to it as too late where nobody takes it.
+    Give { session: str, peer: u64, c: protocol.Command }
+    /// A command that no client has to hear of.
+    Order { session: str, c: protocol.Command }
+    /// What a chat worked out, for the session it is beside. It is kept for later where nobody takes it.
+    Draft { session: str, main: str, text: str }
+    Word { session: str, w: agent.Word }
+    /// The session is to end once it did what it was told.
+    Leave { session: str }
+    /// It is over.
+    End { session: str }
+    /// A session was started.
+    Started { session: str, how: agent.Start }
+    /// Something was done to the disk, for whoever holds the disk in memory: there a write is forgotten.
+    Made(agent.ToDisk)
+    /// Code that was fetched for a chat that didn't begin is taken away again.
+    DropCode { at: str }
+    /// A folder that nothing may be in and that no saved session works in: it goes if it is empty.
+    Vacate(str)
+    Help(Job)
+    /// Something that the hub hears again.
+    Note(Note)
+    /// Who works where.
+    Uses(Vec<storage.Use>)
+    /// What is on the disk is to be measured, also where that was done not long ago.
+    Measure { again: bool }
+    /// What a client asks of a shell.
+    Shell { peer: u64, id: std.json.Value, name: str, p: std.json.Value }
+    /// A shell wrote something, or is over.
+    ShellWrote { shell: str }
+    /// Only these wires are left.
+    SweepShells { there: Vec<u64> }
+    ShellsMoved { old: u64, new: u64 }
+}
+
+/// What the hub needs to know of a session that has just started.
+struct Started { id: str, bounds: agent.Bounds, glance: Option<Vec<protocol.Event>>, keeps: bool }
+
+/// What starts the engines of sessions. `n` counts them, for one who plays them and has to name them.
+service Starts {
+    fn start(n: u64, how: agent.Start) -> Started fails { agent.CantStart };
+}
+
+/// A thread starts them, one after the other, and leaves each `agent.Agent` in [[Starter.made]]. A
+/// layer can't do it itself: what reaches foreign functions is only provided at the root.
+layer Starts.Live(asks: std.sync.Sink<agent.Start>, answers: std.sync.Channel<Result<Started, agent.CantStart>>): Starts {
+    fn start(n: u64, how: agent.Start) -> Started fails { agent.CantStart } {
+        let over = agent.CantStart { why: "Sessions can't be started any more." }
+        if asks.send(how.clone()).is_err() { fail over }
+        match try answers.recv() {
+            .Ok(r) => r?
+            .Err(_) => fail over
+        }
+    }
+}
+
+linear struct Starter {
+    asks: std.sync.Channel<agent.Start>
+    answers: std.sync.Sink<Result<Started, agent.CantStart>>
+    common: agent.Common
+    reports: std.sync.Sink<agent.Report>
+    made: std.sync.Shared<std.sync.Mutex<Vec<agent.Agent>>>
+    /// Where what each start gives is written down too ([[Serving.trace]]).
+    trace: str
+}
+
+/// Until nobody asks any more.
+fn Starter.run(move s: Starter) needs { rt.World } {
+    while true {
+        let .Ok(how) = try s.asks.recv() else { break }
+        let asked: Option<std.json.Value> = if s.trace != "" { .Some(asked_value(how)) } else { .None }
+        let r: Result<Started, agent.CantStart> = match try agent.start(how, s.common, s.reports.share()) {
+            .Ok(a) => {
+                let told = Started { id: a.id.clone(), bounds: a.bounds.clone(), glance: std.mem.replace(mut a.glance, .None), keeps: a.keeps }
+                if asked is .Some(v) { append_trace(s.trace, started_line(told, v.clone())) }
+                let one: Option<agent.Agent> = .Some(move a)
+                s.made.with_mutex { mut m =>
+                    match move std.mem.replace(mut one, .None) {
+                        .Some(a) => m.push_linear(move a)
+                        .None => {}
+                    }
+                }
+                match move one {
+                    .Some(a) => agent.Agent.close(move a)
+                    .None => {}
+                }
+                .Ok(told)
+            }
+            .Err(e) => .Err(e)
+        }
+        if s.answers.send(move r).is_err() { break }
+    }
+    Starter.end(move s)
+}
+
+fn Starter.end(move s: Starter) {
+    let Starter { asks, answers, common, reports, made, trace: _ } = move s
+    std.sync.Channel.release(move asks)
+    std.sync.Sink.release(move answers)
+    agent.Common.release(move common)
+    std.sync.Sink.release(move reports)
+    std.sync.Shared.release_mutex_with(move made) { move all => Vec.drain_with(move all) { move a => agent.Agent.close(move a) } }
+}
+
+/// Every session starts, and nothing is behind it. A new one is called after its number. `keeps` is
+/// what the settings say, as [[agent.Config.keeps_steps]] reads them for the engine.
+layer Starts.Played(keeps: bool): Starts {
+    fn start(n: u64, how: agent.Start) -> Started fails { agent.CantStart } {
+        Started { id: if how.resume == "" { "session-$n" } else { how.resume.clone() }, bounds: agent.Bounds {}, glance: .None, keeps }
+    }
+}
+
+/// It takes no more commands, and ends once it did what it was told before.
+fn Hub.leaves(mut h: Hub, i: u64) {
+    if h.live[i].story.takes && h.live[i].engine { h.post.push_back(.Leave { session: h.live[i].story.id.clone() }) }
+    h.live[i].story.takes = false
+}
+
+/// Tells its engine something of other sessions.
+fn Hub.word_to(mut h: Hub, i: u64, w: agent.Word) { if h.live[i].engine { h.post.push_back(.Word { session: h.live[i].story.id.clone(), w: w.clone() }) } }
+
+/// Gives its engine a command that no client has to hear of.
+fn Hub.order_to(mut h: Hub, i: u64, c: protocol.Command) { let _ = h.obeys_at(i, c) }
+
+/// The same, and whether there was anybody to take it.
+fn Hub.obeys_at(mut h: Hub, i: u64, c: protocol.Command) -> bool {
+    if !h.live[i].story.takes || !h.live[i].engine { return false }
+    h.post.push_back(.Order { session: h.live[i].story.id.clone(), c: c.clone() })
+    true
+}
+
+/// Passes on what a client says. If the session is ending, the client hears of it at the end.
+fn Hub.give_at(mut h: Hub, i: u64, peer: u64, c: protocol.Command) {
+    if !h.live[i].story.takes { return }
+    h.live[i].story.hears(peer, c)
+    if h.live[i].engine { h.post.push_back(.Give { session: h.live[i].story.id.clone(), peer, c: c.clone() }) } else { h.live[i].story.too_late(peer, c) }
+}
+
+/// Stops what its agent does, until somebody has something to say to it.
+fn Hub.halt_at(mut h: Hub, i: u64) {
+    h.live[i].story.halted = true
+    h.give_at(i, 0, .Abort)
+}
+
+/// What a client was to do is nobody's any more once it has gone.
+fn Hub.lets_go(mut h: Hub, i: u64, stays: u64 -> bool) {
+    let gone = [to for to in h.live[i].story.does if !stays(to)]
+    if gone.is_empty() { return }
+    h.live[i].story.does.retain { to => !gone.contains(to) }
+    for to in gone { h.order_to(i, .Gone { to }) }
+}
+
+/// What a start asked for, as the trace has it.
+priv fn asked_value(how: agent.Start) -> std.json.Value needs { rt.World } {
+    let mode: str = if how.mode is .Some(m) { m.name() } else { "" }
+    let permissions: str = if how.permissions is .Some(p) { p.name() } else { "" }
+    // Whose setup is in use, as the settings say when it starts.
+    let settings = agent.text_of_file(std.path.join(how.env.lookup("BLOODCODE_HOME") ?? "", "config.json")) ?? "{}"
+    let v = serde.parse(settings) catch { _ => .Null }
+    let uses = v.get("use_config") ?? .Null
+    let used = agent.text_of_file(std.path.join(how.env.lookup("BLOODCODE_HOME") ?? "", "used.json")) ?? ""
+    serde.obj([("uses", uses), ("used", serde.string(used)),
+        ("resume", serde.string(how.resume)), ("profile", serde.string(how.profile)), ("agent", serde.string(how.agent)),
+        ("model", serde.string(how.model)), ("effort", serde.string(how.effort)), ("mode", serde.string(mode)),
+        ("permissions", serde.string(permissions)), ("maker", serde.string(how.maker)), ("title", serde.string(how.title)),
+        ("hears", serde.string(how.hears)), ("sessions", serde.flag(how.sessions)), ("side", serde.string(how.side)),
+        ("brief", serde.flag(how.brief)), ("about", serde.string(how.about)), ("intent", serde.flag(how.intent)),
+    ])
+}
+
+/// What a start gave, as the trace has it.
+priv fn started_line(s: Started, asked: std.json.Value) -> str {
+    let glance: std.json.Value = if s.glance is .Some(g) { serde.list([protocol.Happened.of(e.clone()).to_params() for e in g]) } else { .Null }
+    let said = serde.obj([("keeps", serde.flag(s.keeps)), ("bounds", bounds_value(s.bounds)), ("glance", glance), ("asked", asked.clone())])
+    trace_line("started", s.id, serde.encode(said))
+}

@@ -1,0 +1,417 @@
+/// That the system behaves as the kept tests of the server say it does. Everything that is decided is
+/// tested there, on values.
+namespace server.real
+
+/// Builds the checkouts that [[server.tests.Git.Shows]] tells of, one state after the other. Authors
+/// and times are fixed, so that the commits have the names that are recorded.
+priv const STATES: str = r#"set -e
+export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b.c GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b.c
+export GIT_AUTHOR_DATE='1798792044 +0000' GIT_COMMITTER_DATE='1798792044 +0000' GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+cd "$2"
+begin() { rm -rf .git a.txt; echo one > a.txt; git init -qb main; git add .; git commit -qm begin; git switch -qc b; echo two >> a.txt; }
+case $1 in
+  0) begin; git commit -qam 'Add two'; echo three >> a.txt ;;
+  1) echo four >> a.txt; git commit -qam more ;;
+  2) git switch -q main; git branch -qD b ;;
+  3) rm -rf .git ;;
+  4) begin ;;
+  5) echo three >> a.txt ;;
+esac"#
+
+/// All that is asked of Git in the tests of changes that are sent for review.
+priv fn questions() -> Vec<Vec<str>> {
+    let base = "597d509668dbff41ff7a423cc6fc43e40e9a0eff"
+    let diff = "-c core.quotepath=off diff --no-ext-diff --no-textconv --no-color -M --ignore-submodules=dirty $base"
+    let log = "log --reverse -200 --format=%H%x1f%an%x1f%at%x1f%s $base.."
+    let all: Vec<str> = [
+        "rev-parse --git-common-dir", "symbolic-ref --short -q HEAD", "merge-base HEAD main", "merge-base main main", "ls-files -z --others --exclude-standard",
+        "rev-list --count main..b --", "rev-list --count main..main --", "rev-parse --verify -q b^{commit}", "rev-parse --verify -q HEAD", "rev-parse --verify -q main^{commit}",
+        "rev-parse --verify -q refs/heads/main", "$diff --", "$diff main --", "${log}main --", "${log}HEAD --",
+    ]
+    all.map({ q => q.split(" ") })
+}
+
+test "git answers of a checkout that is sent for review as recorded" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let at = t.path()
+        for state in [0u64, 1, 2, 3, 4, 5] {
+            let built = rt.Program { args: ["/bin/sh", "-c", STATES, "sh", "$state", at.clone()], dir: at.clone(), limit: 30 * rt.SECOND }.run()?
+            assert built.ok
+            for q in questions() {
+                // Of a checkout that is gone, and of a branch that is, only this much is asked.
+                if state > 1 && state < 4 && !q.contains("symbolic-ref") { continue }
+                let recorded: Option<str> = .None
+                provide { rt.Still, rt.Holds(rt.NO_FILES) } { provide { server.tests.Git.Shows(state, 0) } { recorded = agent.spaces.git("/w/work", q.clone()) } }
+                let real = agent.spaces.git(at, q.clone())
+                assert real == recorded
+            }
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a new server ends what a killed one left running" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer t.close_quiet()
+        rt.make_dirs(t.join("running")?, 0o700)?
+        let notes = t.join("running")?
+        let left = std.sys.spawn_io(std.sys.argv_command(["sleep", "60"]), std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        let _ = try rt.write_into(std.path.join(notes, "${left.pid()}"), "2147483647 ${agent.now_ms()}")
+        let s = server.start(server.Serving { home: t.path() }, rt.Own.env()) catch { e => { std.sys.IoChild.abort(move left); testkit.stop<()>(e.text()); return } }
+        server.tests.wait_for("it is ended") { => !((try left.try_wait()) is .Ok(.None)) }
+        let how = std.sys.IoChild.wait(move left) catch { _ => .Code { code: 0 } }
+        server.tests.check(!(how is .Code { code: 0 }), "it ended by itself")
+        server.tests.front_at(t.path()).drop()
+        s.stop()
+        server.Server.wait(move s)
+    }
+}
+
+/// The server as a whole, by its socket and with its files. No session is at work, so it needs no runtime.
+@timeout(ms: 60000)
+test "a page is changed by the socket and its versions are kept in a file" {
+    provide { rt.Real } {
+        let d = std.r#test.TempDir.new_in("/tmp", "t") catch { e => testkit.stop(rt.io_text(e)) }
+        defer d.close_quiet()
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", d.path().clone())
+        let home = std.path.join(d.path(), "home")
+        let s = server.start(server.Serving { home: home.clone(), build: "test" }, env) catch { e => testkit.stop(e.text()) }
+        assert server.tests.mode_of(protocol.socket_path(home)) == 0o600
+        match try server.start(server.Serving { home: home.clone(), build: "test" }, env) {
+            .Err(e) => assert e == .Running
+            .Ok(two) => { two.stop(); server.Server.wait(move two); testkit.stop<()>("two of them run") }
+        }
+        let f = server.tests.front_at(home)
+        let id = f.add("Pay", "Pay by card", "")
+        assert f.ok("intents.change", serde.obj([("session", serde.string(id)), ("change", serde.to_value(protocol.IntentChange.Text { text: "Pay by hand", was: 1 }))])).as_u64() is .None
+        assert f.page(id).text == "Pay by hand"
+        assert f.history(id).versions.len() == 2
+        assert f.ok("intents.version", serde.obj([("session", serde.string(id)), ("n", serde.num(1))])).under("version").text("title") == "Pay"
+        assert rt.exists(std.path.join(agent.session_dir(home, id), "versions.json"))
+        assert f.ok("server.stop", server.tests.json("{\"force\": true}")).flag("stopped")
+        assert f.next(20 * rt.SECOND) is .None && f.over
+        let from = std.sys.Clock.now()
+        server.Server.wait(move s)
+        assert std.sys.Clock.now() < from + 15 * rt.SECOND
+        assert !rt.exists(protocol.socket_path(home))
+        assert (try f.call("server.info", server.tests.json("{}"))) is .Err(_)
+        f.drop()
+    }
+}
+
+test "an export leaves the chat in a file and takes no name that is taken, and a deleted chat is gone from the disk" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let home = t.path().clone()
+        let made: Vec<agent.ToDisk> = []
+        let log: Vec<protocol.Happened> = [protocol.Happened { event: .User { text: "apple" } }]
+        let at = server.folder.export(home, "", "Apple pie", log, mut made) catch { e => testkit.stop(e.message) }
+        let text = agent.markdown_of("Apple pie", log)
+        assert agent.text_of_file(at) == .Some(text.clone())
+        assert made == [.Whole { path: at.clone(), text }]
+        let .Err(e) = try server.folder.export(home, "", "Apple pie", log, mut made) else { testkit.stop<()>("it is written over"); return }
+        assert e.message.contains("already")
+
+        let session = agent.session_dir(home, "one")
+        rt.make_dirs(session, 0o700)?
+        let _ = try rt.write_into(std.path.join(session, "session.json"), serde.encode(agent.SessionInfo { id: "one" }))
+        assert agent.deleted_here(home, "one", .Some(.Ok(()))) == ""
+        assert !rt.exists(session)
+    }
+}
+
+/// `BLOODCODE_TEST_RB` names the real program of review-base, where there is one to try this with.
+test "the real review base keeps what it is given, and who said it" {
+    provide { rt.Real } {
+        let .Some(rb) = testkit.given("BLOODCODE_TEST_RB", "the real rb") else { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let work = "${t.path()}/work"
+        rt.make_dirs(work, 0o700)?
+        assert (rt.Program { args: ["/bin/sh", "-c", STATES, "sh", "4", work.clone()], dir: work.clone(), limit: 30 * rt.SECOND }.run()?).ok
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", t.path())
+        env.insert("GIT_AUTHOR_NAME", "Jeff")
+        env.insert("PATH", "${std.path.parent_view(rb) ?? "."}:${rt.Own.env().lookup("PATH") ?? ""}")
+        let b = agent.ReviewBase.find(env) ?? agent.never("it isn't found")
+        let there = b.submit(protocol.Sent { root: work.clone(), base: "main", title: "Count on", body: .Some("**What:** more\n**Why:** a\n**Approach:** b\n**Tested:** c") }, "s")?
+        assert there.number > 0
+
+        // What the user says there bears no mark, and what is said from here does.
+        let plain = rt.Program { args: [rb.clone(), "comment", "a.txt:2", "why two?", "--in", "${there.number}"], dir: work.clone(), env: .Some(env.clone()), limit: 60 * rt.SECOND }.run()?
+        assert plain.ok
+        let first = comments(env, there.number)
+        assert first.len() == 1 && first[0].line == 2 && first[0].path == "a.txt"
+        let id = first[0].id
+        b.reply(work, there.number, id, .Agent { session: "s", kind: "" }, "Because it follows one.")?
+        b.reply(work, there.number, id, .User, "and three?")?
+        b.reply(work, there.number, id, .Agent { session: "s", kind: "ask" }, "Later.")?
+        let said = comments(env, there.number)[0].said("Jeff", "s")
+        assert said.map({ s => s.text.clone() }) == ["why two?", "Because it follows one.", "and three?", "Later."]
+        assert said.map({ s => s.by.clone() }) == [agent.RbBy.User, .Agent, .Here, .Agent]
+
+        // The page of `rb web` writes comments itself, without the program.
+        let port = server.tests.free_port()?
+        let cmd = std.sys.argv_command([rb.clone(), "web", "--no-open", "--port", "$port"])
+        std.sys.in_dir(mut cmd, work)
+        cmd.env = .Some(rt.env_list(env))
+        let web = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move web)
+        let answer = posted(port, "comment", "{\"review\": \"work\", \"path\": \"a.txt\", \"line\": 1, \"body\": \"@ask why one?\"}")
+        assert answer.starts_with("HTTP/1.1 200")
+        let all = comments(env, there.number)
+        assert all.len() == 2 && all[1].said("Jeff", "s").map({ s => (s.by.clone(), s.text.clone()) }) == [(agent.RbBy.User, "@ask why one?")]
+    }
+}
+
+priv fn comments(env: Map<str, str>, number: u64) -> Vec<agent.RbComment> needs { std.sys.Fs } {
+    let all = agent.rb_stands(env, [number]) ?? agent.never("its file can't be read")
+    all[0].comments.clone()
+}
+
+/// What the page of `rb web` sends to its server, and what that says. It takes a moment to listen.
+priv fn posted(port: u16, what: str, body: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    while std.sys.Clock.now() < until {
+        match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.send(fd, "POST /api/$what HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+                let out = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(fd, mut out, 4096)
+                std.sys.Net.close_quiet(move fd)
+                return std.text.from_utf8_lossy(out.view_of())
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+    agent.never("nobody is at that port")
+}
+
+priv fn git(at: str, args: Vec<str>) -> str needs { rt.World } fails { std.sys.IoError } {
+    let all: Vec<str> = ["git", "-C", at.clone(), "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"]
+    all.append_cloned(args)
+    let r = rt.Program { args: all }.run()?
+    assert r.ok
+    r.out
+}
+
+/// What `server.storage` takes away: all of it, also what can only be read, as some package managers
+/// leave theirs, and of a link the link alone. What a crash left goes, and Git forgets a worktree that
+/// was in it.
+priv fn takes_away(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let (home, outside, read_only) = ("$top/home", "$top/mine", "$top/read")
+    let sealed = "$home/going/1/pkg/mod"
+    for d in [outside.clone(), read_only.clone(), "$sealed/deep", "$top/project"] { rt.make_dirs(d, 0o777)? }
+    for f in ["$outside/work.txt", "$read_only/a.txt", "$sealed/deep/a.go"] { rt.write_into(f, "work")? }
+    rt.set_mode(read_only, 0o555)?
+    std.sys.Fs.symlink(outside, "$home/going/1/linked")?
+    std.sys.Fs.symlink(read_only, "$sealed/linked")?
+    for d in ["$sealed/deep", sealed.clone()] { rt.set_mode(d, 0o555)? }
+    let project = "$top/project"
+    let _ = git(project, ["init", "-q"])?
+    let _ = git(project, ["commit", "-q", "--allow-empty", "-m", "one"])?
+    let _ = git(project, ["worktree", "add", "-q", "$home/going/1/borrowed", "-b", "side"])?
+
+    let room = server.storage.Room.new()
+    server.storage.finish(home, room)
+    server.storage.Room.release(move room)
+    assert std.sys.Fs.list("$home/going")?.is_empty()
+    assert (agent.text_of_file("$outside/work.txt") ?? "") == "work"
+    assert rt.exists("$read_only/a.txt") && std.sys.Fs.stat(read_only)?.mode & 0o777 == 0o555
+    rt.set_mode(read_only, 0o755)?
+    let _ = git(project, ["worktree", "prune"])?
+    assert !git(project, ["worktree", "list"])?.contains("borrowed")
+
+    // The code of a pull request is fetched without its older commits, which come when asked for.
+    let _ = git(project, ["commit", "-q", "--allow-empty", "-m", "two"])?
+    let _ = git(project, ["update-ref", "refs/pull/7/head", "HEAD"])?
+    let shallow = "$top/shallow"
+    let _ = git(project, ["clone", "-q", "--depth=1", "file://$project", shallow.clone()])?
+    assert git(shallow, ["rev-list", "--count", "HEAD"])? == "1\n"
+    let of = protocol.PullOf { name: "acme/shop#7" }
+    assert (try server.pulls.deepen(rt.Own.env(), shallow, mut of)).is_ok()
+    assert of.history && git(shallow, ["rev-list", "--count", "HEAD"])? == "2\n"
+}
+
+/// A file that an agent shows is copied beside its chat, where it stays as it was.
+priv fn keeps_a_copy(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let (space, chat) = ("$top/space", "$top/home/sessions/s")
+    for d in [space.clone(), chat.clone()] { rt.make_dirs(d, 0o777)? }
+    rt.write_into("$space/mail.txt", "hello")?
+    let said = serde.obj([("show", serde.list([serde.obj([("file", serde.string("mail.txt"))])]))])
+    assert (try agent.shown.keep_shown(agent.Ground { cwd: space.clone(), roots: [space.clone()] }, chat, mut said)) is .Ok(_)
+    rt.write_into("$space/mail.txt", "later")?
+    let kept = (serde.from_value<Vec<std.json.Value>>(said.under("show")) catch { _ => [] })[0].text("file").to_owned()
+    assert kept.starts_with(chat) && (agent.text_of_file(kept) ?? "") == "hello"
+}
+
+/// The code of a pull request that is here is brought to what was committed and pushed since, which
+/// the played forge of the kept tests says it is.
+priv fn follows_a_push() needs { server.Served, std.sys.Env } fails { std.sys.IoError } {
+    let w = testkit.World.with_runtime(testkit.Script.new([]), "/nothing")?
+    defer testkit.World.end(move w)
+    let forge = testkit.Forge.new(w)?
+    w.write("forge/talk", "{}")
+    let env = forge.env(w)
+    let shelf = server.Shelf.new()
+    let c = server.prs.get_code(shelf, w.path("home"), env, testkit.PULL, false, false) catch { e => testkit.stop(e.message) }
+    assert !rt.exists(std.path.join(c.root, "more.txt"))
+    forge.commit("more.txt", "More\n", "More")
+    forge.push()
+    let again = server.prs.get_code(shelf, w.path("home"), env, testkit.PULL, false, false) catch { e => testkit.stop(e.message) }
+    assert again.root == c.root && (agent.text_of_file(std.path.join(c.root, "more.txt")) ?? "") == "More\n"
+}
+
+priv linear struct Looker { at: str, done: std.sync.Shared<std.sync.Atomic<u32>> }
+
+/// Whether the file was whole each time that it was read, until it is done.
+priv fn looks(move l: Looker) -> bool needs { std.sys.Fs } {
+    let Looker { at, done } = move l
+    let whole = true
+    while done.with({ v => v.load(.Relaxed) }) == 0 { if !((try std.sys.Fs.read(at)) is .Ok(b) && b.len() == 4_194_304) { whole = false } }
+    std.sync.Shared.release_atomic(move done)
+    whole
+}
+
+test "the disk and Git do as told: a file that is watched is never half written, and what is taken away goes whole" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let cwd = t.path()
+        // A device never ends.
+        assert (try server.files.read(cwd, "/dev/zero")) is .Err(e) && e.message.contains("isn't a file")
+        assert rt.stat("/dev/zero")?.kind is .Other
+        let at = t.join("a")?
+        let (one, two) = ("1".repeat(4_194_304), "2".repeat(4_194_304))
+        rt.write_into(at, one)?
+        let was = server.files.read(cwd, "a")?.stamp
+        let done = std.sync.Shared.new_atomic<u32>(0)
+        defer std.sync.Shared.release_atomic(move done)
+        let t = match std.sys.Thread.spawn(Looker { at, done: done.share() }, rt.named("looks"), { move l => looks(move l) }) {
+            .Ok(t) => t
+            .Err(e) => { done.with { v => v.store(1, .Relaxed) }; assert looks(rt.arg_of(move e)); return }
+        }
+        let wrong: u64 = 0
+        for i in 0..20 {
+            match try server.files.write(cwd, "a", if i % 2 == 0 { two } else { one }, was) { .Ok(f) => was = f.stamp, .Err(_) => wrong += 1 }
+        }
+        done.with { v => v.store(1, .Relaxed) }
+        assert std.sys.Thread.join(move t)
+        assert wrong == 0
+        takes_away(rt.canonical(cwd) ?? cwd.clone())?
+        keeps_a_copy(rt.canonical(cwd) ?? cwd.clone())?
+        provide { server.Records.Fresh } { follows_a_push()? }
+    }
+}
+
+priv fn lock_file(at: str) -> std.os.Fd needs { rt.World } { std.sys.Fs.open(at, .Truncate) catch { e => testkit.stop(rt.io_text(e)) } }
+
+/// What `server.storage` says where it can't have the lock of some copies.
+priv fn refused_hold(at: str) -> str needs { rt.World } {
+    let got = server.storage.hold(at) catch { e => return e.text.clone() }
+    match move got { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
+    ""
+}
+
+/// One that waits for its turn in a thread, and holds it until `done` is there.
+priv struct Waits { at: str, done: str }
+
+priv fn waits_and_holds(move w: Waits) needs { rt.World } {
+    match try server.its_turn(w.at, lock_file(w.at)) {
+        .Ok(lock) => {
+            while !rt.exists(w.done) { std.sys.Clock.sleep(std.time.millis(1)) }
+            std.sys.Fs.close_quiet(move lock)
+        }
+        .Err(_) => {}
+    }
+}
+
+test "a lock that another has is said to be, and goes to the one that waited once that lets go" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let (at, done) = (t.join("server.lock")?, t.join("done")?)
+        // A folder is the other kind of lock: only one can make it, and it goes with the change.
+        let folder = t.join("lock")?
+        assert (try std.sys.Fs.create_dir_mode(folder, 0o700)).is_ok()
+        assert (try std.sys.Fs.create_dir_mode(folder, 0o700)).is_err()
+        assert (try std.sys.Fs.remove(folder)).is_ok()
+        server.prs.change_shelf(t.path(), "shop-8", { mut b => let _ = b.open(server.prs.Entry { title: "Mail" }) }) catch { e => testkit.stop<()>(e.text) }
+        assert rt.exists(t.join("shop-8/pulls.json")?) && !rt.exists(t.join("shop-8/lock")?)
+        let old = lock_file(at)
+        assert (try std.sys.Fs.lock(old, .Exclusive)).is_ok()
+        let other = lock_file(at)
+        assert (try std.sys.Fs.lock(other, .ExclusiveNonBlocking)) is .Err(e) && e.kind is .WouldBlock
+        std.sys.Fs.close_quiet(move other)
+        // Which is how `server.storage` sees that a chat copies files, and that a command writes.
+        assert refused_hold(at) == "a chat is using it"
+        assert !agent.is_let_go(at)
+        let crew = rt.Crew.new()
+        match std.sys.Thread.spawn(Waits { at: at.clone(), done: done.clone() }, rt.named("waits"), { move w => waits_and_holds(move w) }) {
+            .Ok(t) => crew.keep(move t)
+            .Err(e) => { let _ = rt.arg_of(move e); testkit.stop<()>("no thread") }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+        std.sys.Fs.close_quiet(move old)
+        // The machine may have much to do.
+        std.sys.Clock.sleep(std.time.millis(100))
+        let late = lock_file(at)
+        let held = (try std.sys.Fs.lock(late, .ExclusiveNonBlocking)).is_err()
+        std.sys.Fs.close_quiet(move late)
+        let _ = try rt.write_into(done, "")
+        rt.Crew.end(move crew)
+        assert held
+
+        // A worker that waits mid-turn for its user gets the answer from the one who takes it.
+        let pending = server.conductor.PendingBridge.new()
+        assert !pending.deliver("1", 1, "yes")
+        pending.register("1")
+        assert pending.deliver("1", 1, "yes")
+        assert pending.wait_answer("1", 500 * rt.MILLI) == .Some(server.conductor.PendingAnswer { choice: 1, text: "yes" })
+        server.conductor.PendingBridge.release(move pending)
+    }
+}
+
+priv fn both(s: str, a: str, b: str) -> bool { s.contains(a) && s.contains(b) }
+
+@timeout(ms: 60000)
+test "a socket carries a connection, which goes on over another wire" {
+    provide { rt.Real } {
+        let b = server.tests.bare(.None)?
+        let f = server.tests.front_at(b.home)
+        let begin = "{\"jsonrpc\":\"2.0\",\"method\":\"link.begin\",\"params\":{\"link\":\"one\",\"got\":0}}\n"
+        let one = std.bytes.Bytes.new()
+        let first = rt.Sockets.connect(protocol.socket_path(b.home)) catch { e => testkit.stop(rt.io_text(e)) }
+        let _ = try std.sys.Net.send(first, begin)
+        let _ = try std.sys.Net.send(first, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shell.list\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"link.ping\",\"params\":{\"got\":0}}\n")
+        let until = std.sys.Clock.now() + server.tests.PATIENCE
+        while !both(std.text.from_utf8_lossy(one.view_of()), "link.pong", "\"shells\"") && std.sys.Clock.now() < until { let _ = try std.sys.Net.recv_upto(first, mut one, 65_536) }
+        std.sys.Net.close_quiet(move first)
+        let said = std.text.from_utf8_lossy(one.view_of())
+        testkit.check(said.contains("link.made") && said.contains("\"known\":false") && said.contains("\"shells\":[]"), said)
+
+        // It says that it got nothing, so the answer comes once more.
+        let two = std.bytes.Bytes.new()
+        let next = rt.Sockets.connect(protocol.socket_path(b.home)) catch { e => testkit.stop(rt.io_text(e)) }
+        let _ = try std.sys.Net.send(next, begin)
+        while !std.text.from_utf8_lossy(two.view_of()).contains("\"shells\"") && std.sys.Clock.now() < until { let _ = try std.sys.Net.recv_upto(next, mut two, 65_536) }
+        let said = std.text.from_utf8_lossy(two.view_of())
+        testkit.check(said.contains("\"known\":true") && server.tests.times(said, "\"shells\":[]") == 1, said)
+        // Once it leaves for good, its name is new again.
+        let _ = try std.sys.Net.send(next, "{\"jsonrpc\":\"2.0\",\"method\":\"link.end\"}\n")
+        while (std.sys.Net.recv_upto(next, mut two, 65_536) ?? 0) > 0 {}
+        std.sys.Net.close_quiet(move next)
+        let three = std.bytes.Bytes.new()
+        let last = rt.Sockets.connect(protocol.socket_path(b.home)) catch { e => testkit.stop(rt.io_text(e)) }
+        let _ = try std.sys.Net.send(last, begin)
+        while !std.text.from_utf8_lossy(three.view_of()).contains("link.made") && std.sys.Clock.now() < until { let _ = try std.sys.Net.recv_upto(last, mut three, 65_536) }
+        std.sys.Net.close_quiet(move last)
+        testkit.check(std.text.from_utf8_lossy(three.view_of()).contains("\"known\":false"), std.text.from_utf8_lossy(three.view_of()))
+        b.end(f)
+    }
+}

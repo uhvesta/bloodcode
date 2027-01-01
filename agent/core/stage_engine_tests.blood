@@ -1,0 +1,963 @@
+/// The parts of [[agent.stage.Stage]] that are the engine's: they take the same steps as
+/// [[agent.engine.Engine]], and only what it does with threads is played here.
+namespace agent.stage
+
+/// What the provider has cached is kept, as the engine keeps it. The copy that reads it is a session of
+/// the mock's.
+pub struct Keeping {
+    warmth: agent.warm.Warmth = agent.warm.Warmth {}
+    own_provider: bool = true
+    /// The copies that are still there.
+    left: Vec<str> = []
+    /// Where it leaves its runtime meanwhile.
+    pub back: Resting = Resting {}
+}
+
+/// For a stage that was just opened.
+pub fn keeping(mut st: Stage) -> Keeping needs { rt.World } {
+    let k = Keeping {}
+    k.warmth.setup = .Some(agent.engine.setup_of(st.c, st.core, [], agent.provider_of(st.c.provider, .Some("none"))))
+    k.looks(mut st)
+    k
+}
+
+/// Reads the settings and the times of the cache, which may have changed.
+pub fn Keeping.looks(mut k: Keeping, mut st: Stage) needs { rt.World } { st.looks_at_settings(mut k.warmth) }
+
+/// The main session hears one thing of its runtime.
+priv fn Keeping.hears(mut k: Keeping, mut st: Stage) -> bool needs { rt.World } {
+    let .Some(w) = st.model.next() else { return false }
+    match w {
+        .Event { kind, id, data } => {
+            st.heard.push((kind.clone(), data.clone()))
+            if kind == "assistant.turn_start" || kind == "permission.requested" { k.looks(mut st) }
+            k.warmth.heard(kind, id, data, k.own_provider, st.now, agent.now_ms())
+            st.with { mut c, now, mut fx => c.event(kind, id, data, now, mut fx) }
+        }
+        .Reply { ask, result } => {
+            st.heard.push(if result is .Ok(v) { ("=", v.clone()) } else { ("!", .Null) })
+            st.with { mut c, now, mut fx => c.reply(ask.clone(), result.clone(), now, mut fx) }
+        }
+    }
+    true
+}
+
+/// When it looks whether to keep it warm. No timer runs while nothing works.
+priv fn Keeping.warms_at(k: Keeping, mut st: Stage) -> Option<u64> needs { rt.World } {
+    let .Some(due) = k.warmth.due() else { return .None }
+    let at = std.num.max(due, st.now)
+    let commands: Vec<agent.engine.AtWork> = []
+    for j in st.jobs { if j.spec.runner is .Model { commands.push(agent.engine.AtWork { background: !(j.task is .None), ran: at.saturating_sub(j.from) }) } }
+    let subs = [(b.sub.spec.call.clone(), b.sub.works() && !b.sub.core.asks()) for b in st.subs]
+    if agent.engine.worked_for(k.warmth, st.core, commands, subs) { .Some(at) } else { .None }
+}
+
+/// When something happens next by the clock.
+priv fn Keeping.next_at(mut st: Stage) -> Option<u64> needs { rt.World } {
+    let first = st.due()
+    for j in st.jobs { if first is .None || first is .Some(t) && j.due() < t { first = .Some(j.due()) } }
+    for i in 0..st.subs.len() {
+        let t: Option<u64> = .None
+        st.within(i) { mut st => t = st.due() }
+        if t is .Some(t) && (first is .None || first is .Some(f) && t < f) { first = .Some(t) }
+    }
+    first
+}
+
+/// [[Stage.step]], with the timer of the cache among what it waits for.
+pub fn Keeping.step(mut k: Keeping, mut st: Stage) -> bool needs { rt.World } {
+    if st.ended { return false }
+    if st.look_below() { return true }
+    if k.hears(mut st) { return true }
+    for i in 0..st.subs.len() {
+        let heard = false
+        st.within(i) { mut st => heard = st.hears_one() }
+        if heard { return true }
+    }
+    if k.warms_at(mut st) is .Some(at) && (Keeping.next_at(mut st) is .None || Keeping.next_at(mut st) is .Some(t) && at <= t) {
+        st.now = at
+        k.keep_warm(mut st)
+        return true
+    }
+    st.step()
+}
+
+/// As Engine.keep_warm.
+priv fn Keeping.keep_warm(mut k: Keeping, mut st: Stage) needs { rt.World } {
+    k.looks(mut st)
+    let (now, wall) = (st.now, agent.now_ms())
+    let away = k.back.is_away(st)
+    match agent.engine.warms_now(mut k.warmth, st.core, away, now, wall) {
+        .Nothing => {}
+        .Wake => {
+            k.back.wake(mut st)
+            k.warmth.waits = false
+        }
+        .Ask { ping, setup } => {
+            let got = k.on_a_copy(mut st, ping.answer, agent.warm.ASKS, setup)
+            let used: Option<std.json.Value> = if got is .Some(a) { a.used.clone() } else { .None }
+            if agent.engine.warm_read(mut k.warmth, ping, used, now, wall) is .Some((model, tally)) {
+                st.with { mut c, _, mut fx => c.charge(.Warming, model, tally, mut fx) }
+            }
+        }
+    }
+}
+
+/// Takes the steps of [[agent.warm.ACopy]], with the mock for the runtime. `.None` where the copy gives no
+/// answer.
+priv fn Keeping.on_a_copy(mut k: Keeping, mut st: Stage, upto: str, prompt: str, setup: agent.SessionSetup) -> Option<agent.warm.Asked> needs { rt.World } {
+    let c = agent.warm.copy_of(st.core.session, upto, "a copy", setup)
+    loop {
+        match c.next() {
+            .Fork(params) => {
+                st.model.hears(agent.Outgoing { method: "sessions.fork", params: params.clone(), ask: .Other })
+                let reply = serde.obj([])
+                while st.model.next() is .Some(w) { match w { .Reply { result: .Ok(v), .. } => { reply = v.clone(); st.heard.push(("=", v.clone())) }, .Event { kind, data, .. } => st.heard.push((kind.clone(), data.clone())), _ => {} } }
+                if c.made(.Ok(reply)) is .Some(id) { k.left.push(id.clone()) }
+            }
+            .Ask(s) => c.answered(st.asks_copy(s, prompt))
+            .Delete(id) => k.left.retain { x => x != id }
+            .Done(got) => return got.ok()
+        }
+    }
+}
+
+/// Opens the copy so, asks it and leaves it.
+priv fn Stage.asks_copy(mut st: Stage, setup: agent.SessionSetup, prompt: str) -> Result<agent.warm.Asked, agent.Why> needs { rt.World } {
+    let copy = st.model.forked(setup.id)
+    copy.system = setup.system.clone()
+    copy.model = agent.plain_model(setup.model)
+    copy.tools = serde.list([of_model(t) for t in setup.tools])
+    // One model answers them all.
+    copy.script = st.model.script.clone()
+    copy.asked = st.model.asked.clone()
+    copy.opens()
+    while copy.next() is .Some(_) {}
+    copy.hears(agent.Outgoing { method: "session.send", params: agent.warm.send_params(setup.id, prompt), ask: .Other })
+    let got = agent.warm.Asked {}
+    let failed = ""
+    while failed == "" && copy.next() is .Some(w) {
+        let .Event { kind, data, .. } = w else { continue }
+        match got.hears(kind, data) {
+            .On => {}
+            .Over => break
+            .Failed { why, .. } => failed = why.clone()
+        }
+    }
+    st.model.script = copy.script.clone()
+    st.model.asked = copy.asked.clone()
+    if failed != "" { return .Err(agent.said(failed)) }
+    .Ok(got)
+}
+
+/// Goes on until an event fits.
+pub fn Keeping.until(mut k: Keeping, mut st: Stage, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } {
+    k.until_one(mut st, { h => fits(h.event) }).event.clone()
+}
+
+/// The same with whose event it is.
+pub fn Keeping.until_one(mut k: Keeping, mut st: Stage, fits: protocol.Happened -> bool) -> protocol.Happened needs { rt.World } {
+    loop {
+        while !st.events.is_empty() {
+            let h = st.events.remove(0) ?? agent.never("there is one")
+            st.seen.push(h.clone())
+            if fits(h) { return h }
+        }
+        if !k.step(mut st) {
+            assert "it never came. What did:\n${st.told()}" == ""
+            return protocol.Happened.of(.Stopped)
+        }
+    }
+}
+
+/// Lets so much time pass.
+pub fn Keeping.wait(mut k: Keeping, mut st: Stage, ms: u64) needs { rt.World } {
+    let until = st.now + ms
+    loop {
+        if k.hears(mut st) { continue }
+        let warms = k.warms_at(mut st) is .Some(at) && at <= until
+        if !warms && !(Keeping.next_at(mut st) is .Some(t) && t <= until) { break }
+        let _ = k.step(mut st)
+    }
+    st.now = until
+}
+
+pub fn Keeping.turn(mut k: Keeping, mut st: Stage, whole: str) needs { rt.World } {
+    k.looks(mut st)
+    st.say(whole)
+    let _ = k.until_one(mut st) { h => h.agent is .None && h.event is .Idle { .. } }
+}
+
+/// A question on the side, which the engine asks in a copy where that is cheaper.
+pub fn Keeping.btw(mut k: Keeping, mut st: Stage, question: str) needs { rt.World } {
+    let fx = agent.Fx {}
+    st.core.command(.Btw { text: question.clone() }, st.now, mut fx)
+    let (theirs, beside): (Vec<agent.Outgoing>, Vec<(agent.Outgoing, str, agent.SessionSetup)>) = ([], [])
+    for c in std.mem.take(mut fx.calls) {
+        if agent.engine.asked_in_copy(k.warmth, st.core, c) is .Some((q, setup)) { beside.push((c.clone(), q.clone(), setup.clone())) } else { theirs.push(c.clone()) }
+    }
+    fx.calls = theirs
+    st.apply(fx)
+    for (call, q, setup) in beside {
+        let then = agent.engine.from_copy(call.ask, k.on_a_copy(mut st, "", q, setup))
+        if then.charge is .Some((what, model, tally)) { st.with { mut c, _, mut fx => c.charge(what.clone(), model.clone(), tally, mut fx) } }
+        if then.answer is .Some(answer) { st.with { mut c, now, mut fx => c.reply(call.ask.clone(), .Ok(answer.clone()), now, mut fx) } }
+        else { st.model.hears(call) }
+    }
+}
+
+// ── Leaving the runtime ────────────────────────────────────────────────────────────────────
+
+/// A session that leaves its runtime and is back on one, as the engine has it. The runtime that it
+/// left is gone, and the next one is the mock started anew.
+pub struct Resting {
+    rests: agent.engine.Rests = agent.engine.Rests {}
+    /// How often it was opened again.
+    pub woke: u64 = 0
+    /// How often it was at work on a runtime that ended by itself, and the same when it got this one.
+    priv hurt: u64 = 0
+    priv seated: u64 = 0
+    /// Why the runtime says that it can't open it, where it has nothing of it any more.
+    pub gone: str = ""
+    /// Why nothing can be written where the runtime keeps it, where that is so.
+    pub full: str = ""
+}
+
+pub fn resting() -> Resting { Resting {} }
+
+pub fn Resting.is_away(r: Resting, st: Stage) -> bool { r.rests.is_away(st.core.session) }
+
+priv fn Resting.is_idle(r: Resting, st: Stage) -> bool needs { rt.Disk } {
+    agent.engine.nothing_at_work(r.rests, false, st.core, st.asked_for.is_empty() && st.subs.all({ b => !b.sub.works() && b.sub.core.is_idle() }))
+}
+
+priv fn open_of(st: Stage) -> Vec<str> {
+    let all = [st.core.session.clone()].to_vec()
+    for b in st.subs { all.push(b.sub.core.session.clone()) }
+    all
+}
+
+/// Goes on until everybody waits, and leaves the runtime if nothing is lost by that.
+pub fn Resting.rest(mut r: Resting, mut st: Stage) -> bool needs { rt.World } {
+    st.rest()
+    r.leave(mut st)
+}
+
+/// Leaves it now, where nothing is lost by that. Commands may go on meanwhile.
+pub fn Resting.leave(mut r: Resting, mut st: Stage) -> bool needs { rt.World } {
+    st.hears()
+    if r.is_away(st) { return true }
+    if st.ended || !agent.engine.may_leave(r.rests, false, r.is_idle(st), false) { return false }
+    r.rests.leaves(open_of(st))
+    r.hurt = 0
+    st.core.press()
+    true
+}
+
+/// Opens the session again on a runtime that was started anew.
+fn Resting.wake(mut r: Resting, mut st: Stage) needs { rt.World } {
+    let who = st.core.session.clone()
+    if !r.rests.is_away(who) { return }
+    let written = st.model.past.any { e => e.kind == "user.message" }
+    let resume = agent.engine.must_resume(st.core.resuming(), true, st.core.is_begun() || written)
+    if resume && r.gone != "" {
+        r.rests.stays_away(who, 0)
+        st.tell_of(agent.engine.cant_resume(r.gone))
+        st.tell_of(.Stopped)
+        st.ended = true
+        return
+    }
+    st.offers()
+    let setup = agent.engine.setup_of(st.c, st.core, st.hook_dirs, agent.provider_of(st.c.provider, .Some("none")))
+    st.opening = .Some(agent.engine.asked_to_open(setup))
+    st.model = st.model.again()
+    if !resume { st.model.past = [] }
+    st.model.system = setup.system.clone()
+    st.model.model = agent.plain_model(setup.model)
+    let tools = [of_model(t) for t in setup.tools]
+    tools.append_move(agent.mock.offered_of_runtime(setup.builtins.clone()))
+    st.model.tools = serde.list(tools)
+    st.model.opens()
+    // What comes before the answer to the call that opens it is no news.
+    while st.model.next() is .Some(w) { if w is .Event { kind, data, .. } { st.heard.push((kind.clone(), data.clone())) } }
+    r.rests.opens(who, resume)
+    let _ = r.rests.opened(who)
+    r.woke += 1
+    r.seated = r.hurt
+    let fx = agent.Fx {}
+    st.core.name_again(mut fx)
+    r.asks(mut st, fx)
+}
+
+/// What the core wants done, where the session may have to be opened for what it asks the runtime.
+priv fn Resting.asks(mut r: Resting, mut st: Stage, move fx: agent.Fx) needs { rt.World } {
+    let calls = std.mem.take(mut fx.calls)
+    st.apply(fx)
+    if calls.is_empty() { return }
+    r.wake(mut st)
+    for c in calls {
+        if st.ended { return }
+        // The runtime only says yes to a name, and nobody waits for that.
+        if c.method == "session.name.set" { continue }
+        if r.rests.must_try(st.core.session, c.method) && r.rests.tried(st.core.session, "/w/copilot/session-state/${st.core.session}", if r.full == "" { .Ok(()) } else { .Err(r.full.clone()) }) is .Some(why) {
+            st.with { mut core, now, mut fx => core.reply(c.ask.clone(), .Err(why.clone()), now, mut fx) }
+            continue
+        }
+        st.model.hears(c)
+    }
+}
+
+/// A turn begins, as Engine.offer_again has it.
+fn Stage.offer_again(mut st: Stage) needs { rt.World } {
+    let subs_idle = st.asked_for.is_empty() && st.subs.all({ b => !b.sub.works() && b.sub.core.is_idle() })
+    if !agent.engine.opens_anew(st.core.lacks_a_server(), st.outdated, 0, subs_idle) { return }
+    let r = resting()
+    r.rests.leaves(open_of(st))
+    st.core.tools.offers_anew()
+    if std.mem.replace(mut st.outdated, false) { st.renewed = .Some(st.hook_dirs.clone()) }
+    r.wake(mut st)
+}
+
+/// What the server asks of the session once the settings changed, which it may have left its runtime for.
+pub fn Resting.servers_word(mut r: Resting, mut st: Stage) needs { rt.World } {
+    let w = agent.warm.Warmth {}
+    st.looks_at_settings(mut w)
+    if agent.engine.asked_of_servers(r.is_away(st)) is .Some(cmd) { r.tell(mut st, cmd.clone()) }
+}
+
+pub fn Resting.tell(mut r: Resting, mut st: Stage, cmd: protocol.Command) needs { rt.World } {
+    if cmd is .Stir { return r.wake(mut st) }
+    // The core decides first, and what it wants of the runtime is asked once the session is open.
+    let fx = agent.Fx {}
+    match cmd {
+        .Prompt { text: said, queue, .. } => st.core.prompt(said, "", queue, st.now, mut fx)
+        _ => st.core.command(cmd.clone(), st.now, mut fx)
+    }
+    r.asks(mut st, fx)
+}
+
+pub fn Resting.turn(mut r: Resting, mut st: Stage, whole: str) needs { rt.World } {
+    r.tell(mut st, .Prompt { text: whole.clone(), queue: false })
+    st.idle()
+}
+
+/// The runtime ends by itself. What it was about to say is lost.
+pub fn Resting.lose(mut r: Resting, mut st: Stage) needs { rt.World } {
+    if !st.subs.is_empty() { return agent.never("the stage has no part for sub-agents on a runtime that ends") }
+    let idle = r.is_idle(st)
+    st.model = st.model.again()
+    match agent.engine.runtime_lost(mut r.rests, open_of(st), idle, r.seated >= 2, st.core, []) {
+        .Rest => {}
+        .GiveUp => {
+            st.tell_of(agent.engine.gave_up_on_runtime())
+            st.core.may_lack_words()
+            st.tell_of(.Stopped)
+            st.ended = true
+        }
+        .GoOn => {
+            r.hurt = std.num.min(r.hurt + 1, 2)
+            let fx = agent.Fx {}
+            // The model's own commands end with it, and the user's go on.
+            let (over, stay): (Vec<Job>, Vec<Job>) = ([], [])
+            for j in move std.mem.take(mut st.jobs) { if j.task is .None && j.spec.runner is .Model { over.push(move j) } else { stay.push(move j) } }
+            st.jobs = stay
+            for j in over { st.core.job_done(j.spec.call, j.spec.runner, j.spec.command, agent.JobDone { text: if j.said { j.ran.out.clone() } else { "" }, status: agent.core.BY_RUNTIME, ms: st.now - j.from }, st.now, mut fx) }
+            st.core.goes_on_elsewhere(mut fx)
+            r.asks(mut st, fx)
+        }
+    }
+}
+
+/// What it has used so far.
+pub fn Stage.used(st: Stage) -> protocol.Spending needs { rt.World } { st.core.ledger.told(st.core.opts.home, st.core.session, st.core.opts.own_provider) }
+
+/// The copies that were made and aren't gone.
+pub fn Keeping.copies_left(k: Keeping) -> Vec<str> { k.left.clone() }
+
+// ── Where a session stands, and copies of its files ────────────────────────────────────────
+
+/// A project's files and the copies of them, played in place of Git. Each state that was copied is a
+/// tree of its own, and the same state is the same tree.
+pub struct Project {
+    pub files: Vec<(str, str)> = []
+    trees: Vec<Vec<(str, str)>> = []
+    /// Whether it has more to copy than is copied.
+    pub too_big: bool = false
+}
+
+fn Project.write(mut p: Project, path: str, text: str) {
+    p.remove(path)
+    p.files.push((path.clone(), text.clone()))
+    p.files.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+fn Project.remove(mut p: Project, path: str) { p.files.retain { f => f.0 != path } }
+
+/// Each file and what is in it, as `a=one b=b`.
+pub fn Project.told(p: Project) -> str { std.text.join([ "${f.0}=${std.text.trim(f.1)}" for f in p.files ], " ") }
+
+priv fn Project.snapped(mut p: Project) -> agent.snapshot.Snap {
+    let at = p.trees.find_index({ t => t == p.files }) ?? p.trees.len()
+    if at == p.trees.len() { p.trees.push(p.files.clone()) }
+    agent.snapshot.Snap { tree: "t$at" }
+}
+
+priv fn Project.tree(p: Project, id: str) -> Vec<(str, str)> {
+    for i in 0..p.trees.len() { if "t$i" == id { return p.trees[i].clone() } }
+    []
+}
+
+priv fn Project.changes(p: Project, a: str, b: str) -> Vec<protocol.FileChange> {
+    let (old, new) = (p.tree(a), p.tree(b))
+    let out: Vec<protocol.FileChange> = []
+    for (path, text) in new {
+        let had = old.find_index { f => f.0 == path }
+        if had is .None { out.push(protocol.FileChange { path: path.clone(), kind: "added", add: std.text.lines(text).len() }) }
+        else if had is .Some(i) && old[i].1 != text { out.push(protocol.FileChange { path: path.clone(), kind: "changed", add: std.text.lines(text).len(), del: std.text.lines(old[i].1).len() }) }
+    }
+    for (path, text) in old { if !new.any({ f => f.0 == path }) { out.push(protocol.FileChange { path: path.clone(), kind: "deleted", del: std.text.lines(text).len() }) } }
+    out.sort_by { x, y => x.path.cmp(y.path) }
+    out
+}
+
+/// The lines that went and came, of these files.
+priv fn Project.diff(p: Project, a: str, b: str, of: Vec<str>) -> str {
+    let (old, new, out) = (p.tree(a), p.tree(b), "")
+    for (path, text) in new {
+        let had = old.find_index { f => f.0 == path }
+        let was: Vec<str> = if had is .Some(i) { [l.clone() for l in std.text.lines(old[i].1)] } else { [] }
+        if !of.is_empty() && !of.contains(path) || had is .Some(k) && old[k].1 == text { continue }
+        let now: Vec<str> = [l.clone() for l in std.text.lines(text)]
+        out.push("--- $path\n")
+        for l in was { if !now.contains(l) { out.push("-$l\n") } }
+        for l in now { if !was.contains(l) { out.push("+$l\n") } }
+    }
+    out
+}
+
+/// What [[agent.turns.work]] gives for a piece of work.
+priv fn Project.work(mut p: Project, task: agent.turns.Task) -> Result<agent.turns.Outcome, agent.snapshot.SnapError> {
+    if p.too_big { return .Err(.TooMuch { files: 220, bytes: "2.3 GB" }) }
+    let done: agent.turns.Outcome = match task {
+        .Take { since, shows } => {
+            let now = p.snapped()
+            if since == "" || since == now.tree { return .Ok(.Took { now, files: [], diff: "" }) }
+            .Took { files: p.changes(since, now.tree), diff: if shows { p.diff(since, now.tree, []) } else { "" }, now }
+        }
+        .Compare { since } => {
+            let now = p.snapped()
+            .Compared { files: p.changes(since, now.tree), diff: p.diff(since, now.tree, []), now }
+        }
+        .Plan { turns } => {
+            let now = p.snapped()
+            let told: Vec<agent.snapshot.Turned> = []
+            for i in 0..turns.len() {
+                let t = turns[i].clone()
+                let next = if i + 1 < turns.len() { turns[i + 1].before.clone() } else { now.clone() }
+                told.push(agent.snapshot.Turned { did: p.changes(t.before.tree, t.after.tree), since: p.changes(t.after.tree, next.tree), loose: t.loose })
+            }
+            let plan = agent.snapshot.chosen(now.clone(), told, p.changes(now.tree, turns[0].before.tree))
+            .Planned { now, files: plan.files, left: plan.left }
+        }
+        .Restore { to, paths, .. } => {
+            let before = p.snapped()
+            let tree = p.tree(to)
+            for path in paths {
+                p.remove(path)
+                for (at, text) in tree { if at == path { p.write(at, text) } }
+            }
+            .Restored { files: agent.snapshot.TurnFiles { before, after: p.snapped() }, count: paths.len(), failed: [] }
+        }
+        .Diff { a, b, of } => .Diffed(p.diff(a, b, of))
+        .Look { trees } => .Lacks(trees.filter({ t => p.tree(t).is_empty() }))
+    }
+    .Ok(done)
+}
+
+/// A clock that stands at so many milliseconds.
+layer Wall.At(ms: u64): std.sys.Clock {
+    fn now() -> u64 { ms * rt.MILLI }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (ms * rt.MILLI).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// When a stage's clock stands at 0, in milliseconds of Unix time: a second after the time that the mock's
+/// records have.
+priv const BEGUN: u64 = 1_767_225_601_000
+
+/// The part of a session that looks after its files, as the engine has it: [[agent.engine.Files]] takes
+/// the steps, [[Project]] does the copies, and what is to be written is kept in `disk`, which the next
+/// step reads.
+pub struct Travel {
+    files: agent.engine.Files
+    pub project: Project = Project {}
+    /// All that was written, by path.
+    pub disk: Vec<(str, Vec<u8>)> = []
+    /// Those of it that were written two days ago, and not just now.
+    pub old: Vec<str> = []
+    /// The settings that the session was opened with.
+    settings: str = ""
+    /// The work that waits for its copy. While `locked`, somebody else has the copies.
+    work: Vec<(u64, agent.turns.Task)> = []
+    pub locked: bool = false
+    /// The commands that wait for the copy.
+    held: Vec<(str, agent.JobSpec)> = []
+    /// Those that run, each with the files as they were right before it.
+    looked: Vec<(str, str, str)> = []
+    /// What each command does to the project when it ends: its path and what it holds then.
+    pub does: Vec<(str, str, Option<str>)> = []
+    /// When the session was made, and when something was last said in it, in milliseconds of Unix time.
+    created: u64 = 0
+    used: u64 = 0
+}
+
+/// For a stage that was just opened, over what is on the disk already.
+pub fn travel(mut st: Stage, move project: Project, move disk: Vec<(str, Vec<u8>)>) -> Travel needs { rt.World } { travel_with(mut st, move project, move disk, []) }
+
+/// The same where these files of the disk were written two days before.
+pub fn travel_with(mut st: Stage, move project: Project, move disk: Vec<(str, Vec<u8>)>, move old: Vec<str>) -> Travel needs { rt.World } {
+    let t = Travel { files: agent.engine.Files.new(st.c, WORK, agent.turns.Turns {}), project, disk, old, created: BEGUN + st.now, used: BEGUN + st.now }
+    t.settings = std.sys.Fs.read_text("$HOME/config.json") ?? ""
+    let d = t.on_disk(st)
+    provide { Wall.At(BEGUN + st.now), rt.Holds(d.all) } { t.files = agent.engine.Files.new(st.c, WORK, agent.turns.Turns.load(HOME, st.core.session).0.clone()) }
+    for x in t.files.turns.turns { if x.event != "" { st.core.known_files.insert(x.event.clone(), x.files.clone()) } }
+    if agent.load_session(HOME, st.core.session) is .Some(s) {
+        t.created = s.created
+        t.used = s.used
+    }
+    let _ = t.step_files(mut st, .Begins)
+    t
+}
+
+/// What the session has on the disk: what was written, and what the core writes by itself.
+priv fn Travel.on_disk(t: Travel, st: Stage) -> rt.Files needs { rt.World } {
+    let d = files([])
+    if t.settings != "" { d.put("$HOME/config.json", t.settings) }
+    for (at, what) in t.disk {
+        d.put_bytes(at, what)
+        d.written(at, (BEGUN + st.now) / 1000 - if t.old.contains(at) { 2 * 86_400 } else { 0 })
+    }
+    let core = st.core
+    let dir = agent.session_dir(HOME, core.session)
+    let info = agent.engine.own_record_of(core, t.used, t.created, st.named, st.origin, core.owed())
+    d.put("$dir/session.json", serde.encode(info))
+    d.put("$dir/usage.json", serde.encode(core.ledger))
+    d.put("$dir/intent.json", serde.encode(core.intent))
+    d.put("$dir/own.json", serde.encode(core.own))
+    d.put("$dir/altered.json", serde.encode(core.altered))
+    d
+}
+
+priv fn Travel.put(mut t: Travel, path: str, what: Vec<u8>) {
+    t.old.retain { x => x != path }
+    t.disk.retain { x => x.0 != path }
+    t.disk.push((path.clone(), what.clone()))
+}
+
+priv fn Travel.writes(mut t: Travel, change: agent.ToDisk) {
+    match change {
+        .Folders { .. } => {}
+        .Whole { path, text } | .InPlace { path, text } => t.put(path, std.bytes.of_str(text))
+        .Copy { path, bytes, .. } => t.put(path, bytes)
+        .Remove(path) => t.disk.retain { x => x.0 != path }
+        _ => return agent.never("the stage writes no such change")
+    }
+}
+
+/// One step of [[agent.engine.Files]].
+enum FileStep {
+    Begins
+    TurnBegins
+    NameTurn
+    TurnEnds
+    Renamed
+    Travel(protocol.Command)
+    Branched { b: agent.Branched, told: Vec<protocol.Event> }
+    Settled
+    Copied { work: u64, outcome: Result<agent.turns.Outcome, agent.snapshot.SnapError> }
+    CommandOver { call: str, before: str }
+}
+
+/// Takes it over what is on the disk, and does what it wants done. Says whether what waits for a copy is
+/// to be looked at.
+priv fn Travel.step_files(mut t: Travel, mut st: Stage, move step: FileStep) -> bool needs { rt.World } {
+    let out: Vec<agent.engine.FileAct> = []
+    let d = t.on_disk(st)
+    let at = t.around(st)
+    let (now, who) = (at.now, st.core.session.clone())
+    let works = st.subs.any { b => b.sub.works() }
+    let goes = false
+    provide { Wall.At(BEGUN + st.now), rt.Holds(d.all) } {
+        match move step {
+            .Begins => t.files.begins(st.core, now, mut out)
+            .TurnBegins => t.files.turn_begins(st.core, now, mut out)
+            .NameTurn => t.files.name_turn(st.core, mut out)
+            .TurnEnds => t.files.turn_ends(st.core, now, mut out)
+            .Renamed => for c in t.files.turns.saving(HOME, who) { out.push(.Disk(c.clone())) }
+            .Travel(cmd) => t.files.travel(mut st.core, at, move cmd, works, mut out)
+            .Branched { b, told } => t.files.branched(st.core, at, b, move told, mut out)
+            .Settled => t.files.settled(mut st.core, at, mut out)
+            .Copied { work, outcome } => goes = t.files.copied(mut st.core, at, work, move outcome, mut out)
+            .CommandOver { call, before } => t.files.command_over(st.core, who, call, before, now, mut out)
+        }
+    }
+    t.carry(mut st, move out)
+    goes
+}
+
+priv fn Travel.around(t: Travel, st: Stage) -> agent.engine.Around {
+    agent.engine.Around { env: begin().env, origin: st.origin.clone(), agent: st.named.clone(), created: t.created, looks: st.c.keep_steps, now: st.now * rt.MILLI }
+}
+
+/// As Engine.carry.
+priv fn Travel.carry(mut t: Travel, mut st: Stage, move acts: Vec<agent.engine.FileAct>) needs { rt.World } {
+    for a in move acts {
+        match move a {
+            .Copy { work, task } => t.work.push((work, task))
+            .Disk(change) => t.writes(change)
+            .Tell(v) => st.tell_of(move v)
+            .Show { event, .. } => st.tell_of(move event)
+            .Ask(c) => st.model.hears(c)
+            .NoRoom => return agent.never("the stage's disk isn't full")
+            // The record is on the disk with what the core writes.
+            .Save => {
+                let d = t.on_disk(st)
+                let dir = agent.session_dir(HOME, st.core.session)
+                let record: Vec<u8> = []
+                provide { rt.Holds(d.all) } { record = std.sys.Fs.read("$dir/session.json") ?? [] }
+                t.put("$dir/session.json", record)
+            }
+            .GoesOver { to } => {
+                let d = t.on_disk(st)
+                let all: Vec<agent.ToDisk> = []
+                provide { rt.Holds(d.all) } { all = agent.going_over(HOME, st.core.session, to) }
+                for change in all {
+                    t.writes(change)
+                    if change is .Whole { path, text } && path.contains(st.core.session) { st.origin.undone = (serde.decode<agent.SessionInfo>(text) catch { _ => return }).origin.undone }
+                }
+            }
+            // Copilot CLI's list is nothing that the stage has.
+            .KeepOut => {}
+        }
+    }
+}
+
+/// Starts what waited for the copy.
+priv fn Travel.let_go(mut t: Travel, mut st: Stage) needs { rt.World } {
+    if t.files.holds() { return }
+    let held = std.mem.take(mut t.held)
+    for (_, spec) in held { t.starts(mut st, spec) }
+    let _ = t.step_files(mut st, .Settled)
+}
+
+priv fn Travel.starts(mut t: Travel, mut st: Stage, spec: agent.JobSpec) needs { rt.World } {
+    let before = t.files.before_of(spec.runner, !agent.engine.only_looks(spec, .Some(st.core.ground.clone()), false), false)
+    t.looked.push((spec.command.clone(), spec.call.clone(), before))
+    let fx = agent.Fx {}
+    fx.jobs.push(spec.clone())
+    st.apply(fx)
+}
+
+/// Does something with the core, and what Engine.apply does of it for the files.
+priv fn Travel.with(mut t: Travel, mut st: Stage, act: |mut agent.Core, u64, mut agent.Fx| -> () from { act }) needs { rt.World } {
+    let fx = agent.Fx {}
+    act(mut st.core, st.now, mut fx)
+    st.core.let_go(mut fx)
+    let (busy, idle) = (fx.events.any({ v => v is .Busy }), fx.events.any({ v => v is .Idle { .. } }))
+    let (renamed, repointed) = (std.mem.take(mut fx.renamed), std.mem.replace(mut fx.repointed, false))
+    for id in fx.kill_tasks {
+        for (_, spec) in agent.engine.stops_waiting(mut t.held, id) {
+            st.with { mut c, now, mut g => c.job_done(spec.call, spec.runner, spec.command, agent.JobDone { status: agent.core.BY_USER }, now, mut g) }
+        }
+    }
+    if busy { t.used = BEGUN + st.now }
+    if busy { let _ = t.step_files(mut st, .TurnBegins) }
+    if std.mem.replace(mut fx.branched, .None) is .Some(b) {
+        let moved = agent.engine.told_with_copy(mut fx.events)
+        st.copies.push(Left { id: b.id.clone(), model: st.model.forked(b.id), files: [] })
+        let _ = t.step_files(mut st, .Branched { b, told: move moved })
+    }
+    let jobs = std.mem.take(mut fx.jobs)
+    st.apply(fx)
+    for (path, text) in std.mem.take(mut st.core.wrote) { t.put(path, std.bytes.of_str(text)) }
+    if !renamed.is_empty() {
+        t.files.rename(renamed)
+        let _ = t.step_files(mut st, .Renamed)
+    }
+    if repointed { t.files.recount(st.core.points.len()) }
+    let _ = t.step_files(mut st, .NameTurn)
+    if idle { let _ = t.step_files(mut st, .TurnEnds) }
+    for spec in jobs {
+        let waits = t.held.any { h => h.0 == st.core.session }
+        let looks = agent.engine.only_looks(spec, .Some(st.core.ground.clone()), waits)
+        let out: Vec<agent.engine.FileAct> = []
+        let holds = false
+        provide { Wall.At(BEGUN + st.now) } { holds = t.files.gates(st.core, spec, looks, st.now * rt.MILLI, mut out) }
+        t.carry(mut st, move out)
+        if holds { t.held.push((st.core.session.clone(), spec.clone())) } else { t.starts(mut st, spec) }
+    }
+}
+
+/// [[Stage.step]], with the copies among what it waits for.
+pub fn Travel.step(mut t: Travel, mut st: Stage) -> bool needs { rt.World } {
+    let d = t.on_disk(st)
+    let more = false
+    // What the core reads by itself is what is on the disk by now.
+    provide { rt.Holds(d.all) } { more = t.step_over(mut st) }
+    more
+}
+
+priv fn Travel.step_over(mut t: Travel, mut st: Stage) -> bool needs { rt.World } {
+    if st.ended { return false }
+    if st.model.next() is .Some(w) {
+        match w {
+            .Event { kind, id, data } => {
+                st.heard.push((kind.clone(), data.clone()))
+                t.with(mut st) { mut c, now, mut fx => c.event(kind, id, data, now, mut fx) }
+                provide { Wall.At(BEGUN + st.now) } { st.core.heard_now(kind, id) }
+            }
+            .Reply { ask, result } => {
+                st.heard.push(if result is .Ok(v) { ("=", v.clone()) } else { ("!", .Null) })
+                t.with(mut st) { mut c, now, mut fx => c.reply(ask.clone(), result.clone(), now, mut fx) }
+            }
+        }
+        return true
+    }
+    if !t.locked && !t.work.is_empty() {
+        let (work, task) = t.work.remove(0) ?? agent.never("there is one")
+        let outcome = t.project.work(task)
+        if t.step_files(mut st, .Copied { work, outcome: move outcome }) { t.let_go(mut st) }
+        return true
+    }
+    let n = st.done.len()
+    let more = st.step()
+    for i in n..st.done.len() {
+        let command = st.done[i].clone()
+        for (c, path, text) in t.does {
+            if c != command { continue }
+            if text is .Some(x) { t.project.write(path, x) } else { t.project.remove(path) }
+        }
+        if t.looked.find_index({ l => l.0 == command }) is .Some(k) {
+            let (_, call, before) = t.looked.remove(k) ?? agent.never("there is one")
+            let _ = t.step_files(mut st, .CommandOver { call, before })
+        }
+    }
+    more
+}
+
+/// Goes on until an event fits.
+pub fn Travel.until(mut t: Travel, mut st: Stage, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } {
+    loop {
+        while !st.events.is_empty() {
+            let h = st.events.remove(0) ?? agent.never("there is one")
+            st.seen.push(h.clone())
+            if fits(h.event) { return h.event.clone() }
+        }
+        if !t.step(mut st) {
+            assert "it never came. What did:\n${st.told()}" == ""
+            return .Stopped
+        }
+    }
+}
+
+/// Goes on until everybody waits, also the copies.
+pub fn Travel.rest(mut t: Travel, mut st: Stage) needs { rt.World } {
+    while t.step(mut st) {}
+    for h in move std.mem.take(mut st.events) { st.seen.push(h) }
+}
+
+pub fn Travel.tell(mut t: Travel, mut st: Stage, cmd: protocol.Command) needs { rt.World } {
+    let d = t.on_disk(st)
+    provide { rt.Holds(d.all) } { t.tell_over(mut st, cmd) }
+}
+
+priv fn Travel.tell_over(mut t: Travel, mut st: Stage, cmd: protocol.Command) needs { rt.World } {
+    match cmd {
+        .Points | .Places | .Fork { .. } | .Plan { .. } | .Rewind { .. } | .Diff { .. } => {
+            let _ = t.step_files(mut st, .Travel(cmd.clone()))
+        }
+        .Prompt { text: said, queue, .. } => t.with(mut st) { mut c, now, mut fx => c.prompt(said, "", queue, now, mut fx) }
+        .Kill { .. } | .Compact { .. } | .Uncompact { .. } => t.with(mut st) { mut c, now, mut fx => c.command(cmd.clone(), now, mut fx) }
+        _ => st.tell(cmd)
+    }
+}
+
+pub fn Travel.turn(mut t: Travel, mut st: Stage, whole: str) needs { rt.World } {
+    t.tell(mut st, .Prompt { text: whole.clone(), queue: false })
+    let _ = t.until(mut st) { e => e is .Idle { .. } }
+    t.rest(mut st)
+}
+
+/// Closes the session and lets the copies finish, and gives what it leaves behind.
+pub fn Travel.close(mut t: Travel, move st: Stage) -> (Left, Project, Vec<(str, Vec<u8>)>) needs { rt.World } {
+    t.rest(mut st)
+    let d = t.on_disk(st)
+    let dir = agent.session_dir(HOME, st.core.session)
+    let info: Vec<u8> = []
+    provide { rt.Holds(d.all) } { info = std.sys.Fs.read("$dir/session.json") ?? [] }
+    let left = st.close()
+    t.put("$dir/session.json", info)
+    for (name, what) in left.files { if name != "session.json" { t.put("$dir/$name", std.bytes.of_str(what)) } }
+    let (project, disk) = (t.project.clone(), t.disk.clone())
+    (left, project, disk)
+}
+
+/// The disk of [[files]] with all that a session left on it.
+pub fn world(disk: Vec<(str, Vec<u8>)>) -> rt.Files {
+    let d = files([])
+    for (at, what) in disk { d.put_bytes(at, what) }
+    d
+}
+
+/// Whether the copy `id` was made of it.
+pub fn Stage.has_copy(st: Stage, id: str) -> bool { st.copies.any({ c => c.id == id }) }
+
+/// The same session to be opened after `last`: one model answers all of them.
+pub fn Left.after(l: Left, last: Left) -> Left {
+    let model = l.model.clone()
+    model.script = last.model.script.clone()
+    model.asked = last.model.asked.clone()
+    Left { id: l.id.clone(), model, files: l.files.clone() }
+}
+
+// ── What was handed off, as a session of its own ───────────────────────────────────────────
+
+/// What the engine does with the records of the sessions that work for another here, and with those
+/// that it lets go of. The steps are those of `agent/engine/handed.blood`.
+pub struct Handing {
+    /// The records as they were written, by path.
+    pub disk: Vec<(str, str)> = []
+    /// The sessions that whoever has the sessions was told are gone from here.
+    pub gone: Vec<str> = []
+    /// Those that were let go of and are still there, each to be opened.
+    parted: Vec<Left> = []
+    /// Those that have their first record.
+    known: Vec<str> = []
+    /// How many of the events were looked at.
+    heard: u64 = 0
+}
+
+pub fn handing() -> Handing { Handing {} }
+
+/// The disk with the records on it.
+priv fn Handing.on_disk(h: Handing) -> rt.Files {
+    let d = files([])
+    for (at, what) in h.disk { d.put(at, what) }
+    d
+}
+
+priv fn Handing.put(mut h: Handing, path: str, text: str) {
+    h.disk.retain { x => x.0 != path }
+    h.disk.push((path.clone(), text.clone()))
+}
+
+/// Writes the record of the sub-agent at `i`, as the engine's keep_record does.
+priv fn Handing.keeps(mut h: Handing, st: Stage, i: u64) needs { rt.World } {
+    let info = agent.engine.record_of_sub(st.subs[i].sub)
+    let d = h.on_disk()
+    let out: Vec<agent.ToDisk> = []
+    provide { rt.Holds(d.all) } { out = agent.saving_session(HOME, info) catch { _ => [] } }
+    for c in out { if c is .Whole { path, text } { h.put(path, text) } }
+}
+
+/// As Engine.part_with.
+priv fn Handing.parts(mut h: Handing, mut st: Stage, i: u64) needs { rt.World } {
+    h.keeps(st, i)
+    let who = st.subs[i].sub.core.session.clone()
+    let d = h.on_disk()
+    let empty = false
+    provide { rt.Holds(d.all) } { empty = st.subs[i].sub.is_forgotten() }
+    let b = st.subs.remove(i) ?? agent.never("there is one")
+    if empty { h.disk.retain { x => !x.0.starts_with("${agent.session_dir(HOME, who)}/") } }
+    else { h.parted.push(Left { id: who.clone(), model: b.model.clone(), files: [] }) }
+    h.gone.push(who)
+}
+
+/// Goes one step further, and does what the engine does about the records after it.
+pub fn Handing.step(mut h: Handing, mut st: Stage) -> bool needs { rt.World } {
+    let failing = [b.sub.spec.call.clone() for b in st.subs if !b.sub.told && b.sub.ended is .Some((how, _)) && agent.engine.goes_at_once(how)]
+    let more = st.step()
+    let n = st.seen.len() + st.events.len()
+    let news: Vec<protocol.Happened> = []
+    for i in h.heard..n { news.push(if i < st.seen.len() { st.seen[i].clone() } else { st.events[i - st.seen.len()].clone() }) }
+    h.heard = n
+    for i in 0..st.subs.len() {
+        let who = st.subs[i].sub.core.session.clone()
+        let first = !h.known.contains(who)
+        if first { h.known.push(who) }
+        let call = st.subs[i].sub.spec.call.clone()
+        let events = [e.event.clone() for e in news if e.agent == .Some(call.clone())]
+        if st.subs[i].sub.minds(events) || first { h.keeps(st, i) }
+    }
+    while st.subs.find_index({ b => failing.contains(b.sub.spec.call) && b.sub.told || b.sub.is_leaving() }) is .Some(i) { h.parts(mut st, i) }
+    more
+}
+
+/// Goes on until an event fits.
+pub fn Handing.until(mut h: Handing, mut st: Stage, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } {
+    loop {
+        while !st.events.is_empty() {
+            let e = st.events.remove(0) ?? agent.never("there is one")
+            st.seen.push(e.clone())
+            if fits(e.event) { return e.event.clone() }
+        }
+        if !h.step(mut st) {
+            assert "it never came. What did:\n${st.told()}" == ""
+            return .Stopped
+        }
+    }
+}
+
+pub fn Handing.turn(mut h: Handing, mut st: Stage, whole: str) needs { rt.World } {
+    st.say(whole)
+    let _ = h.until(mut st) { e => e is .Idle { .. } }
+    while h.step(mut st) {}
+}
+
+/// The user goes on with `session` by itself.
+pub fn Handing.release(mut h: Handing, mut st: Stage, session: str) needs { rt.World } {
+    match agent.engine.release_of(st.subs.find_index({ b => b.sub.core.session == session }), [], session) {
+        .Leaves(i) => st.subs[i].sub.leaves = true
+        .Gone => h.gone.push(session.clone())
+        .Parting => {}
+    }
+    while h.step(mut st) {}
+}
+
+/// As the engine ends: its turns are stopped, and each that still works here stays a session, with
+/// what it said. Gives what the session leaves behind.
+pub fn Handing.close(mut h: Handing, move st: Stage) -> Left needs { rt.World } {
+    for i in 0..st.subs.len() {
+        h.keeps(st, i)
+        let m = st.subs[i].model.clone()
+        if st.subs[i].sub.core.busy {
+            m.hears(agent.Outgoing { method: "session.abort", params: serde.none(), ask: .Other })
+            while m.next() is .Some(_) {}
+        }
+        h.parted.push(Left { id: st.subs[i].sub.core.session.clone(), model: m, files: [] })
+    }
+    st.close()
+}
+
+/// The records of the sessions that agents handed something off to.
+pub fn Handing.handed(h: Handing) -> Vec<agent.SessionInfo> needs { rt.World } {
+    let d = h.on_disk()
+    let out: Vec<agent.SessionInfo> = []
+    provide { rt.Holds(d.all) } { out = agent.list_sessions(HOME).filter({ s => s.origin.how == agent.HANDED }) }
+    out
+}
+
+/// Opens one that was handed off as a session of its own, over what was written down of it, after
+/// `last`, whose script goes on.
+pub fn Handing.opens(h: Handing, id: str, last: Left) -> Stage needs { rt.World } {
+    let i = h.parted.find_index({ l => l.id == id }) ?? agent.never("$id wasn't let go of")
+    let one = h.parted[i].after(last)
+    let d = h.on_disk()
+    provide { rt.Holds(d.all) } { one.open() }
+}
+
+/// What it leaves behind, as [[Handing.handed]] sees it from then on.
+pub fn Handing.takes(mut h: Handing, left: Left) {
+    for (name, what) in left.files { h.put("${agent.session_dir(HOME, left.id)}/$name", what) }
+}

@@ -1,0 +1,462 @@
+/// What a session makes of the settings of MCP servers, and of the user's word on them, with the runtime
+/// played by [[agent.mock.Mock]]. Which processes start, are shared and end is in
+/// agent/serving/keeper_tests.blood.
+namespace agent.serving.stage
+
+priv fn of(text: str) -> std.json.Value { serde.parse(text) ?? .Null }
+
+priv const SCHEMA: str = r#"{"type": "object", "properties": {"a": {"type": "number"}, "b": {"type": "number"}}, "required": ["a", "b"]}"#
+
+/// The server of sums: `add`, and so many more ways to add.
+priv fn sums(name: str, more: u64) -> agent.Served {
+    let tools: Vec<std.json.Value> = [of("{\"name\": \"add\", \"description\": \"Add two numbers\", \"inputSchema\": $SCHEMA}")]
+    for i in 1..more + 1 { tools.push(of("{\"name\": \"more_$i\", \"description\": \"Add in the way number $i\", \"inputSchema\": $SCHEMA}")) }
+    agent.stage.server(name, "on_use", tools)
+}
+
+priv fn adds(server: str) -> agent.mock.Say { agent.mock.call("mcp", of("{\"server\": \"$server\", \"tool\": \"add\", \"args\": {\"a\": 2, \"b\": 3}}")) }
+
+priv fn oks(n: u64) -> Vec<agent.mock.Say> { [agent.mock.says("ok") for _ in 0..n] }
+
+priv fn turned(name: str, on: bool) -> protocol.Command { .McpSwitch { name: name.clone(), on } }
+
+/// Settings as the user would write them, which is what a switch writes as well.
+priv fn settings(more: Vec<(str, std.json.Value)>) -> rt.Files { agent.stage.files(more) }
+
+/// The same files with `all` as the settings, written at another time, so that it counts as changed.
+priv fn with_config(mut d: rt.Files, all: str) -> [u8; 65536] {
+    d.put("/w/home/config.json", all)
+    d.written("/w/home/config.json", 86_400)
+    d.all
+}
+
+/// What the settings of the world hold.
+priv fn config() -> std.json.Value needs { std.sys.Fs } {
+    let all = try agent.read_object("/w/home/config.json")
+    if all is .Ok(v) { v ?? .Null } else { .Null }
+}
+
+/// How the servers are, with whether all are off.
+priv fn servers(mut st: agent.stage.Stage) -> (Vec<protocol.McpServer>, bool) needs { rt.World } {
+    // What was said before is not asked about.
+    st.rest()
+    st.seen.clear()
+    st.tell(.Mcp)
+    let e = st.until { e => e is .Mcp { .. } }
+    if e is .Mcp { list, off } { (list.clone(), off) } else { ([], false) }
+}
+
+priv fn states(mut st: agent.stage.Stage) -> str needs { rt.World } { std.text.join(servers(mut st).0.map { m => "${m.name} ${m.status}" }, ", ") }
+
+/// What the model was told of `word` before the conversation, in its last request.
+priv fn told_of(st: agent.stage.Stage, word: str) -> bool {
+    if st.model.asked.is_empty() { return false }
+    let last = st.model.asked[st.model.asked.len() - 1]
+    serde.encode(last.under("tools")).contains(word) || serde.encode(serde.items_of(last.under("messages"))[0]).contains(word)
+}
+
+priv fn gave(st: agent.stage.Stage) -> str { st.model.last("tool") }
+
+priv fn notes(st: agent.stage.Stage, part: str) -> u64 { st.count({ e => e is .Note { text: t } && t.contains(part) }) }
+
+/// What the settings hold once a switch has written them.
+priv fn written(st: agent.stage.Stage) -> str { serde.encode(st.written ?? .Null) }
+
+/// The session that was told writes the settings. The other one hears of nothing and looks by itself
+/// before it asks the model, and the call is refused there too.
+test "one that is turned off is off in every open session" {
+    let d = settings([])
+    let before = d.all
+    provide { rt.Still, rt.Holds(before) } {
+        let st = agent.stage.open_served(agent.mock.Script.new([adds("sums"), agent.mock.says("5"), adds("sums"), agent.mock.says("off")]), agent.stage.begin(), [sums("sums", 4)], false)
+        let other = agent.stage.open_served(agent.mock.Script.new([adds("sums"), agent.mock.says("5"), adds("sums"), agent.mock.says("off")]), agent.stage.begin(), [sums("sums", 4)], false)
+        st.gives("sums/add", agent.stage.Gives { text: "sum=5" })
+        other.gives("sums/add", agent.stage.Gives { text: "sum=5" })
+        st.turn("go")
+        other.turn("go")
+        assert gave(st) == "sum=5" && gave(other) == "sum=5"
+        st.tell(turned("sums", false))
+        assert states(mut st) == "sums disabled"
+        st.turn("go")
+        assert gave(st).contains("turned this MCP server off")
+        assert st.served.len() == 1
+        let now = written(st)
+        assert now.contains(r#""mcp_off":["sums"]"#)
+        provide { rt.Still, rt.Holds(with_config(mut d, now)) } {
+            other.turn("go")
+            assert gave(other).contains("turned this MCP server off") && other.served.len() == 1
+        }
+    }
+}
+
+/// New chats, chats beside one, and the same one again: none is told of it, each lists it to be turned
+/// on, and only the user's word brings it back, at once in a session that began without it.
+test "one that is off is off in every session that is opened" {
+    let off: Vec<(str, std.json.Value)> = [("mcp_off", serde.texts(["sums"]))]
+    let d = settings(off)
+    let (left, fork) = provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(2)), agent.stage.begin(), [sums("sums", 4)], false)
+        st.turn("go")
+        st.tell(.Fork { at: "" })
+        let (to, _) = st.moved()
+        let fork = st.copy_named(to)
+        (st.close(), fork)
+    }
+    let id = left.id.clone()
+    let beside = agent.Start { maker: id.clone(), ..agent.stage.begin() }
+    for start in [
+        agent.stage.begin(), agent.Start { side: "side", ..beside.clone() }, agent.Start { side: "intent", ..beside.clone() }
+        agent.Start { side: "ask", about: agent.stage.WORK, ..beside.clone() },
+    ] {
+        provide { rt.Still, rt.Holds(left.files(off).all) } {
+            let st = agent.stage.open_served(agent.mock.Script.new(oks(2)), start, [sums("sums", 4)], false)
+            st.turn("go")
+            assert "${start.side} ${told_of(st, "sums")}" == "${start.side} false"
+            let (list, all_off) = servers(mut st)
+            assert list.len() == 1 && list[0].off && list[0].status == "disabled" && !all_off
+            assert st.served.is_empty()
+        }
+    }
+    for files in [left.files(off), fork.files(off)] {
+        provide { rt.Still, rt.Holds(files.all) } {
+            let st = agent.stage.open(agent.mock.Script.new([]))
+            assert st.core.servers.off.has("sums")
+        }
+    }
+    for again in [fork, left] {
+        provide { rt.Still, rt.Holds(again.files(off).all) } {
+            let st = again.open_served([sums("sums", 4)])
+            st.model.script = agent.mock.Script.new([agent.mock.says("ok"), adds("sums"), agent.mock.says("5")])
+            st.gives("sums/add", agent.stage.Gives { text: "sum=5" })
+            st.turn("go")
+            assert !told_of(st, "sums")
+            let (list, all_off) = servers(mut st)
+            assert list.len() == 1 && list[0].off && list[0].status == "disabled" && !all_off
+            st.tell(turned("sums", true))
+            assert states(mut st) == "sums unused"
+            st.turn("go")
+            assert gave(st) == "sum=5"
+            assert !written(st).contains("mcp_off")
+        }
+    }
+}
+
+/// Where the settings can't be written it holds at least here.
+test "one is off here though that cant be kept" {
+    let d = settings([])
+    let whole = d.all
+    let half = with_config(mut d, "{ half written")
+    // The file counts again once it is changed.
+    d.written("/w/home/config.json", 90_000)
+    let again = provide { rt.Still, rt.Holds(whole) } {
+        agent.with_switched(config(), "none", true)
+    }
+    d.put("/w/home/config.json", serde.encode(again))
+    d.written("/w/home/config.json", 172_800)
+    provide { rt.Still, rt.Holds(whole) } {
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(3)), agent.stage.begin(), [sums("sums", 4)], false)
+        st.turn("go")
+        assert told_of(st, "sums")
+        provide { rt.Still, rt.Holds(half) } {
+            st.tell(turned("sums", false))
+            let _ = st.until { e => e is .Error { text: t, .. } && t.contains("this chat only") }
+            assert states(mut st) == "sums disabled"
+            // What is half written turns nothing on.
+            st.turn("go")
+            assert states(mut st) == "sums disabled"
+        }
+        provide { rt.Still, rt.Holds(d.all) } {
+            st.turn("go")
+            assert states(mut st) == "sums unused"
+        }
+    }
+}
+
+const PLUGIN_SUMS: str = r#"{"mcpServers": {"sums": {"command": "x"}}}"#
+
+/// A project, a plugin, a profile and the settings of a project all want it.
+test "nothing that is loaded turns one on" {
+    let d = settings([("mcp_off", serde.texts(["sums", "gone"])), ("trusted", serde.texts([agent.stage.WORK]))])
+    d.put("/w/work/.mcp.json", PLUGIN_SUMS)
+    d.put("/w/work/.bloodcode/config.json", r#"{"mcp": true, "mcp_off": []}"#)
+    d.put("/w/home/plugins/kit/plugin.json", r#"{"name": "kit"}"#)
+    d.put("/w/home/plugins/kit/.mcp.json", PLUGIN_SUMS.replace("\"sums\"", "\"kitted\""))
+    d.put("/w/home/profiles/adds.md", "---\ntools: [bash, sums/add, gone/*]\n---\nYou add.")
+    provide { rt.Still, rt.Holds(d.all) } {
+        // Those of the project and of the plugin are there, to be turned on.
+        let b = agent.begun_on(agent.stage.begin(), "here") catch { e => return agent.never(e.why) }
+        let wanted = agent.engine.servers_wanted(b.core, b.kit.mcp) catch { e => return agent.never(e.text) }
+        let all = agent.served.served(b.c.home, wanted, agent.stage.begin().env)
+        assert std.text.join(all.map({ s => s.name.clone() }), " ") == "sums kitted"
+        assert b.core.servers.off.has("sums") && !b.core.servers.off.has("kitted")
+
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(2)), agent.stage.begin(), [sums("sums", 4)], false)
+        st.turn("go")
+        assert !told_of(st, "sums")
+
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(3)), agent.Start { profile: "adds", ..agent.stage.begin() }, [sums("sums", 4)], false)
+        st.turn("go")
+        assert told_of(st, "You add.") && !told_of(st, "sums")
+        assert notes(st, "names the MCP server sums, which is off") == 1 && notes(st, "names the MCP server gone, which is off") == 1
+        assert st.served.is_empty()
+        // It has the one tool that the profile names once it is on.
+        st.tell(turned("sums", true))
+        assert states(mut st).contains("sums unused")
+        st.turn("go")
+        assert told_of(st, "- sums: ")
+    }
+}
+
+/// One switch turns all off, each that was off by itself stays so, and those added later are off too.
+test "all are off with one switch" {
+    let two: Vec<agent.Served> = [sums("suma", 4), sums("sumb", 4)]
+    let setup = of(r#"{"suma": {"command": "x"}, "sumb": {"command": "x"}}"#)
+    let d = settings([("mcp_servers", setup.clone())])
+    let now = provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open_served(agent.mock.Script.new([]), agent.stage.begin(), two.clone(), false)
+        st.tell(turned("sumb", false))
+        st.tell(turned("", false))
+        let (list, off) = servers(mut st)
+        assert off && list.len() == 2
+        for m in list { assert m.status == "disabled" && m.off == (m.name == "sumb") }
+        st.written ?? .Null
+    }
+    assert now.under("mcp") == serde.flag(false) && now.under("mcp_off") == serde.texts(["sumb"])
+    assert now.under("mcp_servers") == setup
+    let all = now.clone()
+    serde.put_key(mut all, "mcp_servers", of(r#"{"suma": {"command": "x"}, "sumb": {"command": "x"}, "sumc": {"command": "x"}}"#))
+    d.put("/w/home/config.json", serde.encode(all))
+    provide { rt.Still, rt.Holds(d.all) } {
+        let three = two.clone()
+        three.push(sums("sumc", 4))
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(2)), agent.stage.begin(), three, false)
+        st.turn("go")
+        assert !told_of(st, "sum") && st.served.is_empty()
+        st.tell(turned("", true))
+        assert states(mut st) == "suma unused, sumb disabled, sumc unused"
+        st.turn("go")
+        assert told_of(st, "- suma: ") && told_of(st, "- sumc: ") && !told_of(st, "sumb")
+    }
+}
+
+/// The model takes no notice of one that is off, however many tools it has.
+test "one that is off costs nothing" {
+    let plain = settings([])
+    let (tools, said) = provide { rt.Still, rt.Holds(plain.all) } {
+        let st = agent.stage.open(agent.mock.Script.new(oks(1)))
+        st.turn("go")
+        (serde.encode(st.model.asked[0].under("tools")), serde.encode(st.model.asked[0].under("messages")))
+    }
+    let off = settings([("mcp_off", serde.texts(["sums"]))])
+    provide { rt.Still, rt.Holds(off.all) } {
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(2)), agent.stage.begin(), [agent.stage.unknown("sums")], false)
+        st.turn("go")
+        assert serde.encode(st.model.asked[0].under("tools")) == tools
+        assert serde.encode(st.model.asked[0].under("messages")).len() == said.len()
+        // Once it is on it takes a line.
+        st.tell(turned("sums", true))
+        st.turn("go")
+        assert told_of(st, "- sums: not looked at yet")
+    }
+    // The line doesn't get longer with what it has.
+    provide { rt.Still, rt.Holds(plain.all) } {
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(1)), agent.stage.begin(), [sums("sums", 60)], false)
+        st.turn("go")
+        assert told_of(st, "- sums: add, more_1, more_2, ") && !told_of(st, "more_60")
+        let more = serde.encode(st.model.asked[0].under("tools")).len() - tools.len()
+        assert "$more under 900 ${more < 900}" == "$more under 900 true"
+    }
+}
+
+/// What one of its settings says of one off holds as the user's switch does, and switching it on takes
+/// that out. Nobody is looked at, so nobody can be asked to sign in.
+test "one that wants a sign in is listed as off and nothing is said of it" {
+    let setup = of(r#"{"far": {"url": "http://127.0.0.1:1/mcp", "disabled": true}, "bare": {"url": "$${NOT_SET}"}}"#)
+    let d = settings([("mcp_servers", setup), ("mcp_off", serde.texts(["bare"]))])
+    provide { rt.Still, rt.Holds(d.all) } {
+        let two: Vec<agent.Served> = [agent.stage.unknown("far"), agent.stage.unknown("bare")]
+        let st = agent.stage.open_served(agent.mock.Script.new(oks(2)), agent.stage.begin(), two, false)
+        st.turn("go")
+        assert st.count({ e => e is .Note { .. } }) == 0
+        let (list, _) = servers(mut st)
+        assert list.filter({ m => m.off }).len() == 2 && !told_of(st, "far") && st.served.is_empty()
+        st.tell(turned("far", true))
+        assert states(mut st) == "far unused, bare disabled"
+        assert !written(st).contains("disabled") && written(st).contains("\"far\"")
+        st.turn("go")
+        assert told_of(st, "- far: not looked at yet") && !told_of(st, "bare")
+    }
+}
+
+priv const ENDED: str = "Request session.mcp.startServer failed with message: it ended with status 3"
+
+/// Every session shows how one is that doesn't start, and the first one says it. The news are those of
+/// agent/serving/keeper_tests.blood.
+test "one that fails is listed with why in every session and said in the first" {
+    provide { rt.Still, rt.Holds(settings([]).all) } {
+        for (before, said) in [(false, 1u64), (true, 0)] {
+            let st = agent.stage.open_served(agent.mock.Script.new([]), agent.stage.begin(), [agent.stage.unknown("broken")], false)
+            let is = of(r#"{"serverName": "broken", "status": "failed"}"#)
+            serde.put_key(mut is, "error", serde.string(ENDED))
+            if before { serde.put_key(mut is, "before", serde.flag(true)) }
+            st.with { mut c, _, mut fx => c.server_is(is, mut fx) }
+            st.rest()
+            assert notes(st, "The MCP server broken failed: $ENDED") == said
+            let (list, _) = servers(mut st)
+            assert list[0].status == "failed" && list[0].error == ENDED
+        }
+    }
+}
+
+priv const KEY: str = "it refused the Authorization set in its headers."
+priv const GONE: str = "nothing answers at http://127.0.0.1:9/mcp."
+
+/// No sign-in would help where a key is set, nor where nothing answers: the model and the user hear why.
+/// What the server says of the two is in agent/serving/keeper_tests.blood.
+test "a server on the web says plainly why it doesnt work to the model and the user" {
+    provide { rt.Still, rt.Holds(settings([]).all) } {
+        let two: Vec<agent.Served> = [agent.stage.unknown("key"), agent.stage.unknown("gone")]
+        let st = agent.stage.open_served(agent.mock.Script.new([adds("key"), adds("gone"), agent.mock.says("too bad")]), agent.stage.begin(), two, false)
+        st.gives("key/add", agent.stage.Gives { how: "failure", text: KEY })
+        st.gives("gone/add", agent.stage.Gives { how: "failure", text: GONE })
+        st.turn("add")
+        assert st.last_asked().contains(KEY) && st.last_asked().contains(GONE)
+        for (name, why) in [("key", KEY), ("gone", GONE)] {
+            let is = of("{\"serverName\": \"$name\", \"status\": \"failed\"}")
+            serde.put_key(mut is, "error", serde.string(why))
+            st.with { mut c, _, mut fx => c.server_is(is, mut fx) }
+        }
+        st.rest()
+        assert notes(st, "The MCP server key failed: $KEY") == 1 && notes(st, "The MCP server gone failed: $GONE") == 1
+    }
+}
+
+priv fn hears(mut st: agent.stage.Stage, is: str) needs { rt.World } { st.with { mut c, _, mut fx => c.server_is(of(is), mut fx) } }
+
+/// The page where the user signs in is shown, and that it worked is said once it did. The news are those
+/// of agent/serving/keeper_tests.blood.
+test "signing in to a server shows its page and says when it is done" {
+    provide { rt.Still, rt.Holds(settings([]).all) } {
+        let st = agent.stage.open_served(agent.mock.Script.new([]), agent.stage.begin(), [agent.stage.unknown("web")], false)
+        for _ in 0..2 {
+            hears(mut st, r#"{"serverName": "web", "status": "needs-auth", "error": "It needs a sign-in, which only the user can make, with /mcp login."}"#)
+        }
+        st.rest()
+        assert notes(st, "/mcp login web") == 1
+        assert states(mut st) == "web needs-auth"
+        let asked = agent.Fx {}
+        st.core.command(.McpLogin { name: "web" }, st.now, mut asked)
+        assert asked.calls.len() == 1 && asked.calls[0].method == agent.servers.LOGIN_TO && asked.calls[0].params.text("serverName") == "web"
+        let shown = agent.Fx {}
+        st.core.reply(asked.calls[0].ask.clone(), .Ok(of(r#"{"authorizationUrl": "http://127.0.0.1:9/authorize?client_id=bloodcode"}"#)), st.now, mut shown)
+        assert shown.events.any({ e => e is .Device { url, .. } && url == "http://127.0.0.1:9/authorize?client_id=bloodcode" })
+        assert !shown.events.any({ e => e is .Note { text: t } && t.contains("is signed in") })
+        st.seen.clear()
+        hears(mut st, r#"{"serverName": "web", "status": "connected", "signedIn": true}"#)
+        assert states(mut st) == "web connected"
+        let after = agent.Fx {}
+        st.core.server_is(of(r#"{"serverName": "web", "status": "connected", "signedIn": true}"#), mut after)
+        assert after.events.any({ e => e is .Note { text: t } && t == "The MCP server web is signed in." })
+    }
+}
+
+/// Another program turns it off while the model is at work with it: what it calls next does nothing.
+test "a call to one that was turned off meanwhile does nothing" {
+    let d = settings([])
+    let before = d.all
+    let off = provide { rt.Still, rt.Holds(before) } {
+        agent.with_switched(config(), "sums", false)
+    }
+    let after = with_config(mut d, serde.encode(off))
+    provide { rt.Still, rt.Holds(before) } {
+        let st = agent.stage.open_served(agent.mock.Script.new([agent.mock.bash("sleep 2"), adds("sums"), agent.mock.says("ok")]), agent.stage.begin(), [sums("sums", 4)], false)
+        st.runs("sleep 2", agent.stage.Ran { ms: 2000 })
+        st.gives("sums/add", agent.stage.Gives { text: "sum=5" })
+        st.say("go")
+        st.works()
+        provide { rt.Still, rt.Holds(after) } {
+            st.idle()
+            assert !gave(st).contains("sum=") && gave(st).contains("turned this MCP server off")
+            assert st.served.is_empty()
+        }
+    }
+}
+
+/// A server of this name that runs `command`, as the files of settings have them.
+priv fn run_as(servers: Vec<(str, str)>) -> str { serde.encode(serde.obj([("mcpServers", serde.obj([(n.clone(), of("{\"command\": \"$c\"}")) for (n, c) in servers]))])) }
+
+/// The names and programs of the servers that a session of these files has.
+priv fn gathered() -> str needs { rt.World } {
+    let b = agent.begun_on(agent.stage.begin(), "here") catch { e => return agent.never(e.why) }
+    let all = agent.served.served(b.c.home, b.kit.mcp, agent.stage.begin().env)
+    std.text.join(all.map({ s => "${s.name}=${s.setup.text("command")}" }), " ")
+}
+
+/// Which servers the runtime is told to leave alone as a session of these files is opened.
+priv fn left_alone() -> Vec<str> needs { rt.World } {
+    let st = agent.stage.open(agent.mock.Script.new([]))
+    if st.opening is .Some((options, _)) { options.disabled_servers.clone() } else { [] }
+}
+
+/// The runtime would start each of them with every session, and then take none of the user's by the same
+/// name. It also reads files that aren't strictly JSON. That it does leave them alone is in
+/// testkit/contract_tests.blood.
+test "servers that are set up in copilot cli alone are kept from the runtime" {
+    let theirs = run_as([("sums", "theirs")])
+    for (before, after) in [("", ""), ("", " // mine"), ("/* mine */ ", ""), ("// mine\n", "\n/* a\nb */")] {
+        let d = settings([])
+        d.put("/w/copilot/mcp-config.json", "$before$theirs$after")
+        d.put("/w/copilot/installed-plugins/m/p/plugin.json", r#"{"name": "p", "mcpServers": {"more": {"command": "plugins"}}}"#)
+        d.put("/w/copilot/config.json", r#"{"installedPlugins": [{"name": "p", "marketplace": "m", "version": "1", "installed_at": "2026-12-26T20:47:12Z", "cache_path": "/w/copilot/installed-plugins/m/p", "enabled": true}]}"#)
+        provide { rt.Still, rt.Holds(d.all) } {
+            let off = left_alone()
+            assert off.contains("sums") && off.contains("more")
+            assert gathered() == ""
+        }
+        // The session of auto's second model is told the same.
+        provide { rt.Still, rt.Holds(d.all) } {
+            let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("make judged"), agent.mock.says("ALLOW"), agent.mock.says("ok")]))
+            st.tell(.Permissions { mode: .Auto })
+            st.turn("go")
+            assert st.done == ["make judged"]
+            assert st.judged_off.contains("sums") && st.judged_off.contains("more")
+        }
+        // One of the user's own by the same name is that one, and runs in a session that reads none of theirs.
+        d.put("/w/home/config.json", serde.encode(serde.obj([("runtime", serde.string("/w/runtime")), ("mcp_servers", of(r#"{"sums": {"command": "own"}}"#))])))
+        provide { rt.Still, rt.Holds(d.all) } { assert gathered() == "sums=own" }
+    }
+}
+
+/// The settings and the book of the user's yes to Copilot CLI, as taking it writes them.
+priv fn taken(mut d: rt.Files) -> [u8; 65536] {
+    let (config, book) = provide { rt.Still, rt.Holds(d.all) } {
+        let c = agent.Config.load(agent.stage.begin().env) catch { e => agent.never<agent.Config>(e.text()) }
+        let sums = agent.theirs.yes_to(c, .Copilot, .None) catch { e => agent.never<Vec<str>>(e.text()) }
+        let config = agent.changed_text(c.path(), "use_config", { now => agent.theirs.in_use(now, .Copilot, true) }) catch { e => agent.never<str>(e.text()) }
+        (config, agent.theirs.noted(serde.none(), .Copilot, .Some(sums)).encode())
+    }
+    d.put("/w/home/config.json", config)
+    d.put("/w/home/used.json", book)
+    d.all
+}
+
+test "servers of copilot are had only once the user says so, and never started by the runtime" {
+    let d = settings([])
+    d.put("/w/copilot/mcp-config.json", run_as([("sums", "theirs"), ("other", "other")]))
+    let before = d.all
+    let after = taken(mut d)
+    provide { rt.Still, rt.Holds(before) } {
+        assert gathered() == ""
+        let off = left_alone()
+        assert off.contains("sums") && off.contains("other")
+    }
+    // Once they are in use they are ours to start, each when it is used, and the runtime still leaves them.
+    provide { rt.Still, rt.Holds(after) } {
+        assert gathered() == "sums=theirs other=other"
+        let off = left_alone()
+        assert off.contains("sums") && off.contains("other")
+        let b = agent.begun_on(agent.stage.begin(), "here") catch { e => return agent.never(e.why) }
+        let all = agent.served.served(b.c.home, b.kit.mcp, agent.stage.begin().env)
+        assert all.all({ s => s.runs == .OnUse })
+    }
+}

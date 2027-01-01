@@ -2,297 +2,334 @@
 /// own shells.
 namespace server.tests
 
-priv fn pairs(mut f: Front, session: str, on: bool) needs { rt.World } { let _ = f.ok("session.pair", serde.obj([("session", serde.string(session)), ("on", serde.flag(on))])) }
+/// Where the sessions of a played hub work.
+priv const DIR: str = "/w/work"
 
-/// Where the first of those that fit came, by its place among all that came.
-priv fn Front.first(f: Front, fits: protocol.Event -> bool) -> Option<u64> { f.seen.find_index { s => fits(s.1.event) } }
+priv fn writes_of(e: protocol.Event) -> bool { e is .Writing || e is .Wrote }
 
-priv fn writes(text: str) -> testkit.Say { testkit.call("write", params([("path", "a.rs"), ("content", text.clone())])) }
-
-priv fn of_pair(e: protocol.Event) -> bool { e is .Writing || e is .Wrote }
-
-@timeout(ms: 240000)
-test "what the agent writes is seen by who asks" {
-    provide { rt.Real } {
-        let long = "let a = 1;\n".repeat(4000)
-        let s = script([
-            writes(long).in_pieces(20),
-            bash("printf 'b\\n' > b.txt; sed -i.x 1d a.rs; rm a.rs.x"),
-            says("done"),
-            writes("all of it"),
-            says("it was changed"),
-            says("quiet"),
-        ])
-        let .Some(r) = rig_with(s, .None, { mut w =>
-            // A profile whose agent has the tools that work on files.
-            w.write("home/profiles/writer.md", "---\ndescription: d\ntools: bash, read, edit, write\n---\nDo what you are asked.\n")
-            w.set("profile", serde.string("writer"))
-        }) else { return }
-        let (f, other) = (r.front(), r.front())
-        let s = f.begin(r.new_session())
-        let _ = other.open(protocol.OpenSession { resume: s.clone() })
-        pairs(mut f, s, true)
-        f.seen = []
-        f.turn(s, "write it")
-        let id = ""
-        for (_, h) in f.seen { if h.event is .ToolStart { id: i, tool, .. } && tool == "write" && id == "" { id = i.clone() } }
-        let written = ""
-        for (_, h) in f.seen { if h.event is .Writing { call, piece, .. } && call == id { written.push(piece) } }
-        check(json(written).text("content") == long, "not all of the arguments: ${written.len()} bytes")
-        let pieces = f.count { _, e => e is .Writing }
-        check(pieces < 1000, "$pieces pieces for 2200 of the model's")
-        assert has_it(f.first({ e => e is .Writing }), "nothing was written") < has_it(f.first({ e => e is .ToolStart }), "no tool ran")
-        // What the commands changed is known without the turn's whole list.
-        let _ = f.until { e => e is .Changed }
-        let wrote: Vec<str> = []
-        for (_, h) in f.seen { if h.event is .Wrote { files, .. } { for x in files { if !wrote.contains(x.path) { wrote.push(x.path.clone()) } } } }
-        wrote.sort()
-        assert wrote == ["a.rs", "b.txt"]
-        let _ = other.until { e => e is .Idle }
-        assert !other.saw { e => of_pair(e) }
-
-        // The user changes the file, and the agent doesn't write over it.
-        let cwd = r.w.path("work")
-        let stamp = f.ok("file.read", params([("cwd", cwd.clone()), ("path", "a.rs")])).text("stamp").to_owned()
-        let mine = params([("cwd", cwd.clone()), ("path", "a.rs"), ("text", "mine\n"), ("stamp", stamp)])
-        assert !f.ok("file.write", mine).flag("changed")
-        let late = f.ok("file.write", mine)
-        assert late.flag("changed") && late.text("text") == "mine\n"
-        f.turn(s, "again")
-        assert r.w.model.last("tool").contains("was changed since you last read it")
-        assert r.w.read("work/a.rs") == "mine\n"
-
-        pairs(mut f, s, false)
-        f.seen = []
-        f.turn(s, "and now nobody looks")
-        assert !f.saw { e => of_pair(e) }
-        other.drop()
-        r.end(f)
+/// Takes in all that has come to a window, and gives how many of them fit.
+priv fn Play.hears_all(mut p: Play, f: u64, fits: protocol.Event -> bool) -> u64 {
+    let n: u64 = 0
+    while p.windows[f].events.pop_front() is .Some(e) {
+        if fits(e.1.event) { n += 1 }
+        p.windows[f].seen.push(move e)
     }
+    n
+}
+
+priv fn Play.asks_of(mut p: Play, f: u64, method: str, session: str, more: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let all: Vec<(str, std.json.Value)> = [("session", serde.string(session))]
+    for m in more { all.push(m.clone()) }
+    p.ok(f, method, serde.obj(all))
+}
+
+priv fn Play.pairs(mut p: Play, f: u64, session: str, on: bool) { let _ = p.asks_of(f, "session.pair", session, [("on", serde.flag(on))]) }
+
+priv fn starts(id: str, tool: str, args: str) -> protocol.Event { .ToolStart { id: id.clone(), tool: tool.clone(), args: args.clone() } }
+
+priv fn ends(id: str, output: str) -> protocol.Event { .ToolEnd { id: id.clone(), ok: true, output: output.clone(), ms: 5 } }
+
+priv fn changed(path: str, kind: str) -> protocol.FileChange { protocol.FileChange { path: path.clone(), kind: kind.clone() } }
+
+/// What the hub has a helper do for a client, which has to be the only such work.
+fn Play.task(mut p: Play) -> server.folder.Task {
+    let (_, _, task) = p.away()
+    assert !p.has_away()
+    task
+}
+
+/// Whether a request of a client waits for a helper.
+fn Play.has_away(mut p: Play) -> bool {
+    let found = false
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        if job is .Away { found = true }
+        p.jobs.push_back(move job)
+    }
+    found
+}
+
+test "what the agent writes is seen by who asks" {
+    let p = Play.new()
+    let (f, other) = (p.front(), p.front())
+    let s = p.begin(f, p.new_session())
+    let _ = p.open(other, protocol.OpenSession { resume: s.clone() })
+    p.pairs(f, s, true)
+    assert p.given(s).any { c => c is .Pair { on: true } }
+    p.say(f, s, "write it")
+    // The engine gathers the pieces: see "the pieces of a call are gathered" in agent.engine.
+    let long = "let a = 1;\n".repeat(40)
+    let args = serde.encode(serde.obj([("path", serde.string("a.rs")), ("content", serde.string(long))]))
+    p.emit(s, .Busy)
+    p.emit(s, .Writing { call: "1", tool: "write", piece: args[0..50].clone() })
+    p.emit(s, .Writing { call: "1", tool: "write", piece: args[50..].clone() })
+    p.emit(s, starts("1", "write", args))
+    p.emit(s, ends("1", "done"))
+    p.emit(s, starts("2", "bash", "{\"command\":\"printf 'b\\n' > b.txt; sed -i.x 1d a.rs; rm a.rs.x\"}"))
+    p.emit(s, ends("2", "[exit 0]"))
+    p.emit(s, .Wrote { root: DIR, files: [changed("a.rs", "modified"), changed("b.txt", "added")], diff: "" })
+    p.emit(s, .Changed { turn: "t", files: [changed("a.rs", "modified")] })
+    p.emit(s, .Answer { text: "done" })
+    p.emit(s, .Idle { aborted: false })
+    let _ = p.hears_all(f, { _ => true })
+    let written = ""
+    let wrote: Vec<str> = []
+    for (_, h) in p.windows[f].seen {
+        if h.event is .Writing { call, piece, .. } && call == "1" { written.push(piece) }
+        if h.event is .Wrote { files, .. } { for x in files { wrote.push(x.path.clone()) } }
+    }
+    assert (serde.parse(written) ?? .Null).text("content") == long
+    assert wrote == ["a.rs", "b.txt"]
+    assert p.saw(f, { e => e is .Changed })
+    assert p.hears_all(other, { e => e is .Idle }) == 1
+    assert !p.saw(other, { e => writes_of(e) })
+
+    // The user changes the file, by what the client read of it.
+    let on_disk = rt.Files.new()
+    on_disk.put("$DIR/a.rs", long)
+    let stamp = ""
+    let _ = p.send(f, "file.read", params([("cwd", DIR), ("path", "a.rs")]))
+    assert p.task() is .Read { cwd, path } && cwd == DIR && path == "a.rs"
+    provide { rt.Still, rt.Holds(on_disk.all) } { stamp = (try server.files.read(DIR, "a.rs")).ok().map({ move t => t.stamp.clone() }) ?? "" }
+    assert stamp != ""
+    let _ = p.send(f, "file.write", params([("cwd", DIR), ("path", "a.rs"), ("text", "mine\n"), ("stamp", stamp.clone())]))
+    let task = p.task()
+    // The session keeps its steps, as one does by the settings, so what the user writes is shown.
+    assert task is .Write { text, stamp: was, shows, .. } && text == "mine\n" && was == stamp && shows
+    provide { rt.Still, rt.Holds(on_disk.all) } { assert (try server.files.write(DIR, "a.rs", "mine\n", stamp)) is .Ok(r) && !r.changed }
+    // Once more by the same stamp: the file is another by now, and stays.
+    let after = rt.Files.new()
+    after.put("$DIR/a.rs", "mine\n")
+    provide { rt.Still, rt.Holds(after.all) } { assert (try server.files.write(DIR, "a.rs", "mine\n", stamp)) is .Ok(r) && r.changed && r.text == "mine\n" }
+    // That the agent doesn't write over it is "a file that was changed since the model read it" in agent.engine.
+
+    p.pairs(f, s, false)
+    assert p.given(s).any { c => c is .Pair { on: false } }
+    p.windows[f].seen = []
+    p.say(f, s, "and now nobody looks")
+    p.emit(s, .Busy)
+    p.emit(s, .Writing { call: "3", tool: "write", piece: "{" })
+    p.emit(s, .Wrote { root: DIR, files: [changed("a.rs", "modified")], diff: "" })
+    p.emit(s, .Idle { aborted: false })
+    assert p.hears_all(f, { e => e is .Idle }) == 1
+    assert !p.saw(f, { e => writes_of(e) })
 }
 
 priv fn step_of(e: protocol.Event) -> Option<protocol.FollowStep> { if e is .Step { step } { .Some(step.view().to_owned()) } else { .None } }
 
-/// The steps that came, each as it is by now.
-priv fn Front.steps(f: Front) -> Vec<protocol.FollowStep> {
+/// The steps that came to a window, each as it is by now.
+priv fn Play.steps(mut p: Play, f: u64) -> Vec<protocol.FollowStep> {
+    let _ = p.hears_all(f, { _ => true })
     let out: Vec<protocol.FollowStep> = []
-    for (_, h) in f.seen {
+    for (_, h) in p.windows[f].seen {
         let .Some(s) = step_of(h.event) else { continue }
         if out.find_index({ o => o.id == s.id }) is .Some(at) { out[at] = s } else { out.push(s) }
     }
     out
 }
 
-@timeout(ms: 240000)
-test "an editor goes along with what the agent does to files" {
-    provide { rt.Real } {
-        let s = script([
-            says("I'll look at it first.").and_calls("read", params([("path", "a.rs")])),
-            says("The second line is wrong.").and_calls("edit", serde.obj([("path", serde.string("a.rs")), ("edits", serde.list([params([("old", "two"), ("new", "2")])]))])),
-            bash("printf 'new\n' > b.txt; sed -i.x 's/one/1/' a.rs; rm a.rs.x"),
-            says("done"),
-            says("quiet"),
-        ])
-        let .Some(r) = rig_with(s, .None, { mut w =>
-            w.write("home/profiles/writer.md", "---\ndescription: d\ntools: bash, read, edit, write\n---\nDo what you are asked.\n")
-            w.write("work/a.rs", "one\ntwo\nthree\n")
-            w.set("profile", serde.string("writer"))
-        }) else { return }
-        // The one only talks, and the other only follows.
-        let (f, ide) = (r.front(), r.front())
-        let s = f.begin(r.new_session())
-        let now = ide.ok("session.follow", serde.obj([("session", serde.string(s)), ("on", serde.flag(true))]))
-        assert serde.items_of(now.under("steps")).is_empty()
-        let cwd = now.text("cwd").to_owned()
-        f.turn(s, "mend it")
-        let _ = ide.until { e => step_of(e) is .Some(s) && s.does == "change" && s.path.ends_with("/b.txt") }
-        let all = ide.steps()
-        let read = all[all.find_index({ s => s.does == "read" }) ?? 0].clone()
-        assert (read.path, read.state, read.why) == ("$cwd/a.rs", "done", "I'll look at it first.")
-        let edit = all[all.find_index({ s => s.does == "edit" }) ?? 0].clone()
-        assert (edit.path, edit.state, edit.why) == ("$cwd/a.rs", "done", "The second line is wrong.")
-        check(edit.diff.contains("-two\n+2"), edit.diff)
-        assert ide.saw { e => e is .Typing { text, old, .. } && text == "2" && old == "two" }
-        let made = all[all.find_index({ s => s.path.ends_with("/b.txt") }) ?? 0].clone()
-        check(made.diff.contains("+new") && made.command.starts_with("printf"), made.diff)
-        let sed = all[all.find_index({ s => s.does == "change" && s.path.ends_with("/a.rs") }) ?? 0].clone()
-        // Where the machine is slow the edit from right before is in it too.
-        check(sed.diff.contains("-one\n") && sed.diff.contains("+1\n"), sed.diff)
-        // Nobody else gets any of it, and who follows gets nothing but that.
-        assert !f.saw { e => e.follows() }
-        assert !ide.saw { e => e is .Answer || e is .ToolStart }
-
-        // The user writes too, and whoever follows sees it.
-        let stamp = f.ok("file.read", params([("cwd", cwd.clone()), ("path", "b.txt")])).text("stamp").to_owned()
-        let _ = f.ok("file.write", params([("cwd", cwd.clone()), ("path", "b.txt"), ("text", "mine\n"), ("stamp", stamp)]))
-        let _ = ide.until { e => step_of(e) is .Some(s) && s.by == "user" }
-        let mine = ide.steps()
-        assert mine[mine.len() - 1].diff.contains("-new\n+mine")
-
-        // Somebody who comes later gets all of it, for playing it back.
-        let late = r.front()
-        let was = late.ok("session.steps", params([("session", s.clone())]))
-        let list = serde.items_of(was.under("steps"))
-        assert [v.text("id").to_owned() for v in list] == [s.id.clone() for s in ide.steps()]
-        assert [v.text("diff").to_owned() for v in list] == [s.diff.clone() for s in ide.steps()]
-        assert list.all { v => v.text("state") == "done" }
-        let _ = ide.ok("session.follow", serde.obj([("session", serde.string(s)), ("on", serde.flag(false))]))
-        ide.seen = []
-        f.turn(s, "and now nobody looks")
-        assert !ide.saw { e => e.follows() }
-        late.drop()
-        ide.drop()
-        r.end(f)
-    }
+/// The steps that a window is given when it asks for them.
+priv fn Play.steps_with(mut p: Play, f: u64, session: str) -> Vec<protocol.FollowStep> {
+    let list = serde.items_of(p.asks_of(f, "session.steps", session, []).under("steps"))
+    [serde.from_value<protocol.FollowStep>(v) ?? protocol.FollowStep {} for v in list]
 }
 
-/// The steps of a session, once there is one that does this.
-priv fn Front.steps_with(mut f: Front, session: str, does: str) -> Vec<protocol.FollowStep> needs { rt.World } {
-    let out: Vec<protocol.FollowStep> = []
-    for _ in 0..200 {
-        let list = serde.items_of(f.ok("session.steps", params([("session", session.clone())])).under("steps"))
-        out = [serde.from_value<protocol.FollowStep>(v) ?? protocol.FollowStep {} for v in list]
-        if out.any({ s => s.does == does }) { return out }
-        std.sys.Clock.sleep(std.time.millis(50))
+/// What the engine reports of a turn that reads a file, changes it, and runs a command that makes one.
+priv fn mends(mut p: Play, s: str, sed: bool) {
+    p.emit(s, .Busy)
+    p.emit(s, .User { text: "mend it" })
+    p.emit(s, .Answer { text: "I look first." })
+    p.emit(s, starts("1", "read", "a.rs"))
+    p.emit(s, ends("1", "one\ntwo\nthree"))
+    p.emit(s, .Answer { text: "The second line is wrong." })
+    let args = "{\"path\":\"a.rs\",\"edits\":[{\"old\":\"two\",\"new\":\"2\"}]}"
+    p.emit(s, .Writing { call: "2", tool: "edit", piece: args.clone() })
+    p.emit(s, starts("2", "edit", "a.rs"))
+    p.emit(s, ends("2", "@@ -1,3 +1,3 @@\n one\n-two\n+2\n three"))
+    p.emit(s, starts("3", "bash", if sed { "printf 'new\\n' > b.txt; sed -i.x 's/one/1/' a.rs; rm a.rs.x" } else { "printf 'new\\n' > b.txt" }))
+    p.emit(s, ends("3", "[exit 0]"))
+    let made = "diff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+new\n"
+    if sed {
+        let diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n-one\n+1\n 2\n$made"
+        p.emit(s, .Wrote { root: DIR, files: [changed("a.rs", "modified"), changed("b.txt", "added")], diff })
+    } else {
+        p.emit(s, .Wrote { root: DIR, files: [changed("b.txt", "added")], diff: made })
     }
-    check(false, "nothing does $does: ${std.text.show(out)}")
+    p.emit(s, .Answer { text: "done" })
+    p.emit(s, .Idle { aborted: false })
+}
+
+/// The lines that are kept of the steps that a follower got.
+priv fn kept_lines(p: Play, f: u64) -> str {
+    let all = [h.clone() for (_, h) in p.windows[f].seen if h.event is .Step { .. }]
+    let out = ""
+    for h in server.to_keep(true, all) { out.push(agent.steps.line_of(h)) }
     out
 }
 
-priv fn mends() -> testkit.Script {
-    script([
-        says("I look first.").and_calls("read", params([("path", "a.rs")])),
-        says("The second line is wrong.").and_calls("edit", serde.obj([("path", serde.string("a.rs")), ("edits", serde.list([params([("old", "two"), ("new", "2")])]))])),
-        bash("printf 'new\n' > b.txt"),
-        says("done"),
-        says("again"),
-    ])
+test "an editor goes along with what the agent does to files" {
+    let p = Play.new()
+    // The one only talks, and the other only follows.
+    let (f, ide) = (p.front(), p.front())
+    let s = p.begin(f, p.new_session())
+    let now = p.asks_of(ide, "session.follow", s, [("on", serde.flag(true))])
+    assert serde.items_of(now.under("steps")).is_empty()
+    assert now.text("cwd") == DIR
+    assert p.given(s).any { c => c is .Pair { on: true } }
+    p.say(f, s, "mend it")
+    mends(mut p, s, true)
+    let all = p.steps(ide)
+    assert all.any { s => s.does == "change" && s.path.ends_with("/b.txt") }
+    let read = all[all.find_index({ s => s.does == "read" }) ?? 0].clone()
+    assert (read.path, read.state, read.why) == ("$DIR/a.rs", "done", "I look first.")
+    let edit = all[all.find_index({ s => s.does == "edit" }) ?? 0].clone()
+    assert (edit.path, edit.state, edit.why) == ("$DIR/a.rs", "done", "The second line is wrong.")
+    assert edit.diff.contains("-two\n+2")
+    assert p.saw(ide, { e => e is .Typing { text, old, .. } && text == "2" && old == "two" })
+    let made = all[all.find_index({ s => s.path.ends_with("/b.txt") }) ?? 0].clone()
+    assert made.diff.contains("+new") && made.command.starts_with("printf")
+    let sed = all[all.find_index({ s => s.does == "change" && s.path.ends_with("/a.rs") }) ?? 0].clone()
+    assert sed.diff.contains("-one\n") && sed.diff.contains("+1\n")
+    // Nobody else gets any of it, and who follows gets nothing but that.
+    let _ = p.hears_all(f, { _ => true })
+    assert !p.saw(f, { e => e.follows() })
+    assert !p.saw(ide, { e => e is .Answer || e is .ToolStart })
+
+    // The user writes too, and whoever follows sees it.
+    let on_disk = rt.Files.new()
+    on_disk.put("$DIR/b.txt", "new\n")
+    let read: Option<protocol.FileText> = .None
+    provide { rt.Still, rt.Holds(on_disk.all) } { read = (try server.files.read(DIR, "b.txt")).ok() }
+    let stamp = read.clone().map({ move t => t.stamp.clone() }) ?? ""
+    let _ = p.send(f, "file.write", params([("cwd", DIR), ("path", "b.txt"), ("text", "mine\n"), ("stamp", stamp)]))
+    let task = p.task()
+    assert task is .Write { shows: true, .. }
+    let done = serde.encode(protocol.FileText { text: "mine\n" })
+    let .Some(note) = server.user_wrote(task, read.clone(), done) else { assert false; return }
+    let _ = p.step(.Take(note))
+    let mine = p.steps(ide)
+    assert mine[mine.len() - 1].by == "user" && mine[mine.len() - 1].diff.contains("-new\n+mine")
+    // One that wasn't written is nobody's doing.
+    let late_one = serde.encode(protocol.FileText { text: "other", changed: true })
+    assert server.user_wrote(task, read, late_one) is .None
+
+    // Somebody who comes later gets all of it, for playing it back.
+    p.files.put(agent.steps.path("/w/home", s), kept_lines(p, ide))
+    let late = p.front()
+    let _ = p.open_as(late, p.again(s))
+    let was = p.steps_with(late, s)
+    let seen = p.steps(ide)
+    assert [v.id.clone() for v in was] == [s.id.clone() for s in seen]
+    assert [v.diff.clone() for v in was] == [s.diff.clone() for s in seen]
+    assert was.all { v => v.state == "done" }
+    let _ = p.asks_of(ide, "session.follow", s, [("on", serde.flag(false))])
+    p.windows[ide].seen = []
+    p.say(f, s, "and now nobody looks")
+    mends(mut p, s, true)
+    let _ = p.hears_all(ide, { _ => true })
+    assert !p.saw(ide, { e => e.follows() })
 }
 
-priv fn as_writer(mut w: testkit.World) needs { rt.World } {
-    w.write("home/profiles/writer.md", "---\ndescription: d\ntools: bash, read, edit, write\n---\nDo what you are asked.\n")
-    w.write("work/a.rs", "one\ntwo\nthree\n")
-    w.set("profile", serde.string("writer"))
-}
-
-@timeout(ms: 240000)
 test "what was done while nobody looked is played back after a restart" {
-    provide { rt.Real } {
-        let .Some(r) = rig_with(mends(), .None, { mut w => as_writer(mut w) }) else { return }
-        let f = r.front()
-        let s = f.begin(r.new_session())
-        f.turn(s, "mend it")
-        let was = f.steps_with(s, "change")
-        assert [(s.does.clone(), s.state.clone()) for s in was] == [("read", "done"), ("edit", "done"), ("run", "done"), ("change", "done")]
-        assert was.all { s => s.at > 0 }
-        let _ = f.ok("session.shell", params([("session", s.clone()), ("command", "echo mine > c.txt")]))
-        let _ = f.until { e => e is .ToolEnd }
-        for _ in 0..200 { if f.steps_with(s, "run").any({ s => s.path.ends_with("/c.txt") }) { break }; std.sys.Clock.sleep(std.time.millis(50)) }
-        was = f.steps_with(s, "change")
-        assert [s.by.clone() for s in was] == ["", "", "", "", "user", "user"]
+    let p = Play.new()
+    let f = p.front()
+    let s = p.begin(f, p.new_session())
+    // What is written down is seen here by one that follows, who changes nothing of it.
+    let ide = p.front()
+    let _ = p.asks_of(ide, "session.follow", s, [("on", serde.flag(true))])
+    p.say(f, s, "mend it")
+    mends(mut p, s, false)
+    let was = p.steps(ide)
+    assert [(s.does.clone(), s.state.clone()) for s in was] == [("read", "done"), ("edit", "done"), ("run", "done"), ("change", "done")]
+    assert was.all { s => s.at > 0 }
+    p.command(f, s, .Shell { command: "echo mine > c.txt", share: true })
+    assert p.given(s).any { c => c is .Shell { command, .. } && command == "echo mine > c.txt" }
+    p.emit(s, starts("4", "!", "echo mine > c.txt"))
+    p.emit(s, ends("4", ""))
+    p.emit(s, .Wrote { root: DIR, files: [changed("c.txt", "added")], diff: "diff --git a/c.txt b/c.txt\nnew file mode 100644\n--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+mine\n" })
+    was = p.steps(ide)
+    assert [s.by.clone() for s in was] == ["", "", "", "", "user", "user"]
+    let lines = kept_lines(p, ide)
+    // Each step once, as it ended.
+    assert text.lines(lines).len() == 6
+    assert server.to_keep(true, [protocol.Happened.of(.Step { step: Box.new(protocol.FollowStep { id: "x", state: "running" }) })]).is_empty()
 
-        let r = r.restart(f)
-        let f = r.front()
-        let _ = f.open(r.again(s))
-        // Asked at once, before the runtime told what was said.
-        let now = f.steps_with(s, "change")
-        check(now == was, "${std.text.show(now)}\nand not\n${std.text.show(was)}")
-        // Who shows the conversation gets nothing of it.
-        f.turn(s, "and now")
-        assert !f.saw { e => e.follows() }
-        r.end(f)
-    }
+    // The server starts again with what is on the disk.
+    let disk = rt.Files.new()
+    disk.put(agent.steps.path("/w/home", s), lines)
+    disk.put(std.path.join(agent.session_dir("/w/home", s), "session.json"), serde.encode(agent.SessionInfo { id: s.clone(), cwd: DIR }))
+    let p = Play.on(disk)
+    let f = p.front()
+    let _ = p.begin(f, p.again(s))
+    // Asked at once, before the engine told what was said.
+    let now = p.steps_with(f, s)
+    assert std.text.show(now) == std.text.show(was)
+    // Who shows the conversation gets nothing of it.
+    p.say(f, s, "and now")
+    mends(mut p, s, false)
+    let _ = p.hears_all(f, { _ => true })
+    assert !p.saw(f, { e => e.follows() })
 }
 
-@timeout(ms: 240000)
 test "without steps that are kept an old edit still tells what it changed" {
-    provide { rt.Real } {
-        let .Some(r) = rig_with(mends(), .None, { mut w => as_writer(mut w); w.set("keep_steps", serde.flag(false)) }) else { return }
-        let f = r.front()
-        let s = f.begin(r.new_session())
-        f.turn(s, "mend it")
-        assert !rt.exists(agent.steps.path(r.w.path("home"), s))
-        let r = r.restart(f)
-        let f = r.front()
-        let _ = f.open(r.again(s))
-        let now = f.steps_with(s, "run")
-        assert [(s.does.clone(), s.why.clone(), s.diff.clone()) for s in now] == [("read", "I look first.", ""), ("edit", "The second line is wrong.", "@@ @@\n-two\n+2"), ("run", "The second line is wrong.", "")]
-        r.end(f)
-    }
+    // Nothing is written down where they aren't kept.
+    let done = protocol.Happened.of(.Step { step: Box.new(protocol.FollowStep { id: "1", state: "done" }) })
+    assert server.to_keep(false, [done]).is_empty()
+
+    let disk = rt.Files.new()
+    disk.put("/w/home/sessions/s/session.json", serde.encode(agent.SessionInfo { id: "s", cwd: DIR }))
+    let p = Play.on(disk)
+    let f = p.front()
+    let _ = p.begin(f, p.again("s"))
+    // What the engine tells of the conversation, and no file of steps. With a call of an edit it says
+    // what that was to change: see "a resumed session says what its edits were to change" in agent.
+    let _ = p.step(.Hear(.Past { session: "s", all: [
+        .User { text: "mend it" }, .Answer { text: "I look first." }, starts("1", "read", "a.rs"), ends("1", "one"),
+        .Answer { text: "The second line is wrong." }, starts("2", "edit", "a.rs"), .Step { step: Box.new(protocol.FollowStep { id: "2", does: "edit", state: "done", diff: "@@ @@\n-two\n+2" }) }, ends("2", "done"), starts("3", "bash", "printf 'new\\n' > b.txt"), ends("3", ""),
+    ] }))
+    let now = p.steps_with(f, "s")
+    assert [(s.does.clone(), s.why.clone(), s.diff.clone()) for s in now] == [("read", "I look first.", ""), ("edit", "The second line is wrong.", "@@ @@\n-two\n+2"), ("run", "The second line is wrong.", "")]
 }
 
-@timeout(ms: 240000)
+/// A turn in which a command makes a file.
+priv fn turn(mut p: Play, f: u64, s: str, at: str, file: str) {
+    p.say(f, s, at)
+    p.emit(s, .Busy)
+    p.emit(s, .User { text: at.clone() })
+    p.emit(s, starts(file, "bash", "printf 1 > $file"))
+    p.emit(s, ends(file, ""))
+    p.emit(s, .Wrote { root: DIR, files: [changed(file, "added")], diff: "" })
+    p.emit(s, .Answer { text: "done" })
+    p.emit(s, .Idle { aborted: false })
+}
+
 test "a session that goes on from another has its steps up to there" {
-    provide { rt.Real } {
-        let more = script([bash("printf 1 > b.txt"), says("done"), bash("printf 2 > c.txt"), says("done"), says("quiet")])
-        let .Some(r) = rig_with(more, .None, { mut w => as_writer(mut w) }) else { return }
-        let f = r.front()
-        let s = f.begin(r.new_session())
-        f.turn(s, "first")
-        let _ = f.steps_with(s, "change")
-        f.turn(s, "second")
-        for _ in 0..200 { if f.steps_with(s, "change").len() == 4 { break }; std.sys.Clock.sleep(std.time.millis(50)) }
-        f.command(s, .Points)
-        let (_, e) = f.until { e => e is .Points }
-        let at = ""
-        if e is .Points { list, .. } { for p in list { if p.text == "second" { at = p.id.clone() } } }
-        f.command(s, .Rewind { at, talk: true, files: false, mine: false })
-        let (_, e) = f.until { e => e is .Moved }
-        let to = if e is .Moved { to, .. } { to.clone() } else { "" }
-        let _ = f.open(r.again(to))
-        let now = f.steps_with(to, "change")
-        assert [(s.does.clone(), s.path.ends_with("/b.txt")) for s in now] == [("run", false), ("change", true)]
-        r.end(f)
-    }
-}
-
-/// A terminal as a front end has it: it takes what comes, says so, and shows it.
-priv struct Pane { id: str, vt: vt.Terminal, all: std.bytes.Bytes, anew: u64, ended: bool }
-
-priv fn blank() -> vt.Terminal { vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 10, cols: 60 }, scrollback: .Lines(100) }) }
-priv fn Pane.new(id: str) -> Pane { Pane { id: id.clone(), vt: blank(), all: std.bytes.Bytes.new(), anew: 0, ended: false } }
-
-/// What shows, each row with an end of line, but for the empty ones below.
-priv fn Pane.text(p: Pane) -> str {
-    let rows: Vec<str> = []
-    for r in 0..p.vt.rows() { rows.push(p.vt.row_text(r).trim_end()) }
-    while !rows.is_empty() && rows[rows.len() - 1] == "" { let _ = rows.pop() ?? "" }
-    std.text.join(rows, "\n")
-}
-priv fn Pane.has(p: Pane, t: str) -> bool { p.text().contains(t) }
-
-priv fn Front.pane(mut f: Front, cwd: str) -> Pane needs { rt.World } {
-    Pane.new(f.ok("shell.open", serde.obj([("cwd", serde.string(cwd)), ("cols", serde.num(60)), ("rows", serde.num(10))])).text("id").to_owned())
-}
-
-priv fn Front.shells(mut f: Front) -> Vec<protocol.ShellInfo> needs { rt.World } { serde.from_value<Vec<protocol.ShellInfo>>(testkit.at(f.ok("shell.list", j("{}")), "shells")) catch { e => testkit.stop(serde.text(e)) } }
-
-priv fn Front.kind(mut f: Front, p: Pane, text: str) needs { rt.World } {
-    let _ = f.ok("shell.write", params([("shell", p.id.clone()), ("data", server.base64.encode(text))]))
-}
-
-/// What a front end takes in of its shell.
-priv fn takes(mut p: Pane, e: protocol.Event) -> Option<u64> {
-    if e is .ShellEnded { shell } && shell == p.id { p.ended = true }
-    let .ShellOutput { shell, at, anew, data } = e else { return .None }
-    if shell != p.id { return .None }
-    if anew { p.anew += 1; p.vt = blank() }
-    let b = server.base64.decode(data) ?? []
-    p.vt.feed(b)
-    p.all.push_bytes(b)
-    .Some(at)
-}
-
-/// Goes on until the screen fits.
-priv fn Front.see(mut f: Front, mut p: Pane, what: str, fits: Pane -> bool) needs { rt.World } {
-    let until = std.sys.Clock.now() + 90 * rt.SECOND
-    while !fits(p) {
-        let now = std.sys.Clock.now()
-        let .Some((_, h)) = f.next(if until > now { until - now } else { 0 }) else { testkit.stop<()>("$what: it never came. It shows:\n${p.text()}"); return }
-        if takes(mut p, h.event) is .Some(at) { let _ = f.send("shell.got", serde.obj([("shell", serde.string(p.id)), ("at", serde.num(at))])) }
-        // It would hold all that a flood brings.
-        if f.seen.len() > 1000 { f.seen = [] }
-    }
+    let p = Play.new()
+    let f = p.front()
+    let s = p.begin(f, p.new_session())
+    let ide = p.front()
+    let _ = p.asks_of(ide, "session.follow", s, [("on", serde.flag(true))])
+    turn(mut p, f, s, "first", "b.txt")
+    p.now += 5 * rt.SECOND
+    let second = p.now / 1_000_000
+    turn(mut p, f, s, "second", "c.txt")
+    let all = p.steps(ide)
+    assert all.len() == 4
+    p.command(f, s, .Points)
+    p.emit(s, .Points { list: [protocol.Point { id: "p2", text: "second", at: second }], back: "", why: "" })
+    p.command(f, s, .Rewind { at: "p2", talk: true, files: false, mine: false })
+    assert p.given(s).any { c => c is .Rewind { at, .. } && at == "p2" }
+    p.emit(s, .Moved { to: "t", how: "rewind", text: "" })
+    // The engine copies the steps up to the message that it goes back to.
+    let lines = agent.steps.copied([protocol.Happened.of(.Step { step: Box.new(s.clone()) }) for s in all], second)
+    let disk = rt.Files.new()
+    disk.put(agent.steps.path("/w/home", "t"), lines)
+    disk.put("/w/home/sessions/t/session.json", serde.encode(agent.SessionInfo { id: "t", cwd: DIR, origin: agent.Origin { from: s.clone(), how: "rewind" } }))
+    let p = Play.on(disk)
+    let f = p.front()
+    let _ = p.begin(f, p.again("t"))
+    let now = p.steps_with(f, "t")
+    assert [(s.does.clone(), s.path.ends_with("/b.txt")) for s in now] == [("run", false), ("change", true)]
 }
 
 /// A folder with a server in it that needs no runtime.
@@ -319,170 +356,159 @@ fn Bare.end(move b: Bare, move f: Front) needs { rt.World } {
     dir.close_quiet()
 }
 
-@timeout(ms: 180000)
+// ── Shells, on what comes of them. The terminal itself is asked in the real test. ──
+
+/// `ps`, which is asked about the program 42 alone.
+layer Ps.Says: rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        if std.text.join(p.args[1..].to_vec(), " ") != "-o comm= -p 42" { fail std.sys.io(.NotFound, "ps") }
+        rt.Ran { ok: true, out: "/bin/sleep\n", err: "" }
+    }
+}
+
+/// The bytes that came to one who looks on, and how often they began anew.
+priv struct Screen { all: std.bytes.Bytes, anew: u64 = 0, ended: bool = false }
+
+priv fn screen() -> Screen { Screen { all: std.bytes.Bytes.new() } }
+
+/// Takes in what is for `peer`, and says that it has it. Gives how much came.
+priv fn takes_in(mut s: Screen, mut watchers: Vec<server.Watcher>, peer: u64, out: Vec<(u64, protocol.Event)>) -> u64 {
+    let n: u64 = 0
+    for (to, e) in out {
+        if to != peer { continue }
+        if e is .ShellEnded { .. } { s.ended = true }
+        let .ShellOutput { at, anew, data, .. } = e else { continue }
+        if anew { s.anew += 1; s.all = std.bytes.Bytes.new() }
+        let b = server.base64.decode(data) ?? []
+        n += b.len()
+        s.all.push_bytes(b)
+        server.has_got(mut watchers, peer, at)
+    }
+    n
+}
+
+priv fn shows(s: Screen) -> str { std.text.from_utf8_lossy(s.all.view_of()) }
+
 test "a shell of ones own" {
-    provide { rt.Real } {
-        let b = bare(.None)?
-        let work = b.work.clone()
-        let f = front_at(b.home)
-        let s = f.pane(work)
-        f.see(mut s, "the prompt") { s => s.has("$$") }
-        f.kind(s, "pwd; tty; echo 'wide 漢字'\n")
-        f.see(mut s, "what it said") { s => s.has("wide 漢字\n") }
-        check(s.has("/work\n") && s.has("/dev/"), s.text())
-        assert f.shells()[0].runs == ""
-
-        // Its size, and Ctrl-C.
-        let _ = f.ok("shell.size", serde.obj([("shell", serde.string(s.id)), ("cols", serde.num(50)), ("rows", serde.num(9))]))
-        f.kind(s, "stty size\n")
-        f.see(mut s, "the new size") { s => s.has("9 50") }
-        f.kind(s, "clear; sleep 100\n")
-        wait_for("sleep runs") { => f.shells()[0].runs == "sleep" }
-        f.kind(s, "\x03")
-        f.kind(s, "echo back-$$((1+1))\n")
-        f.see(mut s, "the shell is back") { s => s.has("back-2") }
-
-        // A program that takes the whole screen, and gives it back.
-        f.kind(s, "clear; echo before; printf '\\033[?1049h\\033[2J\\033[H'; echo full; read x; printf '\\033[?1049l'\n")
-        f.see(mut s, "the whole screen") { s => s.vt.is_alt_screen() && s.has("full") }
-        assert !s.has("before")
-        f.kind(s, "\n")
-        f.see(mut s, "the screen before") { s => !s.vt.is_alt_screen() && s.has("before") }
-
-        // Another that is there at the same time knows nothing of this one's.
-        let t = f.pane(work)
-        assert f.shells().len() == 2
-        f.kind(t, "echo two\n")
-        f.see(mut t, "the other") { s => s.has("two\n") }
-        f.kind(t, "exit\n")
-        f.see(mut t, "its end") { s => s.ended }
-        assert f.shells().len() == 1
-
-        // What it started ends with it.
-        f.kind(s, "clear; sh -c 'echo $$$$ > pid; sleep 100'\n")
-        let at = std.path.join(work, "pid")
-        wait_for("it says its number") { => (agent.text_of_file(at) ?? "").ends_with("\n") }
-        let pid = (agent.text_of_file(at) ?? "").trim()
-        let _ = f.ok("shell.close", params([("shell", s.id.clone())]))
-        wait_for("it is gone") { => sh("/", "if ps -p $pid > /dev/null; then echo there; fi") == "" }
-        assert f.no("shell.write", params([("shell", s.id.clone()), ("data", "")])).contains("closed")
-        b.end(f)
+    // Its size, as far as a terminal goes.
+    assert server.cols_of(j("{'cols': 50}")) == 50 && server.rows_of(j("{'rows': 9}")) == 9
+    assert server.cols_of(j("{}")) == 80 && server.rows_of(j("{}")) == 24
+    assert server.cols_of(j("{'cols': 0}")) == 1 && server.rows_of(j("{'rows': 9000}")) == 500
+    // What is in front there, if it isn't the shell itself.
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        provide { Ps.Says } {
+            assert server.shell_runs(7, 7) == "" && server.shell_runs(0, 7) == ""
+            assert server.shell_runs(42, 7) == "sleep"
+            assert server.shell_runs(43, 7) == "a command"
+        }
     }
+    // What it writes comes to those who look on, byte for byte, with what a terminal is told in it.
+    let w = server.Written {}
+    let watchers: Vec<server.Watcher> = []
+    server.watched(mut watchers, w, 1)
+    let s = screen()
+    let said = "$$ pwd\r\n/w/work\r\nwide 漢字\r\n\x1b[?1049h\x1b[2J\x1b[Hfull\x1b[?1049l"
+    assert w.came(std.bytes.of_str(said).view_of())
+    // The hub is told once until it has looked.
+    assert !w.came(std.bytes.of_str("$$ ").view_of())
+    let (out, done) = server.said_by_shell("shell-1", mut w, mut watchers)
+    let _ = takes_in(mut s, mut watchers, 1, out)
+    assert !done && shows(s) == "$said$$ " && s.anew == 1 && !s.ended
+    assert w.came(std.bytes.of_str("x").view_of())
+    // Once it is over, and all have all of it, it is closed.
+    let _ = w.came(std.bytes.of_str("exit\r\n").view_of())
+    w.ends()
+    let (out, done) = server.said_by_shell("shell-1", mut w, mut watchers)
+    let _ = takes_in(mut s, mut watchers, 1, out)
+    assert done && s.ended && shows(s).ends_with("xexit\r\n")
 }
 
-@timeout(ms: 300000)
 test "a flood neither stops nor fills it" {
-    provide { rt.Real } {
-        let b = bare(.None)?
-        let f = front_at(b.home)
-        let s = f.pane(b.work)
-        f.kind(s, "yes 0123456789012345678901234567890123456789 | head -400000; echo over-$$((1+1))\n")
-        f.see(mut s, "the end of the flood") { s => s.has("over-2") }
-        // Nothing is left out for one who keeps up.
-        let lines: u64 = 0
-        for l in text.lines(std.text.from_utf8_lossy(s.all.view_of())) { if l.trim_end().ends_with("0123456789012345678901234567890123456789") { lines += 1 } }
-        check(lines == 400_000 && s.anew == 1, "$lines lines, ${s.anew} times anew")
-
-        // One who takes nothing holds the program up for a moment only, and then gets the end.
-        f.kind(s, "yes 01234567890123456789 | head -400000; echo > done; echo late-$$((1+1))\n")
-        let done = std.path.join(b.work, "done")
-        wait_for("the program is through") { => rt.exists(done) }
-        s.all = std.bytes.Bytes.new()
-        f.see(mut s, "the end of it") { s => s.has("late-2") }
-        check(s.anew == 2 && s.all.len() < 3 << 20, "${s.anew} times anew, ${s.all.len()} bytes")
-        // Stopping something that floods.
-        f.kind(s, "yes\n")
-        f.see(mut s, "another flood") { s => s.has("y\ny") }
-        f.kind(s, "\x03")
-        f.kind(s, "clear; echo free-$$((1+1))\n")
-        f.see(mut s, "the shell is free") { s => s.has("free-2") }
-        b.end(f)
+    let chunk = "0123456789012345678901234567890123456789\n".repeat(1000)
+    let w = server.Written {}
+    let watchers: Vec<server.Watcher> = []
+    server.watched(mut watchers, w, 1)
+    let s = screen()
+    let late: Option<(u64, u64)> = .None
+    // Nothing is left out for one who keeps up, who is never waited for.
+    for _ in 0..40 {
+        assert w.takes(mut late, 0)
+        let _ = w.came(std.bytes.of_str(chunk).view_of())
+        let (out, _) = server.said_by_shell("shell-1", mut w, mut watchers)
+        while takes_in(mut s, mut watchers, 1, out) > 0 { out = server.shell_pieces("shell-1", mut w, mut watchers) }
+        w.taken = server.taken_by(watchers, w.end)
     }
-}
+    let lines: u64 = 0
+    for l in text.lines(shows(s)) { if l == "0123456789012345678901234567890123456789" { lines += 1 } }
+    assert lines == 40_000 && s.anew == 1
 
-/// Hands on what comes to one port to another, and cuts the wire where the file `cut` is there.
-priv struct Wire { listener: u16, to: u16, cut: str, over: str }
-
-priv fn passes_on(l: std.os.Fd, w: Wire) needs { rt.World } {
-    let _ = try std.sys.Net.set_nonblocking(l, true)
-    while !rt.exists(w.over) {
-        let .Ok(a) = try std.sys.Net.accept(l) else { std.sys.Clock.sleep(std.time.millis(5)); continue }
-        let _ = try std.sys.Net.set_nonblocking(a, false)
-        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(w.to), .None)) is .Ok(b) {
-            // In pieces of time, to look for the file.
-            while !rt.exists(w.over) && !rt.exists(w.cut) { if !hands_on_for(a, b, 20 * rt.MILLI) { break } }
-            let _ = try std.sys.Fs.remove(w.cut)
-            std.sys.Net.close_quiet(move b)
+    // One who takes nothing holds the program up for a moment only, and what is kept stays small.
+    let now: u64 = 1000
+    let held: u64 = 0
+    let waits: u64 = 0
+    while held < 60 {
+        if w.takes(mut late, now) {
+            let _ = w.came(std.bytes.of_str(chunk).view_of())
+            let _ = server.said_by_shell("shell-1", mut w, mut watchers)
+            w.taken = server.taken_by(watchers, w.end)
+            held += 1
+        } else {
+            // Nothing makes room, and it isn't waited for any longer than that.
+            assert !w.takes(mut late, server.patient_until(now) - 1)
+            now = server.patient_until(now)
+            waits += 1
+            assert w.takes(mut late, now)
         }
-        std.sys.Net.close_quiet(move a)
     }
+    assert waits > 0 && w.len() <= 1_048_576 && server.patient_until(0) == 2 * rt.SECOND
+    let _ = w.came(std.bytes.of_str("late-2\n").view_of())
+    // Then it gets the end, from where what is kept begins.
+    let came: u64 = 0
+    let before = s.anew
+    for x in mut watchers { x.got = x.sent }
+    while true {
+        let out = server.shell_pieces("shell-1", mut w, mut watchers)
+        let n = takes_in(mut s, mut watchers, 1, out)
+        if n == 0 { break }
+        came += n
+    }
+    assert s.anew == before + 1 && came < 3 << 20 && shows(s).ends_with("late-2\n")
 }
 
-/// Hands on for so long. False once one of them is gone.
-priv fn hands_on_for(a: std.os.Fd, b: std.os.Fd, long: u64) -> bool needs { rt.World } {
-    let slot = std.sync.IoSlot.new()
-    let ways: Vec<std.sync.WaitSource> = []
-    for fd in [a.borrow(), b.borrow()] { if (try slot.io(fd, std.sys.Interest.of(.Readable))) is .Ok(x) { ways.push(x) } }
-    let until = std.sync.wait_clock_ns() + long
-    let there = ways.len() == 2
-    while there {
-        let which = (try rt.wait_any(mut slot, ways, .Some(until))).ok() ?? .None
-        if which is .None { break }
-        there = if which == .Some(0) { pass_piece(a, b) } else { pass_piece(b, a) }
-    }
-    let _ = try std.sync.IoSlot.close(move slot)
-    there
-}
-
-/// What a window far away takes in of a shell.
-priv fn Distant.see(mut d: Distant, mut p: Pane, what: str, fits: Pane -> bool) needs { rt.World } {
-    while !fits(p) {
-        let n = d.seen.len()
-        if !d.hear(PATIENCE) { testkit.stop<()>("$what: it never came. It shows:\n${p.text()}") }
-        if d.seen.len() == n { continue }
-        if takes(mut p, d.seen[n].1.event) is .Some(at) { let _ = d.ok("shell.got", serde.obj([("shell", serde.string(p.id)), ("at", serde.num(at))])) }
-    }
-}
-
-@timeout(ms: 180000)
 test "a shell outlives a cut" {
-    provide { rt.Real } {
-        let port = free_port()?
-        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
-        let between = std.sys.Net.local_port(l) ?? 0
-        let b = bare(.Some(port)) catch { e => testkit.stop(rt.io_text(e)) }
-        let near = front_at(b.home)
-        assert mode_of(std.path.join(b.home, "token")) == 0o600
-        let token = (agent.text_of_file(std.path.join(b.home, "token")) ?? "").trim()
-        // The wire goes through here, where it is cut.
-        let w = Wire { listener: between, to: port, cut: std.path.join(b.work, "cut"), over: std.path.join(b.work, "over") }
-        let crew = rt.Crew.new()
-        match std.sys.Thread.spawn((move l, w.clone()), rt.named("between"), { move x => let (l, w) = move x; passes_on(l, w); std.sys.Net.close_quiet(move l) }) {
-            .Ok(t) => crew.keep(move t)
-            .Err(e) => { let (l, _) = rt.arg_of(move e); std.sys.Net.close_quiet(move l); testkit.stop<()>("no thread") }
-        }
-        let f = distant(.Port { port: between, token })
-        let s = Pane.new(f.ok("shell.open", serde.obj([("cwd", serde.string(b.work)), ("cols", serde.num(60)), ("rows", serde.num(10))])).text("id").to_owned())
-        let _ = f.ok("shell.write", params([("shell", s.id.clone()), ("data", server.base64.encode("x=kept; for i in 1 2 3 4 5; do echo n$$i; sleep 0.3; done\n"))]))
-        f.see(mut s, "the first") { s => s.has("n1\n") }
-        let _ = try rt.write_into(w.cut, "")
-        f.see(mut s, "the last") { s => s.has("n5\n") }
-        check(f.cuts > 0, "the wire was never cut")
-        let _ = f.ok("shell.write", params([("shell", s.id.clone()), ("data", server.base64.encode("clear; echo $$x\n"))]))
-        f.see(mut s, "what it kept") { s => s.has("kept\n") }
-        assert s.anew == 1
-        // Another who opens it gets what was there. It is over once nobody has it any more.
-        let t = Pane.new(s.id)
-        let _ = near.ok("shell.watch", params([("shell", s.id.clone())]))
-        near.see(mut t, "what was there") { s => s.has("kept\n") }
-        f.end()
-        near.kind(t, "echo still\n")
-        near.see(mut t, "it is still there") { s => s.has("still\n") }
-        near.drop()
-        let near = front_at(b.home)
-        wait_for("it is over") { => near.shells().is_empty() }
-        let _ = try rt.write_into(w.over, "")
-        rt.Crew.end(move crew)
-        b.end(near)
+    let w = server.Written {}
+    let watchers: Vec<server.Watcher> = []
+    server.watched(mut watchers, w, 1)
+    let far = screen()
+    let _ = w.came(std.bytes.of_str("n1\n").view_of())
+    let out = server.shell_pieces("shell-1", mut w, mut watchers)
+    let _ = takes_in(mut far, mut watchers, 1, out)
+    // Its client comes back on another wire, and goes on where it was.
+    server.renumbered(mut watchers, 1, 5)
+    let _ = w.came(std.bytes.of_str("n2\nn3\n").view_of())
+    let out = server.shell_pieces("shell-1", mut w, mut watchers)
+    let _ = takes_in(mut far, mut watchers, 5, out)
+    assert shows(far) == "n1\nn2\nn3\n" && far.anew == 1
+    // Another who opens it gets what was there.
+    let near = screen()
+    server.watched(mut watchers, w, 2)
+    let out = server.shell_pieces("shell-1", mut w, mut watchers)
+    let _ = takes_in(mut near, mut watchers, 2, out)
+    assert shows(near) == "n1\nn2\nn3\n" && near.anew == 1
+    // It stays while somebody has it, and is over once nobody does.
+    assert server.lets_go(mut watchers, { p => p == 2 }) && watchers.map({ x => x.peer }) == [2]
+    assert !server.lets_go(mut watchers, { p => p == 2 })
+    assert server.lets_go(mut watchers, { _ => false }) && watchers.is_empty()
+}
+
+test "a played session keeps its steps only where the settings say so, as a real one does" {
+    for (said, keeps) in [("{}", true), ("{\"keep_steps\": false}", false)] {
+        let d = rt.Files.new()
+        d.put("/w/home/config.json", said.clone())
+        let p = Play.on(d)
+        let f = p.front()
+        let s = p.begin(f, p.new_session())
+        assert p.hub.at(s) is .Some(i) && p.hub.live[i].story.keeps == keeps
+        p.end(f)
     }
 }

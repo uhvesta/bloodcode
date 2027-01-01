@@ -1,0 +1,807 @@
+/// The Copilot runtime played by a value: it takes what the core asks of it and says what the real one
+/// says to that, in the same order. That it does is looked at in honest_tests.blood, against what
+/// scripts/tape.py wrote down of the real one.
+namespace agent.mock
+
+// ── What the model says ────────────────────────────────────────────────────────────────────
+
+/// One reply of the model, with the words of testkit.
+@derive(Eq, Show)
+pub struct Say {
+    priv text: str = ""
+    priv calls: Vec<(str, std.json.Value)> = []
+    priv named: Option<str> = .None
+    priv status: u64 = 0
+    priv tokens: u64 = 100
+    priv cached: u64 = 0
+    priv cost: Option<u64> = .None
+    /// The connection breaks after so many of its words.
+    priv cut: Option<u64> = .None
+    /// The model thinks for so many milliseconds first.
+    priv after: u64 = 0
+}
+
+pub fn says(whole: str) -> Say { Say { text: whole.clone() } }
+pub fn call(tool: str, args: std.json.Value) -> Say { says("").and_calls(tool, args) }
+pub fn bash(command: str) -> Say { call("bash", serde.obj([("command", serde.string(command))])) }
+pub fn of_server(server: str, tool: str, args: std.json.Value) -> Say { call("mcp", serde.obj([("server", serde.string(server)), ("tool", serde.string(tool)), ("args", args.clone())])) }
+
+pub fn Say.and_calls(s: Say, tool: str, args: std.json.Value) -> Say {
+    let out = s.clone()
+    out.calls.push((tool.clone(), args.clone()))
+    out
+}
+
+pub fn Say.fails_with(status: u64, message: str) -> Say { Say { status, ..says(message) } }
+pub fn Say.tokens(s: Say, tokens: u64) -> Say { Say { tokens, ..s.clone() } }
+pub fn Say.cached(s: Say, cached: u64) -> Say { Say { cached, ..s.clone() } }
+pub fn Say.costs(s: Say, milli: u64) -> Say { Say { cost: .Some(milli), ..s.clone() } }
+/// The headers and the first piece have none of its words, as in testkit.
+pub fn Say.cut_after(s: Say, words: u64) -> Say { Say { cut: .Some(words + 1), ..s.clone() } }
+pub fn Say.after(s: Say, ms: u64) -> Say { Say { after: ms, ..s.clone() } }
+/// Calls a tool with what isn't JSON.
+pub fn Say.garbled(s: Say, tool: str) -> Say { s.and_calls(tool, .Null) }
+pub fn Say.named(s: Say, name: str) -> Say { Say { named: .Some(name.clone()), ..s.clone() } }
+
+@derive(Eq, Show)
+pub struct Script { priv kinds: Vec<(str, Vec<Say>)> = [], priv rest: Vec<Say> = [] }
+
+pub fn Script.new(rest: Vec<Say>) -> Script { Script { rest: rest.clone() } }
+
+/// Replies for requests that hold `text` somewhere. The last one is said again and again.
+pub fn Script.when(s: Script, part: str, replies: Vec<Say>) -> Script {
+    let out = s.clone()
+    out.kinds.push((part.clone(), replies.clone()))
+    out
+}
+
+priv fn Script.next(mut s: Script, request: str) -> Say {
+    for i in 0..s.kinds.len() {
+        if !request.contains(s.kinds[i].0) { continue }
+        if s.kinds[i].1.is_empty() { return says("(nothing)") }
+        if s.kinds[i].1.len() == 1 { return s.kinds[i].1[0].clone() }
+        return s.kinds[i].1.remove(0) ?? says("(nothing)")
+    }
+    if s.rest.is_empty() { says("(the script is over)") } else { s.rest.remove(0) ?? says("") }
+}
+
+// ── The runtime ────────────────────────────────────────────────────────────────────────────
+
+/// What it says next.
+@derive(Eq, Show)
+pub enum Word {
+    Event { kind: str, id: str, data: std.json.Value }
+    Reply { ask: agent.Ask, result: Result<std.json.Value, str> }
+}
+
+/// What it keeps of a session.
+@derive(Eq, Show)
+pub struct Kept { kind: str, id: str, data: std.json.Value }
+
+/// A message that it was given, with what is attached to it.
+@derive(Eq, Show)
+priv struct Sent { id: str, text: str, with: Vec<std.json.Value> }
+
+/// How it is told of, with what the model gets instead of its text.
+priv fn Sent.event(m: Sent, delivery: str, instead: Option<str>) -> std.json.Value {
+    let out = serde.obj([("content", s(m.text)), ("delivery", s(delivery))])
+    if !m.with.is_empty() { serde.put_key(mut out, "attachments", serde.list(m.with.clone())) }
+    if instead is .Some(t) { serde.put_key(mut out, "transformedContent", s(t)) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+enum At { Asked, Runs, Over }
+
+/// What a hook says of calls in whose tool or arguments `of` stands: `deny`, `ask` or `allow`.
+@derive(Eq, Show)
+pub struct Hook { pub of: str, pub says: str, pub why: str = "" }
+
+/// `asks` is why a hook has the user asked about it.
+@derive(Eq, Show)
+struct Call { id: str, tool: str, args: std.json.Value, request: str, at: At, asks: Option<str> = .None }
+
+@derive(Eq, Show)
+priv struct Fork { id: str, past: Vec<Kept>, title: str }
+
+@derive(Eq, Show)
+pub struct Mock {
+    pub script: Script
+    pub system: str = ""
+    pub tools: std.json.Value = .Null
+    pub model: str = "scripted"
+    /// The effort that is asked for with each request, or none.
+    pub effort: str = ""
+    /// The calls that were at work when the runtime before this one died.
+    priv lost: Vec<str> = []
+    pub past: Vec<Kept> = []
+    /// Every request to the model.
+    pub asked: Vec<std.json.Value> = []
+    /// Nobody is at the provider's address any more.
+    pub gone: bool = false
+    pub hooks: Vec<Hook> = []
+    /// The calls that hooks were told of.
+    pub hooked: Vec<(str, std.json.Value)> = []
+    /// What the programs of the model's do, and the one that is at work.
+    pub programs: Vec<Program> = []
+    running: Option<Running> = .None
+    /// The copies that were made of this session.
+    priv forks: Vec<Fork> = []
+    priv out: Vec<Word> = []
+    priv ids: u64 = 0
+    calls: Vec<Call> = []
+    /// What goes in with the next step, and what begins a turn of its own, each with its name.
+    priv steering: Vec<Sent> = []
+    priv line: Vec<Sent> = []
+    /// What the pictures hold that were attached, by their paths, as the model gets them.
+    pub pictures: Vec<(str, str)> = []
+    priv works: bool = false
+    priv titled: str = ""
+    /// The next request goes back to the user's word, and not only to a tool's.
+    priv by_user: bool = false
+    /// It was stopped while a command ran, and how often it was asked about that. Its end is told late.
+    priv stopped: Option<u64> = .None
+    /// How often the model failed at this step, and whether a call was refused without a word.
+    priv failed: u64 = 0
+    priv refused: bool = false
+    priv limit: u64 = LIMIT
+    priv resumed: bool = false
+    /// What the model is thinking about: what it will say, and the call whose summary that is.
+    priv held: Option<(Say, Option<agent.Ask>)> = .None
+    /// A summary stands for what was kept, until that is cut off.
+    priv brief: Option<str> = .None
+    /// It forgot how long the prompt is, until the next step.
+    priv bare: bool = false
+    /// The model was another for the last message.
+    priv was: str = ""
+    /// It is another, and its tools weren't looked at yet.
+    priv other: bool = false
+}
+
+pub fn Mock.new(script: Script) -> Mock { Mock { script: script.clone() } }
+
+/// The same session on a runtime that was started anew.
+pub fn Mock.again(m: Mock) -> Mock {
+    if m.running is .Some(_) { agent.never<()>("nobody wrote down a runtime that dies while a program runs") }
+    // One that is stopped or closed ends its calls first.
+    let lost = m.lost.clone()
+    for c in m.calls { if c.at is .Runs { lost.push(c.id.clone()) } }
+    Mock { lost, effort: m.effort.clone(), script: m.script.clone(), asked: m.asked.clone(), hooks: m.hooks.clone(), hooked: m.hooked.clone(), programs: m.programs.clone(), pictures: m.pictures.clone(), model: m.model.clone(), past: m.past.clone(), ids: m.ids + 1000, resumed: true, titled: m.titled.clone(), was: m.was.clone() }
+}
+
+/// The text of the last message with this role in request `n`, or in the last one.
+pub fn Mock.last(m: Mock, role: str, n: Option<u64> = .None) -> str {
+    if m.asked.is_empty() { return "" }
+    let at = n ?? m.asked.len() - 1
+    if at >= m.asked.len() { return "" }
+    let said = ""
+    for one in serde.items_of(m.asked[at].under("messages")) {
+        if one.text("role") != role { continue }
+        let content = one.under("content")
+        said = content.as_str() ?? serde.encode(content)
+    }
+    said
+}
+
+fn Mock.name(mut m: Mock) -> str { m.ids += 1; "m${m.ids}" }
+
+/// Of what it says it keeps these.
+const KEPT: [str; 10] = ["user.message", "assistant.turn_start", "assistant.message", "tool.execution_start", "tool.execution_complete", "abort", "session.error", "session.model_change", "session.compaction_start", "session.compaction_complete"]
+
+fn Mock.tell(mut m: Mock, kind: str, data: std.json.Value) {
+    let id = m.name()
+    for k in KEPT { if k == kind { m.past.push(Kept { kind: kind.clone(), id: id.clone(), data: data.clone() }) } }
+    m.out.push(.Event { kind: kind.clone(), id, data: data.clone() })
+}
+
+priv fn Mock.reply(mut m: Mock, ask: agent.Ask, r: std.json.Value) { m.out.push(.Reply { ask: ask.clone(), result: .Ok(r.clone()) }) }
+
+fn s(whole: str) -> std.json.Value { serde.string(whole) }
+priv fn no() -> std.json.Value { serde.obj([]) }
+priv fn info(kind: str) -> std.json.Value { serde.obj([("infoType", s(kind))]) }
+
+/// What it says as soon as a session is open.
+pub fn Mock.opens(mut m: Mock) {
+    if m.resumed { m.tell("session.resume", no()) }
+    m.tell("session.managed_settings_resolved", no())
+    m.tell("session.info", info("configuration"))
+    if m.titled != "" { m.tell("session.title_changed", serde.obj([("title", s(m.titled))])) }
+}
+
+/// The core asks something of it.
+pub fn Mock.hears(mut m: Mock, c: agent.Outgoing) {
+    let p = c.params
+    match c.method {
+        "session.model.getCurrent" => m.reply(c.ask, serde.obj([("modelId", s("byok/${m.model}"))]))
+        "session.send" => {
+            let id = m.name()
+            let said = Sent { id: id.clone(), text: p.text("prompt").to_owned(), with: serde.items_of(p.under("attachments")) }
+            m.reply(c.ask, serde.obj([("messageId", s(id))]))
+            if m.works { if p.text("mode") == "immediate" { m.steering.push(said) } else { m.line.push(said) } }
+            else { m.tells_of_lost(); m.begin(said) }
+        }
+        "session.queue.withdrawMessage" => {
+            let (id, was) = (p.text("messageId").to_owned(), m.steering.len() + m.line.len())
+            m.steering.retain { x => x.id != id }
+            m.line.retain { x => x.id != id }
+            m.reply(c.ask, serde.obj([("removed", serde.flag(m.steering.len() + m.line.len() < was)), ("interrupted", serde.flag(false))]))
+        }
+        "session.queue.appendSteering" => {
+            let there = false
+            for i in 0..m.steering.len() {
+                if m.steering[i].id == p.text("messageId") && m.steering[i].text == p.text("expectedPrompt") { m.steering[i].text.push("\n\n${p.text("prompt")}"); m.steering[i].with.append_move(serde.items_of(p.under("attachments"))); there = true }
+            }
+            m.reply(c.ask, serde.obj([("updated", serde.flag(there))]))
+        }
+        "session.queue.pendingItems" => {
+            if !m.steering.is_empty() || !m.line.is_empty() { return agent.never("nobody wrote down how the runtime tells what it still has") }
+            m.reply(c.ask, serde.obj([("items", serde.list([])), ("steeringMessages", serde.list([])), ("inFlightSteeringCount", serde.num(0))]))
+        }
+        "session.abort" => m.abort(c.ask)
+        "session.history.abortManualCompaction" => {
+            let .Some((_, .Some(ask))) = std.mem.replace(mut m.held, .None) else { return agent.never("nobody wrote down what it says where it makes no summary") }
+            m.tell("session.compaction_complete", serde.obj([("success", serde.flag(false)), ("error", s("Compaction Cancelled")), ("preCompactionTokens", serde.num(m.all_tokens()))]))
+            m.reply(c.ask, serde.obj([("aborted", serde.flag(true))]))
+            m.out.push(.Reply { ask, result: .Err("Request session.history.compact failed with message: Compaction Cancelled") })
+        }
+        "sessions.fork" => {
+            let (to, id) = (p.text("toEventId"), "00000000-0000-4000-8000-${100_000_000_000 + m.ids}")
+            let past = m.past.clone()
+            // As recorded ("taped: a name with quotes is refused").
+            let name = p.text("name")
+            let bad = if name.contains("\"") { "double quotes" } else if is_hidden(name) { "control characters" } else { "" }
+            if bad != "" { return m.out.push(.Reply { ask: c.ask.clone(), result: .Err("Request sessions.fork failed with message: Session name must not contain $bad") }) }
+            if to != "" { if past.find_index({ e => e.id == to }) is .Some(i) { past.truncate(i) } else { return agent.never("nobody wrote down how a copy fails") } }
+            m.forks.push(Fork { id: id.clone(), past, title: p.text("name").to_owned() })
+            m.tell("session.info", info("fork"))
+            m.reply(c.ask, serde.obj([("sessionId", s(id)), ("name", p.under("name"))]))
+        }
+        "session.metadata.isProcessing" => {
+            if m.stopped is .Some(n) { if n == 0 { m.stopped = .Some(1) } else { m.is_idle(true) } }
+            m.reply(c.ask, serde.obj([("processing", serde.flag(m.works))]))
+        }
+        "session.tools.initializeAndValidate" => {
+            if std.mem.replace(mut m.other, false) { m.tell("session.info", info("configuration")) }
+            m.reply(c.ask, no())
+        }
+        "session.metadata.contextInfo" => {
+            let (system, tools, talk) = (tokens_of(m.system), tokens_of(serde.encode(m.tools)) / 2, m.size())
+            let all = [("modelName", s("byok/${m.model}")), ("systemTokens", serde.num(system)), ("conversationTokens", serde.num(talk)), ("toolDefinitionsTokens", serde.num(tools)), ("mcpToolsTokens", serde.num(0)),
+                ("totalTokens", serde.num(system + talk + tools)), ("promptTokenLimit", serde.num(LIMIT)), ("compactionThreshold", serde.num(121600)), ("limit", serde.num(LIMIT)), ("bufferTokens", serde.num(2560))]
+            m.reply(c.ask, serde.obj([("contextInfo", serde.obj(all.to_vec()))]))
+        }
+        "session.getMessages" => m.reply(c.ask, serde.obj([("events", serde.list(m.told()))]))
+        "session.ui.ephemeralQuery" => {
+            // It goes with a prompt of its own, and with no tools.
+            let (system, tools) = (std.mem.replace(mut m.system, OWN_PROMPT.clone()), std.mem.replace(mut m.tools, .Null))
+            let say = m.ask(.Some(p.text("question").to_owned()))
+            m.system = system
+            m.tools = tools
+            m.reply(c.ask, serde.obj([("answer", s(say.text))]))
+        }
+        "session.history.compact" => {
+            m.tell("session.compaction_start", no())
+            let say = m.ask(.Some("$SUM_UP\n\n${p.text("customInstructions")}"))
+            if say.after > 0 { m.held = .Some((say, .Some(c.ask.clone()))) } else { m.sums(say, c.ask) }
+        }
+        "session.history.truncate" => {
+            if m.past.find_index({ e => e.id == p.text("eventId") }) is .Some(i) { m.past.truncate(i) }
+            m.brief = .None
+            m.bare = true
+            m.tell("session.snapshot_rewind", no())
+            m.reply(c.ask, serde.obj([("eventsRemoved", serde.num(1))]))
+        }
+        "session.history.importConversation" => {
+            let events = serde.items_of(p.under("events"))
+            if events.any({ e => is_of_program(e.under("data").text("toolCallId")) }) { return agent.never("nobody wrote down what it makes of a call of a program that is put back") }
+            for i in 0..events.len() { m.tell(events[i].text("type").to_owned(), events[i].under("data")) }
+            m.reply(c.ask, .Null)
+        }
+        "session.sendMessages" => {
+            let all = p.list("messages")
+            if all.len() > 1 { return agent.never("nobody wrote down what several messages at once do") }
+            if all.is_empty() {
+                m.works = true
+                m.by_user = false
+                return m.reply(c.ask, serde.obj([("messageIds", serde.list([]))]))
+            }
+            let id = m.name()
+            m.reply(c.ask, serde.obj([("messageIds", serde.list([s(id)]))]))
+            m.begin(Sent { id, text: all[0].text("prompt").to_owned(), with: [] })
+        }
+        "session.model.switchTo" => {
+            let was = std.mem.replace(mut m.model, agent.plain_model(p.text("modelId").to_owned()))
+            m.was = was.clone()
+            m.effort = p.text("reasoningEffort").to_owned()
+            m.other = true
+            m.tell("session.model_change", serde.obj([("newModel", s("byok/${m.model}")), ("previousModel", s("byok/$was")), ("reasoningEffort", p.under("reasoningEffort"))]))
+            m.reply(c.ask, serde.obj([("status", s("applied")), ("modelId", s("byok/${m.model}"))]))
+        }
+        _ => agent.never("nobody wrote down what the runtime says to ${c.method}")
+    }
+}
+
+/// With the first message it says what became of the calls whose end was never written down.
+priv fn Mock.tells_of_lost(mut m: Mock) {
+    let lost = std.mem.take(mut m.lost)
+    if lost.is_empty() { return }
+    for id in lost { m.fails(id, INTERRUPTED, "interrupted", "") }
+    m.tell("session.warning", serde.obj([("warningType", s("interrupted_tools")), ("message", s("${lost.len()} tool call(s) had no recorded result at resume. Files or other state may be partially changed. Completed tool results were retained; unresolved operations were not automatically retried. Verify the current state before continuing."))]))
+}
+
+const INTERRUPTED: str = "Tool execution was interrupted before a result was recorded. Its effects may be absent, partial, or already complete, and other tools may have completed successfully. Check the current state before retrying; do not assume success or replay this operation blindly."
+
+/// The summary that `ask` wanted is there.
+priv fn Mock.sums(mut m: Mock, say: Say, ask: agent.Ask) {
+    let before = m.all_tokens()
+    if say.status != 0 {
+        let why = "${say.status} ${say.text}"
+        m.tell("session.compaction_complete", serde.obj([("success", serde.flag(false)), ("error", s(why)), ("preCompactionTokens", serde.num(before))]))
+        return m.out.push(.Reply { ask: ask.clone(), result: .Err("Request session.history.compact failed with message: $why") })
+    }
+    let used = serde.obj([("model", s(m.model)), ("requestCount", serde.num(1)), ("inputTokens", serde.num(say.tokens)), ("outputTokens", serde.num(10)), ("cacheReadTokens", serde.num(say.cached)), ("cacheWriteTokens", serde.num(0))])
+    if say.cost is .Some(n) { serde.put_key(mut used, "copilotUsage", serde.obj([("totalNanoAiu", serde.num(n * 1_000_000))])) } else { serde.put_key(mut used, "aiCreditsStatus", s("unavailable")) }
+    m.tell("session.compaction_complete", serde.obj([("success", serde.flag(true)), ("summaryContent", s(say.text)), ("compactionTokensUsed", used), ("preCompactionTokens", serde.num(before)), ("postCompactionTokens", serde.num(tokens_of(say.text) + tokens_of(serde.encode(m.tools)) / 2))]))
+    m.brief = .Some(say.text.clone())
+    m.usage()
+    m.reply(ask, serde.obj([("success", serde.flag(true)), ("summaryContent", s(say.text))]))
+}
+
+/// All that it keeps, as it tells it.
+priv fn Mock.told(m: Mock) -> Vec<std.json.Value> {
+    let out = [serde.obj([("type", s("session.start")), ("id", s("m0")), ("data", no())])].to_vec()
+    for e in m.past { out.push(serde.obj([("type", s(e.kind)), ("id", s(e.id)), ("timestamp", s(NOW)), ("data", e.data.clone())])) }
+    out
+}
+
+priv fn Mock.begin(mut m: Mock, sent: Sent) {
+    let said = sent.text.clone()
+    m.works = true
+    m.by_user = true
+    m.stopped = .None
+    if m.titled == "" { m.titled = said.clone(); m.tell("session.title_changed", serde.obj([("title", s(said))])) }
+    let changed = if m.was == "" || m.was == m.model { "" } else { "<tools_changed_notice>\nThe model has been switched from ${m.was} to ${m.model}.\n</tools_changed_notice>\n\n" }
+    m.was = ""
+    let shown = if sent.with.is_empty() { "" } else { "\n\n<system_reminder>\nThe user mentioned images and they have been attached to this message in the order they were mentioned.\n</system_reminder>" }
+    m.tell("user.message", sent.event("idle", .Some("<current_datetime>$NOW</current_datetime>\n\n$changed$said$shown")))
+}
+
+const OWN_PROMPT: str = "(the runtime's own prompt for a question on the side)"
+const NOW: str = "2026-01-01T00:00:00.000Z"
+const LIMIT: u64 = 128_000
+const LATER: u64 = 430
+/// What it takes a picture for, in tokens.
+const PICTURE: u64 = 1180
+const SUM_UP: str = "Please create a detailed summary of the conversation so far. The history is being compacted so moving forward, all conversation history will be removed and you'll only have this summary to work from. Be sure to make note of the user's explicit requests, your actions, and any key technical details.\n\nThe summary should include the following parts:\n1. <overview> - high-level summary of goals and approach"
+
+priv fn Mock.is_idle(mut m: Mock, aborted: bool) {
+    m.works = false
+    m.stopped = .None
+    m.failed = 0
+    let d = serde.obj([("mode", s("interactive"))])
+    if aborted { serde.put_key(mut d, "aborted", serde.flag(true)) }
+    m.tell("session.idle", d)
+}
+
+priv fn Mock.is_cut(mut m: Mock) {
+    m.tell("abort", serde.obj([("reason", s("user_initiated"))]))
+    m.tell("session.info", info("cancellation"))
+}
+
+priv fn Mock.abort(mut m: Mock, ask: agent.Ask) {
+    if !m.works && !m.out.any({ w => w is .Event { .. } }) { return m.reply(ask, done()) }
+    // An answer that nobody heard the end of wasn't given.
+    let unheard: Vec<str> = []
+    for w in m.out { if w is .Event { kind, id, .. } && kind == "assistant.message" { unheard.push(id.clone()) } }
+    m.past.retain { k => !unheard.contains(k.id) }
+    // Nobody hears any more what it was about to say, but what was asked has its answer.
+    m.out.retain { w => w is .Reply { .. } }
+    m.is_cut()
+    let runs = false
+    for c in std.mem.take(mut m.calls) {
+        if c.at is .Runs { runs = true }
+        if c.at is .Asked { m.tell("permission.completed", serde.obj([("requestId", s(c.request)), ("toolCallId", s(c.id)), ("result", serde.obj([("kind", s("cancelled"))]))])) }
+    }
+    m.steering = []
+    m.held = .None
+    m.running = .None
+    m.works = false
+    m.reply(ask, done())
+    if runs { m.stopped = .Some(0) } else { m.is_idle(true) }
+}
+
+priv fn done() -> std.json.Value { serde.obj([("success", serde.flag(true))]) }
+
+/// The call `i` goes to whoever has its tool.
+priv fn Mock.runs(mut m: Mock, i: u64) {
+    m.calls[i].at = .Runs
+    if m.calls[i].tool == "run_program" { return m.begins_program(i) }
+    m.tell("external_tool.requested", serde.obj([("requestId", s(m.name())), ("toolCallId", s(m.calls[i].id)), ("toolName", s(m.calls[i].tool)), ("arguments", m.calls[i].args.clone())]))
+}
+
+/// Asks the hooks about the call `i`. Whether that settled it.
+priv fn Mock.asks_hooks(mut m: Mock, i: u64) -> bool {
+    if m.hooks.is_empty() { return false }
+    if m.calls.len() > 1 && m.running is .None { return agent.never("nobody wrote down how hooks see several calls at once") }
+    let (id, tool, args) = (m.calls[i].id.clone(), m.calls[i].tool.clone(), m.calls[i].args.clone())
+    m.hooked.push((tool.clone(), args.clone()))
+    let whole = "$tool ${serde.encode(args)}"
+    let .Some(at) = m.hooks.find_index({ h => whole.contains(h.of) }) else { return false }
+    let h = m.hooks[at].clone()
+    match h.says {
+        "deny" => {
+            m.calls[i].at = .Over
+            m.fails(id, "Denied by preToolUse hook: ${h.why}", "denied", "")
+        }
+        "ask" => {
+            m.calls[i].asks = .Some(h.why.clone())
+            let what = serde.obj([("kind", s("hook")), ("toolCallId", s(id)), ("toolName", s(tool)), ("toolArgs", args), ("hookMessage", s(h.why)), ("workingDirectory", s("/w/work"))])
+            m.tell("permission.requested", serde.obj([("requestId", s(m.calls[i].request)), ("permissionRequest", what)]))
+        }
+        "allow" => m.runs(i)
+        _ => return agent.never("a hook says deny, ask or allow")
+    }
+    true
+}
+
+/// Whether the call of this question may go on.
+pub fn Mock.permit(mut m: Mock, request: str, yes: bool, why: str) {
+    let .Some(i) = m.calls.find_index({ c => c.request == request && c.at is .Asked }) else { return }
+    let id = m.calls[i].id.clone()
+    let how = serde.obj([("kind", s(if yes { "approved" } else { "denied-interactively-by-user" }))])
+    if !yes && why != "" { serde.put_key(mut how, "feedback", s(why)) }
+    m.tell("permission.completed", serde.obj([("requestId", s(request)), ("toolCallId", s(id)), ("result", how)]))
+    m.reply(.Other, done())
+    if yes { return m.runs(i) }
+    m.calls[i].at = .Over
+    // The turn goes on after a no to what a hook asks.
+    if m.calls[i].asks.clone() is .Some(hook) {
+        let words = if why == "" { "" } else { ". The user provided the following feedback: $why" }
+        return m.fails(id, "Denied by user via preToolUse hook prompt: $hook$words", "denied", "")
+    }
+    if why == "" && m.running is .Some(_) { return agent.never("nobody wrote down a no without a word to a call of a program") }
+    if why == "" { m.refused = true; return m.fails(id, "The user rejected this tool call.", "rejected", "") }
+    // The others that nobody answered yet go with it.
+    let others = [k for k in 0..m.calls.len() if m.calls[k].at is .Asked]
+    for k in others {
+        m.calls[k].at = .Over
+        m.tell("permission.completed", serde.obj([("requestId", s(m.calls[k].request)), ("toolCallId", s(m.calls[k].id)), ("result", serde.obj([("kind", s("cancelled"))]))]))
+    }
+    m.fails(id, "The user rejected this tool call. User feedback: $why", "denied", "")
+    for k in others {
+        m.fails(m.calls[k].id.clone(), "This tool call was not run because the user rejected another tool call in the same batch. User feedback: $why\nRe-plan with the user's response in mind before retrying this call.", "denied", "")
+    }
+}
+
+/// A call came to nothing. The model reads `more` where there is any.
+priv fn Mock.fails(mut m: Mock, id: str, why: str, code: str, more: str) {
+    let d = serde.obj([("toolCallId", s(id)), ("success", serde.flag(false)), ("error", serde.obj([("message", s(why)), ("code", s(code))]))])
+    if more != "" { serde.put_key(mut d, "result", serde.obj([("content", s(more))])) }
+    m.tell("tool.execution_complete", m.ending(id, d))
+    m.ended(id, code, why)
+}
+
+/// What the tool of this call gave, and how that went.
+pub fn Mock.gives(mut m: Mock, call: str, how: str, said: str, pictures: Vec<std.json.Value>) {
+    let .Some(i) = m.calls.find_index({ c => c.id == call && c.at is .Runs }) else { return }
+    m.calls[i].at = .Over
+    m.reply(.Other, done())
+    if how == "failure" {
+        if !pictures.is_empty() { return agent.never("nobody wrote down what becomes of the pictures of a call that failed") }
+        return m.fails(call, said, "failure", "")
+    }
+    if how == "denied" { return m.fails(call, said, "denied", "") }
+    if how != "success" { return agent.never("nobody wrote down what the runtime makes of a result that is $how") }
+    let gave = serde.obj([("content", s(said)), ("detailedContent", s(said))])
+    if !pictures.is_empty() { serde.put_key(mut gave, "binaryResultsForLlm", serde.list(pictures.clone())) }
+    m.tell("tool.execution_complete", m.ending(call, serde.obj([("toolCallId", s(call)), ("success", serde.flag(true)), ("result", gave)])))
+    m.ended(call, how, said)
+}
+
+/// How long the model thinks before it says anything.
+pub fn Mock.thinks(m: Mock) -> Option<u64> { if m.held is .Some(h) { .Some(h.0.after) } else { .None } }
+
+/// The copy `id` on a runtime that was started anew.
+pub fn Mock.forked(m: Mock, id: str) -> Mock {
+    for f in m.forks { if f.id == id { return Mock { past: f.past.clone(), titled: f.title.clone(), ..m.again() } } }
+    agent.never("there is no copy $id")
+}
+
+/// It has thought about it.
+pub fn Mock.wakes(mut m: Mock) {
+    let .Some((say, ask)) = std.mem.replace(mut m.held, .None) else { return }
+    if ask is .Some(a) { m.sums(say, a) } else { m.answers(say) }
+}
+
+/// What a second model says, in a session that is gone afterwards, and what the runtime says that took.
+pub fn Mock.aside(mut m: Mock, model: str, system: str, question: str) -> (str, std.json.Value) {
+    let request = serde.obj([("model", s(model)), ("messages", serde.list([message("system", s(system)), message("user", s(question))]))])
+    m.asked.push(request.clone())
+    let say = m.script.next(serde.encode(request))
+    if say.status != 0 || say.cut is .Some(_) { return agent.never("nobody wrote down how a second model fails") }
+    (say.text.clone(), took(say, model, "user"))
+}
+
+/// The next that it says, or nothing while it waits for somebody.
+pub fn Mock.next(mut m: Mock) -> Option<Word> {
+    if m.out.is_empty() && m.works && m.held is .None && m.calls.all({ c => c.at is .Over }) {
+        if m.refused { m.refused = false; m.calls = []; m.is_cut(); m.is_idle(true) } else { m.step() }
+    }
+    if m.out.is_empty() && m.stopped is .Some(_) { m.is_idle(true) }
+    if m.out.is_empty() && !m.works && !m.line.is_empty() { if (try m.line.remove(0)) is .Ok(said) { m.begin(said) } }
+    (try m.out.remove(0)).ok()
+}
+
+/// One request to the model, and what comes of it.
+priv fn Mock.step(mut m: Mock) {
+    m.calls = []
+    m.bare = false
+    if m.failed == 0 { m.tell("assistant.turn_start", no()) }
+    m.usage()
+    for said in std.mem.take(mut m.steering) {
+        m.by_user = true
+        m.tell("user.message", said.event("steering", .None))
+    }
+    let say = if m.gone { Say.fails_with(NOBODY, "") } else { m.ask(.None) }
+    if say.after > 0 { m.held = .Some((say, .None)) } else { m.answers(say) }
+}
+
+/// What the runtime says that an answer took.
+priv fn took(say: Say, model: str, initiator: str) -> std.json.Value {
+    let used = serde.obj([("model", s(model)), ("inputTokens", serde.num(say.tokens)), ("outputTokens", serde.num(10)), ("cacheReadTokens", serde.num(say.cached)), ("cacheWriteTokens", serde.num(0)), ("initiator", s(initiator))])
+    if say.cost is .Some(n) { serde.put_key(mut used, "copilotUsage", serde.obj([("tokenDetails", serde.list([])), ("totalNanoAiu", serde.num(n * 1_000_000))])) }
+    used
+}
+
+priv fn Mock.answers(mut m: Mock, say: Say) {
+    if say.status != 0 { return m.trouble(say) }
+    let words = words_of(say.text)
+    if say.cut is .Some(n) { words.truncate(n) }
+    for w in words { m.tell("assistant.message_delta", serde.obj([("deltaContent", s(w))])) }
+    if say.cut is .Some(_) { return m.trouble(say) }
+    m.failed = 0
+    let used = took(say, m.model, if m.by_user { "user" } else { "agent" })
+    m.by_user = false
+    m.tell("assistant.usage", used)
+    let asks: Vec<std.json.Value> = []
+    let named = say.named ?? "call_${m.asked.len()}"
+    for i in 0..say.calls.len() {
+        let (tool, args) = (say.calls[i].0.clone(), say.calls[i].1.clone())
+        let id = "${named}_$i"
+        asks.push(titled(tool, serde.obj([("toolCallId", s(id)), ("name", s(tool)), ("arguments", if args.is_null() { no() } else { args.clone() })])))
+        m.calls.push(Call { id, tool, args, request: m.name(), at: .Asked })
+    }
+    m.tell("assistant.message", serde.obj([("content", s(say.text)), ("toolRequests", serde.list(asks))]))
+    if say.text == "" && m.calls.is_empty() {
+        m.tell("session.error", serde.obj([("errorType", s("query")), ("errorCode", s("empty_turn")), ("message", s("No response was returned. Send your message again to retry."))]))
+        return m.is_idle(false)
+    }
+    if m.calls.is_empty() { return if m.steering.is_empty() { m.is_idle(false) } }
+    for c in m.calls { m.tell("tool.execution_start", serde.obj([("toolCallId", s(c.id)), ("toolName", s(c.tool)), ("arguments", if c.args.is_null() { no() } else { c.args.clone() })])) }
+    for i in 0..m.calls.len() {
+        let (id, tool, args) = (m.calls[i].id.clone(), m.calls[i].tool.clone(), m.calls[i].args.clone())
+        if m.no_sense(tool, args) is .Some((why, more)) {
+            m.calls[i].at = .Over
+            m.fails(id, why, "failure", more)
+            continue
+        }
+        m.asks(i)
+    }
+}
+
+/// Asks the hooks about the call `i`, and where they don't settle it the session.
+fn Mock.asks(mut m: Mock, i: u64) {
+    if agent.is_one_of(m.calls[i].tool, ["grep", "glob"]) { return agent.never("nobody plays a search of the runtime's own") }
+    if m.asks_hooks(i) { return }
+    let (id, tool, args, request) = (m.calls[i].id.clone(), m.calls[i].tool.clone(), m.calls[i].args.clone(), m.calls[i].request.clone())
+    let what = serde.obj([("kind", s("custom-tool")), ("toolCallId", s(id)), ("toolName", s(tool)), ("args", args)])
+    m.tell("permission.requested", serde.obj([("requestId", s(request)), ("permissionRequest", what)]))
+}
+
+/// Why a call can't even be asked about, in short and as the model reads it.
+priv fn Mock.no_sense(m: Mock, tool: str, args: std.json.Value) -> Option<(str, str)> {
+    if args.is_null() {
+        let why = "Unterminated string in JSON at position 15 (line 1 column 16)"
+        return .Some((why, "The arguments for the tool call '$tool' were not valid JSON. The arguments have been cleared. Arguments: {\"command\": \"ls. JSON parse error: $why"))
+    }
+    let names: Vec<str> = []
+    for t in serde.items_of(m.tools) {
+        let f = t.under("function")
+        names.push(f.text("name").to_owned())
+        if f.text("name") != tool { continue }
+        for need in serde.texts_of(f.under("parameters").under("required")) {
+            if args.get_view(need) is .None {
+                let (why, schema) = ("issing required arguments", serde.encode(copilot.sorted(f.under("parameters"))))
+                return .Some(("M$why: $need", "Invalid input: m$why for tool '$tool': $need. Call the tool again with every required argument. Its parameters schema is: $schema"))
+            }
+        }
+        return .None
+    }
+    let why = "Tool '$tool' does not exist."
+    .Some((why, "$why Available tools that can be called are ${std.text.join(names, ", ")}."))
+}
+
+priv fn is_hidden(name: str) -> bool {
+    for c in name.chars() { if c < 32 || c >= 127 && c < 160 { return true } }
+    false
+}
+
+/// The status that stands for an address at which nobody listens, which has none.
+const NOBODY: u64 = 1000
+
+/// The model failed: whether it is asked again, or what is said of it.
+priv fn Mock.trouble(mut m: Mock, say: Say) {
+    let status = say.status
+    m.failed += 1
+    let d = no()
+    if status == 0 { serde.put_key(mut d, "transportErrorKind", s("connection_reset")) }
+    else if status == NOBODY { serde.put_key(mut d, "transportErrorKind", s("connection_refused")) }
+    else { serde.put_key(mut d, "statusCode", serde.num(status)) }
+    m.tell("model.call_failure", d)
+    let (reason, most): (str, u64) = match status {
+        0 => ("streaming_error", 5)
+        401 => ("transient_auth_error", 2)
+        413 => ("forced_compaction", 1)
+        400 | 402 | 404 => ("", 0)
+        429 => ("rate_limit", 1)
+        500 | 529 => ("api_error", 5)
+        NOBODY => ("connection_refused", 5)
+        _ => agent.never("nobody wrote down what the runtime does about $status")
+    }
+    if status == 429 && m.failed > most {
+        // From then on it waits without a word. The end of that is a minute away, and isn't written down.
+        m.held = .Some((Say.fails_with(LATER, "").after(60_000), .None))
+        return
+    }
+    if m.failed <= most {
+        m.tell("assistant.turn_retry", serde.obj([("reason", s(reason))]))
+        if status != 429 { m.tell("session.info", info("model_retry")) }
+        // What was heard of it is the agent's own.
+        if status == 0 { m.by_user = false }
+        if status != 413 { return }
+        // It sums the conversation up where there is more of it than this.
+        m.limit = LIMIT / 10 * 9
+        m.usage()
+        assert m.past.len() <= 2
+    }
+    let (kind, why) = match status {
+        0 => ("query", "Failed to get response from the AI model; retried 5 times (total retry wait time: 1.00 seconds) Last error: Failed native model HTTP request: error decoding response body: error reading a body from connection: Connection reset by peer (os error 54) [ECONNRESET]")
+        401 => ("authentication", "Authentication failed with provider at http://127.0.0.1:1/v1 (HTTP 401).\n  Check your COPILOT_PROVIDER_API_KEY, COPILOT_PROVIDER_API_KEY_COMMAND, or COPILOT_PROVIDER_BEARER_TOKEN.")
+        404 => ("query", "Model '${m.model}' not found on provider at http://127.0.0.1:1/v1 (HTTP 404).\n  Check that the model is available on your provider.")
+        413 => ("query", "The provider rejected the prompt as too long, but automatic recovery could not reduce it. Reduce context before retrying.")
+        400 | 402 => ("query", "$status ${say.text}")
+        NOBODY => ("query", "Could not connect to local model provider at http://127.0.0.1:1/v1.\n  Check that the service is running and the port is correct.")
+        _ => ("query", "Failed to get response from the AI model; retried 5 times (total retry wait time: 1.00 seconds) Last error: $status ${say.text}")
+    }
+    let e = serde.obj([("errorType", s(kind)), ("message", s(why))])
+    if status != 0 && status != 413 && status != NOBODY { serde.put_key(mut e, "statusCode", serde.num(status)) }
+    m.tell("session.error", e)
+    m.is_idle(false)
+}
+
+/// How many tokens that is, or nearly: three digits are one, and about five letters.
+pub fn tokens_of(whole: str) -> u64 {
+    let (n, letters, digits): (u64, u64, u64) = (0, 0, 0)
+    for b in std.bytes.of_str(whole) {
+        if b >= '0' && b <= '9' { if digits % 3 == 0 { n += 1 }; digits += 1; letters = 0; continue }
+        digits = 0
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { if letters % 7 == 0 { n += 1 }; letters += 1; continue }
+        letters = 0
+        if b != ' ' { n += 1 }
+    }
+    n
+}
+
+priv fn Mock.size(m: Mock) -> u64 {
+    let n: u64 = 0
+    if m.brief is .Some(t) {
+        // What the user said stands beside it.
+        for e in m.past { if e.kind == "user.message" { n += tokens_of(e.data.text("content")) } }
+        return n + tokens_of(t) + 50
+    }
+    for t in m.talk() {
+        n += 4
+        if t.get_view("content") is .Some(.Str(t)) { n += tokens_of(t) }
+        // Those of the user count, and those that a tool gave don't.
+        for part in t.list("content") { n += tokens_of(part.text("text")) + (if part.text("text").starts_with("Image file at path") || part.text("text").starts_with("Attached image") { PICTURE } else { 0 }) }
+        if t.get_view("tool_calls") is .Some(c) { n += tokens_of(serde.encode(c)) / 2 }
+    }
+    n
+}
+
+priv fn Mock.all_tokens(m: Mock) -> u64 { (if m.bare { 0 } else { tokens_of(m.system) }) + tokens_of(serde.encode(m.tools)) / 2 + m.size() }
+
+priv fn Mock.usage(mut m: Mock) {
+    m.tell("session.usage_info", serde.obj([("tokenLimit", serde.num(m.limit)), ("currentTokens", serde.num(m.all_tokens()))]))
+}
+
+priv fn message(role: str, said: std.json.Value) -> std.json.Value { serde.obj([("role", s(role)), ("content", said.clone())]) }
+
+/// The conversation as the model gets it, from what is kept.
+pub fn Mock.talk(m: Mock) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for e in m.past {
+        if e.kind == "user.message" { out.push(message("user", m.content_of(e.data))) }
+        if e.kind != "assistant.message" { continue }
+        let calls = e.data.list("toolRequests")
+        if calls.is_empty() { if e.data.text("content") != "" { out.push(message("assistant", e.data.under("content"))) }; continue }
+        let asks: Vec<std.json.Value> = []
+        for c in calls { asks.push(serde.obj([("id", c.under("toolCallId")), ("type", s("function")), ("function", serde.obj([("name", c.under("name")), ("arguments", s(serde.encode(c.under("arguments"))))]))])) }
+        let mine = message("assistant", if e.data.text("content") == "" { .Null } else { e.data.under("content") })
+        serde.put_key(mut mine, "tool_calls", serde.list(asks))
+        out.push(mine)
+        for c in calls { out.push(serde.obj([("role", s("tool")), ("tool_call_id", c.under("toolCallId")), ("content", s(m.gave(e.id, c.text("toolCallId"))))])) }
+        // A tool's answer has no room for pictures, so they come as the user's.
+        let shown: Vec<std.json.Value> = []
+        for c in calls {
+            for p in m.pictures_of(e.id, c.text("toolCallId")) {
+                shown.push(serde.obj([("type", s("text")), ("text", p.under("description"))]))
+                shown.push(serde.obj([("type", s("image_url")), ("image_url", serde.obj([("url", s("data:${p.text("mimeType")};base64,${p.text("data")}"))]))]))
+            }
+        }
+        if !shown.is_empty() { out.push(message("user", serde.list(shown))) }
+    }
+    out
+}
+
+/// What the model reads of a message of the user's, with its pictures.
+priv fn Mock.content_of(m: Mock, said: std.json.Value) -> std.json.Value {
+    let whole = if said.get_view("transformedContent") is .Some(t) { t.to_owned() } else { said.under("content") }
+    let with = said.list("attachments")
+    if with.is_empty() { return whole }
+    let parts = [serde.obj([("type", s("text")), ("text", whole)])].to_vec()
+    for a in with {
+        // One that was taken back has its bytes with it.
+        if a.text("type") == "blob" {
+            parts.push(serde.obj([("type", s("text")), ("text", s("Attached image \"${a.text("displayName")}\" (the image is included inline below; it is not a file on disk)"))]))
+            parts.push(serde.obj([("type", s("image_url")), ("image_url", serde.obj([("url", s("data:${a.text("mimeType")};base64,${a.text("data")}"))]))]))
+            continue
+        }
+        let path = a.text("path")
+        let .Some(i) = m.pictures.find_index({ x => x.0 == path }) else { return agent.never("there is no picture $path") }
+        parts.push(serde.obj([("type", s("text")), ("text", s("Image file at path $path"))]))
+        parts.push(serde.obj([("type", s("image_url")), ("image_url", serde.obj([("url", s(m.pictures[i].1))]))]))
+    }
+    serde.list(parts)
+}
+
+/// What the model reads of this call, which was made in the message `after`.
+priv fn Mock.gave(m: Mock, after: str, call: str) -> str {
+    let .Some(d) = m.end_of(after, call) else { return "The execution of this tool, or a previous tool was interrupted." }
+    let said = d.under("result").text("content")
+    (if said != "" { said } else { d.under("error").text("message") }).to_owned()
+}
+
+priv fn Mock.pictures_of(m: Mock, after: str, call: str) -> Vec<std.json.Value> {
+    if m.end_of(after, call) is .Some(d) { serde.items_of(d.under("result").under("binaryResultsForLlm")) } else { [] }
+}
+
+priv fn Mock.end_of(m: Mock, after: str, call: str) -> Option<std.json.Value> {
+    let there = false
+    for e in m.past {
+        if e.id == after { there = true }
+        if !there || e.kind != "tool.execution_complete" || e.data.text("toolCallId") != call { continue }
+        return .Some(e.data.clone())
+    }
+    .None
+}
+
+/// Asks the model, with `more` behind what was said where that isn't kept.
+priv fn Mock.ask(mut m: Mock, more: Option<str>) -> Say {
+    let all = [message("system", s(m.system))].to_vec()
+    all.append_move(m.talk())
+    if more is .Some(t) { all.push(message("user", s(t))) }
+    let request = serde.obj([("model", s(m.model)), ("messages", serde.list(all)), ("tools", m.tools.clone())])
+    if m.effort != "" { serde.put_key(mut request, "reasoning_effort", s(m.effort)) }
+    m.asked.push(request.clone())
+    m.script.next(serde.encode(request))
+}
+
+/// Each with the space after it.
+priv fn words_of(whole: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..whole.len() { if whole.byte(i) == ' ' { out.push(whole[from..i + 1].clone()); from = i + 1 } }
+    if from < whole.len() { out.push(whole[from..].clone()) }
+    out
+}

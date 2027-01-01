@@ -1,0 +1,119 @@
+/// What requests cost, with a scripted model and the runtime played by [[agent.mock.Mock]].
+namespace agent.usage.stage
+
+priv const CHILD: str = "You are a sub-agent"
+
+/// Thousandths of a credit.
+priv fn milli(t: protocol.Tally) -> Option<u64> { if t.credits() is .Some(n) { .Some(n / 1_000_000) } else { .None } }
+
+/// What each turn was told to have taken, the last word on it.
+priv fn turns(st: agent.stage.Stage) -> Vec<Option<u64>> {
+    let all: Vec<(str, Option<u64>)> = []
+    for h in st.seen {
+        if h.event is .Spent { turn, used } {
+            all.retain { t => t.0 != turn }
+            all.push((turn.clone(), milli(used)))
+        }
+    }
+    all.map { t => t.1 }
+}
+
+/// What the engine answers `.Usage` with.
+priv fn used(st: agent.stage.Stage) -> protocol.Spending needs { rt.World } { st.core.ledger.told(st.core.opts.home, st.core.session, st.core.opts.own_provider) }
+
+priv fn hand_on(task: str) -> agent.mock.Say { agent.mock.call("agent", serde.obj([("task", serde.string(task))])) }
+
+test "credits are counted once wherever the session goes" {
+    let script = agent.mock.Script.new([hand_on("look around").costs(1000), agent.mock.says("Done.").costs(200), agent.mock.says("Second.").costs(30), agent.mock.says("Third.").costs(4), agent.mock.says("Forked.").costs(7)])
+    let script = script.when(CHILD, [agent.mock.bash("echo hi").costs(100), agent.mock.says("a report").costs(50)]).when("KEEP-THIS", [agent.mock.says("<summary>KEPT</summary>").costs(5000)])
+    let (left, session) = provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+        let st = agent.stage.open(script)
+        st.turn("first")
+        let u = used(st)
+        assert milli(u.session.talk) == .Some(1200)
+        assert milli(u.session.agents) == .Some(150)
+        assert u.agents.len() == 1 && u.agents[0].task == "look around"
+        assert u.turn == u.session
+        assert u.total().untold == 0
+        assert u.models.len() == 1 && u.models[0].model == "scripted"
+        st.turn("second")
+        assert turns(st) == [.Some(1350), .Some(30)]
+        // A summary costs as well.
+        st.tell(.Compact { focus: "KEEP-THIS", with: "", label: "", from: "", to: "", show: false })
+        let _ = st.until { e => e is .Pill { place, .. } && place is .Some(_) }
+        let u = used(st)
+        assert milli(u.session.compacting) == .Some(5000)
+        assert milli(u.total()) == .Some(6380)
+        (st.close(), u.session)
+    }
+    // It is all there after a restart, and nothing is counted again.
+    let (left, copy) = provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        st.rest()
+        assert used(st).session == session
+        st.turn("third")
+        let list = st.points()
+        // What a turn took that is taken back was used all the same.
+        st.tell(.Rewind { at: list[list.len() - 1].id.clone(), talk: true, files: false, mine: false })
+        let (to, _) = st.moved()
+        let copy = st.copy_named(to)
+        (st.close(), copy)
+    }
+    let forked = provide { rt.Still, rt.Holds(copy.files([]).all) } {
+        let st = copy.open()
+        st.rest()
+        assert milli(used(st).total()) == .Some(6384)
+        // A copy begins at nothing.
+        st.tell(.Fork { at: "" })
+        let (to, _) = st.moved()
+        st.copy_named(to)
+    }
+    provide { rt.Still, rt.Holds(forked.files([]).all) } {
+        let st = forked.open()
+        st.rest()
+        let u = used(st)
+        assert u.total().requests == 0 && !u.partly
+        st.turn("fourth")
+        assert milli(used(st).total()) == .Some(7)
+    }
+    let _ = left
+}
+
+test "sub agents wrap up too once the credits are used" {
+    provide { rt.Still, rt.Holds(agent.stage.files([("most_credits", serde.num(2))]).all) } {
+        let step = agent.mock.bash("echo hi").costs(1000)
+        let script = agent.mock.Script.new([hand_on("look around").costs(1000), agent.mock.says("That is where it stands.")])
+        let st = agent.stage.open_with(script.when(CHILD, [step.clone(), step.clone(), step.clone(), step, agent.mock.says("a report")]), agent.Start { mode: .Some(.Autopilot), ..agent.stage.begin() })
+        st.turn("go")
+        let told: Vec<str> = []
+        for r in st.model.asked {
+            let all = serde.encode(r.under("messages"))
+            if all.contains(CHILD) && all.contains("credits for this are used up") { told.push(all) }
+        }
+        // From the step after the one that used the last.
+        assert told.len() == 4
+        assert told[3].split("credits for this are used up").len() == 2
+    }
+}
+
+test "what copilot is silent on is untold" {
+    let script = agent.mock.Script.new([agent.mock.bash("make deploy"), agent.mock.says("ok").costs(10)])
+        .when("You decide whether a coding agent may run", [agent.mock.says("ALLOW").costs(3)]).when("Is it met now?", [agent.mock.says("MET: it is")])
+    let d = agent.stage.files([])
+    d.put("${agent.stage.WORK}/Makefile", "deploy:\n\t@echo deployed\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open(script)
+        st.prints("make deploy", "deployed\n")
+        st.tell(.Permissions { mode: .Auto })
+        st.tell(.Goal { text: "deploy it" })
+        st.idle()
+        assert st.done == ["make deploy"]
+        let u = used(st)
+        // The first had no cost told, and of the check whether the goal is met nothing is told.
+        let talk = u.session.talk
+        assert talk.requests == 2 && talk.untold == 1 && milli(talk) == .Some(10)
+        let checks = u.session.checks
+        assert checks.requests == 2 && checks.untold == 1 && milli(checks) == .Some(3)
+        assert u.own_provider
+    }
+}

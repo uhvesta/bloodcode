@@ -1,0 +1,1222 @@
+/// What the real Git and disk are asked for once, so that a recording in the other tests that is no
+/// longer true fails here. What is decided on their answers is tested there.
+namespace agent.real.git
+
+/// A new folder.
+priv fn made(dir: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.path.join(dir, name)
+    rt.make_dirs(at, 0o777)?
+    rt.canonical(at)?
+}
+
+/// Runs a shell command in a folder.
+priv fn sh(dir: str, line: str) -> str needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { std.sys.IoError } {
+    let r = rt.Program { args: ["sh", "-c", line.clone()], dir: dir.clone() }.run()?
+    "${r.out}${r.err}"
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } { rt.stat(path)?.mode.to_u32() & 0o777 }
+
+/// A turn is copied, taken back and looked at in a project whose Git settings name programs.
+priv fn a_turn(home: str, root: str, sprung: str) needs { rt.World } fails { agent.snapshot.SnapError, std.sys.IoError } {
+    let _ = sh(root, "git init -q . && git config user.email a@b && git config user.name a; printf 'one\\n' >a; printf 'x\\n' >'odd name\n\"é'; mkdir d out was-dir; echo 1 >d/deep; echo a >was-file; echo a >was-dir/x; echo '*.log' >.gitignore; echo l >x.log; echo safe >out/f; ln -s out link; printf 'a\\r\\nb\\n' >mixed; echo '#!/bin/sh' >run; chmod +x run; echo '* text eol=crlf filter=e diff=e' >.gitattributes; git add a; git commit -qm m; chmod 600 a")?
+    // With what is set up below left out, as it would run when asked here.
+    let look = "g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c filter.e.clean=cat \"$$@\"; }; g status --porcelain -z | od -c; g log --oneline; ls -la .git/objects | wc -l"
+    let status = sh(root, look)?
+    let trap = "touch $sprung"
+    let _ = sh(root, "for k in core.fsmonitor filter.e.clean filter.e.smudge diff.e.command diff.e.textconv; do git config $$k '$trap'; done; mkdir .git/h; printf '#!/bin/sh\\n$trap\\n' >.git/h/post-index-change; chmod +x .git/h/post-index-change; git config core.hooksPath \"$$PWD/.git/h\"")?
+    let s = agent.snapshot.Shadow.open(home, root)?
+    defer agent.snapshot.Shadow.close(move s)
+    assert mode_of(std.path.join(home, "snapshots"))? == 0o700
+    // The files as they are, whatever the project would have Git make of them.
+    let before = s.take()?
+    assert before.tree == agent.snapshot.tests.BEFORE && before.skipped.is_empty()
+    let _ = sh(root, "printf 'one\\ntwo\\n' >a; rm -r d; mkdir new; echo n >new/f; echo more >>x.log; printf 'y\\n' >'odd name\n\"é'")?
+    let after = s.take()?
+    assert after.tree == agent.snapshot.tests.AFTER
+    let changes = s.changes(before.tree, after.tree)?
+    assert std.text.join(changes.map({ c => "${c.kind} ${c.path} +${c.add} -${c.del}" }), ", ") == agent.snapshot.tests.TURN_NAMES
+    assert s.diff(before.tree, after.tree, ["a"])? == agent.snapshot.tests.DIFF_A
+    assert s.diff(before.tree, after.tree, ["no such file"])? == ""
+    // A crash can damage the index, and that does no harm.
+    for damaged in ["", "DIRC"] {
+        rt.write_into(std.path.join(s.dir, "index"), damaged)?
+        assert s.take()? == after
+    }
+    let all = changes.map({ c => c.path.clone() })
+    let r = s.restore(before.tree, after.tree, all.clone())?
+    assert r.count == 4 && r.failed.is_empty() && r.after.tree == before.tree
+    assert sh(root, "cat a d/deep x.log")? == "one\n1\nl\nmore\n"
+    assert !rt.exists(std.path.join(root, "new")) && mode_of(std.path.join(root, "a"))? == 0o600
+    // The project's own repository saw nothing of it but the files.
+    assert sh(root, look)? == status
+    // Taking it back is taken back too.
+    let again = s.restore(after.tree, r.after.tree, all)?
+    assert again.after.tree == after.tree && !rt.exists(std.path.join(root, "d"))
+    // One that was changed in the meantime is not written over.
+    rt.write_into(std.path.join(root, "a"), "late\n")?
+    assert (try s.restore(before.tree, again.after.tree, all.clone())) is .Err(e) && e == agent.snapshot.SnapError.Changed("a")
+    // Nor is any other, asked for with it.
+    assert read(root, "a") == "late\n" && !rt.exists(std.path.join(root, "d"))
+    rt.write_into(std.path.join(root, "a"), "one\ntwo\n")?
+
+    // Links, big files, repositories within and odd things.
+    let _ = sh(root, "rm link; mkdir link; echo in >link/f; printf 'gone' >mixed; rm run was-file; mkdir was-file; echo b >was-file/y; rm -r was-dir; echo b >was-dir; head -c 11000000 /dev/zero >big; mkdir sub; git init -q sub; echo t >sub/s; mkfifo pipe")?
+    let later = s.take()?
+    assert later.tree == agent.snapshot.tests.LATER && later.skipped == ["big"]
+    let back: Vec<str> = s.changes(later.tree, after.tree)?.map({ c => c.path.clone() })
+    assert s.restore(after.tree, later.tree, back)?.failed.is_empty()
+    assert sh(root, "readlink link; cat out/f; od -An -c mixed | tr -d ' \\n'; cat sub/s was-file was-dir/x; test -x run && echo x")? == "out\nsafe\na\\r\\nb\\nt\na\na\nx\n"
+    // Nor does a list of the files run what the project names.
+    assert agent.project_files(root).contains("a")
+    assert !rt.exists(sprung)
+}
+
+test "git keeps and takes back a turn's files as recorded, and runs nothing that the project names" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        a_turn(made(t.path(), "home")?, made(t.path(), "work")?, std.path.join(t.path(), "sprung"))?
+    }
+}
+
+priv fn why(r: Result<agent.HasLanded, agent.CantLand>) -> str {
+    match r {
+        .Ok(done) => "landed ${done.after}"
+        .Err(.Because(why)) => why.clone()
+        .Err(.Conflicts(files)) => std.text.join(files, ",")
+    }
+}
+
+priv struct Repo { at: str }
+
+priv fn Repo.git(r: Repo, line: str) -> str needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { std.sys.IoError } { sh(r.at, "git $line")?.trim() }
+
+priv fn Repo.commit(r: Repo, name: str, whole: str) needs { rt.World } fails { std.sys.IoError } {
+    rt.write_into(std.path.join(r.at, name), whole)?
+    let _ = r.git("add . && git commit -qm 'Change $name'")?
+}
+
+priv fn read(at: str, name: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(at, name)) ?? "" }
+
+/// Worktrees of a repository, branches that land on it, are taken back and are followed.
+priv fn branches(at: str) needs { rt.World } fails { agent.WorktreeError, agent.CantLand, std.sys.IoError } {
+    let main = made(at, "shop")?
+    rt.make_dirs(std.path.join(main, "src"), 0o777)?
+    for (f, what) in [("src/a", "a"), (".gitignore", ".env\nbig\n"), (".worktreeinclude", ".env\nsrc/a\n"), (".env", "KEY=1"), ("big", "x"), ("a.txt", "one\n")] {
+        rt.write_into(std.path.join(main, f), what)?
+    }
+    let r = Repo { at: main.clone() }
+    let _ = r.git("init -qb main && git config user.name Ada && git config user.email a@b.c && git add . && git commit -qm x")?
+    let w = agent.open_worktree(std.path.join(main, "src"), "fix/tax")?
+    assert w == agent.Worktree { at: std.path.join(at, "shop.worktrees/fix-tax"), branch: "fix/tax", known: false }
+    assert read(w.at, "src/a") == "a" && read(w.at, ".env") == "KEY=1" && !rt.exists(std.path.join(w.at, "big"))
+    // What each says of the other is what is recorded.
+    assert read(w.at, ".git") == "gitdir: $main/.git/worktrees/fix-tax\n"
+    assert read(main, ".git/worktrees/fix-tax/gitdir") == "${w.at}/.git\n"
+    assert agent.main_repository(w.at) == main
+    assert (try agent.open_worktree(main, "main")) is .Err(e) && e.text().contains("fatal: 'main' is already used by worktree at")
+
+    // A line stays a line.
+    let _ = r.git("switch -qc mail")?
+    r.commit("mail.txt", "mail\n")?
+    let done = agent.land(main, "main", "mail", "Mail", "Why.")?
+    assert !done.squashed && r.git("rev-parse main")? == r.git("rev-parse mail")? && done.range == "${done.before}..${done.after}"
+    // Once there is something else on it, it is one commit, and what isn't committed there stays.
+    let _ = r.git("switch -qc total ${done.before}")?
+    r.commit("total.txt", "1\n")?
+    r.commit("total.txt", "2\n")?
+    let _ = r.git("switch -q main")?
+    rt.write_into(std.path.join(main, "a.txt"), "mine\n")?
+    let two = agent.land(main, "main", "total", "Total", "Why.")?
+    assert two.squashed && r.git("log -1 --format='%s|%b|%P' main")?.replace("\n", "") == "Total|Why.|${done.after}"
+    assert r.git("status --porcelain")? == "M a.txt" && read(main, "total.txt") == "2\n"
+    // It can be taken back, until something else is there.
+    agent.unland(main, "main", two.before, two.after)?
+    assert r.git("rev-parse main")? == done.after && r.git("status --porcelain")? == "M a.txt"
+    assert (try agent.unland(main, "main", two.before, two.after)) is .Err(_)
+    // A file that isn't committed is never written over.
+    let _ = r.git("checkout -q a.txt && git switch -qc loud")?
+    r.commit("a.txt", "ONE\n")?
+    let _ = r.git("switch -q main")?
+    rt.write_into(std.path.join(main, "a.txt"), "mine\n")?
+    assert why(try agent.land(main, "main", "loud", "Loud", "")).contains("isn't committed")
+    assert read(main, "a.txt") == "mine\n" && r.git("rev-parse main")? == done.after
+    // Where there are merges it is one, also while something else is checked out.
+    let _ = r.git("checkout -q a.txt && git merge -q --no-ff -m 'Merge total' total && git switch -q total")?
+    let three = agent.land(main, "main", "loud", "Loud", "")?
+    assert r.git("log -1 --format=%s main")? == "Merge branch 'loud': Loud" && r.git("show main:a.txt")? == "ONE"
+    assert why(try agent.land(main, "main", "loud", "Loud", "")).contains("already")
+    let _ = r.git("switch -qc quiet ${three.before}")?
+    r.commit("a.txt", "1\n")?
+    assert why(try agent.land(main, "main", "quiet", "Quiet", "")) == "a.txt"
+    follows(Repo { at: made(at, "follows")? })?
+}
+
+/// A branch that stands on another follows it.
+priv fn follows(r: Repo) needs { rt.World } fails { agent.CantLand, std.sys.IoError } {
+    let _ = r.git("init -qb main && git config user.name Ada && git config user.email a@b.c")?
+    r.commit("a.txt", "one\n")?
+    let _ = r.git("switch -qc mail")?
+    r.commit("mail.txt", "mail\n")?
+    let from = r.git("rev-parse HEAD")?
+    let _ = r.git("switch -qc total")?
+    r.commit("total.txt", "1\n")?
+    // The lower one is written anew.
+    let _ = r.git("switch -q mail")?
+    rt.write_into(std.path.join(r.at, "mail.txt"), "mail for all\n")?
+    let _ = r.git("commit -qa --amend -m Mail")?
+    assert agent.restack(r.at, "total", from, "mail")? && !agent.restack(r.at, "total", from, "mail")?
+    assert r.git("log --format=%s main..total")? == "Change total.txt\nMail" && r.git("show total:mail.txt")? == "mail for all"
+    // The folder it was done in is gone, and what was checked out still is.
+    assert r.git("branch --show-current")? == "mail" && text.lines(r.git("worktree list")?).len() == 1
+    // Checked out, with something that isn't committed, it follows and that stays.
+    let was = r.git("rev-parse mail")?
+    r.commit("a.txt", "two\n")?
+    let _ = r.git("switch -q total")?
+    rt.write_into(std.path.join(r.at, "total.txt"), "mine\n")?
+    assert agent.restack(r.at, "total", was, "mail")?
+    assert read(r.at, "a.txt") == "two\n" && read(r.at, "total.txt") == "mine\n"
+    // One that was changed on both sides is left as it is.
+    let _ = r.git("checkout -q total.txt")?
+    r.commit("a.txt", "three\n")?
+    let now = r.git("rev-parse total")?
+    let was = r.git("rev-parse mail")?
+    let _ = r.git("switch -q mail")?
+    r.commit("a.txt", "four\n")?
+    assert (try agent.restack(r.at, "total", was, "mail")) == .Err(.Conflicts(["a.txt"]))
+    assert r.git("rev-parse total")? == now && text.lines(r.git("worktree list")?).len() == 1
+}
+
+test "git's branches land, are taken back and followed, and get worktrees of their own" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        branches(rt.canonical(t.path())?)?
+    }
+}
+
+priv fn put(dir: str, f: str, what: str) needs { std.sys.Fs } fails { std.sys.IoError } { rt.write_into(std.path.join(dir, f), what)? }
+
+priv fn add(dir: str, f: str, more: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let at = std.path.join(dir, f)
+    let all = std.sys.Fs.read_text(at)?
+    all.push(more)
+    rt.write_into(at, all)?
+}
+
+/// A new repository with a committed file `a`.
+priv fn committed(at: str) needs { rt.World } fails { std.sys.IoError } {
+    rt.make_dirs(at, 0o777)?
+    put(at, "a", "one\n")?
+    let _ = sh(at, "git init -q -b main && git -c user.name=a -c user.email=a@b -c advice.addEmbeddedRepo=false add . && git -c user.name=a -c user.email=a@b commit -qm x")?
+}
+
+/// What a look must leave as it was.
+priv fn held(at: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let git = std.sys.Fs.list(std.path.join(at, ".git"))?.len()
+    "$git ${agent.spaces.git(at, ["count-objects", "-v"]) ?? ""}${agent.spaces.git(at, ["status", "--porcelain"]) ?? ""}"
+}
+
+/// A checkout before its first commit and after it, with new files.
+priv fn shows(top: str) needs { rt.World } fails { std.sys.IoError, agent.Why } {
+    let at = made(top, "shown")?
+    let _ = sh(at, "git init -q -b main")?
+    put(at, "new é.txt", "one\n")?
+    assert agent.review(at, "", "")?.diff.contains("+one")
+    put(at, "a.txt", "a\nb\n")?
+    let _ = sh(at, "git add a.txt && git -c user.name=a -c user.email=a@b commit -qm 1 && git checkout -qb work")?
+    put(at, "a.txt", "a\nB\n")?
+    let _ = sh(at, "git -c user.name=a -c user.email=a@b commit -qam 2")?
+    put(at, "a.txt", "a\nB\nc\n")?
+    let d = agent.review(at, "", "")?.diff
+    assert d.contains("-b\n+B\n+c\n") && d.contains("new é.txt")
+    assert agent.checkouts(at) == [at.clone()] && agent.checkouts(top).contains(at)
+    // A name that Git would take for a pattern, one that is too big, and an index in parts.
+    put(at, "a*", "star\nmore")?
+    put(at, "large", "x".repeat(agent.checkout.LARGE + 1))?
+    let _ = sh(at, "git config core.splitIndex true")?
+    let before = held(at)?
+    let d = agent.review(at, "", "")?.diff
+    assert d.contains(agent.checkout.tests.NEW_FILES) && !d.contains("b/large")
+    assert held(at)? == before
+}
+
+/// As many new files as are shown, and a few more that are not: one look shows them, not one each.
+priv fn shows_many(top: str) needs { rt.World } fails { std.sys.IoError, agent.Why } {
+    let at = made(top, "many")?
+    committed(at)?
+    rt.make_dirs(std.path.join(at, "deep"), 0o777)?
+    let new = agent.checkout.NEW
+    for i in 0..new { put(at, "deep/new ${if i < 10 { "00" } else if i < 100 { "0" } else { "" }}$i", "$i\n")? }
+    put(at, "deep/a*", "star\nmore")?
+    put(at, "deep/large", "x".repeat(agent.checkout.LARGE + 1))?
+    let _ = sh(at, "git config core.splitIndex true")?
+    let before = held(at)?
+    let from = std.sys.Clock.now()
+    for _ in 0..5u64 { let _ = agent.spaces.git(at, ["diff", "HEAD", "--"]) }
+    let look = (std.sys.Clock.now() - from) / 5
+    let from = std.sys.Clock.now()
+    let d = agent.review(at, "", "")?.diff
+    assert std.sys.Clock.now() - from < look * 50
+    assert agent.count_changes(d) == (new, new + 1, 0)
+    assert d.starts_with("diff --git a/deep/a* b/deep/a*\nnew file mode 100644\nindex 0000000..")
+    assert d.contains("\n--- /dev/null\n+++ b/deep/a*\n@@ -0,0 +1,2 @@\n+star\n+more\n\\ No newline at end of file\n")
+    assert held(at)? == before
+}
+
+/// A look at a repository whose settings name programs, and at one with such a repository within.
+priv fn runs_nothing_named(top: str) needs { rt.World } fails { std.sys.IoError, std.Malformed, agent.Why } {
+    let at = made(top, "named")?
+    committed(at)?
+    let mark = std.path.join(at, "MARK")
+    for name in ["x", "a=b"] { add(at, ".git/config", "[filter \"$name\"]\n\tclean = \"touch /w/MARK; cat\"\n\trequired = true\n")? }
+    add(at, ".git/config", "[log]\n\tshowSignature = true\n[gpg \"ssh\"]\n\tprogram = ./x\n[core]\n\tsshCommand = ./x\n[remote \"a\"]\n\tuploadpack = ./x\n")?
+    // What Git lists of it is what is recorded.
+    assert sh(at, "GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git config --show-scope -z --get-regexp '^(filter\\.|log\\.showsignature$$|gpg\\.|core\\.sshcommand$$|remote\\..*\\.uploadpack$$)'")? == agent.spaces.tests.NAMED
+    add(at, ".git/config", "[filter \"x\"]\n\tclean = \"touch '$mark'; cat\"\n")?
+    put(at, ".gitattributes", "a filter=x\nb filter=a=b\n")?
+    put(at, "a", "two\n")?
+    assert agent.review(at, "", "")?.diff.contains("+two")
+    assert !rt.exists(mark)
+
+    let space = made(top, "space")?
+    let outer = std.path.join(space, "p")
+    let sub = std.path.join(outer, "sub")
+    committed(sub)?
+    committed(outer)?
+    add(sub, ".git/config", "[filter \"x\"]\n\tclean = \"touch '$mark'; cat\"\n")?
+    put(sub, ".git/info/attributes", "a filter=x\n")?
+    put(sub, "a", "two\n")?
+    put(outer, "a", "two\n")?
+    // To say that it is changed, Git would have had to look.
+    let diff = agent.review(outer, "", "")?.diff
+    assert diff.contains("+two") && !diff.contains("-dirty")
+    // What is changed there would still be lost.
+    assert std.text.join(agent.losses(space), "").contains("2 uncommitted files")
+    assert !rt.exists(mark)
+}
+
+/// Git with only the environment that it is given.
+priv fn asked(env: Map<str, str>, at: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { std.sys.IoError } {
+    let all: Vec<str> = ["git", "-C", at.clone()]
+    all.append_cloned(args)
+    rt.Program { args: all, env: .Some(env.clone()) }.run()?.out
+}
+
+priv fn quiet(env: Map<str, str>, at: str) -> Map<str, str> needs { rt.World } {
+    let out = env.clone()
+    for (k, v) in move agent.quiet_git(at, env) { out.insert(k, v) }
+    out
+}
+
+/// What a key comes to for one address.
+priv fn to_shop(env: Map<str, str>, at: str, key: str) -> str needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { std.sys.IoError } {
+    asked(env, at, ["config", "--get-urlmatch", key.clone(), "https://x@github.com/acme/shop.git"])?.trim()
+}
+
+/// What is said in the environment goes before what the repository says of the network.
+priv fn goes_by_its_user(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let dir = made(top, "net")?
+    let at = made(dir, "p")?
+    put(dir, ".gitconfig", "[http]\n\tproxy = http://corp\n\tsslCAInfo = /corp.pem\n\textraHeader = X-Own: 1\n\textraHeader = X-Own: 2\n\tsslVerify\n[http \"https://github.com/\"]\n\tproxy = http://hub\n")?
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", dir.clone())
+    env.insert("PATH", rt.Own.env().lookup("PATH") ?? "")
+    env.insert("https_proxy", "http://env")
+    let _ = asked(env, at, ["init", "-q"])?
+    for (key, value) in [
+        ("http.proxy", "http://bad"),
+        ("http.sslVerify", "false"),
+        ("http.https://github.com.sslVerify", "false"),
+        ("http.https://x@github.com/acme/shop.git.proxy", "http://bad"),
+        ("http.https://github.com/acme.sslCAInfo", "/bad"),
+        ("http.https://github.com/acme.extraHeader", "X-Bad: 1"),
+        ("http.https://github.com/acme.cookieFile", "/bad"),
+        ("http.curloptResolve", "github.com:443:10.0.0.1"),
+        ("remote.origin.url", "https://github.com/acme/shop.git"),
+        ("remote.origin.proxy", "http://bad"),
+        ("core.gitProxy", "./bad"),
+        ("gc.recentObjectsHook", "./bad"),
+        ("gc.auto", "1"),
+    ] { let _ = asked(env, at, ["config", key.clone(), value.clone()])? }
+    let now = quiet(env, at)
+    assert to_shop(env, at, "http.proxy")? == "http://bad"
+    assert to_shop(now, at, "http.proxy")? == "http://hub"
+    assert asked(now, at, ["config", "http.proxy"])? == "http://corp\n"
+    assert asked(now, at, ["config", "remote.origin.proxy"])? == "http://hub\n"
+    assert to_shop(now, at, "http.sslVerify")? == "true"
+    assert to_shop(now, at, "http.sslCAInfo")? == "/corp.pem"
+    assert to_shop(now, at, "http.cookieFile")? == ""
+    assert asked(now, at, ["config", "gc.auto"])? == "0\n"
+    assert now.lookup("GIT_PROXY_COMMAND") == .Some("")
+    // An empty one takes back those before it.
+    for (key, want) in [("http.https://github.com/acme.extraHeader", "\nX-Own: 1\nX-Own: 2\n"), ("http.curloptResolve", "\n")] {
+        assert asked(now, at, ["config", "--get-all", key.clone()])?.ends_with(want)
+    }
+    // Without settings of their own, people are behind what their environment names.
+    rt.remove_file(std.path.join(dir, ".gitconfig"))?
+    assert to_shop(quiet(env, at), at, "http.proxy")? == "http://env"
+}
+
+/// Every kind of index that Git writes now is read as one that it wrote before.
+priv fn writes_its_index(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let kinds: Vec<(str, str)> = [
+        ("", "true"),
+        ("", "git update-index --index-version 4"),
+        ("", "git update-index --split-index && git add z"),
+        ("", "git add -N z"),
+        ("--object-format=sha256", "git update-index --index-version 4"),
+    ]
+    for i in 0..kinds.len() {
+        let at = made(top, "index$i")?
+        let _ = sh(at, "git init -q ${kinds[i].0}")?
+        assert (agent.shell.entries(at) ?? [agent.shell.Entry { name: "?", link: false }]).is_empty()
+        let _ = sh(at, "mkdir src && touch a .env src/lib.rs src/long.name.rs && ln -s a l && git add -A && touch z && ${kinds[i].1}")?
+        // One without a name stands for a change of another.
+        let all = (agent.shell.entries(at) ?? []).filter { e => e.name != "" && e.name != "z" }
+        assert all.all { e => e.link == (e.name == "l") }
+        assert all.map { e => e.name.clone() } == agent.shell.tests.NAMES.to_vec()
+    }
+}
+
+/// The files of a project with a repository within, new files and a conflict, as Git tells them.
+priv fn lists_a_project(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let dir = made(top, "listed")?
+    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    let both = ""
+    for n in 1..=3u64 { both.push("100644 $blob $n\tsrc/both\n") }
+    let _ = sh(dir, "git init -q && mkdir src out inner && touch 'src/a b.rs' out/1 out/2 && git add src && git hash-object -w --stdin </dev/null && git init -q inner && touch inner/x")?
+    assert rt.Program { args: ["git", "update-index", "--index-info"], dir: dir.clone(), input: both }.run()?.ok
+    assert sh(dir, "git ls-files -z -t --cached --others --exclude-standard")? == agent.files.tests.LISTED
+    assert agent.project_files(dir) == ["src/a b.rs", "src/both", "out/1", "out/2"]
+}
+
+test "git shows a checkout as recorded, and goes by its user and not by what the repository names" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let top = rt.canonical(t.path())?
+        shows(top)?
+        shows_many(top)?
+        runs_nothing_named(top)?
+        goes_by_its_user(top)?
+        writes_its_index(top)?
+        lists_a_project(top)?
+    }
+}
+
+/// A space with a clone and a worktree, what would be lost with it, and that it goes.
+priv fn nowhere_else(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let space = agent.make_space(top)?
+    assert agent.losses(space).is_empty()
+    let far = std.path.join(top, "far")
+    committed(far)?
+    let shop = std.path.join(space, "work/shop")
+    let tree = std.path.join(space, "tree")
+    rt.make_dirs(std.path.join(space, "work"), 0o777)?
+    let _ = sh(space, "git clone -q '$far' '$shop'")?
+    assert agent.losses(space).is_empty()
+    let _ = sh(far, "git worktree add -q -b x '$tree'")?
+    put(tree, "a", "3")?
+    put(shop, "c", "3")?
+    let _ = sh(shop, "git add . && git -c user.name=t -c user.email=t@t commit -q -m 3")?
+    put(space, "note", "x")?
+    let l = agent.losses(space)
+    l.sort()
+    assert l == ["note, which is in no repository", "tree: 1 uncommitted file", "work/shop: 1 commit that is pushed nowhere"]
+    // A name that isn't text counts too, where the disk takes one.
+    let odd = std.path.OsPath.from_str(space).join([98, 255])
+    if (try std.sys.Fs.write_os(odd, [120])) is .Ok(_) {
+        assert agent.losses(space).any({ s => s.starts_with("2 files in no repository: ") && s.contains("b\u{fffd}") })
+        std.sys.Fs.remove_os(odd)?
+    }
+    let _ = sh(shop, "git push -q origin main:kept")?
+    put(shop, ".git/info/exclude", ".env\n")?
+    put(shop, ".env", "KEY=1")?
+    assert agent.losses(space).contains("work/shop: .env, which Git ignores")
+    agent.remove_space(space)?
+    assert !rt.exists(space) && !sh(far, "git worktree list")?.contains("tree")
+}
+
+/// Folders that are there are not made again, and only empty ones that nobody works in are taken away.
+priv fn made_and_taken(top: str) needs { rt.World } fails { std.sys.IoError } {
+    let home = made(top, "home")?
+    let first = agent.make_named_space(home, .None, "Fix the tax", { _ => false })?
+    assert agent.make_named_space(home, .None, "fix the tax", { _ => false })? == "$first-2"
+    let (a, b) = (agent.make_space(home)?, agent.make_space(home)?)
+    assert a != b
+    agent.save_session(home, agent.SessionInfo { id: "1", cwd: a.clone() })?
+    agent.drop_empty_space(home, a)
+    assert rt.exists(a)
+    agent.drop_empty_space(home, b)
+    assert !rt.exists(b)
+}
+
+test "what is nowhere else in a space is as git and the disk have it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let top = rt.canonical(t.path())?
+        nowhere_else(top)?
+        made_and_taken(top)?
+    }
+}
+
+priv fn config_at(home: str) -> agent.Config needs { std.sys.Fs } fails { agent.ConfigError } {
+    let env: Map<str, str> = Map.new()
+    env.insert("BLOODCODE_HOME", home.clone())
+    agent.Config.load(env)?
+}
+
+priv fn git_in(dir: str, line: str) -> str needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { std.sys.IoError } {
+    sh(dir, "git -c user.name=t -c user.email=t@t $line")?.trim()
+}
+
+/// A plugin from a folder here is copied, and removed again.
+priv fn copies(dir: str) needs { rt.World } fails { std.sys.IoError, agent.InstallError } {
+    let home = std.path.join(dir, "home")
+    let source = std.path.join(dir, "mine")
+    agent.put_files(source, [("plugin.json", r#"{"name": "kit"}"#), ("skills/a/SKILL.md", "---\nname: a\ndescription: b\n---\n")])?
+    let added = agent.add_plugin(home, source)?
+    assert added.plugin.name == "kit" && !added.plugin.runs()
+    assert rt.exists("${added.at}/skills/a/SKILL.md")
+    assert (try agent.add_plugin(home, source)) is .Err(.There(n)) && n == "kit"
+    agent.remove_plugin(home, "kit")?
+    assert std.sys.Fs.list(std.path.join(home, "plugins"))?.is_empty()
+}
+
+/// From a repository by its address, and from a folder of a marketplace that changes.
+priv fn clones(dir: str) needs { rt.World } fails { std.sys.IoError, agent.InstallError } {
+    let from = std.path.join(dir, "tools.git")
+    agent.put_files(from, [("SKILL.md", "---\nname: s\ndescription: d\n---\n")])?
+    let _ = git_in(from, "init -q && git add . && git -c user.name=t -c user.email=t@t commit -q -m x")?
+    assert agent.add_plugin(dir, "file://$from")?.plugin.name == "tools"
+    // What Git says where there is nothing is what is recorded.
+    assert (try agent.add_plugin(dir, "file:///nowhere/at/all")) is .Err(.Fetch { why, .. }) && why == agent.NO_REPOSITORY.trim()
+
+    let home = std.path.join(dir, "home")
+    let source = std.path.join(dir, "market")
+    agent.put_files(source, [
+        (".claude-plugin/marketplace.json", r#"{"plugins": [{"name": "a", "source": "./plugins/a"}]}"#)
+        ("plugins/a/plugin.json", r#"{"name": "a", "version": "1"}"#)
+    ])?
+    assert agent.add_plugin(home, "a@$source")?.plugin.version == "1"
+    assert agent.updatable_plugins(home) == ["a"]
+    assert agent.update_plugin(home, "a")? is .None
+    agent.put_files(source, [("plugins/a/plugin.json", r#"{"name": "a", "version": "2"}"#)])?
+    assert agent.update_plugin(home, "a")? is .Some(new) && new.plugin.version == "2"
+    assert agent.update_plugin(home, "a")? is .None
+    // What can't be fetched leaves the plugin as it is.
+    std.sys.Fs.remove_tree(source)?
+    assert (try agent.update_plugin(home, "a")).is_err()
+    assert rt.exists(std.path.join(home, "plugins/a/plugin.json"))
+}
+
+/// Of a folder that Git keeps only what it doesn't ignore goes along, and a branch and a commit of a
+/// repository are cloned as such.
+priv fn takes_what_git_keeps(dir: str) needs { rt.World } fails { std.sys.IoError, agent.InstallError } {
+    let home = std.path.join(dir, "home")
+    let source = std.path.join(dir, "many")
+    for n in ["a", "b", "c"] { agent.put_files(source, [("skills/$n/SKILL.md", "---\ndescription: d\n---\n")])? }
+    agent.put_files(source, [(".gitignore", "built\n"), ("built/big", "x")])?
+    let _ = git_in(source, "init -q -b main && git add . && git -c user.name=t -c user.email=t@t commit -q -m x")?
+    let first = git_in(source, "rev-parse HEAD")?
+    let a = agent.add_plugin(home, source)?
+    assert a.plugin.name == "many" && a.plugin.skills.len() == 3
+    assert !rt.exists("${a.at}/built") && !rt.exists("${a.at}/.git")
+    assert agent.update_plugin(home, "many")? is .None
+    let list = "{\"plugins\": [{\"name\": \"some\", \"source\": \"./\", \"strict\": false, \"skills\": [\"./skills/a\", \"./skills/b\"]}, {\"name\": \"old\", \"source\": {\"source\": \"git-subdir\", \"url\": \"file://$source\", \"path\": \"skills/c\", \"sha\": \"$first\"}}]}"
+    agent.put_files(source, [(".claude-plugin/marketplace.json", list)])?
+    let _ = git_in(source, "checkout -q -b next && git add . && git -c user.name=t -c user.email=t@t commit -q -m y")?
+    let some = agent.add_plugin(home, "some@file://$source#next")?
+    assert some.plugin.name == "some" && some.plugin.skills.len() == 2
+    assert agent.update_plugin(home, "some")? is .None
+    let _ = git_in(source, "config uploadpack.allowAnySHA1InWant true")?
+    assert agent.add_plugin(home, "old@$source")?.plugin.brings() == "1 skill"
+}
+
+/// A setting is written and read again.
+priv fn switches(home: str) needs { rt.World } fails { agent.ConfigError } {
+    agent.switch_plugin(config_at(home)?, "a", false)?
+    agent.switch_plugin(config_at(home)?, "b", false)?
+    agent.switch_skill(config_at(home)?, "s", false)?
+    assert config_at(home)?.plugins_off == ["a", "b"] && config_at(home)?.skills_off == ["s"]
+    agent.switch_plugin(config_at(home)?, "a", true)?
+    agent.switch_skill(config_at(home)?, "s", true)?
+    assert config_at(home)?.plugins_off == ["b"] && config_at(home)?.skills_off.is_empty()
+}
+
+test "git, cp and diff put plugins where they belong" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("install")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        copies(made(t.path(), "one")?)?
+        clones(made(t.path(), "two")?)?
+        takes_what_git_keeps(made(t.path(), "three")?)?
+        switches(made(t.path(), "four")?)?
+    }
+}
+
+/// What an agent leaves for its user is written, taken once, and set apart if it is damaged.
+priv fn left_and_taken(root: str) needs { rt.World } fails { std.sys.IoError, agent.Why } {
+    let to = "$root/home/sends"
+    let at = "$root/p"
+    agent.put_files(root, [("p/a", "1\n")])?
+    let _ = git_in(at, "init -q -b main && git add . && git -c user.name=t -c user.email=t@t commit -q -m x")?
+    agent.put_files(at, [("a", "1\n2\n")])?
+    let told = agent.send_review(to, at, "t", .Some("**What:** a\n**Why:** b\n**Approach:** c\n**Tested:** d"), "", false, "here")?
+    assert told.starts_with("The pull request is with the user, on this computer: 1 file, +1 −0 against ")
+    let all = agent.read_sends(to)
+    assert all.len() == 1 && all[0].1 is .Some(s) && s.root == at && s.branch == "main"
+    agent.put_files(to, [("1.json", "{"), ("2.json", "{}")])?
+    agent.took_send("$to/1.json", false)
+    agent.took_send("$to/2.json", true)
+    assert agent.read_sends(to).len() == 1 && rt.exists("$to/1.damaged") && !rt.exists("$to/2.json")
+    let name = agent.send_tree(to, r#"[{"title": "a", "intent": "b"}]"#)?
+    assert agent.take_trees(to, .Some("other")).is_empty()
+    assert agent.take_trees(to, .Some(name)).len() == 1 && agent.take_trees(to, .None).is_empty()
+}
+
+/// The program that a command in it finds by its name.
+priv fn links(root: str) needs { rt.World } fails { std.sys.IoError } {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/bin")
+    for _ in 0..2 { agent.sending.name_as("/x/bloodcode", root, mut env) }
+    assert env.lookup("PATH") == .Some("$root/own/bin:/bin")
+    agent.sending.name_as("/y/bloodcode", root, mut env)
+    assert std.sys.Fs.read_link("$root/own/bin/bloodcode")? == "/y/bloodcode"
+}
+
+/// A part of a record from another machine is copied for its owner alone.
+priv fn copies_a_record(dir: str) needs { rt.World } fails { std.sys.IoError, std.Malformed } {
+    let (from, to) = (std.path.join(dir, "from"), std.path.join(dir, "events"))
+    rt.write_into(from, "before\n/Users/ann/.bloodcode/sessions/1\nafter\n")?
+    agent.carry.copy_talk(from, 7, 33, to, agent.carry.Moved.new([], ("/Users/ann/.bloodcode", "/srv/hand")))?
+    assert std.sys.Fs.read_text(to)? == "/srv/hand/sessions/1\n"
+    assert mode_of(to)? == 0o600
+}
+
+/// What curl itself says where nobody listens and for what it can't read, and that what was there
+/// stays when the new one can't take its place.
+priv fn ends_and_takes_place(dir: str) needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { std.sys.IoError, std.Malformed, agent.Why } {
+    agent.fetch.run(["true"])?
+    assert (try agent.fetch.run(["false"])) is .Err(e) && e.text == "false stopped with exit status: 1"
+    assert (try agent.fetch.run(["no-such-program"])) is .Err(e) && e.text == "no-such-program isn't here"
+    assert (try agent.fetch.run(["curl", "--silent", "--noproxy", "*", "http://127.0.0.1:9/"])) is .Err(e) && e.text.starts_with("npm's registry can't be reached")
+    assert (try agent.fetch.run(["curl", "--silent", "nothing://here"])) is .Err(e) && e.text.starts_with("curl stopped with")
+    let (new, at, old) = (std.path.join(dir, "new"), std.path.join(dir, "at"), std.path.join(dir, "old"))
+    rt.write_into(at, "one")?
+    assert (try agent.fetch.put(new, at, old)).is_err()
+    assert std.sys.Fs.read_text(at)? == "one"
+    rt.write_into(new, "two")?
+    agent.fetch.put(new, at, old)?
+    assert std.sys.Fs.read_text(at)? == "two" && std.sys.Fs.read_text(old)? == "one"
+}
+
+test "files are left, taken, renamed, copied and linked as said, and programs end as said" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let top = rt.canonical(t.path())?
+        left_and_taken(made(top, "sending")?)?
+        links(made(top, "link")?)?
+        copies_a_record(made(top, "record")?)?
+        ends_and_takes_place(made(top, "fetched")?)?
+    }
+}
+
+// ── A move from one machine to another: two home directories here ────────────────────────
+
+struct Machine { user: str, home: str, env: Map<str, str> }
+
+fn Machine.new(dir: str, name: str) -> Machine needs { rt.World } fails { std.sys.IoError } {
+    let user = std.path.join(dir, name)
+    let home = std.path.join(user, ".bloodcode")
+    rt.make_dirs(home, 0o777)?
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", user.clone())
+    env.insert("BLOODCODE_HOME", home.clone())
+    env.insert("COPILOT_HOME", std.path.join(user, ".copilot"))
+    env.insert("PATH", rt.Own.env().get_cloned("PATH") ?? "")
+    Machine { user, home, env }
+}
+
+fn Machine.at(m: Machine, path: str) -> str { std.path.join(m.user, path) }
+
+fn Machine.write(m: Machine, path: str, all: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = m.at(path)
+    rt.make_dirs(std.path.parent(at) ?? "", 0o777)?
+    rt.write_into(at, all)?
+}
+
+fn Machine.read(m: Machine, path: str) -> str needs { std.sys.Fs } { agent.text_of_file(m.at(path)) ?? "" }
+
+/// Runs a script in a folder.
+fn Machine.sh(m: Machine, at: str, script: str) -> str needs { rt.World } fails { agent.Why } {
+    let p = rt.Program { args: ["sh", "-ec", script.clone()], dir: agent.carry.in_root(m.user, at) }
+    p.set("HOME", m.user)
+    p.set("GIT_CONFIG_NOSYSTEM", "1")
+    for (k, v) in [
+        ("GIT_AUTHOR_NAME", "Ann"), ("GIT_AUTHOR_EMAIL", "ann@example.org"), ("GIT_COMMITTER_NAME", "Ann"),
+        ("GIT_COMMITTER_EMAIL", "ann@example.org"), ("GIT_CONFIG_COUNT", "2"), ("GIT_CONFIG_KEY_0", "protocol.file.allow"),
+        ("GIT_CONFIG_VALUE_0", "always"), ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z"), ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"), ("GIT_CONFIG_KEY_1", "init.defaultBranch"), ("GIT_CONFIG_VALUE_1", "main"),
+    ] { p.set(k, v) }
+    let r = p.run() catch { e => fail agent.said(rt.io_text(e)) }
+    if !r.ok { fail agent.said("$script: ${r.err}") }
+    r.out.trim()
+}
+
+fn Machine.session(m: Machine, id: str, cwd: str) -> agent.SessionInfo needs { rt.World } fails { std.sys.IoError } {
+    let s = agent.SessionInfo { id: id.clone(), cwd: agent.carry.in_root(m.user, cwd), title: "Title of $id" }
+    agent.save_session(m.home, s)?
+    m.write(".copilot/session-state/$id/events.jsonl",
+        "{\"type\":\"user.message\",\"data\":{\"content\":\"look at ${m.home}/sessions/$id/pills/one.md\"}}\n")?
+    m.write(".copilot/session-state/$id/workspace.yaml", "id: $id\ncwd: ${s.cwd}\n")?
+    s
+}
+
+fn Machine.info(m: Machine, id: str) -> agent.SessionInfo needs { std.sys.Fs } { agent.load_session(m.home, id) ?? agent.SessionInfo { title: "none" } }
+
+fn Machine.look(m: Machine, id: str) -> protocol.Going needs { rt.World } fails { agent.Why } { agent.carry.look(m.home, m.env, [id.clone()], false)? }
+
+/// Tests that a machine is made for, in a folder without links on the way.
+fn two(dir: str) -> (Machine, Machine) needs { rt.World } fails { std.sys.IoError } {
+    rt.make_dirs(dir, 0o777)?
+    let at = rt.canonical(dir)?
+    (Machine.new(at, "ann")?, Machine.new(at, "ben")?)
+}
+
+struct Went { room: protocol.Room, id: str, cwd: str }
+
+/// All that a front end does with the two servers, up to where the sessions show on the second.
+fn carried(a: Machine, b: Machine, take: protocol.Take) -> Went needs { rt.World } fails { agent.Why } {
+    let ids: Vec<str> = [take.session.clone()]
+    let g = agent.carry.look(a.home, a.env, ids, take.bare)?
+    let r = agent.carry.room(b.home, b.env, g, [])
+    if r.no != "" { fail agent.said(r.no.clone()) }
+    let p = agent.carry.pack(a.home, a.env, ids, take, r)?
+    let at = agent.carry.begin_part(b.home, p)?
+    while at < p.bytes {
+        let data = agent.carry.read_parcel(a.home, p.id, at, 1000)?
+        at = agent.carry.write_part(b.home, p.id, at, data)?
+    }
+    let placed = agent.carry.place(b.home, b.env, p.id, r)?
+    agent.carry.is_same(a.home, p.id)?
+    Went { room: r, id: p.id.clone(), cwd: placed.cwd.clone() }
+}
+
+fn moved(a: Machine, b: Machine, take: protocol.Take) -> Went needs { rt.World } fails { agent.Why } {
+    let w = carried(a, b, take)?
+    for s in agent.carry.left_at(a.home, w.id)? {
+        let about = agent.load_about(a.home, s)
+        about.went = .Some(protocol.Went {})
+        agent.save_about(a.home, s, about) catch { e => fail agent.said(rt.io_text(e)) }
+    }
+    agent.carry.drop_move(a.home, w.id)
+    let _ = agent.carry.settle(b.home, b.env, w.id)?
+    w
+}
+
+/// All files in a folder with what is in them, but for Git's own.
+fn files(at: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    into(at, "", mut out)
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+fn into(root: str, at: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(agent.carry.in_root(root, at)) ?? [] {
+        if e.name == ".git" { continue }
+        let name = if at == "" { e.name.clone() } else { "$at/${e.name}" }
+        let path = std.path.join(root, name)
+        match e.kind {
+            .Dir => into(root, name, mut out)
+            .Symlink => out.push((name, "-> ${std.sys.Fs.read_link(path) ?? ""}"))
+            _ => {
+                let mode = match try rt.stat(path) { .Ok(m) => m.mode.to_u32() & 0o100, .Err(_) => 0 }
+                out.push((name, "$mode ${agent.text_of_file(path) ?? "?"}"))
+            }
+        }
+    }
+}
+
+fn without(all: Vec<(str, str)>, names: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in all { if !names.any({ n => f.0.starts_with(n) }) { out.push(f.clone()) } }
+    out
+}
+
+const STAND: str = "git status --porcelain=v2 --branch; git diff --cached; git diff; git log --all --decorate=full --format='%H %D' | sort; cat .git/MERGE_HEAD 2>/dev/null || true"
+
+/// A repository with a remote, and changes of every kind.
+fn shop(a: Machine) needs { rt.World } fails { agent.Why, std.sys.IoError } {
+    let _ = a.sh("", "git init -q --bare far.git; git clone -q far.git shop 2>/dev/null")?
+    a.write("shop/a.txt", "one\n")?
+    a.write("shop/b.txt", "b\n")?
+    a.write("shop/gone.txt", "gone\n")?
+    a.write("shop/.gitignore", ".env\ntarget/\nlocal.json\n")?
+    a.write("shop/dir with space/ü.txt", "ü\n")?
+    let _ = a.sh("shop", "ln -s a.txt link; git add .; git commit -qm first; git push -q origin main; git tag v1; git checkout -qb work; echo two >>a.txt; git commit -qam second")?
+    a.write("shop/a.txt", "one\ntwo\nthree\n")?
+    let _ = a.sh("shop", "git add a.txt; echo four >>a.txt; rm gone.txt; echo new >new.txt; chmod +x b.txt; echo KEY=1 >.env; mkdir target; echo big >target/x; echo '{}' >local.json")?
+}
+
+/// A turn that changes a file and makes one with a key.
+fn with_a_key(a: Machine) -> agent.turns.Turn needs { rt.World } fails { agent.snapshot.SnapError, std.sys.IoError } {
+    let shadow = agent.snapshot.Shadow.open(a.home, a.at("shop"))?
+    defer agent.snapshot.Shadow.close(move shadow)
+    let before = shadow.take()?
+    a.write("shop/new.txt", "changed\n")?
+    a.write("shop/keys/id_rsa", "secret\n")?
+    let after = shadow.take()?
+    let files = shadow.changes(before.tree, after.tree)?
+    agent.turns.Turn { event: "e1", before, after, files }
+}
+
+/// Unfinished work goes as it stands, comes back and goes again.
+priv fn unfinished_work(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    let _ = a.session("s1", "shop")?
+    let g = a.look("s1")?
+    assert g.asks.map({ f => (f.path.clone(), f.secret) }) == [(a.at("shop/.env"), true), (a.at("shop/local.json"), false)]
+    let c = g.roots[0].plots[0].git ?? protocol.Checkout {}
+    assert c.branch == "work" && c.ahead == 1 && c.changed == 4
+
+    let w = moved(a, b, agent.carry.tests.take("s1"))?
+    assert w.room.roots[0].how is .New
+    assert w.cwd == b.at("shop")
+    assert files(b.at("shop")) == without(files(a.at("shop")), ["target", ".env", "local.json"])
+    assert b.sh("shop", STAND)? == a.sh("shop", STAND)?
+    let _ = b.sh("shop", "git fsck --full --strict --no-dangling")?
+    // Nothing went to the remote.
+    assert a.sh("far.git", "git branch --list | wc -l")? == "1"
+
+    let s = b.info("s1")
+    assert s.cwd == b.at("shop") && s.title == "Title of s1"
+    assert s.came.contains("/shop there is")
+    assert s.came.contains(".env")
+    assert b.read(".copilot/session-state/s1/events.jsonl").contains(std.path.join(b.home, "sessions/s1/pills/one.md"))
+    assert b.read(".copilot/session-state/s1/workspace.yaml").contains(b.at("shop"))
+    assert agent.carry.moves_in(b.home).is_empty()
+
+    // It comes back and goes again.
+    let _ = b.sh("shop", "echo five >>a.txt; git add new.txt; git commit -qm third; rm b.txt")?
+    let w = moved(b, a, agent.carry.tests.take("s1"))?
+    // The folder is as it was left, so its changes are no others'.
+    assert w.room.roots[0].why == ""
+    assert w.room.roots[0].how is .There
+    assert w.cwd == a.at("shop")
+    assert b.sh("shop", STAND)? == a.sh("shop", STAND)?
+    // What Git ignores never left.
+    assert a.read("shop/.env") == "KEY=1\n"
+    assert a.read("shop/target/x") == "big\n"
+    let _ = a.sh("shop", "git fsck --full --strict --no-dangling")?
+    assert agent.load_about(a.home, "s1").went is .None
+    let _ = a.sh("shop", "echo six >>a.txt")?
+    let _ = moved(a, b, agent.carry.tests.take("s1"))?
+    assert b.sh("shop", STAND)? == a.sh("shop", STAND)?
+}
+
+/// A folder with other changes stays as it is.
+priv fn other_changes(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    let _ = b.sh("", "git clone -q ${a.at("far.git")} shop")?
+    let _ = b.sh("shop", "echo mine >mine.txt; git branch other")?
+    let was = (files(b.at("shop")), b.sh("shop", STAND)?)
+    let _ = a.session("s1", "shop")?
+    let w = moved(a, b, agent.carry.tests.take("s1"))?
+    assert w.room.roots[0].how is .Beside
+    assert w.room.roots[0].why.contains("changes of its own")
+    assert w.cwd == b.at("shop-work")
+    assert (files(b.at("shop")), b.sh("shop", STAND)?) == was
+    assert b.sh("shop-work", STAND)? == a.sh("shop", STAND)?
+}
+
+/// A clean folder of the same repository is used.
+priv fn clean_folder(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    let _ = b.sh("", "git clone -q ${a.at("far.git")} shop")?
+    b.write("shop/.env", "OWN=1\n")?
+    let _ = b.sh("shop", "git branch other")?
+    assert (try a.look("s1")).is_err()
+    let _ = a.session("s1", "shop")?
+    let r = agent.carry.room(b.home, b.env, a.look("s1")?, [])
+    assert r.roots[0].why == ""
+    assert r.roots[0].how is .There
+    // Only what it lacks is sent.
+    assert !r.roots[0].plots[0].tips.is_empty()
+    let _ = moved(a, b, protocol.Take { files: [a.at("shop/.env")], ..agent.carry.tests.take("s1") })?
+    let want = without(files(a.at("shop")), ["target", ".env", "local.json"])
+    want.push((".env", "0 OWN=1\n"))
+    want.sort_by { a, b => a.0.cmp(b.0) }
+    assert files(b.at("shop")) == want
+    let own = a.sh("shop", "git diff; git diff --cached; git rev-parse HEAD")?
+    assert b.sh("shop", "git diff; git diff --cached; git rev-parse HEAD other")? == "$own\n${a.sh("shop", "git rev-parse origin/main")?}"
+}
+
+/// Picked files go along.
+priv fn picked_files(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    let _ = a.sh("shop", "chmod 600 .env; mkdir -p target/deep; ln -s ../x target/deep/l; chmod +x target/x")?
+    let _ = a.session("s1", "shop")?
+    let _ = moved(a, b, protocol.Take { files: ["${a.user}/shop/.env", "${a.user}/shop/target/"], ..agent.carry.tests.take("s1") })?
+    assert files(b.at("shop")) == without(files(a.at("shop")), ["local.json"])
+    assert rt.stat(b.at("shop/.env"))?.mode.to_u32() & 0o777 == 0o600
+}
+
+/// A merge goes on there.
+priv fn merge_goes_on(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    a.write("shop/a.txt", "one\n")?
+    let _ = a.sh("shop", "git init -q; git config user.name Ann2; git add .; git commit -qm first; git checkout -qb x; echo x >a.txt; git commit -qam x; git checkout -q main; echo y >a.txt; git commit -qam y; git merge x >/dev/null 2>&1 || true")?
+    let stands = agent.carry.git.stands(a.at("shop"), true)?
+    assert stands.refs.entries_cloned().map({ r => r.1.clone() }) == ["712d7e9d12f46bfbbecd5119d6c07499912e57a5", "44fbbf18e61bce5571ac90b253e6582a712c38ce"]
+    assert stands.halfway.get_cloned("MERGE_HEAD") == .Some("44fbbf18e61bce5571ac90b253e6582a712c38ce\n") && stands.whose.get_cloned("user.name") == .Some("Ann2")
+    assert a.sh("shop", "git ls-files --unmerged")? == agent.carry.tests.UNMERGED.trim()
+    let _ = a.session("s1", "shop")?
+    let _ = moved(a, b, agent.carry.tests.take("s1"))?
+    assert files(b.at("shop")) == files(a.at("shop"))
+    let of = "git status --porcelain=v2; git ls-files --stage; cat .git/MERGE_HEAD .git/MERGE_MSG; git config user.name"
+    assert b.sh("shop", of)? == a.sh("shop", of)?
+    let _ = b.sh("shop", "echo z >a.txt; git commit -qam merged; git log --merges --oneline | grep merged")?
+    // A rebase has more to it.
+    let _ = a.sh("shop", "git merge --abort; git rebase x >/dev/null 2>&1 || true")?
+    assert (try a.look("s1")) is .Err(why) && why.text.contains("A rebase is under way")
+}
+
+/// Submodules and nested folders go too.
+priv fn submodules(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    let _ = a.sh("", "git init -q lib; cd lib; echo l >l.txt; git add .; git commit -qm l; cd ..; git init -q app; cd app; echo a >a.txt; git add .; git commit -qm a; git submodule --quiet add ../lib vendor/lib; git commit -qm sub; echo more >>vendor/lib/l.txt")?
+    let _ = a.session("s1", "app")?
+    assert agent.carry.git.modules(a.at("app")) == ["vendor/lib"]
+    let _ = moved(a, b, agent.carry.tests.take("s1"))?
+    assert files(b.at("app")) == files(a.at("app"))
+    assert b.sh("app", "git diff")? == a.sh("app", "git diff")?
+    assert b.sh("app/vendor/lib", "git rev-parse HEAD")? == a.sh("app/vendor/lib", "git rev-parse HEAD")?
+}
+
+/// A folder without git goes, and a space with all in it.
+priv fn no_git_and_space(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    a.write("notes/one.md", "1\n")?
+    a.write("notes/.env", "KEY=2\n")?
+    let _ = a.session("s1", "notes")?
+    let w = moved(a, b, agent.carry.tests.take("s1"))?
+    assert w.cwd == b.at("notes")
+    assert b.read("notes/one.md") == "1\n"
+    assert !rt.exists(b.at("notes/.env"))
+    assert !rt.exists(b.at("notes/.git"))
+    // And back, where the file with the key is still.
+    b.write("notes/two.md", "2\n")?
+    let _ = moved(b, a, agent.carry.tests.take("s1"))?
+    assert a.read("notes/two.md") == "2\n" && a.read("notes/.env") == "KEY=2\n"
+
+    // Repositories in a folder of bloodcode's, one of them a further checkout.
+    let at = ".bloodcode/spaces/blue-hill"
+    let space = a.at(at)
+    rt.make_dirs(space, 0o777)?
+    shop(a)?
+    a.write("$at/plan.md", "plan\n")?
+    let _ = a.sh(at, "git clone -q ~/far.git shop; cd shop; git checkout -qb p; echo p >p.txt; git add .; git commit -qm p; git checkout -qb q; echo q >q.txt; git worktree add -q ../tree -b r main; echo r >../tree/r.txt")?
+    let _ = a.session("s2", "$at/shop")?
+    let w = moved(a, b, agent.carry.tests.take("s2"))?
+    assert w.room.roots[0].how is .New
+    let to = std.path.join(b.home, "spaces/blue-hill")
+    assert w.cwd == std.path.join(to, "shop")
+    assert files(to) == files(space)
+    for repo in ["shop", "tree"] {
+        let of = "$at/$repo"
+        let stand = "git status --porcelain=v2 --branch; git log --all --format=%H%D | sort; git worktree list | wc -l"
+        assert b.sh(of, stand)? == a.sh(of, stand)?
+    }
+}
+
+/// Large files go as they are.
+priv fn large_files(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    let big = "x".repeat(12_582_912)
+    a.write("shop/kept.bin", big)?
+    let _ = a.sh("shop", "git init -q; git add .; git commit -qm big")?
+    a.write("shop/new.bin", "${big}new")?
+    let _ = a.session("s1", "shop")?
+    let r = agent.carry.room(b.home, b.env, a.look("s1")?, [])
+    let p = agent.carry.pack(a.home, a.env, ["s1"], agent.carry.tests.take("s1"), r)?
+    // The one that is in a commit is sent once, and well packed.
+    assert p.bytes < 13_631_488
+    let _ = moved(a, b, agent.carry.tests.take("s1"))?
+    let same = files(b.at("shop")) == files(a.at("shop"))
+    assert same
+    let _ = b.sh("shop", "git diff --exit-code; test $$(git status --porcelain | wc -l) = 1")?
+}
+
+/// Rewinds work there and keys stay out of them, also those left before the last one, since `/unrewind`
+/// goes to all of them.
+priv fn rewinds(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    for (id, from) in [("first", ""), ("second", "first"), ("s1", "second")] {
+        let s = a.session(id, "shop")?
+        if from != "" { agent.save_session(a.home, agent.SessionInfo { origin: agent.Origin { from: from.clone(), how: "rewind" }, ..s })? }
+    }
+    let t = with_a_key(a)?
+    let done = agent.snapshot.TurnFiles { before: t.before.clone(), after: t.after.clone() }
+    let left: Vec<agent.turns.Left> = [agent.turns.Left { session: "first", text: "hi", count: 2, at: 5 }, agent.turns.Left { session: "second", step: 1, count: 1, at: 6 }]
+    agent.turns.Turns { left, turns: [t], steps: [done] }.save(a.home, "s1")
+    let _ = moved(a, b, agent.carry.tests.take("s1"))?
+    for id in ["first", "second", "s1"] { assert b.info(id).title == "Title of $id" }
+    assert !rt.exists(b.at("shop/keys/id_rsa"))
+    let came = agent.turns.Turns.load(b.home, "s1").0
+    assert came.left.len() == 2 && came.left[0].text == "hi" && came.left[1].step == 1
+    let t = came.turns[0].clone()
+    let there = agent.snapshot.Shadow.open(b.home, b.at("shop"))?
+    defer agent.snapshot.Shadow.close(move there)
+    assert there.lacks(came.trees())?.is_empty() && !there.files(came.steps[0].after.tree)?.contains("keys/id_rsa")
+    assert !there.files(t.after.tree)?.contains("keys/id_rsa")
+    assert there.plan(came.taken_back("first"))?.files.map({ f => f.path.clone() }) == ["new.txt"]
+    let now = there.take()?
+    assert now.tree == t.after.tree
+    let plan = there.plan([agent.snapshot.TurnFiles { before: t.before.clone(), after: t.after.clone() }])?
+    assert plan.files.map({ f => f.path.clone() }) == ["new.txt"]
+    let _ = there.restore(t.before.tree, now.tree, ["new.txt"])?
+    assert b.read("shop/new.txt") == "new\n"
+}
+
+/// What is broken off leaves no trace.
+priv fn broken_off(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    let _ = b.sh("", "git clone -q ${a.at("far.git")} shop")?
+    let was = (files(b.at("shop")), b.sh("shop", STAND)?)
+    let _ = a.session("s1", "shop")?
+    // It is laid out, and then nobody says that it goes.
+    let w = carried(a, b, agent.carry.tests.take("s1"))?
+    assert w.room.roots[0].how is .There
+    assert agent.load_session(b.home, "s1") is .None
+    agent.carry.drop_move(b.home, w.id)
+    assert (files(b.at("shop")), b.sh("shop", STAND)?) == was
+    assert !rt.exists(b.at(".copilot/session-state/s1"))
+    assert (try agent.carry.settle(b.home, b.env, w.id)).is_err()
+
+    // A piece is wrong. The same parcel is as good.
+    let p = agent.carry.pack(a.home, a.env, ["s1"], agent.carry.tests.take("s1"), w.room)?
+    assert p.id == w.id
+    let data = agent.carry.read_parcel(a.home, p.id, 0, p.bytes)?
+    assert agent.carry.begin_part(b.home, p)? == 0
+    assert agent.carry.write_part(b.home, p.id, 0, data[0..500])? == 500
+    assert (try agent.carry.write_part(b.home, p.id, 600, data[600..700])).is_err()
+    // It goes on where it was, and what came twice counts once.
+    assert agent.carry.begin_part(b.home, p)? == 500
+    assert agent.carry.write_part(b.home, p.id, 400, data[400..700])? == 700
+    data[900] = data[900] ^ 1
+    let _ = agent.carry.write_part(b.home, p.id, 700, data[700..data.len()])?
+    assert (try agent.carry.place(b.home, b.env, p.id, w.room)) is .Err(why) && why.text.contains("isn't what was sent")
+    assert (files(b.at("shop")), b.sh("shop", STAND)?) == was
+    assert agent.carry.begin_part(b.home, p)? == 0
+
+    // Somebody works in either folder meanwhile.
+    data[900] = data[900] ^ 1
+    let _ = agent.carry.write_part(b.home, p.id, 0, data)?
+    b.write("shop/mine", "x")?
+    assert (try agent.carry.place(b.home, b.env, p.id, w.room)) is .Err(why) && why.text.contains("changes of its own by now")
+    assert b.read("shop/mine") == "x"
+    agent.carry.is_same(a.home, p.id)?
+    a.write("shop/a.txt", "other")?
+    assert (try agent.carry.is_same(a.home, p.id)).is_err()
+    // One that names what is outside makes no folder.
+    let file = r#"{"file":{"root":0,"plot":0,"path":"../../other/x","mode":420,"large":false}}"#
+    let bad = parcel_with(serde.decode<agent.carry.What>(file)?, "")
+    let _ = agent.carry.begin_part(b.home, bad.0)?
+    let _ = agent.carry.write_part(b.home, "m1", 0, bad.1)?
+    let there = protocol.Room { roots: [protocol.RoomRoot { path: b.at("new") }] }
+    assert (try agent.carry.place(b.home, b.env, "m1", there)) is .Err(why) && why.text.contains("which can't be")
+    agent.carry.drop_move(b.home, "m1")
+    assert !rt.exists(b.at("new"))
+
+    let new = agent.carry.pack(a.home, a.env, ["s1"], agent.carry.tests.take("s1"), w.room)?
+    assert new.id != p.id
+    assert (try agent.carry.read_parcel(a.home, p.id, 0, 1)).is_err()
+}
+
+/// Files that no copy has are put back too.
+priv fn put_back(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    shop(a)?
+    let large = "x".repeat(12 << 20)
+    a.write("shop/in git.bin", "${large}one")?
+    a.write("shop/goes.bin", "${large}goes")?
+    let _ = a.sh("shop", "git stash -q; git checkout -q main; git add *.bin; git commit -qm big; git push -q origin main; git checkout -q work; git merge -q main; git stash pop -q")?
+    let _ = b.sh("", "git clone -q ${a.at("far.git")} shop")?
+    let was = (files(b.at("shop")), b.sh("shop", STAND)?)
+    let _ = a.sh("shop", "rm goes.bin")?
+    a.write("shop/in git.bin", "${large}two")?
+    a.write("shop/new/deep/new.bin", "${large}new")?
+    let _ = a.session("s1", "shop")?
+    let chosen = protocol.Take { files: [a.at("shop/.env")], ..agent.carry.tests.take("s1") }
+    let w = carried(a, b, chosen)?
+    assert w.room.roots[0].how is .There
+    assert b.read("shop/.env") == "KEY=1\n"
+    assert rt.exists(b.at("shop/new/deep/new.bin")) && !rt.exists(b.at("shop/goes.bin"))
+    assert b.read("shop/in git.bin").ends_with("two")
+    agent.carry.drop_move(b.home, w.id)
+    let now = (files(b.at("shop")), b.sh("shop", STAND)?)
+    assert now.0.map({ f => f.0.clone() }) == was.0.map({ f => f.0.clone() })
+    let same = now == was
+    assert same
+    assert !rt.exists(b.at("shop/new"))
+}
+
+/// What was allowed there is asked here, and what came with a message is here.
+priv fn allowed_there(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    a.write("notes/one.md", "1\n")?
+    let s = a.session("s1", "notes")?
+    s.rules = serde.decode<Vec<protocol.Rule>>(r#"[{"verdict": "allow", "rule": "shell(x)", "keep": "session"}, {"verdict": "deny", "rule": "shell(x)", "keep": "session"}]"#)?
+    s.permissions = .Some(.All)
+    s.profile = "nowhere"
+    agent.save_session(a.home, s)?
+    a.write(".bloodcode/received/pic.png", "png")?
+    let about = agent.load_about(a.home, "s1")
+    about.attachments = [protocol.Attachment { target: a.at(".bloodcode/received/pic.png") }]
+    agent.save_about(a.home, "s1", about)?
+    let r = agent.carry.room(b.home, b.env, a.look("s1")?, [])
+    assert r.misses.any { m => m.contains("nowhere") }
+    let _ = moved(a, b, agent.carry.tests.take("s1"))?
+    let s = b.info("s1")
+    assert s.rules.len() == 1 && s.permissions is .None && s.profile == ""
+    let here = b.at(".bloodcode/received/pic.png")
+    assert agent.load_about(b.home, "s1").attachments[0].target == here
+    assert std.sys.Fs.read_text(here)? == "png"
+}
+
+/// Only the conversation goes where the files can't.
+priv fn conversation_alone(dir: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (a, b) = two(dir)?
+    let _ = a.session("s1", "")?
+    assert a.look("s1")?.roots[0].bare.contains("home directory")
+    let w = moved(a, b, agent.carry.tests.take("s1"))?
+    assert w.room.roots[0].how is .Bare
+    assert w.cwd == b.user
+    // One that nothing was said in yet.
+    a.write("draft/x", "x")?
+    let _ = a.session("s3", "draft")?
+    std.sys.Fs.remove_tree(a.at(".copilot/session-state/s3"))?
+    let _ = moved(a, b, agent.carry.tests.take("s3"))?
+    assert b.info("s3").title == "Title of s3"
+    assert !rt.exists(b.at(".copilot/session-state/s3"))
+    a.write("gone/x", "x")?
+    let _ = a.session("s2", "gone")?
+    std.sys.Fs.remove_tree(a.at("gone"))?
+    let w = moved(a, b, agent.carry.tests.take("s2"))?
+    assert rt.is_in(w.cwd, std.path.join(b.home, "spaces"))
+}
+
+/// A parcel with one part in it, and its bytes.
+priv fn parcel_with(what: agent.carry.What, at: str) -> (protocol.Parcel, Vec<u8>) {
+    let index = agent.carry.Index {
+        format: agent.carry.FORMAT, session: "s1", sessions: [agent.carry.Packed { id: "s1" }],
+        roots: [agent.carry.Root { path: "/x", plots: [agent.carry.Laid { at: at.clone() }] }],
+        parts: [agent.carry.Part { what: what.clone(), at: 0, len: 1 }],
+    }
+    let data = std.bytes.Bytes.new()
+    data.push_str("x")
+    data.push_str(serde.encode(index))
+    data.push_u64_be(1)
+    let sum = std.crypto.Sha256.new()
+    sum.update(data)
+    let p = protocol.Parcel { id: "m1", session: "s1", bytes: data.len(), sum: std.enc.hex_str(sum.finish()) }
+    (p, std.bytes.Bytes.into_vec(move data))
+}
+
+/// A parcel that the Rust app packed, in the folder `carry/from_rust`, with what it said of the session.
+/// Both apps were also run against each other, each packing for the other: see `docs/parity.md`.
+priv fn from_rust_is_laid_out(at: str) needs { rt.World } fails { agent.Why, std.sys.IoError, agent.snapshot.SnapError, std.Malformed, serde.Bad } {
+    let (_, b) = two(at)?
+    let from = "agent/carry/from_rust"
+    let g = serde.decode<protocol.Going>(std.sys.Fs.read_text("$from/going.json")?)?
+    let p = serde.decode<protocol.Parcel>(std.sys.Fs.read_text("$from/parcel.json")?)?
+    let r = agent.carry.room(b.home, b.env, g, [])
+    assert r.no == "" && r.roots.len() == 1 && r.roots[0].path == b.at("shop")
+    assert agent.carry.begin_part(b.home, p)? == 0
+    assert agent.carry.write_part(b.home, p.id, 0, std.sys.Fs.read("$from/parcel")?)? == p.bytes
+    // What stands at its end names the folders.
+    let part = std.path.join(std.path.join(agent.carry.moves(b.home), p.id), "part")
+    let all = std.sys.Fs.read(part)?
+    let at: u64 = 0
+    for i in all.len() - 8..all.len() { at = (at << 8) | all[i].to_u64() }
+    let words = std.text.from_utf8_lossy(all[at..all.len() - 8])
+    // The recordings that are read without a disk are still those of the files.
+    assert words == agent.carry.tests.INDEX && std.sys.Fs.read_text("$from/going.json")?.trim_end() == agent.carry.tests.GOING
+    let index = serde.decode<agent.carry.Index>(words)?
+
+    assert agent.carry.place(b.home, b.env, p.id, r)?.cwd == b.at("shop")
+    assert agent.carry.settle(b.home, b.env, p.id)? == ["s1"]
+    for plot in index.roots[0].plots { assert agent.carry.tree_now(b.home, agent.carry.in_root(b.at("shop"), plot.at))? == plot.tree }
+    assert b.sh("shop", "git status --porcelain=v2 --branch; git rev-parse v1 origin/main")? == r"# branch.oid af8265b74364349afb74f12ad56eaa3b96f3a305
+# branch.head work
+1 MM N... 100644 100644 100644 814f4a422927b82f5f8a43f8fab6d3839e3983f2 4cb29ea38f70d7c61b2a3a25b02e3bdf44905402 a.txt
+1 .M N... 100644 100644 100755 61780798228d17af2d34fce4cfbdf35556832472 61780798228d17af2d34fce4cfbdf35556832472 b.txt
+1 .D N... 100644 100644 000000 286c5f5776916d7d7d5849988ca9d83e722cf9c2 286c5f5776916d7d7d5849988ca9d83e722cf9c2 gone.txt
+? inner/
+? new.txt
+? small
+67b67ab3db57936c1e81b8f406ab65cd5a699330
+67b67ab3db57936c1e81b8f406ab65cd5a699330"
+    assert b.read("shop/.env") == "KEY=1\n" && b.read("shop/target/deep/l") == "big\n"
+    assert b.read("shop/inner/j") == "j\n"
+    let s = b.info("s1")
+    assert s.title == "Title é" && s.rules.len() == 1 && s.came.contains("keys/id_rsa")
+    let talk = b.read(".copilot/session-state/s1/events.jsonl")
+    assert talk.contains("see ${b.home}/sessions/s1/pills/a.md and ${b.home}/received/pic.png\",\"n\":1.5")
+    assert talk.contains("\"path\":\"${b.at("shop/a.txt")}\"")
+    assert b.read(".copilot/session-state/s1/workspace.yaml").contains("git_root: \"${b.at("shop")}\"")
+}
+
+@timeout(ms: 600000)
+test "a chat moves with its folder there and back, as the real git and disk have it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        unfinished_work(std.path.join(t.path(), "unfinished_work"))?
+        picked_files(std.path.join(t.path(), "picked_files"))?
+        large_files(std.path.join(t.path(), "large_files"))?
+        rewinds(std.path.join(t.path(), "rewinds"))?
+    }
+}
+
+@timeout(ms: 600000)
+test "a merge, a repository within, a space, other folders and talk alone arrive" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        merge_goes_on(std.path.join(t.path(), "merge_goes_on"))?
+        submodules(std.path.join(t.path(), "submodules"))?
+        no_git_and_space(std.path.join(t.path(), "no_git_and_space"))?
+        other_changes(std.path.join(t.path(), "other_changes"))?
+        clean_folder(std.path.join(t.path(), "clean_folder"))?
+    }
+    // No program is there: what goes needs none.
+    provide { rt.Alone } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        allowed_there(std.path.join(t.path(), "allowed_there"))?
+        conversation_alone(std.path.join(t.path(), "conversation_alone"))?
+    }
+}
+
+@timeout(ms: 600000)
+test "what is broken off is undone on the real disk, and what another app packed is laid out" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        broken_off(std.path.join(t.path(), "broken_off"))?
+        put_back(std.path.join(t.path(), "put_back"))?
+        from_rust_is_laid_out(std.path.join(t.path(), "from_rust"))?
+    }
+}

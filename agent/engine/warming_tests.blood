@@ -1,0 +1,113 @@
+/// The steps of keeping a cache warm and of a question in a copy, on plain values.
+namespace agent.engine
+
+priv fn files(times: str) -> [u8; 65536] {
+    let d = agent.stage.files([])
+    d.put("${agent.stage.HOME}/cache.toml", times)
+    d.all
+}
+
+/// A session in which the model just answered, with most of it cached.
+priv fn heard(home: str) -> agent.warm.Warmth needs { rt.World } {
+    let w = agent.warm.Warmth {}
+    assert warm_settings(mut w, home, .Some(true)) is .None
+    let usage = serde.obj([("model", serde.string("scripted")), ("cacheReadTokens", serde.num(8900)), ("cacheWriteTokens", serde.num(0)), ("duration", serde.num(0))])
+    w.heard("assistant.usage", "u1", usage, true, 0, 0)
+    w.heard("assistant.message", "a1", serde.obj([]), true, 0, 0)
+    w
+}
+
+test "a command in the background counts as work only for a while, and what a sub agent waits for the user with not at all" {
+    provide { rt.Still, rt.Holds(files("background = \"3s\"\n")) } {
+        let st = agent.stage.open(agent.mock.Script.new([]))
+        let w = heard(agent.stage.HOME)
+        assert !worked_for(w, st.core, [], [])
+        assert worked_for(w, st.core, [AtWork { background: false, ran: 600_000 }], [])
+        assert worked_for(w, st.core, [AtWork { background: true, ran: 2_999 }], [])
+        assert !worked_for(w, st.core, [AtWork { background: true, ran: 3_000 }], [])
+        assert worked_for(w, st.core, [], [("call_1", true)])
+        assert !worked_for(w, st.core, [], [("call_1", false)])
+    }
+}
+
+test "one that is due goes out from a copy opened as the session is, and one that rests is opened first" {
+    provide { rt.Still, rt.Holds(files("[models.\"script*\"]\nlasts = \"2s\"\nbefore = \"1s\"\n")) } {
+        let st = agent.stage.open(agent.mock.Script.new([]))
+        let w = heard(agent.stage.HOME)
+        w.setup = .Some(setup_of(st.c, st.core, [], .None))
+        assert w.due() == .Some(1_000)
+        // Not yet.
+        assert warms_now(mut w, st.core, false, 999, 999) is .Nothing
+        assert warms_now(mut w, st.core, true, 1_000, 1_000) is .Wake
+        assert w.waits
+        w.waits = false
+        st.core.model = "other"
+        let then = warms_now(mut w, st.core, false, 1_000, 1_000)
+        assert then is .Ask { ping, setup } && ping.answer == "a1" && setup.model == "other"
+        assert w.under_way
+        let used = serde.obj([("model", serde.string("byok/scripted")), ("cacheReadTokens", serde.num(8900)), ("outputTokens", serde.num(10))])
+        assert then is .Ask { ping: sent, .. } && warm_read(mut w, sent, .Some(used), 1_000, 1_000) is .Some((model, _)) && model == "scripted"
+        assert !w.under_way
+        // It stays two seconds from when that one began.
+        assert w.due() == .Some(2_000)
+        // Where the context is nearly full the copy would be summarized first.
+        st.core.limit = 10_000
+        st.core.context = 9_000
+        assert warms_now(mut w, st.core, false, 2_000, 2_000) is .Nothing
+        assert w.due() is .None
+    }
+}
+
+test "a question on the side is asked in a copy where that is cheaper, and of the runtime else" {
+    provide { rt.Still, rt.Holds(files("")) } {
+        let st = agent.stage.open(agent.mock.Script.new([]))
+        let w = agent.warm.Warmth {}
+        let call = agent.Outgoing { method: "session.ui.ephemeralQuery", params: serde.obj([("question", serde.string("why though?"))]), ask: .Other }
+        st.core.limit = 100_000
+        st.core.context = agent.warm.FEWEST
+        // Nothing tells how the session was opened.
+        assert asked_in_copy(w, st.core, call) is .None
+        w.setup = .Some(setup_of(st.c, st.core, [], .None))
+        assert asked_in_copy(w, st.core, call) is .Some((question, _)) && question == "${agent.warm.BESIDE}\n\nwhy though?"
+        st.core.context = agent.warm.FEWEST - 1
+        assert asked_in_copy(w, st.core, call) is .None
+        st.core.context = 90_000
+        assert asked_in_copy(w, st.core, call) is .None
+        st.core.context = agent.warm.FEWEST
+        assert asked_in_copy(w, st.core, agent.Outgoing { method: "session.send", ..call.clone() }) is .None
+
+        let used = serde.obj([("model", serde.string("byok/scripted"))])
+        let got = from_copy(.Other, .Some(agent.warm.Asked { answer: "Because.", used: .Some(used.clone()) }))
+        assert got.answer is .Some(a) && a.text("answer") == "Because."
+        assert got.charge is .Some((what, model, _)) && what is .Talk && model == "scripted"
+        assert from_copy(.GoalCheck, .Some(agent.warm.Asked { used: .Some(used) })).charge is .Some((what, _, _)) && what is .Checks
+        // Without an answer the runtime is asked.
+        assert from_copy(.Other, .Some(agent.warm.Asked {})).answer is .None
+        assert from_copy(.Other, .None).answer is .None
+    }
+}
+
+test "no copy is left when the session closes meanwhile" {
+    provide { rt.Still, rt.Holds(files("")) } {
+        let st = agent.stage.open(agent.mock.Script.new([]))
+        let copy = agent.warm.copy_of(st.core.session, "a1", "copy", setup_of(st.c, st.core, [], .None))
+        assert copy.next() is .Fork(_)
+        assert copy.made(.Ok(serde.obj([("sessionId", serde.string("c1"))]))) == .Some("c1")
+        assert copy.next() is .Ask(asked) && asked.id == "c1"
+        // The session it was made of is gone by now, and with it the runtime's answer.
+        copy.answered(.Err(agent.said("no answer")))
+        assert copy.next() is .Delete(gone) && gone == "c1"
+        assert copy.next() is .Done(.Err(why)) && why.text == "no answer"
+    }
+}
+
+test "the tools of servers are named and not started again" {
+    provide { rt.Still, rt.Holds(files("")) } {
+        let add = serde.parse(r#"{"name": "add", "description": "Adds.", "inputSchema": {"type": "object"}}"#) ?? .Null
+        let st = agent.stage.open_served(agent.mock.Script.new([]), agent.stage.begin(), [agent.stage.server("sums", "on_use", [add])], false)
+        let setup = setup_of(st.c, st.core, [], .None)
+        let copy = agent.warm.setup_of_copy(setup, "c1")
+        assert copy.id == "c1" && copy.named == setup.named && copy.tools == setup.tools && copy.serves == false
+        assert setup.tools.any { t => t.name == "sums-add" }
+    }
+}

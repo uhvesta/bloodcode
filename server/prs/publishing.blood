@@ -18,7 +18,7 @@ priv fn with_below(known: Vec<protocol.Pull>, name: str) -> Vec<protocol.Pull> {
 
 /// What would go to GitHub, word for word, and what it is known by: `mark` is another as soon as
 /// anything of it is. With `drafts` all go as drafts.
-fn to_publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, drafts: bool = false) -> protocol.Publishing needs { rt.World } fails { protocol.RpcError } {
+fn to_publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, drafts: bool = false) -> protocol.Publishing needs { server.Served } fails { protocol.RpcError } {
     let _ = entry_of(env, name)?
     let out = protocol.Publishing {}
     for p in with_below(all(shelf, home, env), name) {
@@ -44,43 +44,61 @@ fn to_publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, dra
 
 /// Pushes the branches and opens the pull requests, if they are what was shown under `mark`. Gives what
 /// it is called there.
-fn publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, mark: str, drafts: bool = false) -> protocol.Pull needs { rt.World } fails { protocol.RpcError } {
-    let all = to_publish(shelf, home, env, name, drafts)?
-    if mark == "" || all.mark != mark { fail protocol.RpcError.failed("It has changed since you looked at what goes to GitHub. Look at it again.") }
+fn publish(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, mark: str, drafts: bool = false) -> protocol.Pull needs { server.Served } fails { protocol.RpcError } {
+    let all = as_shown(shelf, home, env, name, mark, drafts)?
     let last = protocol.Pull {}
+    let made: Vec<agent.ToDisk> = []
     for g in all.pulls {
-        let k = load(home, g.name)
-        let (host, own) = protocol.host_of(all.repo)
-        let _ = server.pulls.git_or(env, k.git, ["push", "https://$host/$own.git", "${g.tip}:refs/heads/${g.head}"])?
-        let said = serde.obj([("title", serde.string(g.title)), ("head", serde.string(g.head)), ("base", serde.string(g.base)), ("body", serde.string(g.body)), ("draft", serde.flag(g.draft))])
-        let v = server.pulls.gh_json(env, ["--method", "POST", "repos/${all.repo}/pulls", "--input", "-"], serde.encode(said), "repository ${all.repo}")?
-        let n = v.num("number")
-        if n == 0 { fail protocol.RpcError.failed("GitHub doesn't say which pull request it is. Look there before you publish it again.") }
-        last = became(shelf, home, env, g, "${all.repo}#$n")?
+        let (now, ties) = publish_one(shelf, home, env, all.repo, g, mut made)?
+        for session in ties {
+            untie(shelf, home, g.name, session)
+            let _ = try tie(shelf, home, env, now.name, session)
+        }
+        last = now
     }
     last
 }
 
+/// What goes to GitHub, if that is still what was shown under `mark`.
+fn as_shown(shelf: server.Shelf, home: str, env: Map<str, str>, name: str, mark: str, drafts: bool = false) -> protocol.Publishing needs { server.Served } fails { protocol.RpcError } {
+    let all = to_publish(shelf, home, env, name, drafts)?
+    if mark == "" || all.mark != mark { fail protocol.RpcError.failed("It has changed since you looked at what goes to GitHub. Look at it again.") }
+    all
+}
+
+/// Pushes one branch and opens its pull request. Gives what it is there, and the sessions that had it
+/// here and are to have that one instead.
+fn publish_one(shelf: server.Shelf, home: str, env: Map<str, str>, repo: str, g: protocol.Goes, mut made: Vec<agent.ToDisk>) -> (protocol.Pull, Vec<str>) needs { server.Served } fails { protocol.RpcError } {
+    let k = load(home, g.name)
+    let (host, own) = protocol.host_of(repo)
+    let _ = server.pulls.git_or(env, k.git, ["push", "https://$host/$own.git", "${g.tip}:refs/heads/${g.head}"])?
+    let said = serde.obj([("title", serde.string(g.title)), ("head", serde.string(g.head)), ("base", serde.string(g.base)), ("body", serde.string(g.body)), ("draft", serde.flag(g.draft))])
+    let v = server.pulls.gh_json(env, ["--method", "POST", "repos/$repo/pulls", "--input", "-"], serde.encode(said), "repository $repo")?
+    let n = v.num("number")
+    if n == 0 { fail protocol.RpcError.failed("GitHub doesn't say which pull request it is. Look there before you publish it again.") }
+    became(shelf, home, env, g, "$repo#$n", mut made)?
+}
+
 /// All that is kept of the local one goes on with that on GitHub.
-priv fn became(shelf: server.Shelf, home: str, env: Map<str, str>, g: protocol.Goes, name: str) -> protocol.Pull needs { rt.World } fails { protocol.RpcError } {
+priv fn became(shelf: server.Shelf, home: str, env: Map<str, str>, g: protocol.Goes, name: str, mut made: Vec<agent.ToDisk>) -> (protocol.Pull, Vec<str>) needs { server.Served } fails { protocol.RpcError } {
     let was = load(home, g.name)
     let e = entry_of(env, g.name)?
     let now = Now.read(shelf, home)
     let owner = owner_now(shelf, home, was, now)
     let ties = ties(shelf, home, now).lookup(g.name) ?? []
     let seen = protocol.Pull { name: name.clone(), title: g.title.clone(), head: g.head.clone(), base: g.base.clone(), state: if g.draft { .Draft } else { .Open }, add: g.add, del: g.del }
-    change_kept(shelf, home, name, { mut k =>
+    change_kept_made(shelf, home, name, { mut k =>
         k = Kept { name: name.clone(), owner: owner.clone(), seen: .Some(seen.clone()), threads: threads_of(was, e, owner), follows: .None, stuck: [], ..was.clone() }
         for t in mut k.threads {
             t.pull = name.clone()
             t.shelved = .None
             for s in mut t.said { s.shelved = false }
         }
-    })?
-    change_kept(shelf, home, g.name, { mut k => k.became = name.clone(); k.threads = [] })?
+    }, mut made)?
+    change_kept_made(shelf, home, g.name, { mut k => k.became = name.clone(); k.threads = [] }, mut made)?
     let (on, _) = protocol.local_of(g.name) ?? ("", 0)
     // It is over on the shelf, which says where it goes on.
-    let _ = try change_shelf(shelves(env), on, { mut b =>
+    let _ = try change_shelf_made(shelves(env), on, { mut b =>
         let e = b.find(e.number) ?? return
         let next: u64 = 1
         for c in e.comments { next = std.num.max(next, c.id + 1); for r in c.replies { next = std.num.max(next, r.id + 1) } }
@@ -88,10 +106,6 @@ priv fn became(shelf: server.Shelf, home: str, env: Map<str, str>, g: protocol.G
         e.state = "closed"
         e.range = "${agent.range_of(was.git, e.base, e.head)}"
         b.put(e)
-    })
-    for t in ties {
-        untie(shelf, home, g.name, t.session)
-        let _ = try tie(shelf, home, env, name, t.session)
-    }
-    seen
+    }, mut made)
+    (seen, [t.session.clone() for t in ties])
 }

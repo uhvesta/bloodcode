@@ -3,43 +3,72 @@ namespace agent.job.tests
 
 const NUMBERS: str = "for i in $$(seq 1 900); do echo \"test number $$i ... ok\"; done; echo 'cart_test.py:7: AssertionError: 41 != 42'; echo 'E   assert 41 == 42'; for i in $$(seq 1 100); do echo \"after $$i\"; done; exit 1"
 
-test "long output is filtered for the model alone, and only where that is wanted" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let j = agent.Job { limit: 30_000, ..job(t.path(), NUMBERS) }
-        let (_, off) = go(j)
-        assert (off.whole, off.shown is .None, off.unmapped) == (0, true, "")
-        assert text.lines(off.text).len() == 1002
-        assert !rt.exists(t.join("log")?)
-        let auto = agent.large.Ways { mode: .Auto }
-        let (_, d) = go(agent.Job { ways: auto.clone(), ..j.clone() })
-        assert (d.status, d.ok, d.whole) == ("exit 1", false, off.text.len())
-        // The user sees what they always did, and the file has all of it.
-        assert d.shown == .Some("${text.trim_end(off.text)}\nexit 1")
-        assert read(t.path(), "log") == off.text
-        assert d.text.contains("AssertionError: 41 != 42")
-        assert d.text.contains(j.log)
-        assert d.text.len() < 7000
-        // Short output leaves no file.
-        let short = std.path.join(t.path(), "short")
-        let (_, d) = go(agent.Job { ways: auto.clone(), command: "echo short", log: short.clone(), ..j.clone() })
-        assert (d.text, d.whole, rt.exists(short)) == ("short\n", 0, false)
-        // What went well stays whole, and is there to be looked through.
-        let (_, d) = go(agent.Job { ways: auto, command: "seq -f 'row %g' 1 2000", log: short.clone(), ..j.clone() })
-        assert d.text.contains("row 1000\n")
-        assert d.text.contains("[All of it is in $short too.]")
+/// A command that is over, with `all` in its file: what is handed on, and whether the file stays.
+priv fn handed(all: str, ways: agent.large.Ways, limit: u64, ok: bool) -> (agent.JobDone, bool) {
+    let d = rt.Files.new()
+    d.put("/w/log", all)
+    let j = agent.Job { command: "run", cwd: "/w", env: Map.new(), log: "/w/log", home: "/w", timeout: 20, limit, ways: ways.clone() }
+    provide { rt.Still, rt.Holds(d.all) } {
+        let (said, whole) = agent.read_output(j.log, limit)
+        let done = agent.JobDone { text: said, status: if ok { "exit 0" } else { "exit 1" }, ok }
+        let stays = j.shorten(mut done, false, false)
+        (done, agent.job.leaves_log(whole, false, stays))
     }
 }
 
+/// What [[NUMBERS]] writes.
+fn numbers() -> str {
+    let all = ""
+    for i in 1..901u64 { all.push("test number $i ... ok\n") }
+    all.push("cart_test.py:7: AssertionError: 41 != 42\nE   assert 41 == 42\n")
+    for i in 1..101u64 { all.push("after $i\n") }
+    all
+}
+
+test "long output is filtered for the model alone, and only where that is wanted" {
+    let all = numbers()
+    let (off, stays) = handed(all, agent.large.Ways {}, 30_000, false)
+    assert (off.whole, off.shown is .None, off.unmapped, stays) == (0, true, "", false)
+    assert text.lines(off.text).len() == 1002
+    let auto = agent.large.Ways { mode: .Auto }
+    let (d, stays) = handed(all, auto.clone(), 30_000, false)
+    assert (d.status, d.ok, d.whole, stays) == ("exit 1", false, off.text.len(), true)
+    // The user sees what they always did.
+    assert d.shown == .Some("${text.trim_end(off.text)}\nexit 1")
+    assert d.text.contains("AssertionError: 41 != 42")
+    assert d.text.contains("/w/log")
+    assert d.text.len() < 7000
+    // Short output leaves no file.
+    let (d, stays) = handed("short\n", auto.clone(), 30_000, false)
+    assert (d.text, d.whole, stays) == ("short\n", 0, false)
+    // What went well stays whole, and is there to be looked through.
+    let rows = ""
+    for i in 1..2001u64 { rows.push("row $i\n") }
+    let (d, stays) = handed(rows, auto, 30_000, true)
+    assert d.text.contains("row 1000\n") && stays
+    assert d.text.contains("[All of it is in /w/log too.]")
+}
+
 test "a long text in which nothing finds its way is told apart" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let command = "for i in $$(seq 1 200); do echo \"$$i $$(echo $$i | md5sum | tr 0-9 g-p) said\"; done"
-        let j = agent.Job { ways: agent.large.Ways { mode: .Auto, inline: 1000 }, limit: 2000, ..job(t.path(), command) }
-        let (_, d) = go(j)
-        assert d.unmapped == j.log
-        assert d.text.contains("bytes left out; all of it is in")
+    let all = ""
+    for i in 1..201u64 {
+        let sum = std.crypto.Sha256.new()
+        sum.update(std.bytes.of_str("$i"))
+        let word = std.enc.hex_str(sum.finish())[0..32].clone()
+        // Letters alone, so that nothing in it looks like a number.
+        for k in 0..10u64 { word = word.replace("$k", ["g", "h", "i", "j", "k", "l", "m", "n", "o", "p"][k]) }
+        all.push("$i $word  - said\n")
     }
+    let (d, stays) = handed(all, agent.large.Ways { mode: .Auto, inline: 1000 }, 2000, true)
+    assert d.unmapped == "/w/log" && stays
+    assert d.text.contains("bytes left out; all of it is in")
+}
+
+test "how a command ended is said in words" {
+    assert agent.job.ended(.Code(0)) == ("exit 0", true)
+    assert agent.job.ended(.Code(3)) == ("exit 3", false)
+    assert agent.job.ended(.Signal(9)) == ("killed by signal 9", false)
+    assert agent.job.ended(.Unknown) == ("ended", false)
+    // A file stays where less than all was handed on, or more may come.
+    assert agent.job.leaves_log(false, false, false) && agent.job.leaves_log(true, true, false) && !agent.job.leaves_log(true, false, false)
 }

@@ -98,9 +98,14 @@ pub fn add_plugin(home: str, source: str) -> AddedPlugin needs { rt.World } fail
 
 priv fn add_from(home: str, work: str, source: str) -> AddedPlugin needs { rt.World } fails { InstallError } {
     let got = fetch_plugin(home, work, source)?
-    let at = std.path.join(plugins_dir(home), got.plugin.name)
-    if rt.exists(at) || (try own_plugin(home, got.plugin.name)).is_ok() { fail .There(got.plugin.name) }
-    place_plugin(got, at)?
+    place_plugin(got, vacant(home, got.plugin.name)?)?
+}
+
+/// The folder that a new plugin of this name goes to, if there is none of that name yet.
+fn vacant(home: str, name: str) -> str needs { std.sys.Fs } fails { InstallError } {
+    let at = std.path.join(plugins_dir(home), name)
+    if rt.exists(at) || (try own_plugin(home, name)).is_ok() { fail .There(name.clone()) }
+    at
 }
 
 /// Fetches a plugin again from where it came from. `None` if there is nothing new.
@@ -112,11 +117,14 @@ pub fn update_plugin(home: str, name: str) -> Option<AddedPlugin> needs { rt.Wor
 }
 
 priv fn update_from(home: str, work: str, name: str) -> Option<AddedPlugin> needs { rt.World } fails { InstallError } {
-    let at = own_plugin(home, name)?
-    let source = plugin_source(at)
-    if rt.is_link(at) || source == "" { fail .NoSource(name.clone()) }
-    let got = fetch_plugin(home, work, source)?
-    if (try quietly(["diff", "-rq", "--exclude", SOURCE, "--exclude", OLD_SOURCE, "--exclude", ".git", "--", at.clone(), got.from.clone()])).is_ok() { return .None }
+    let (at, source) = updatable(home, name)?
+    replaced(at, work, fetch_plugin(home, work, source)?)?
+}
+
+/// Puts what was fetched in the place of the plugin at `at`, unless it is the same. The old one comes
+/// back if the new one can't be put there.
+priv fn replaced(at: str, work: str, got: FetchedPlugin) -> Option<AddedPlugin> needs { rt.World } fails { InstallError } {
+    if !differs(at, got.from) { return .None }
     let old = "$work.old"
     let _ = try std.sys.Fs.remove_tree(old)
     std.sys.Fs.rename(at, old) catch { e => fail unwritten(at, e) }
@@ -124,6 +132,19 @@ priv fn update_from(home: str, work: str, name: str) -> Option<AddedPlugin> need
     if placed.is_err() { let _ = try std.sys.Fs.rename(old, at) }
     let _ = try std.sys.Fs.remove_tree(old)
     .Some(placed?)
+}
+
+/// Whether what was fetched is another than what is there, as far as `diff` says.
+priv fn differs(at: str, from: str) -> bool needs { rt.World } {
+    (try quietly(["diff", "-rq", "--exclude", SOURCE, "--exclude", OLD_SOURCE, "--exclude", ".git", "--", at.clone(), from.clone()])).is_err()
+}
+
+/// The folder of a plugin that can be fetched again, and where from.
+priv fn updatable(home: str, name: str) -> (str, str) needs { std.sys.Fs } fails { InstallError } {
+    let at = own_plugin(home, name)?
+    let source = plugin_source(at)
+    if rt.is_link(at) || source == "" { fail .NoSource(name.clone()) }
+    (at, source)
 }
 
 priv fn unwritten(path: str, e: std.sys.IoError) -> InstallError { .Write { path: path[0..].clone(), why: rt.io_text(e) } }
@@ -145,7 +166,7 @@ pub fn switch_skill(c: Config, name: str, on: bool) needs { rt.Disk } fails { Co
 /// Takes `name` out of the list `key` of what is off, or puts it there.
 pub fn switch_name(c: Config, key: str, name: str, on: bool) needs { rt.Disk } fails { ConfigError } { c.change_key(key, { now => switched(now, name, on) })? }
 
-priv fn switched(now: std.json.Value, name: str, on: bool) -> std.json.Value {
+fn switched(now: std.json.Value, name: str, on: bool) -> std.json.Value {
     let off = serde.items_of(now)
     off.retain { n => n.as_str() != .Some(name.clone()) }
     if !on { off.push(serde.string(name)) }
@@ -170,7 +191,7 @@ priv fn own_plugins(home: str) -> Vec<(str, str)> needs { std.sys.Fs } {
     out
 }
 
-priv fn own_plugin(home: str, name: str) -> str needs { std.sys.Fs } fails { InstallError } {
+pub fn own_plugin(home: str, name: str) -> str needs { std.sys.Fs } fails { InstallError } {
     for (n, at) in own_plugins(home) { if n == name { return at.clone() } }
     fail .Unknown { name: name.clone(), dir: plugins_dir(home) }
 }
@@ -202,29 +223,48 @@ priv fn place_plugin(got: FetchedPlugin, at: str) -> AddedPlugin needs { std.sys
     AddedPlugin { plugin: got.plugin.clone(), at: at.clone() }
 }
 
+/// Where what a source names is got from.
+@derive(Eq, Show)
+priv enum Way {
+    Folder(str)
+    /// A repository, the branch or tag that is named, and the folder in it.
+    Clone { address: str, branch: str, within: str }
+}
+
+priv fn way_to(home: str, source: str) -> Way needs { std.sys.Fs } fails { InstallError } {
+    if (try rt.canonical(source)) is .Ok(from) && rt.is_dir(from) {
+        // Nothing else is worth copying, and it could be a big folder.
+        if read_plugin(home, from) is .None && offers_of(from).is_empty() && loose_in(from).is_empty() { fail .NoPlugin(source.clone()) }
+        return .Folder(from)
+    }
+    if source.starts_with("/") || source.starts_with(".") || source.starts_with("~") { fail .NoFolder(source.clone()) }
+    let (address, branch, within) = address_of(source)
+    .Clone { address, branch, within }
+}
+
 /// Copies what is at `source` to `work`, and gives the folder in it that `source` names.
 priv fn copy_source(home: str, work: str, source: str) -> str needs { rt.World } fails { InstallError } {
     let within = ""
-    let local = (try rt.canonical(source)).ok()
-    let got: Result<(), Why> = .Ok(())
-    if local is .Some(from) && rt.is_dir(from) {
-        // Nothing else is worth copying, and it could be a big folder.
-        if read_plugin(home, from) is .None && offers_of(from).is_empty() && loose_in(from).is_empty() { fail .NoPlugin(source.clone()) }
-        got = try copy_folder(from, work)
-    } else if source.starts_with("/") || source.starts_with(".") || source.starts_with("~") { fail .NoFolder(source.clone()) } else {
-        let whole = source.clone()
-        for (name, at) in KNOWN_MARKETS { if name == source { whole = at.clone() } }
-        let (rest, branch) = halves(whole, "#")
-        let address = rest.clone()
-        if !(rest.contains("://") || rest.starts_with("git@")) {
-            let (repository, path) = halves(rest, ":")
-            within = path
-            address = "https://github.com/$repository"
+    let got: Result<(), Why> = match way_to(home, source)? {
+        .Folder(from) => try copy_folder(from, work)
+        .Clone { address, branch, within: path } => {
+            within = path.clone()
+            try clone_to(work, address, branch, "")
         }
-        got = try clone_to(work, address, branch, "")
     }
     if got is .Err(e) { fail .Fetch { from: source.clone(), why: e.text } }
     inside(work, within) ?? fail .NoPlugin(source.clone())
+}
+
+/// The Git address of a source that is no folder here, the branch or tag that it names, and the
+/// folder in the repository.
+priv fn address_of(source: str) -> (str, str, str) {
+    let whole = source.clone()
+    for (name, at) in KNOWN_MARKETS { if name == source { whole = at.clone() } }
+    let (rest, branch) = halves(whole, "#")
+    if rest.contains("://") || rest.starts_with("git@") { return (rest, branch, "") }
+    let (repository, path) = halves(rest, ":")
+    ("https://github.com/$repository", branch, path)
 }
 
 /// What stands before the first `by` and after it.
@@ -270,7 +310,7 @@ priv fn copy_folder(from: str, to: str) needs { rt.World } fails { Why } {
     }
 }
 
-priv fn copy_one(a: str, b: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn copy_one(a: str, b: str) needs { rt.Owner, std.sys.Fs } fails { std.sys.IoError } {
     rt.make_dirs(std.path.parent(b) ?? "/", 0o777)?
     match try std.sys.Fs.read_link(a) {
         .Ok(link) => std.sys.Fs.symlink(link, b)?
@@ -290,35 +330,50 @@ pub fn inside(work: str, path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn local_name(s: str) -> str needs { std.sys.Fs } { rt.canonical(s) ?? s.clone() }
 
 priv fn fetch_plugin(home: str, work: str, source: str) -> FetchedPlugin needs { rt.World } fails { InstallError } {
+    let (name, at) = picked_from(source)
+    let root = copy_source(home, work, at)?
+    found_in(home, work, root, name, at)?
+}
+
+/// The plugin that a source picks from a marketplace, and where that is, or else all of it.
+priv fn picked_from(source: str) -> (str, str) {
     let (name, market) = halves(source, "@")
-    let from = ""
-    let kept = ""
-    if source.contains("@") && is_own_name(name) && !name.contains(":") && name != "git" {
-        let root = copy_source(home, work, market)?
-        from = from_market(home, work, root, name, market)?
-        kept = "$name@${local_name(market)}"
-    } else {
-        from = copy_source(home, work, source)?
-        kept = local_name(source)
+    if source.contains("@") && is_own_name(name) && !name.contains(":") && name != "git" { (name, market) } else { ("", source.clone()) }
+}
+
+/// The plugin of the folder `root`, which was got from `at`: the one of that `name` in its list, if
+/// one was picked.
+priv fn found_in(home: str, work: str, root: str, name: str, at: str) -> FetchedPlugin needs { rt.World } fails { InstallError } {
+    let (from, kept) = if name == "" { (root.clone(), local_name(at)) } else {
+        (from_market(home, work, root, name, at)?, "$name@${local_name(at)}")
     }
-    if read_plugin(home, from) is .None {
-        let offers = offers_of(from)
-        if !offers.is_empty() {
-            fail .Market {
-                from: source.clone()
-                offers: offers.map { o => Offer { name: o.text("name").to_owned(), description: text.one_line(o.text("description")) } }
-            }
-        }
-        // Skills alone, as many repositories have them, are a plugin once something says so.
-        let dirs = loose_in(from)
-        if dirs.is_empty() { fail .NoPlugin(source.clone()) }
-        write_manifest(from, serde.obj([("skills", serde.texts(dirs)), (ONLY_NAMED, serde.flag(true))]))?
-    }
+    fetched_in(home, work, from, if name == "" { at.clone() } else { "$name@$at" }, kept)?
+}
+
+/// The plugin in the folder `from`, which was fetched to `work` or is in it.
+priv fn fetched_in(home: str, work: str, from: str, source: str, kept: str) -> FetchedPlugin needs { std.sys.Fs } fails { InstallError } {
+    if manifest_wanted(home, from, source)? is .Some(m) { write_manifest(from, m)? }
     let plugin = read_plugin(home, from) ?? fail .NoPlugin(source.clone())
     // One without a name has that of the folder it was in, or of what it was fetched from.
     if agent.paths.name_of(from) == plugin.name && from == (rt.canonical(work) ?? "") { plugin.name = last_part(kept) }
     while plugin.name.starts_with(".") { plugin.name = plugin.name[1..].clone() }
-    FetchedPlugin { plugin, from, source: kept }
+    FetchedPlugin { plugin, from: from.clone(), source: kept.clone() }
+}
+
+/// The manifest that the folder `from` still needs to be a plugin, or nothing if it is one.
+priv fn manifest_wanted(home: str, from: str, source: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { InstallError } {
+    if read_plugin(home, from) is .Some(_) { return .None }
+    let offers = offers_of(from)
+    if !offers.is_empty() {
+        fail .Market {
+            from: source.clone()
+            offers: offers.map { o => Offer { name: o.text("name").to_owned(), description: text.one_line(o.text("description")) } }
+        }
+    }
+    // Skills alone, as many repositories have them, are a plugin once something says so.
+    let dirs = loose_in(from)
+    if dirs.is_empty() { fail .NoPlugin(source.clone()) }
+    .Some(serde.obj([("skills", serde.texts(dirs)), (ONLY_NAMED, serde.flag(true))]))
 }
 
 /// The last part of an address, without what Git adds.
@@ -396,7 +451,15 @@ priv fn from_market(home: str, work: str, root: str, name: str, from: str) -> st
         let path = source.text("path").to_owned()
         at = inside(work, path) ?? fail .NotOffered { name: name.clone(), market: from.clone() }
     }
-    // The entry is the manifest of a plugin that has none, and may add parts to one that has.
+    if entry_manifest(at, offer, whole) is .Some(m) { write_manifest(at, m)? }
+    if read_plugin(home, at) is .None { fail .NotOffered { name: name.clone(), market: from.clone() } }
+    at
+}
+
+/// The manifest that the entry `offer` still needs written in the folder `at`: it is that of a plugin
+/// that has none, and may add parts to one that has. `whole` says that the folder is all of the
+/// marketplace.
+priv fn entry_manifest(at: str, offer: std.json.Value, whole: bool) -> Option<std.json.Value> needs { std.sys.Fs } {
     let own: Option<std.json.Value> = .None
     for f in MANIFESTS {
         if read_file(std.path.join(at, f)) is .Some(t) {
@@ -406,15 +469,12 @@ priv fn from_market(home: str, work: str, root: str, name: str, from: str) -> st
     }
     let adds = false
     for k in PARTS { if !offer.under(k).is_null() { adds = true } }
-    if own is .None || adds {
-        let m = offer.clone()
-        // One that is all of the marketplace has only what the entry names.
-        if whole && own is .None && !offer.under("skills").is_null() { serde.put_key(mut m, ONLY_NAMED.clone(), serde.flag(true)) }
-        if own is .Some(o) { for (k, v) in serde.members_of(o) { serde.put_key(mut m, k.clone(), both(v, offer.under(k))) } }
-        write_manifest(at, m)?
-    }
-    if read_plugin(home, at) is .None { fail .NotOffered { name: name.clone(), market: from.clone() } }
-    at
+    if own is .Some(_) && !adds { return .None }
+    let m = offer.clone()
+    // One that is all of the marketplace has only what the entry names.
+    if whole && own is .None && !offer.under("skills").is_null() { serde.put_key(mut m, ONLY_NAMED.clone(), serde.flag(true)) }
+    if own is .Some(o) { for (k, v) in serde.members_of(o) { serde.put_key(mut m, k.clone(), both(v, offer.under(k))) } }
+    .Some(m)
 }
 
 /// A part as a plugin's manifest has it, and what the entry of a marketplace adds. Where the two

@@ -1,0 +1,446 @@
+/// Those of my tests that need a real disk, real Git, a real port or a server that runs an engine.
+namespace server.tests
+
+/// A server on a world that `set` made ready, with a program for the engine that answers nothing.
+priv fn idle_server(port: Option<u16>, set: (mut testkit.World) -> ()) -> Rig needs { rt.World, std.sys.Env } {
+    let w = testkit.World.with_runtime(testkit.Script.new([]), "") catch { e => testkit.stop(rt.io_text(e)) }
+    w.write("home/engine", "#!/bin/sh\nexec sleep 3\n")
+    let _ = sh(w.path("home"), "chmod +x engine")
+    w.set("runtime", serde.string(w.path("home/engine")))
+    set(mut w)
+    let env = w.env()
+    serves(move w, env, port)
+}
+
+/// What whoever says this to the port is told before the port lets go of them.
+priv fn told_by(port: u16, said: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, said)
+    let got = std.bytes.Bytes.new()
+    let from = std.sys.Clock.now()
+    while (std.sys.Net.recv_upto(fd, mut got, 65_536) ?? 0) > 0 {}
+    check(std.sys.Clock.now() < from + 5 * rt.SECOND, "it isn't let go of")
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// A stand-in for the runtime that plays one turn: to whatever is sent it says "Hi." and is idle.
+priv const PLAYS: str = r#"#!/bin/sh
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+take() { if [ -d /System/Library ]; then perl -e '$n = shift; while ($n > 0) { $r = sysread(STDIN, $b, $n) or last; $n -= $r; syswrite(STDOUT, $b); }' "$1"; else head -c "$1"; fi; }
+event() { e=$((e+1)); say "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$s\",\"event\":{\"id\":\"e$e\",\"type\":\"$1\",\"data\":$2}}}"; }
+while read -r h; do
+  read -r _; n=${h#*: }; body=$(take "${n%?}")
+  id=${body#*\"id\":}; id=${id%%,*}; s=${body#*\"sessionId\":\"}; s=${s%%\"*}
+  case $body in *'"method":"session.delete"'*) echo "$s" >> "$0.deleted";; esac
+  case $body in
+    *'"method":"connect"'*) r='{"ok":true,"protocolVersion":4,"version":"1"}';;
+    *'"method":"session.send"'*) r='{"messageId":"m"}';;
+    *) r="{\"success\":true,\"sessionId\":\"$s\"}";;
+  esac
+  say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
+  case $body in *'"method":"session.send"'*)
+    event user.message '{"content":"hello"}'
+    event assistant.message '{"content":"Hi.","toolRequests":[]}'
+    event session.idle '{}';;
+  esac
+done
+"#
+
+/// What [[Play]] can't say: what a held disk neither refuses nor keeps, and what a stop reaches in a
+/// server that runs an engine.
+@timeout(ms: 120000)
+test "a real disk, a port and an engine that runs" {
+    provide { rt.Real } {
+        // A damaged file is renamed with what was in it, and the next one stays apart from it.
+        {
+            let r = idle_server(.None) { mut w => w.write("home/todo.json", "{\"todo\": {\"items\": [")}
+            let f = r.front()
+            let why = f.no("intents.get", j("{}"))
+            check(why.contains("todo.json.damaged"), why)
+            assert r.w.read("home/todo.json.damaged") == "{\"todo\": {\"items\": ["
+            let _ = f.add("two\nlines ${"x".repeat(300)}", "It works", "")
+            assert f.sessions()[0].title == f.tree().intents[0].title
+            assert r.w.read("home/todo.json.damaged").ends_with("[")
+            r.end(f)
+        }
+        // One that can't be saved leaves no session, and can be begun once the folder is back.
+        {
+            let r = idle_server(.None) { mut w => let _ = sh(w.path("home"), "ln -s ${w.path("home/disk/i.json")} intents.json")}
+            let f = r.front()
+            assert f.no("intents.add", params([("title", "a"), ("text", "b")])).contains("can't be saved")
+            assert f.sessions().is_empty() && f.tree().intents.is_empty()
+            let _ = try rt.make_dirs(r.w.path("home/disk"), 0o755)
+            let id = f.add("a", "b", "")
+            assert f.tree().intents[0].id == id
+            r.end(f)
+        }
+        // A port is let into with the token of a file that only its owner reads, which stays the
+        // same from one start to the next. A stranger is let go of, a long line and a page included.
+        // One who comes by it from far away talks with a session, and writes the conversation to a
+        // file of its own.
+        {
+            let port = free_port()?
+            let r = idle_server(.Some(port)) { mut w => w.write("home/engine", PLAYS) }
+            check(rt.exists(r.w.path("home/token")), "it is there as soon as the server is")
+            let f = r.front()
+            // It has the port once it answers.
+            let _ = f.sessions()
+            assert mode_of(r.w.path("home/token")) == 0o600
+            let token = r.w.read("home/token").trim()
+            for wrong in ["x", token[1..].clone(), "${token}x"] {
+                match try client.join(.Port { port, token: wrong.clone() }, .None, false, "") {
+                    .Ok(c) => { client.Client.end(move c); testkit.stop<()>("$wrong got in") }
+                    .Err(e) => assert e == .Far("The token is wrong.")
+                }
+            }
+            for said in ["POST / HTTP/1.1\r\nHost: localhost\r\n\r\n", "x".repeat(100_000)] {
+                let told = told_by(port, said) catch { e => testkit.stop<str>(rt.io_text(e)) }
+                check(!told.contains("version"), told)
+            }
+            let c = client.join(.Port { port, token: token.clone() }, .None, false, "") catch { e => testkit.stop(e.text()) }
+            assert c.far() is .Some(x) && x.name == "localhost:$port"
+            client.Client.end(move c)
+            let g = distant(.Port { port, token: token.clone() })
+            let id = f.open(r.new_session())
+            assert g.open_as(r.again(id)).joined
+            g.ready()
+            g.say(id, "hello")
+            g.idle()
+            let talk = r.w.path("talk.md")
+            assert g.ok("session.export", params([("session", id.clone()), ("path", talk.clone())])).text("path") == talk
+            check((agent.text_of_file(talk) ?? "").contains("Hi."), agent.text_of_file(talk) ?? "no file")
+            // A chat without a folder in which nothing was said leaves none behind.
+            let bare = f.open(r.nowhere())
+            let spaces = r.w.path("home/spaces")
+            wait_for("it has a folder") { => (std.sys.Fs.list(spaces) ?? []).len() == 1 }
+            f.close(bare)
+            wait_for("its folder goes") { => (std.sys.Fs.list(spaces) ?? []).is_empty() }
+            // To delete one, the runtime is started and told which.
+            let h = r.front()
+            let gone = h.open(r.new_session())
+            h.say(gone, "hello")
+            h.idle()
+            h.close(gone)
+            h.drop()
+            wait_for("it is there and its engine over") { => f.sessions().any({ e => e.id == gone && !e.working }) }
+            let _ = f.ok("session.delete", serde.obj([("sessions", serde.texts([gone.clone()])), ("force", serde.flag(true))]))
+            assert r.w.read("home/engine.deleted") == "$gone\n"
+            // A new server knows nothing of the client, which is told so.
+            let Rig { w, server: old } = move r
+            assert f.ok("server.stop", json("{\"force\": true}")).flag("stopped")
+            f.drop()
+            server.Server.wait(move old)
+            let again = server.start(server.Serving { home: w.path("home"), port: .Some(port), build: "test" }, w.env()) catch { e => testkit.stop(e.text()) }
+            while g.lost == 0 { check(g.hear(20 * rt.SECOND), "its connection never ended") }
+            g.end()
+            let c = client.join(.Port { port, token: token.clone() }, .None, false, "") catch { e => testkit.stop(e.text()) }
+            assert c.stop(true) ?? false
+            client.Client.end(move c)
+            server.Server.wait(move again)
+            testkit.World.end(move w)
+        }
+        // Stopping and putting away reach the intents, with a program for the runtime that answers
+        // nothing, so that an agent is at work until it is stopped.
+        let r = idle_server(.None) { mut _ => }
+        let f = r.front()
+        let job = f.is_set("Job", "")
+        let _ = f.ok("intents.start", of_session(job))
+        assert is_at(f.tree(), job, .Working)
+        let _ = f.ok("intents.stop", of_session(job))
+        assert why_of(f.tree(), job) == (.Stopped, "You stopped it.")
+        wait_for("its engine is over") { => !f.entry(job).working }
+        let _ = f.ok("session.archive", of_session(job))
+        assert f.tree().get(job) is .Some(i) && i.archived
+        // What its command lays out is taken from the disk, and what is taken back is gone from it.
+        let top = f.add("Goal", "Sell it", "")
+        let list = agent.sends_of(r.w.path("home"), top)
+        let _ = try rt.make_dirs(list, 0o700)
+        let _ = try rt.write_into("$list/1.tree", r#"{"title": "Ship", "open": "x", "by_yourself": true}"#)
+        let lays = params([("session", top.clone()), ("name", "1.tree")])
+        check(f.ok("intents.laid", lays).text("told").contains(" Ship (draft"), "nothing is laid out")
+        assert !rt.exists("$list/1.tree") && f.ok("intents.laid", lays).text("told") == ""
+        let part = titled(f.tree(), "Ship").id
+        assert rt.exists(agent.session_dir(r.w.path("home"), part))
+        let _ = f.ok("intents.undo", of_session(top))
+        assert !rt.exists(agent.session_dir(r.w.path("home"), part)) && f.sessions().len() == 2
+        // A server that ends takes nothing along.
+        let r = r.restart(move f)
+        let f = r.front()
+        let t = f.tree()
+        assert t.intents.len() == 2 && t.get(top) is .Some(i) && i.title == "Goal"
+        assert t.get(job) is .Some(i) && i.archived
+        r.end(f)
+    }
+}
+
+// ── Two servers ──
+
+/// Two servers on which moving is on, and the window that reaches both.
+priv linear struct Pair {
+    a: testkit.World
+    b: testkit.World
+    one: server.Server
+    two: server.Server
+    fleet: client.Fleet<client.Heard>
+    mail: rt.Mail<client.Heard>
+}
+
+priv fn movable() -> (testkit.World, server.Server) needs { rt.World, std.sys.Env } {
+    let w = testkit.World.with_runtime(testkit.Script.new([]), "") catch { e => testkit.stop(rt.io_text(e)) }
+    w.set("move_sessions", serde.flag(true))
+    let s = server.start(server.Serving { home: w.path("home"), build: "test" }, w.env()) catch { e => testkit.stop(e.text()) }
+    (move w, move s)
+}
+
+priv fn Pair.joins(p: Pair, name: str) needs { rt.World } {
+    let home = if name == "" { p.a.path("home") } else { p.b.path("home") }
+    let first = client.connect(home) catch { e => testkit.stop(rt.io_text(e)) }
+    p.fleet.join(name, .Here { home: home.clone(), program: p.a.path("nowhere") }, .Some(move first), false)
+    wait_for("it is there") { => p.fleet.is_up(name) }
+}
+
+priv fn Pair.ok(p: Pair, on: str, method: str, what: std.json.Value) -> std.json.Value needs { rt.World } {
+    try { p.fleet.call(on, method, what, .Some(PATIENCE))? } catch { e => testkit.stop("$method: ${e.message}") }
+}
+
+/// Whether the session is listed there.
+priv fn Pair.lists(p: Pair, on: str, id: str) -> bool needs { rt.World } {
+    (serde.from_value<protocol.SessionList>(p.ok(on, "session.list", j("{'cwd': ''}"))) ?? protocol.SessionList {}).sessions.any({ s => s.id == id })
+}
+
+/// What came of the move that is under way.
+priv fn Pair.hears(p: Pair, fits: client.Heard -> bool) -> client.Heard needs { rt.World } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while p.mail.next(.Some(until)) is .Some(h) { if fits(h) { return h } }
+    testkit.stop("it never came")
+}
+
+/// A move is stopped after each step and leaves nothing on either disk, one that broke off is carried
+/// through by a window that joins again, and the conversation comes back whole.
+@timeout(ms: 120000)
+test "a move between two servers that is stopped, broken off or done" {
+    provide { rt.Real } {
+        let (a, one) = movable()
+        let (b, two) = movable()
+        let mail: rt.Mail<client.Heard> = rt.Mail.new()
+        let fleet = client.Fleet.new<client.Heard>(a.path("window"), a.path("nowhere"), .None, "", mail.sink())
+        let p = Pair { a: move a, b: move b, one: move one, two: move two, fleet: move fleet, mail: move mail }
+        p.joins("")
+        p.joins("box")
+
+        // A chat with its folder and what was said, which takes several messages to carry.
+        let id = "s1"
+        let _ = try rt.make_dirs(p.a.path("plain"), 0o755)
+        p.a.write("plain/a.txt", "one\n")
+        let _ = try rt.make_dirs(agent.session_dir(p.a.path("home"), id), 0o700)
+        p.a.write("home/sessions/s1/session.json", serde.encode(agent.SessionInfo { id: id.clone(), cwd: p.a.path("plain"), title: "Counting", used: agent.now_ms(), created: agent.now_ms() }))
+        let said = "copilot/session-state/s1/events.jsonl"
+        let _ = try rt.make_dirs(p.a.path("copilot/session-state/s1"), 0o700)
+        let talk = "{\"type\":\"user.message\",\"data\":{\"content\":\"write two\"}}\n".repeat(5000)
+        p.a.write(said, talk)
+
+        let take = of_session(id)
+        let leftovers = [p.b.path("plain"), agent.session_dir(p.b.path("home"), id)]
+        // Stopped once it is packed, in the middle of the sending, and once it is laid out there.
+        for at in 0..3 {
+            let room = p.ok("box", "move.room", serde.obj([("going", p.ok("", "move.look", take.clone()))]))
+            check(testkit.text_at(room, "roots.0.how") == "new", "$at: something is left there: ${serde.encode(room)}")
+            let parcel = p.ok("", "move.pack", serde.obj([("take", take.clone()), ("room", room.clone()), ("sessions", serde.texts([id.clone()]))]))
+            let name = testkit.text_at(parcel, "id")
+            if at > 0 {
+                let _ = p.ok("box", "move.begin", serde.obj([("parcel", parcel.clone())]))
+                let got: u64 = 0
+                while got < parcel.num("bytes") {
+                    let data = p.ok("", "move.read", serde.obj([("id", serde.string(name)), ("at", serde.num(got)), ("most", serde.num(65_536))])).text("data").to_owned()
+                    got = p.ok("box", "move.write", serde.obj([("id", serde.string(name)), ("at", serde.num(got)), ("data", serde.string(data))])).num("at")
+                    if at == 1 { break }
+                }
+                assert (got < parcel.num("bytes")) == (at == 1)
+            }
+            if at == 2 {
+                let _ = p.ok("box", "move.place", serde.obj([("id", serde.string(name)), ("room", room.clone())]))
+                assert rt.exists(leftovers[0])
+            }
+            for m in ["", "box"] { let _ = p.ok(m, "move.drop", take.clone()) }
+            for home in [p.a.path("home"), p.b.path("home")] { wait_for("$at: nothing is left of it") { => entries(std.path.join(home, "moves")) == 0 } }
+            for at_b in leftovers { check(!rt.exists(at_b), "$at: $at_b is left") }
+            assert !p.lists("box", id) && p.lists("", id)
+        }
+
+        // The window goes away once the first one has let go of it: that is what is written down.
+        let room = p.ok("box", "move.room", serde.obj([("going", p.ok("", "move.look", take.clone()))]))
+        let parcel = p.ok("", "move.pack", serde.obj([("take", take.clone()), ("room", room.clone()), ("sessions", serde.texts([id.clone()]))]))
+        let name = testkit.text_at(parcel, "id")
+        let got = p.ok("box", "move.begin", serde.obj([("parcel", parcel.clone())])).num("at")
+        while got < parcel.num("bytes") {
+            let data = p.ok("", "move.read", serde.obj([("id", serde.string(name)), ("at", serde.num(got)), ("most", serde.num(65_536))])).text("data").to_owned()
+            got = p.ok("box", "move.write", serde.obj([("id", serde.string(name)), ("at", serde.num(got)), ("data", serde.string(data))])).num("at")
+        }
+        let _ = p.ok("box", "move.place", serde.obj([("id", serde.string(name)), ("room", room)]))
+        let _ = p.ok("", "move.leave", params([("id", name.clone()), ("session", id.clone()), ("to", "box")]))
+        assert !p.lists("box", id)
+        let _ = try rt.make_dirs(p.a.path("window/machines/moves"), 0o700)
+        let note = p.a.path("window/machines/moves/$name.json")
+        let _ = try rt.write_into(note, serde.encode(params([("from", ""), ("to", "box"), ("session", id.clone()), ("parcel", name.clone()), ("name", "box")])))
+        p.joins("box")
+        wait_for("it is there after all") { => p.lists("box", id) }
+        wait_for("that is forgotten") { => !rt.exists(note) }
+        testkit.same(p.b.read(said), talk)
+
+        // It goes on there, and comes back with all of it, carried as a window does it.
+        p.b.write(said, "$talk{\"type\":\"assistant.message\",\"data\":{\"content\":\"I wrote three.\"}}\n")
+        let weighed = p.fleet.weigh("box", "", protocol.Take { session: id.clone() })
+        let h = p.hears { h => h is .Weighed { id: of, .. } && of == weighed }
+        let haul = if h is .Weighed { result: .Ok(x), .. } { x.get() } else { testkit.stop<protocol.Haul>("it isn't weighed") }
+        let carried = p.fleet.carry(haul)
+        let h = p.hears { h => h is .Carried { id: of, .. } && of == carried }
+        assert h is .Carried { result: .Ok(_), .. }
+        testkit.same(p.a.read(said), p.b.read(said))
+        assert p.a.read(said).ends_with("I wrote three.\"}}\n") && p.lists("", id)
+
+        let Pair { a, b, one, two, fleet, mail } = move p
+        client.Fleet.end(move fleet)
+        let _ = rt.Mail.close(move mail)
+        one.stop()
+        two.stop()
+        server.Server.wait(move one)
+        server.Server.wait(move two)
+        testkit.World.end(move a)
+        testkit.World.end(move b)
+    }
+}
+
+// ── Moving a chat ──
+
+/// One of the two machines of a move: its folders, and what its helper works on.
+priv linear struct Machine { w: testkit.World, desk: server.folder.Desk }
+
+priv fn machine() -> Machine needs { rt.World, std.sys.Env } {
+    let w = testkit.World.with_runtime(testkit.Script.new([]), "") catch { e => testkit.stop(rt.io_text(e)) }
+    let names = server.Names.new()
+    let desk = server.folder.Desk.new(w.path("home"), w.env(), server.Shelf.new(), names)
+    server.Names.release(move names)
+    Machine { w: move w, desk: move desk }
+}
+
+priv fn Machine.end(move m: Machine) needs { rt.World } {
+    let Machine { w, desk } = move m
+    server.folder.Desk.release(move desk)
+    testkit.World.end(move w)
+}
+
+priv fn Machine.does(m: Machine, job: server.MoveJob) -> std.json.Value needs { server.Served } {
+    job.run(m.desk) catch { e => testkit.stop(e.message) }
+}
+
+priv fn read_as<T: serde.Json>(v: std.json.Value) -> T needs { std.sys.Fs } { serde.from_value<T>(v) catch { e => testkit.stop(serde.text(e)) } }
+
+/// Takes a session and all that is under or beside it over, job by job as a front end has them done.
+priv fn Machine.moves(a: Machine, b: Machine, session: str, ids: Vec<str>, alone: bool) needs { server.Served } {
+    let take = protocol.Take { session: session.clone(), alone }
+    let known = server.tree.family(a.desk.shelf, a.desk.home, session, alone)
+    let going = read_as<protocol.Going>(a.does(.Look { known, bare: false, busy: [], ends: [] }))
+    let room = read_as<protocol.Room>(b.does(.Room { going, open: [] }))
+    check(room.no == "", room.no)
+    let parcel = read_as<protocol.Parcel>(a.does(.Pack { ids: ids.clone(), take, room: room.clone() }))
+    let at = b.does(.Begin(parcel.clone())).num("at")
+    while at < parcel.bytes {
+        let piece = a.does(.Read { parcel: parcel.id.clone(), at, most: 65_536 })
+        let data = server.base64.decode(piece.text("data").to_owned()) catch { e => testkit.stop(e.why) }
+        at = agent.carry.write_part(b.desk.home, parcel.id, at, data) catch { e => testkit.stop(e.text) }
+    }
+    // An answer that got lost is given again.
+    let placed = b.does(.Place { parcel: parcel.id.clone(), room: room.clone() })
+    assert b.does(.Place { parcel: parcel.id.clone(), room }) == placed
+    // Nothing of it shows before the other one has let go.
+    assert agent.load_session(b.desk.home, session) is .None || b.about(session).went is .Some(_)
+    for _ in 0..2 { let _ = a.does(.Leave { parcel: parcel.id.clone(), to: "box", session: session.clone() }) }
+    let _ = b.does(.Settle { parcel: parcel.id.clone(), session: session.clone() })
+    let _ = a.does(.Drop { parcel: parcel.id.clone(), session: session.clone() })
+}
+
+priv fn Machine.record(m: Machine, id: str) -> agent.SessionInfo needs { server.Served } {
+    agent.load_session(m.desk.home, id) ?? testkit.stop("$id isn't there")
+}
+
+priv fn Machine.about(m: Machine, id: str) -> protocol.About needs { server.Served } { m.desk.shelf.about(m.desk.home, id) }
+
+priv fn Machine.went(m: Machine, id: str) -> str needs { server.Served } { if m.about(id).went is .Some(w) { w.to.clone() } else { "" } }
+
+priv fn Machine.page_file(m: Machine, id: str, name: str) -> str { std.path.join(agent.session_dir(m.desk.home, id), name) }
+
+priv fn Machine.pulls(m: Machine) -> Vec<protocol.Pull> needs { server.Served } { server.prs.all(m.desk.shelf, m.desk.home, m.desk.env) }
+
+/// A chat with its folder, its page, its pull request and what stands under and beside it goes to
+/// another machine and comes back, as real Git and a real disk have it.
+@timeout(ms: 180000)
+test "a chat goes to another machine with all that is its own, and comes back" {
+    provide { rt.Real } { provide { server.Records.Fresh } {
+        let (a, b) = (machine(), machine())
+        let _ = try std.sys.Fs.remove_tree(b.w.path("work"))
+        let work = a.w.path("work")
+        let _ = sh(work, "git init -q -b main")
+        a.w.write("work/a.txt", "one\n")
+        let _ = sh(work, "git add . && git commit -qm first")
+        let _ = sh(work, "git switch -qc mail && echo two >>a.txt && git commit -qam Two")
+
+        // `s1` with `s2` under it, `s4` under that, and `s3` beside `s2`.
+        for (id, from) in [("s1", ""), ("s2", ""), ("s3", "s2"), ("s4", "")] {
+            let s = agent.SessionInfo { id: id.clone(), cwd: work.clone(), title: if id == "s1" { "Counting" } else { id.clone() }, used: agent.now_ms(), created: agent.now_ms() }
+            if from != "" { s.origin = agent.Origin { from: from.clone(), how: "side" } }
+            let dir = agent.session_dir(a.desk.home, id)
+            let _ = try rt.make_dirs(dir, 0o700)
+            a.w.write("home/sessions/$id/session.json", serde.encode(s))
+        }
+        a.w.write("home/sessions/s2/about.json", serde.encode(protocol.About { parent: "s1" }))
+        a.w.write("home/sessions/s4/about.json", serde.encode(protocol.About { parent: "s2" }))
+        // The page with its versions, what is folded away and the comments are files of the session.
+        let page: Vec<(str, str)> = [("intent.md", "# Pay\nCards work."), ("versions.json", "[1]"), ("folds/why.md", "The bank is slow."), ("notes.json", "[2]")]
+        let _ = try rt.make_dirs(a.page_file("s1", "folds"), 0o700)
+        for (name, said) in page { a.w.write("home/sessions/s1/$name", said) }
+
+        // A local pull request, which the chat has.
+        let sent = protocol.Sent { root: work.clone(), branch: "mail", base: "main", title: "Mail", body: .Some("Why."), files: 1, add: 1 }
+        let change = match try agent.review(work, "mail", "main") { .Ok(c) => c.clone(), .Err(e) => testkit.stop<protocol.Reviewed>(e.text) }
+        let shelves = server.prs.shelves(a.desk.env)
+        let name = server.prs.take(a.desk.shelf, a.desk.home, shelves, "s1", sent, .Some(change), agent.now_ms()) catch { e => testkit.stop<str>(e.text) }
+        server.prs.tie(a.desk.shelf, a.desk.home, a.desk.env, name, "s1") catch { e => testkit.stop<()>(e.message) }
+        let note = protocol.Thread { code: "two", said: [protocol.Said { text: "why two?" }] }
+        let _ = try server.prs.change_kept(a.desk.shelf, a.desk.home, name, { mut k => k.threads = [note.clone()] })
+        assert a.pulls().len() == 1 && a.pulls()[0].owner == "s1"
+
+        a.moves(b, "s1", ["s1", "s2", "s3", "s4"], false)
+        assert a.went("s1") == "box" && a.about("s1").standing == .Archived && a.went("s2") == "box" && a.went("s4") == "box"
+        let new = b.record("s1")
+        assert new.title == "Counting" && b.about("s1").went is .None && b.about("s1").standing == .Open
+        check(new.cwd.starts_with(b.w.path(".")), new.cwd)
+        assert (agent.text_of_file(std.path.join(new.cwd, "a.txt")) ?? "") == "one\ntwo\n"
+        assert sh(new.cwd, "git log --format=%s") == "Two\nfirst"
+        assert b.about("s2").parent == "s1" && b.about("s4").parent == "s2" && b.record("s3").origin.from == "s2"
+        for (file, said) in page { assert (agent.text_of_file(b.page_file("s1", file)) ?? "") == said }
+        let there = b.pulls()
+        assert there.len() == 1 && there[0].title == "Mail" && there[0].owner == "s1" && there[0].head == "mail" && a.pulls().is_empty()
+        let shown = server.prs.page(b.desk.shelf, b.desk.home, b.desk.env, there[0].name, false, false) catch { e => testkit.stop(e.message) }
+        assert shown.body == "Why." && shown.diff.contains("+two") && shown.threads.len() == 1 && shown.threads[0].said[0].text == "why two?"
+
+        // One in the middle comes back alone where that is wanted.
+        b.moves(a, "s2", ["s2", "s3"], true)
+        assert a.went("s2") == "" && b.went("s2") != "" && a.went("s1") == "box" && b.went("s1") == ""
+        assert a.went("s4") == "box" && b.went("s4") == ""
+        // And the rest after it, with what was done there meanwhile.
+        let _ = sh(new.cwd, "echo three >>a.txt")
+        b.moves(a, "s1", ["s1"], true)
+        let home = a.record("s1")
+        assert home.cwd == work && a.about("s1").standing == .Open && b.went("s1") != ""
+        assert a.w.read("work/a.txt") == "one\ntwo\nthree\n"
+        assert a.pulls().len() == 1 && b.pulls().is_empty()
+
+        // Somebody goes on with one that stayed, on purpose.
+        let _ = b.does(.Back { session: "s1" })
+        assert b.went("s1") == ""
+        for m in [a.desk.home.clone(), b.desk.home.clone()] { assert entries(std.path.join(m, "moves")) == 0 }
+        a.end()
+        b.end()
+    } }
+}

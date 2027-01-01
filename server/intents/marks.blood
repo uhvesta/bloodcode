@@ -2,7 +2,7 @@
 /// of its session, and what its pointers lead to.
 namespace server
 
-priv const NOT_HERE: str = "That text isn't here. The page may come from a knowledge base that has it."
+const NOT_HERE: str = "That text isn't here. The page may come from a knowledge base that has it."
 /// Folds go into folds, but never round.
 priv const DEEPEST: u64 = 16
 
@@ -14,27 +14,34 @@ priv fn fold_text(home: str, session: str, id: str) -> Option<str> needs { rt.Wo
     agent.text_of_file(std.path.join(folds_of(home, session), "$id.md"))
 }
 
-/// Keeps a text beside the page of a session, and gives its id. It never changes from then on, so each version
-/// of the page has what was folded away in it.
-priv fn keep_fold(home: str, session: str, whole: str) -> str needs { rt.World } fails { protocol.No } {
-    let id = std.enc.hex_str(std.crypto.sha256("$session ${agent.now_ms()} $whole"))[0..12].clone()
+/// The id under which a folded text is kept.
+priv fn fold_id(session: str, whole: str) -> str needs { std.sys.Clock } { std.enc.hex_str(std.crypto.sha256("$session ${agent.now_ms()} $whole"))[0..12].clone() }
+
+/// What is written for a folded text, beside the page of a session.
+fn fold_writes(home: str, session: str, id: str, whole: str) -> Vec<agent.ToDisk> {
+    let dir = folds_of(home, session)
+    [.Folders { path: dir.clone(), mode: 0o700 }, .Whole { path: std.path.join(dir, "$id.md"), text: whole.clone() }]
+}
+
+/// Writes a folded text. It never changes from then on, so each version of the page has what was folded
+/// away in it.
+fn write_fold(home: str, session: str, id: str, whole: str) needs { rt.World } fails { protocol.No } {
     try {
-        rt.make_dirs(folds_of(home, session), 0o700)?
-        agent.write_whole(std.path.join(folds_of(home, session), "$id.md"), whole)?
+        for change in fold_writes(home, session, id, whole) { agent.carry_out(change)? }
     } catch { e => fail protocol.No { why: "What is folded away can't be kept: ${rt.io_told(e)}. Nothing was changed." } }
-    id
 }
 
-/// Folds away a part of a page. The text is kept before the page is without it.
-priv fn fold_away(home: str, session: str, page: str, from: u64, to: u64, label: str) -> protocol.Folded needs { rt.World } fails { protocol.No } {
+/// A part of a page folded away: the page then, and the text that is to be kept under its id.
+fn folded(session: str, page: str, from: u64, to: u64, label: str) -> (protocol.Folded, str, str) needs { std.sys.Clock } fails { protocol.No } {
     let f = protocol.fold(page, from, to, "x", label)?
-    let id = keep_fold(home, session, f.text)?
-    protocol.fold(page, from, to, id, label)?
+    let id = fold_id(session, f.text)
+    (protocol.fold(page, from, to, id, label)?, id.clone(), f.text.clone())
 }
 
-/// Puts back what was folded away. Where it stands in another fold that one becomes a new one, since what was
-/// kept stays as it was. Nothing where it isn't in this text.
-priv fn put_back(home: str, session: str, page: str, id: str, deep: u64) -> Option<str> needs { rt.World } fails { protocol.No } {
+/// The page with what was folded away put back. Where it stands in another fold that one becomes a new one,
+/// since what was kept stays as it was, and `keep` gets what is to be kept for that. Nothing where it isn't in
+/// this text.
+priv fn put_back(home: str, session: str, page: str, id: str, deep: u64, mut keep: Vec<(str, str)>) -> Option<str> needs { rt.World } fails { protocol.No } {
     if protocol.folds_in(page).contains(id) {
         let whole = fold_text(home, session, id) ?? fail protocol.No { why: NOT_HERE.clone() }
         return protocol.unfold(page, id, whole)
@@ -43,8 +50,9 @@ priv fn put_back(home: str, session: str, page: str, id: str, deep: u64) -> Opti
     for m in protocol.marks_in(page) {
         let .Fold(outer) = m.kind else { continue }
         let .Some(whole) = fold_text(home, session, outer) else { continue }
-        let .Some(now) = put_back(home, session, whole, id, deep + 1)? else { continue }
-        let new = keep_fold(home, session, now)?
+        let .Some(now) = put_back(home, session, whole, id, deep + 1, mut keep)? else { continue }
+        let new = fold_id(session, now)
+        keep.push((new.clone(), now.clone()))
         return .Some("${page[0..m.from]}${protocol.fold_mark(new, m.name)}${page[m.to..page.len()]}")
     }
     .None
@@ -62,18 +70,24 @@ priv fn all_of(home: str, session: str, page: str, deep: u64) -> str needs { rt.
     out
 }
 
+/// Says which folded text was just written.
+fn Hub.wrote_fold(mut h: Hub, session: str, id: str, whole: str) { h.post.push_back(.Made(.Whole { path: std.path.join(folds_of(h.s.home, session), "$id.md"), text: whole.clone() })) }
+
 /// What goes on in the place of a session has the texts that it folded away.
-priv fn copy_folds(home: str, was: str, now: str) needs { rt.World } {
+fn Hub.copy_folds(mut h: Hub, was: str, now: str) needs { rt.World } {
+    let home = h.s.home.clone()
     for f in std.sys.Fs.list(folds_of(home, was)) ?? [] {
         let _ = try rt.make_dirs(folds_of(home, now), 0o700)
-        let _ = try rt.copy_into(std.path.join(folds_of(home, was), f.name), std.path.join(folds_of(home, now), f.name))
+        let from = std.path.join(folds_of(home, was), f.name)
+        let _ = try rt.copy_into(from, std.path.join(folds_of(home, now), f.name))
+        if agent.text_of_file(from) is .Some(whole) { h.post.push_back(.Made(.Whole { path: std.path.join(folds_of(home, now), f.name), text: whole.clone() })) }
     }
 }
 
 /// A text that is folded away in the page of a session, or in one that its agent may have read.
-fn Hub.fold_of(h: Hub, session: str, id: str) -> Option<str> needs { rt.World } {
-    if fold_text(h.s.home, session, id) is .Some(t) { return .Some(t) }
-    for i in h.intents.all().intents { if fold_text(h.s.home, i.id, id) is .Some(t) { return .Some(t) } }
+fn fold_among(home: str, t: protocol.Intents, session: str, id: str) -> Option<str> needs { rt.World } {
+    if fold_text(home, session, id) is .Some(whole) { return .Some(whole) }
+    for i in t.intents { if fold_text(home, i.id, id) is .Some(whole) { return .Some(whole) } }
     .None
 }
 
@@ -86,40 +100,46 @@ fn Hub.agent_folds(mut h: Hub, id: str, f: ToFold) -> str needs { rt.World } fai
     if own == "" || at is .None { fail protocol.No { why: "The page doesn't have these words. Give them just as they stand there." } }
     let from = at ?? 0
     if (try i.text.find_from(own, from + 1)).ok() is .Some(_) { fail protocol.No { why: "The page has these words more than once. Take more of what stands around them." } }
-    let done = fold_away(h.s.home, id, i.text, from, from + own.len(), f.label)?
+    let (done, one, whole) = folded(id, i.text, from, from + own.len(), f.label)?
+    write_fold(h.s.home, id, one, whole)?
+    h.wrote_fold(id, one, whole)
     h.suggests(id, i.title, done.page)?
     "It waits for the user as a suggestion. Go by the page as it is until you hear of it."
+}
+
+/// What `intents.fold` gives.
+fn fold_reply(home: str, t: protocol.Intents, session: str, id: str) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    serde.obj([("text", serde.string(fold_among(home, t, session, id) ?? fail protocol.RpcError.failed(NOT_HERE.clone())))])
 }
 
 // ------------------------------------------------------------ what pointers lead to
 
 /// A session by the id that a pointer has: that one, or the one that goes on in its place.
-priv fn Hub.goes_by(h: Hub, id: str) -> Option<agent.SessionInfo> needs { rt.World } {
-    let all = h.shelf.list(h.s.home)
+priv fn goes_by(home: str, all: Vec<agent.SessionInfo>, id: str) -> Option<agent.SessionInfo> needs { rt.World } {
     let now = agent.goes_on_in(agent.left_for(all), id) ?? id.clone()
     if all.find({ s => s.id == now }) is .Some(s) { return .Some(s.clone()) }
     // One that is only written down is in no list.
-    agent.load_session(h.s.home, now)
+    agent.load_session(home, now)
 }
 
-/// What `pointers.look` gives: how each of these stands, which are pointers without their brackets. Files are
-/// looked for in the folder `cwd`.
-fn Hub.look_behind(h: Hub, cwd: str, keys: Vec<str>) -> Vec<protocol.Behind> needs { rt.World } {
+/// How each of these stands, which are pointers without their brackets. Files are looked for in the
+/// folder `cwd`, and `all` are the sessions that are listed.
+fn behind(home: str, env: Map<str, str>, all: Vec<agent.SessionInfo>, cwd: str, keys: Vec<str>) -> Vec<protocol.Behind> needs { rt.World } {
     let out: Vec<protocol.Behind> = []
     for key in keys {
         let b = protocol.Behind { key: key.clone() }
         match protocol.Pointer.read(key) {
-            .Some(.Chat(id)) => match h.goes_by(id) {
+            .Some(.Chat(id)) => match goes_by(home, all.clone(), id) {
                 .Some(s) => { b.name = s.called(); if s.id != id { b.now = "chat:${s.id}" } }
                 .None => b.gone = true
             }
             .Some(.Pull(name)) => {
-                let k = prs.load(h.s.home, name)
+                let k = prs.load(home, name)
                 if k.became != "" { b.now = "pr:${k.became}" }
-                else if protocol.local_of(name) is .Some(_) { match try prs.entry_of(h.env, name) { .Ok(e) => b.name = e.title.clone(), .Err(_) => b.gone = true } }
+                else if protocol.local_of(name) is .Some(_) { match try prs.entry_of(env, name) { .Ok(e) => b.name = e.title.clone(), .Err(_) => b.gone = true } }
                 else if k.seen is .Some(p) { b.name = p.title.clone() }
             }
-            .Some(.File { path, .. }) => b.gone = !rt.exists(std.path.join(cwd, agent.expand_home(path, h.env.lookup("HOME") ?? "")))
+            .Some(.File { path, .. }) => b.gone = !rt.exists(std.path.join(cwd, agent.expand_home(path, env.lookup("HOME") ?? "")))
             .Some(.Web(_)) => {}
             .None => b.gone = true
         }
@@ -128,32 +148,42 @@ fn Hub.look_behind(h: Hub, cwd: str, keys: Vec<str>) -> Vec<protocol.Behind> nee
     out
 }
 
-/// What the agent of the session `by` hears that reads a mark.
-fn Hub.what_is(mut h: Hub, by: str, what: protocol.MarkKind) -> str needs { rt.World } fails { protocol.RpcError } {
+/// What `pointers.look` gives.
+fn behind_reply(all: Vec<protocol.Behind>) -> std.json.Value { serde.obj([("all", serde.to_value(all))]) }
+
+fn Hub.look_behind(h: Hub, cwd: str, keys: Vec<str>) -> Vec<protocol.Behind> needs { Served } { behind(h.s.home, h.env, h.shelf.list(h.s.home), cwd, keys) }
+
+/// What an agent hears that reads a mark. `by` is its session.
+fn what_stands(home: str, env: Map<str, str>, all: Vec<agent.SessionInfo>, t: protocol.Intents, by: str, what: protocol.MarkKind) -> str needs { rt.World } fails { protocol.RpcError } {
     match what {
-        .Fold(id) => h.fold_of(by, id) ?? fail protocol.RpcError.failed(NOT_HERE.clone())
+        .Fold(id) => fold_among(home, t, by, id) ?? fail protocol.RpcError.failed(NOT_HERE.clone())
         .Points(.Chat(id)) => {
-            let s = h.goes_by(id) ?? fail protocol.RpcError.failed("That chat is gone.")
-            let said = agent.conversation_path(h.s.home, s.id)
+            let s = goes_by(home, all, id) ?? fail protocol.RpcError.failed("That chat is gone.")
+            let said = agent.conversation_path(home, s.id)
             let talk = if rt.exists(said) { "\n\nWhat was said there is in $said." } else { "" }
-            let .Some(i) = h.intents.all().of(s.id) else { return "A chat of the user's, \"${s.called()}\", in ${s.cwd}.$talk" }
+            let .Some(i) = t.of(s.id) else { return "A chat of the user's, \"${s.called()}\", in ${s.cwd}.$talk" }
             let state = if i.archived { "put away" } else if i.draft { "a draft" } else { match i.stage { .Open => "ready, and not begun", .Working => "an agent works on it", .NeedsYou => "it waits for the user", .Done => "done" } }
             let due = if i.due == "" { "" } else { ", due ${i.due}" }
             let pulls: Vec<str> = ["- ${p.name}: ${p.title}, ${prs.word_of(p.state)}" for p in i.pulls]
             "An intent of the user's, \"${s.called()}\" ($state$due). Its page:\n\n${if i.text == "" { "(empty)" } else { i.text.clone() }}${if pulls.is_empty() { "" } else { "\n\nIts pull requests:\n${std.text.join(pulls, "\n")}" }}$talk"
         }
         .Points(.Pull(name)) => {
-            let k = prs.load(h.s.home, name)
+            let k = prs.load(home, name)
             let now = if k.became != "" { k.became.clone() } else { name.clone() }
             if protocol.local_of(now) is .None {
                 let (repo, n) = if text.split_once(now, "#") is .Some((a, b)) { (a.to_owned(), b.to_owned()) } else { fail protocol.RpcError.failed("There is no pull request $now.") }
                 let known = if k.seen is .Some(p) { " \"${p.title}\" was ${prs.word_of(p.state)} when it was looked at last." } else { "" }
                 return "It is on GitHub.$known gh pr view $n --repo $repo says how it is now, and gh pr diff $n --repo $repo has the change."
             }
-            let e = prs.entry_of(h.env, now)?
+            let e = prs.entry_of(env, now)?
             let at = if k.root != "" { k.root.clone() } else { e.folder.clone() }
             "A local pull request, \"${e.title}\" (${prs.word_of(e.stands())}), of the branch ${if e.head != "" { e.head.clone() } else { k.branch.clone() }} into ${e.base}, in $at. git diff there has the change.\n\n${e.body}"
         }
         .Points(_) => fail protocol.RpcError.failed("That can't be read here.")
     }
+}
+
+/// What the agent of the session `by` hears that reads a mark.
+fn Hub.what_is(mut h: Hub, by: str, what: protocol.MarkKind) -> str needs { Served } fails { protocol.RpcError } {
+    what_stands(h.s.home, h.env, h.shelf.list(h.s.home), h.intents.all(), by, what)?
 }

@@ -59,38 +59,132 @@ priv fn place(starts: Vec<u32>, at: u32) -> (u32, u32) {
 /// A line of a text, from 1 on, without the room around it.
 priv fn line_at(lines: Vec<view str>, n: u32) -> str { if n.to_u64() <= lines.len() { text.trim(lines[n.to_u64() - 1]).to_owned() } else { "" } }
 
-/// What is said of one file as the workspace has it now.
-priv fn said_of(mut ws: langserve.Workspace, path: str, found: Vec<langserve.Diag>, say: Say) -> Vec<Remark> needs { std.sys.Fs } {
-    let out: Vec<Remark> = []
+/// What is asked of langserve about a change.
+@derive(Eq, Show)
+struct Question {
+    pub root: str
+    /// Only the files that come along are there: nothing is looked for on the disk.
+    pub closed: bool
+    pub say: Say
+    /// The build files, which say where packages lie.
+    pub manifests: Vec<str> = []
+    /// The files that the change leaves as they are.
+    pub stay: Vec<(str, str)> = []
+    /// The others as they were and as they are: with their text, or not there.
+    pub before: Vec<(str, Option<str>)> = []
+    pub now: Vec<(str, Option<str>)> = []
+}
+
+/// What langserve found in one file, each by the byte that it is at.
+@derive(Eq, Show)
+struct Found {
+    pub text: str = ""
+    /// With how bad it is: an error up to 1.
+    pub problems: Vec<(u32, u8, str)> = []
+    /// With the words, and the name of the function.
+    pub errors: Vec<(u32, str, str)> = []
+    pub calls: Vec<(u32, str)> = []
+    /// With what they are: a type is 1, and a parameter's name another.
+    pub hints: Vec<(u32, u8, str)> = []
+}
+
+/// The files that were looked at, by their whole path, and what was found in each, after the change
+/// and before it.
+@derive(Eq, Show)
+struct Looked { pub reached: Vec<str> = [], pub after: Vec<Found> = [], pub first: Vec<Found> = [] }
+
+/// Whoever finds what there is to say. langserve checks on threads of its own, so a test of what is
+/// made of it answers with what langserve said once.
+pub service Checker default Checker.Live {
+    fn look(move q: Question) -> Looked;
+}
+
+pub layer Checker.Live: Checker needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Threads } {
+    fn look(move q: Question) -> Looked { ask_langserve(move q) }
+}
+
+priv fn ask_langserve(move q: Question) -> Looked needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Threads } {
+    let ws = langserve.Workspace.new()
+    ws.root = q.root.clone()
+    ws.w.closed = q.closed
+    ws.mode = .Source
+    ws.track = true
+    ws.w.py_all = q.say.python == "all"
+    ws.w.perf = langserve.Perf.parse(q.say.speed) ?? .Balanced
+    ws.rust_reports = q.say.rust
+    ws.w.rs_off = !q.say.rust
+    ws.manifests = q.manifests.clone()
+    for (path, whole) in q.stay { let _ = ws.put(std.path.join(q.root, path), whole.clone()) }
+    // As it was first, and then what the change does to that.
+    put_all(mut ws, q.root, q.before)
+    ws.manifests.sort()
+    ws.rescan()
+    let _ = ws.take_changes()
+    put_all(mut ws, q.root, q.now)
+    let was = ws.take_changes()
+    let reached = reach(q.root, q.now, was ?? [])
+    let after = [found_in(mut ws, p, q.say) for p in reached]
+    // What there is besides the change was read by now. A file that the change brings is on the disk,
+    // and is not to come from there again.
+    ws.w.closed = true
+    put_all(mut ws, q.root, q.before)
+    for (path, _) in q.now { if !q.before.any({ x => x.0 == path }) { ws.w.x.remove(std.path.join(q.root, path)) } }
+    let first = [found_in(mut ws, p, q.say) for p in reached]
+    Looked { reached, after, first }
+}
+
+/// The files to look at: those of the change, and of the others that it `touched` so many that it
+/// stays within what is looked at for one change. Where that may be every file, there are none.
+fn reach(root: str, now: Vec<(str, Option<str>)>, touched: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [std.path.join(root, x.0) for x in now]
+    for p in touched { if out.len() < MOST_SAID && !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+/// What langserve has of one file as the workspace has it now: only what is wanted is asked.
+priv fn found_in(mut ws: langserve.Workspace, path: str, say: Say) -> Found needs { std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let problems: Vec<langserve.Diag> = if say.problems { ws.check(path) } else { [] }
+    let out = Found {}
     let f = ws.w.x.find(path) ?? return out
     let whole = std.text.from_utf8(ws.text(path) ?? []) ?? return out
-    let lines = text.lines(whole)
-    let starts: Vec<u32> = [0]
-    for i in 0..whole.len() { if whole.byte(i) == '\n' { starts.push(i.to_u32() + 1) } }
-    if say.problems { for d in found {
-        let (line, col) = place(starts, d.at)
-        out.push(Remark { line, col, kind: if d.sev <= 1 { "problem" } else { "warning" }, text: d.msg.clone(), about: line_at(lines, line) })
-    } }
+    out.text = whole.clone()
+    for d in problems { out.problems.push((d.at, d.sev, d.msg.clone())) }
     let end = whole.len().to_u32()
     if say.errors != "off" {
         let refs: Vec<langserve.Ref> = []
         for i in 0..ws.w.x.files[f.to_u64()].file.syms.len() { if langserve.is_callable(ws.w.x.files[f.to_u64()].file.syms[i].kind) { refs.push(langserve.Ref { file: f, sym: i.to_u32() }) } }
         let notes = ws.settle({ q => q.undeclared(refs) })
-        for i in 0..refs.len() {
-            if notes[i].is_empty() { continue }
-            let (line, col) = place(starts, ws.w.x.sym(refs[i]).at)
-            out.push(Remark { line, col, kind: "errors", text: notes[i].clone(), about: ws.w.x.name(refs[i]) })
-        }
+        for i in 0..refs.len() { if !notes[i].is_empty() { out.errors.push((ws.w.x.sym(refs[i]).at, notes[i].clone(), ws.w.x.name(refs[i]))) } }
     }
-    if say.errors == "calls" { for c in ws.settle({ q => q.call_fails(f, 0, end) }) {
-        let (line, col) = place(starts, c.end)
-        out.push(Remark { line, col, kind: "call", text: c.label.clone(), about: line_at(lines, line) })
+    if say.errors == "calls" { for c in ws.settle({ q => q.call_fails(f, 0, end) }) { out.calls.push((c.end, c.label.clone())) } }
+    if say.types || say.parameters { for h in ws.settle({ q => q.inlay_hints(f, 0, end, say.types, say.parameters) }) { out.hints.push((h.at, h.kind, h.label.clone())) } }
+    out
+}
+
+/// What is said of one file, from what was found in it and is wanted.
+fn said_of(found: Found, say: Say) -> Vec<Remark> {
+    let out: Vec<Remark> = []
+    let lines = text.lines(found.text)
+    let starts: Vec<u32> = [0]
+    for i in 0..found.text.len() { if found.text.byte(i) == '\n' { starts.push(i.to_u32() + 1) } }
+    if say.problems { for (at, sev, msg) in found.problems {
+        let (line, col) = place(starts, at)
+        out.push(Remark { line, col, kind: if sev <= 1 { "problem" } else { "warning" }, text: msg.clone(), about: line_at(lines, line) })
     } }
-    if say.types || say.parameters { for h in ws.settle({ q => q.inlay_hints(f, 0, end, say.types, say.parameters) }) {
-        let (line, col) = place(starts, h.at)
+    if say.errors != "off" { for (at, note, name) in found.errors {
+        let (line, col) = place(starts, at)
+        out.push(Remark { line, col, kind: "errors", text: note.clone(), about: name.clone() })
+    } }
+    if say.errors == "calls" { for (end, label) in found.calls {
+        let (line, col) = place(starts, end)
+        out.push(Remark { line, col, kind: "call", text: label.clone(), about: line_at(lines, line) })
+    } }
+    for (at, kind, label) in found.hints {
+        if !(if kind == 1 { say.types } else { say.parameters }) { continue }
+        let (line, col) = place(starts, at)
         let l = if line.to_u64() <= lines.len() { lines[line.to_u64() - 1].to_owned() } else { "" }
-        out.push(Remark { line, col: column(l, col), kind: if h.kind == 1 { "type" } else { "parameter" }, text: h.label.clone(), about: "" })
-    } }
+        out.push(Remark { line, col: column(l, col), kind: if kind == 1 { "type" } else { "parameter" }, text: label.clone(), about: "" })
+    }
     out
 }
 
@@ -114,67 +208,47 @@ priv fn put_all(mut ws: langserve.Workspace, root: str, over: Vec<(str, Option<s
     }
 }
 
-/// What is said of the files of a change, `paths`, and of others that it reaches, as rows by file:
-/// the line, the column, what it is, its words, and whether the change brings it. `before` has the
-/// files as they were.
-fn Read.says(r: Read, paths: Vec<str>, before: Vec<(str, Option<str>)>, say: Say) -> std.json.Value needs { rt.World, std.sys.Env } {
-    let ws = langserve.Workspace.new()
-    ws.root = r.root.clone()
+/// What is to be asked for a change of `paths`. `before` has the files as they were.
+fn Read.question(r: Read, paths: Vec<str>, before: Vec<(str, Option<str>)>, say: Say) -> Question needs { std.sys.Fs } {
     // Without what Go and the packages come with, each import of theirs would be a problem.
-    ws.w.closed = r.root == ""
-    ws.mode = .Source
-    ws.track = true
-    ws.w.py_all = say.python == "all"
-    ws.w.perf = langserve.Perf.parse(say.speed) ?? .Balanced
-    ws.rust_reports = say.rust
-    ws.w.rs_off = !say.rust
+    let q = Question { root: r.root.clone(), closed: r.root == "", say: say.clone() }
     let had: Vec<str> = r.paths()
     for p in paths { if !had.contains(p) { had.push(p.clone()) } }
-    let now: Vec<(str, Option<str>)> = []
     for path in had {
-        if is_build_file(path) { ws.manifests.push(std.path.join(r.root, path)) }
+        if is_build_file(path) { q.manifests.push(std.path.join(r.root, path)) }
         if !say.looks_at(path) { continue }
         let changed = paths.contains(path)
         let whole = if changed && r.of(path) is .None { read_text(std.path.join(r.root, path)) } else { r.whole(path) }
-        if changed { now.push((path.clone(), whole)); continue }
-        if whole is .Some(t) { let _ = ws.put(std.path.join(r.root, path), t) }
+        if changed { q.now.push((path.clone(), whole)); continue }
+        if whole is .Some(t) { q.stay.push((path.clone(), t)) }
     }
-    // As it was first, and then what the change does to that.
-    put_all(mut ws, r.root, before.filter({ x => say.looks_at(x.0) }))
-    ws.manifests.sort()
-    ws.rescan()
-    let _ = ws.take_changes()
-    put_all(mut ws, r.root, now)
-    // Where it may be every file, those of the change alone.
-    let was = ws.take_changes()
-    let reached: Vec<str> = [std.path.join(r.root, x.0) for x in now]
-    for p in was ?? [] { if reached.len() < MOST_SAID && !reached.contains(p) { reached.push(p.clone()) } }
-    let after = look_over(mut ws, reached, say)
-    // What there is besides the change was read by now. A file that the change brings is on the disk,
-    // and is not to come from there again.
-    ws.w.closed = true
-    put_all(mut ws, r.root, before.filter({ x => say.looks_at(x.0) }))
-    for (path, _) in now { if !before.any({ x => x.0 == path }) { ws.w.x.remove(std.path.join(r.root, path)) } }
-    let first = look_over(mut ws, reached, say)
+    q.before = before.filter({ x => say.looks_at(x.0) })
+    q
+}
+
+/// The rows of each file that something is said of, by its path in the checkout: the line, the column,
+/// what it is, its words, and whether the change brings it.
+fn told(root: str, looked: Looked, say: Say) -> std.json.Value {
     let files = serde.none()
-    for i in 0..reached.len() {
-        if after[i].is_empty() { continue }
-        let new = fresh(first[i], after[i])
+    for i in 0..looked.reached.len() {
+        let after = said_of(looked.after[i], say)
+        if after.is_empty() { continue }
+        let new = fresh(said_of(looked.first[i], say), after)
         let rows: Vec<std.json.Value> = []
-        for k in 0..after[i].len() {
-            let x = after[i][k]
+        for k in 0..after.len() {
+            let x = after[k]
             rows.push(serde.list([num(x.line), num(x.col), serde.string(x.kind), serde.string(x.text), serde.flag(new[k])]))
         }
-        let rel = text.strip_prefix(reached[i], r.root) ?? reached[i]
+        let rel = text.strip_prefix(looked.reached[i], root) ?? looked.reached[i]
         let rel = (text.strip_prefix(rel, "/") ?? rel).to_owned()
         serde.put_key(mut files, rel, serde.list(rows))
     }
     serde.obj([("files", files)])
 }
 
-/// What is said of each of the files.
-priv fn look_over(mut ws: langserve.Workspace, paths: Vec<str>, say: Say) -> Vec<Vec<Remark>> needs { std.sys.Fs } {
-    [said_of(mut ws, p, if say.problems { ws.check(p) } else { [] }, say) for p in paths]
+/// What is said of the files of a change, `paths`, and of others that it reaches.
+fn Read.says(r: Read, paths: Vec<str>, before: Vec<(str, Option<str>)>, say: Say) -> std.json.Value needs { std.sys.Fs, Checker } {
+    told(r.root, Checker.look(r.question(paths, before, say)), say)
 }
 
 priv fn is_build_file(path: str) -> bool { match langserve.base_of(path) { "go.mod" | "Cargo.toml" | "pyproject.toml" | "MODULE.bazel" | "pom.xml" | "settings.gradle" | "build.gradle" | "settings.gradle.kts" | "build.gradle.kts" => true, _ => false } }

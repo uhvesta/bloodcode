@@ -181,29 +181,32 @@ priv fn feed(mut c: std.sys.IoChild, path: str) needs { std.sys.Fs } fails { std
 /// neither quotes nor backslashes. `asks` lets `ssh` put questions to the user, for a password or
 /// about a machine that is new.
 fn Host.command(h: Host, script: str, asks: Asks) -> std.sys.Command needs { rt.World } {
+    let env = rt.Own.env()
+    let args = h.said(script, asks is .Terminal, asks is .Nobody, env.lookup("BLOODCODE_SSH") ?? "")
+    if asks is .Window(a) { a.attend(mut env) }
+    let cmd = std.sys.argv_command(args)
+    cmd.env = .Some(rt.env_list(env))
+    cmd
+}
+
+/// The program and arguments of that. `terminal`: `ssh` asks its questions at the terminal; `nobody`: it
+/// asks none. `own` is what the user runs in place of `ssh`, or nothing.
+fn Host.said(h: Host, script: str, terminal: bool, nobody: bool, own: str) -> Vec<str> {
     // The shells take one pair of quotes away each. The user's own reads its profile, so that
     // PATH is what they are used to, and `sh` does the rest, whichever that one is.
     let script = script.replace("$$", "\\$$")
     let there = "exec \"$$SHELL\" -lc \"exec sh -c 'PATH=\\$$PATH:\\$$HOME/.local/bin; export PATH; $script'\""
-    let env = rt.Own.env()
-    let own = env.lookup("BLOODCODE_SSH") ?? ""
     // It may have options of its own, as with Git's.
     let args = if own == "" { "ssh".split(" ") } else { let l: Vec<str> = ["sh", "-c", "exec $own \"$$@\"", "ssh"]; l }
     for a in ["-T", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=12", "-o", "Compression=yes"] { args.push(a.clone()) }
-    match asks {
-        .Terminal => {}
-        .Nobody => for a in ["-o", "BatchMode=yes"] { args.push(a.clone()) }
-        .Window(a) => a.attend(mut env)
-    }
+    if nobody { for a in ["-o", "BatchMode=yes"] { args.push(a.clone()) } }
     // What stops this program from the keyboard isn't meant for it, so it has a group of its own.
-    if !(asks is .Terminal) { for a in ["-o", "ConnectTimeout=20"] { args.push(a.clone()) } }
+    if !terminal { for a in ["-o", "ConnectTimeout=20"] { args.push(a.clone()) } }
     if h.port is .Some(p) { args.push("-p"); args.push("$p") }
     args.push("--")
     args.push(h.to.clone())
     args.push(there)
-    let cmd = std.sys.argv_command(args)
-    cmd.env = .Some(rt.env_list(env))
-    cmd
+    args
 }
 
 /// A wire through `ssh` to the bridge there, which has said its first line.
@@ -356,9 +359,9 @@ fn Place.wire(p: Place, line: Line, mut ear: Ear, asks: Asks, halts: || -> bool)
     let token = if p is .Port { token, .. } { token.clone() } else { "" }
     let wire = p.open(mut ear, asks) { => halts() }?
     match try line.begin(mut wire, mut ear, token, { => halts() }) {
-        .Ok(made) => if made.protocol == protocol.PROTOCOL { (move wire, made) } else {
-            Wire.close(move wire, mut ear)
-            fail p.other(made)
+        .Ok(made) => match try p.understood(made) {
+            .Ok(made) => (move wire, made)
+            .Err(e) => { Wire.close(move wire, mut ear); fail e }
         }
         .Err(e) => { Wire.close(move wire, mut ear); fail e }
     }
@@ -381,8 +384,17 @@ priv fn Place.open(p: Place, mut ear: Ear, asks: Asks, halts: || -> bool) -> Wir
     }
 }
 
+/// What the server there says of itself, if the two understand each other.
+fn Place.understood(p: Place, made: protocol.link.Made) -> protocol.link.Made fails { Lost } {
+    if made.protocol != protocol.PROTOCOL { fail p.other(made) }
+    made.clone()
+}
+
+/// The same from its first line.
+fn Place.taken(p: Place, first: str) -> protocol.link.Made fails { Lost } { p.understood(made_of(first)?)? }
+
 /// The two don't understand each other.
-priv fn Place.other(p: Place, made: protocol.link.Made) -> Lost {
+fn Place.other(p: Place, made: protocol.link.Made) -> Lost {
     let older = made.protocol < protocol.PROTOCOL
     let there = p.name()
     let (old, new) = if older { (there.clone(), "this machine") } else { ("this machine", there.clone()) }
@@ -460,35 +472,44 @@ pub fn Far.folder(f: Far, named: str) -> str {
     "$home/$named"
 }
 
+/// The variables of this machine mean nothing there.
+priv fn drop_env(mut c: Changed) { serde.drop_key(mut c.params, "env") }
+
 /// What of a request is about this machine is taken care of here.
 fn Far.change(f: Far, own: Option<Own>, method: str, params: std.json.Value) -> Changed needs { rt.World } fails { protocol.RpcError } {
+    // A setting of this machine is set here, and what is asked there is what all of them are.
+    if method == "settings.set" && own is .Some(o) && is_own(params.text("key").to_owned()) {
+        if o.ask(.Some((params.text("key").to_owned(), params.text("value").to_owned()))) is .Err(why) { fail protocol.RpcError.bad(why) }
+        return Changed { method: "settings.get", params: serde.none(), after: .Settings }
+    }
+    f.changed(method, params)?
+}
+
+/// The same for all that sets nothing of this machine.
+fn Far.changed(f: Far, method: str, params: std.json.Value) -> Changed needs { std.sys.Fs, std.sys.Random, rt.Own, rt.Errnos } fails { protocol.RpcError } {
     let c = Changed { method: method.clone(), params: params.clone() }
-    if method == "settings.get" { c.after = .Settings }
-    else if method == "settings.set" {
-        c.after = .Settings
-        let key = params.text("key").to_owned()
-        if own is .Some(o) && is_own(key) {
-            if o.ask(.Some((key, params.text("value").to_owned()))) is .Err(why) { fail protocol.RpcError.bad(why) }
-            c.method = "settings.get"
-            c.params = serde.none()
-        }
-    } else if method == "session.open" {
-        // The variables of this machine mean nothing there.
-        serde.drop_key(mut c.params, "env")
+    if method == "settings.get" || method == "settings.set" { c.after = .Settings }
+    else if method == "session.open" {
+        drop_env(mut c)
     } else if method == "session.export" {
         c.after = .Export(params.text("path").to_owned())
         serde.put_key(mut c.params, "inline", serde.flag(true))
     } else if method == "session.prompt" {
-        let (words, puts) = f.send_pictures(params.text("text").to_owned())?
-        serde.put_key(mut c.params, "text", serde.string(words))
-        c.before = puts
+        f.prompted(mut c)?
     }
     c
 }
 
+/// A message goes with the pictures that it names ahead of it.
+fn Far.prompted(f: Far, mut c: Changed) needs { std.sys.Fs, std.sys.Random, rt.Own, rt.Errnos } fails { protocol.RpcError } {
+    let (words, puts) = f.send_pictures(c.params.text("text").to_owned())?
+    serde.put_key(mut c.params, "text", serde.string(words))
+    c.before = puts
+}
+
 /// Sends the pictures of this machine that a message names, and names them as they are there.
 /// Only a full path means one here: others are of the project, which is there.
-priv fn Far.send_pictures(f: Far, words: str) -> (str, Vec<str>) needs { rt.World } fails { protocol.RpcError } {
+priv fn Far.send_pictures(f: Far, words: str) -> (str, Vec<str>) needs { std.sys.Fs, std.sys.Random, rt.Own, rt.Errnos } fails { protocol.RpcError } {
     let out = words.clone()
     let puts: Vec<str> = []
     let named_list = text.images_in(words)
@@ -533,24 +554,7 @@ priv fn Far.send_pictures(f: Far, words: str) -> (str, Vec<str>) needs { rt.Worl
 fn Far.finish(_f: Far, own: Option<Own>, after: After, move v: std.json.Value) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
     match after {
         .Nothing => v
-        .Settings => {
-            let mine: Vec<protocol.SettingView> = if own is .Some(o) && o.ask(.None) is .Ok(all) { all.settings } else { [] }
-            let all = v.get("settings") ?? .Null
-            if !all.is_array() { return v }
-            let out: Vec<std.json.Value> = []
-            for i in 0..all.len() {
-                let s = (all.at_view(i) ?? continue).to_owned()
-                let key = s.text("key").to_owned()
-                if is_own(key) {
-                    if mine.find_index({ m => m.key == key }) is .Some(at) { s = serde.to_value(mine[at]) }
-                    // Some of these are commands that would run here.
-                    else { serde.put_key(mut s, "value", serde.string("")) }
-                }
-                out.push(s)
-            }
-            serde.put_key(mut v, "settings", serde.list(out))
-            v
-        }
+        .Settings => with_own(if own is .Some(o) { .Some(o.ask(.None)) } else { .None }, move v)
         .Export(path) => {
             let path = if path == "" { export_name(v.text("name").to_owned()) } else { path.clone() }
             let at = std.path.join(rt.canonical(".") ?? "", path)
@@ -558,6 +562,26 @@ fn Far.finish(_f: Far, own: Option<Own>, after: After, move v: std.json.Value) -
             serde.obj([("path", serde.string(at))])
         }
     }
+}
+
+/// The other machine's settings, with those of this machine in, as far as it says them.
+priv fn with_own(own: Option<Result<protocol.SettingsView, str>>, move v: std.json.Value) -> std.json.Value {
+    let mine: Vec<protocol.SettingView> = if own is .Some(said) && said is .Ok(all) { all.settings.clone() } else { [] }
+    let all = v.get("settings") ?? .Null
+    if !all.is_array() { return v }
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() {
+        let s = (all.at_view(i) ?? continue).to_owned()
+        let key = s.text("key").to_owned()
+        if is_own(key) {
+            if mine.find_index({ m => m.key == key }) is .Some(at) { s = serde.to_value(mine[at]) }
+            // Some of these are commands that would run here.
+            else { serde.put_key(mut s, "value", serde.string("")) }
+        }
+        out.push(s)
+    }
+    serde.put_key(mut v, "settings", serde.list(out))
+    v
 }
 
 /// The name that the other machine gives a conversation, unless it would put it elsewhere than in

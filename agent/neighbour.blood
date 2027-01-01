@@ -31,9 +31,8 @@ pub fn folder(env: Map<str, str>, home: str) -> Option<str> needs { std.sys.Fs }
 /// here. Gives the line that says so to the user.
 pub fn take_over(env: Map<str, str>) -> Option<str> needs { rt.World } {
     let home = agent.home_dir(env)
-    let from = folder(env, home)?
+    let from = to_take(env, home)?
     let done = std.path.join(home, DONE)
-    if rt.exists(done) { return .None }
     agent.make_home(home)
     // Whoever starts meanwhile waits until it is all there.
     let .Ok(lock) = try rt.open_mode(done, .Append, 0o600) else { return .None }
@@ -41,46 +40,96 @@ pub fn take_over(env: Map<str, str>) -> Option<str> needs { rt.World } {
     let _ = try std.sys.Fs.lock(lock, .Exclusive)
     let me = env.lookup("HOME") ?? ""
     if !rt.exists(agent.installed_runtime(home)) { let _ = lend_runtime(env, home) }
-    let own = std.path.join(home, "config.json")
-    if rt.exists(own) { return .None }
+    let taken = to_write(from, home)?
+    for args in copies(from, home) { let _ = try rt.Program { args: args.clone() }.run() }
+    if (try agent.write_whole(std.path.join(home, "config.json"), taken)).is_err() { return .None }
+    .Some(taken_from(from, home, me))
+}
+
+/// The neighbour's folder, unless it was looked for before.
+priv fn to_take(env: Map<str, str>, home: str) -> Option<str> needs { std.sys.Fs } {
+    let from = folder(env, home)?
+    if rt.exists(std.path.join(home, DONE)) { return .None }
+    .Some(from)
+}
+
+priv fn taken_from(from: str, home: str, me: str) -> str {
+    "Your settings of $BY are taken over from ${text.tilde(from, me)}. From now on this program has its own, in ${text.tilde(home, me)}."
+}
+
+/// The settings file that `home` is to get from the neighbour's in `from`, unless it has one.
+priv fn to_write(from: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if rt.exists(std.path.join(home, "config.json")) { return .None }
     // One that can't be read is the Rust app's to tell of.
     let .Ok(.Some(all)) = try agent.read_object(std.path.join(from, "config.json")) else { return .None }
     for key in LEFT { serde.drop_key(mut all, key) }
-    for name in TAKEN { copy(std.path.join(from, name), std.path.join(home, name)) }
-    if (try agent.write_whole(own, "${agent.pretty(all)}\n")).is_err() { return .None }
-    .Some("Your settings of $BY are taken over from ${text.tilde(from, me)}. From now on this program has its own, in ${text.tilde(home, me)}.")
+    .Some("${agent.pretty(all)}\n")
 }
 
-/// Copies a file or a folder, unless something is there. A link in it stays one; it isn't one itself.
-priv fn copy(from: str, to: str) needs { rt.World } {
-    if !rt.exists(from) || rt.exists(to) { return }
-    let _ = try rt.Program { args: ["cp", "-RHp", from.clone(), to.clone()] }.run()
+/// The programs that copy what is taken over: each file or folder that they have, unless something is
+/// here already. A link in a folder stays one; what is taken isn't one itself.
+priv fn copies(from: str, home: str) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<Vec<str>> = []
+    for name in TAKEN {
+        let (there, here) = (std.path.join(from, name), std.path.join(home, name))
+        if rt.exists(there) && !rt.exists(here) { out.push(["cp", "-RHp", there.clone(), here.clone()]) }
+    }
+    out
 }
 
 /// Has the neighbour's runtime here as well, if it is of the version that is wanted, and says
 /// whether it does. The files are the same on the disk where that goes, but each folder has its own
 /// names for them: neither program loses its runtime when the other one updates or goes.
 pub fn lend_runtime(env: Map<str, str>, home: str) -> bool needs { rt.World } {
-    let from = folder(env, home) ?? return false
-    if !rt.exists(agent.installed_runtime(from)) { return false }
-    let name = "node_modules/@microsoft/copilot-sdk-${agent.platform()}"
-    let there = std.path.join(from, "runtime/$name")
-    let .Ok(.Some(about)) = try agent.read_object(std.path.join(there, "package.json")) else { return false }
-    if about.text("version") != agent.RUNTIME_VERSION { return false }
-    let dir = std.path.join(home, "runtime")
-    let at = std.path.join(dir, name)
-    let part = std.path.join(dir, ".part-${std.sys.Process.pid()}")
-    if (try rt.make_dirs(std.path.parent(at) ?? dir, 0o777)).is_err() { return false }
-    // On a Mac the file system makes a copy that takes no room, and elsewhere it is a second name.
-    let ran = try rt.Program { args: ["cp", if std.os.target() is .MacOs { "-cRp" } else { "-Rpl" }, there, part.clone()] }.run()
-    let had = std.path.join(dir, ".had-${std.sys.Process.pid()}")
-    let put = ran is .Ok(r) && r.ok && {
-        let _ = try std.sys.Fs.rename(at, had)
-        (try std.sys.Fs.rename(part, at)).is_ok()
+    let l = lending(env, home, agent.platform(), std.os.target() is .MacOs, std.sys.Process.pid()) ?? return false
+    if (try rt.make_dirs(std.path.parent(l.at) ?? l.at, 0o777)).is_err() { return false }
+    let ran = try rt.Program { args: l.copy.clone() }.run()
+    let copied = ran is .Ok(r) && r.ok
+    let put = copied
+    for change in placing(l, copied) {
+        if (try agent.carry_out(change)) is .Err(_) && change is .Rename { to, .. } && to == l.at { put = false }
     }
-    let _ = try std.sys.Fs.remove_tree(part)
-    let _ = try std.sys.Fs.remove_tree(had)
     put && rt.exists(agent.installed_runtime(home))
+}
+
+/// How their runtime comes here: the program that copies it to `part`, and where it then stands.
+priv struct Lending {
+    copy: Vec<str>
+    part: str
+    at: str
+    /// Where the one that is here goes meanwhile.
+    had: str
+}
+
+/// What [[lend_runtime]] is to do for a machine of platform `p`, if there is a runtime to lend.
+priv fn lending(env: Map<str, str>, home: str, p: str, mac: bool, pid: u32) -> Option<Lending> needs { std.sys.Fs } {
+    let from = folder(env, home)?
+    if !rt.exists(agent.installed_for(from, p)) { return .None }
+    let name = "node_modules/@microsoft/copilot-sdk-$p"
+    let there = std.path.join(from, "runtime/$name")
+    if !is_wanted(there) { return .None }
+    let dir = std.path.join(home, "runtime")
+    let part = std.path.join(dir, ".part-$pid")
+    // On a Mac the file system makes a copy that takes no room, and elsewhere it is a second name.
+    .Some(Lending { copy: ["cp", if mac { "-cRp" } else { "-Rpl" }, there, part.clone()], part, at: std.path.join(dir, name), had: std.path.join(dir, ".had-$pid") })
+}
+
+/// What puts a copy in place, or away again where it didn't come whole.
+priv fn placing(l: Lending, copied: bool) -> Vec<agent.ToDisk> {
+    let out: Vec<agent.ToDisk> = []
+    if copied {
+        out.push(.Rename { from: l.at.clone(), to: l.had.clone() })
+        out.push(.Rename { from: l.part.clone(), to: l.at.clone() })
+    }
+    out.push(.RemoveTree(l.part.clone()))
+    out.push(.RemoveTree(l.had.clone()))
+    out
+}
+
+/// Whether the package in this folder is of the version that is wanted.
+priv fn is_wanted(package: str) -> bool needs { std.sys.Fs } {
+    let .Ok(.Some(about)) = try agent.read_object(std.path.join(package, "package.json")) else { return false }
+    about.text("version") == agent.RUNTIME_VERSION
 }
 
 /// The neighbour's record of a session, unless that is a chat beside one, or an agent's own, or went

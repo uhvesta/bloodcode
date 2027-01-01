@@ -1,0 +1,156 @@
+/// What the server asks of a session, and what the model is asked then, with the runtime played by
+/// [[agent.mock.Mock]]. That the server hands each of these to the right engine is in
+/// server/server_tests.blood.
+namespace agent.stage
+
+priv fn says(all: Vec<str>) -> agent.mock.Script { agent.mock.Script.new(all.map { t => agent.mock.says(t) }) }
+
+priv fn later(line: str) -> protocol.Command { .Later { line: line.clone(), then: [], to: 3 } }
+
+test "a session that is opened again goes on with what was said in it, and each hears only its own" {
+    // It has a name of its own, which no session that is begun here gets.
+    let first = files([])
+    first.put(std.path.join(agent.session_dir(HOME, "first"), "session.json"), serde.encode(agent.SessionInfo { id: "first", cwd: WORK }))
+    let left = provide { rt.Still, rt.Holds(first.all) } {
+        let st = open_with(says(["1"]), agent.Start { resume: "first", ..begin() })
+        st.turn("apple")
+        st.close()
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let other = open(says(["2"]))
+        other.turn("banana")
+        assert other.last_asked().contains("banana") && !other.last_asked().contains("apple")
+        let again = left.open()
+        // The engine has the runtime take its conversation up, and begins none.
+        assert agent.engine.must_resume(again.core.resuming(), false, false) && !agent.engine.must_resume(other.core.resuming(), false, false)
+        again.turn("cherry")
+        let last = again.last_asked()
+        assert last.contains("apple") && last.contains("cherry") && !last.contains("banana")
+        assert again.core.session == left.id && other.core.session != left.id
+    }
+}
+
+test "what waits reaches the model though its window is gone" {
+    provide { rt.Still, rt.Holds(files([]).all) } {
+        let st = open(agent.mock.Script.new([agent.mock.bash("sleep 1"), agent.mock.says("ok"), agent.mock.says("fine")]))
+        st.runs("sleep 1", Ran { ms: 1000 })
+        st.say("go")
+        st.works()
+        st.tell(later("/clear"))
+        st.tell(.Prompt { text: "and then", queue: true })
+        st.tell(.Gone { to: 3 })
+        st.rest()
+        assert st.model.asked.len() == 3
+        assert st.model.last("user").contains("and then")
+        assert !st.saw { e => e is .Due { .. } }
+    }
+}
+
+test "what a front end asks of a session at work comes to the model and its commands" {
+    let d = files([])
+    d.folder("/w/more")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = open(agent.mock.Script.new([agent.mock.bash("echo a; sleep 60"), agent.mock.says("One."), agent.mock.bash("touch ../more/made"), agent.mock.says("Two."), agent.mock.bash("sleep 9"), agent.mock.says("Here is where things stand.")]))
+        st.runs("echo a; sleep 60", Ran { out: "a\n", ms: 60_000 })
+        st.runs("sleep 9", Ran { ms: 9000 })
+        st.tell(.Yolo { on: false })
+        let _ = st.until { e => e is .Mode { permissions, .. } && permissions == .Ask }
+        st.tell(.Yolo { on: true })
+        let _ = st.until { e => e is .Mode { permissions, .. } && permissions == .All }
+
+        // A command goes on in the background, and the model with it.
+        st.say("go")
+        let e = st.until { e => e is .ToolStart }
+        let call = if e is .ToolStart { id: c, .. } { c.clone() } else { "" }
+        let _ = st.until { e => e is .ToolOutput }
+        // What waits is taken away.
+        st.tell(.Prompt { text: "never", queue: true })
+        let e = st.until { e => e is .Queue { list, .. } && list.len() == 1 }
+        st.tell(.Unqueue { id: if e is .Queue { list, .. } { list[0].id } else { 0 } })
+        let _ = st.until { e => e is .Queue { list, .. } && list.is_empty() }
+        st.tell(.Background { call })
+        st.answer("One.")
+        assert st.done == [] && st.last_asked().contains("running in the background as bg-")
+        st.idle()
+        assert st.model.asked.all({ q => !serde.encode(q).contains("never") })
+
+        // A folder besides the project's, whose files are changed without a question as the project's are.
+        st.tell(.AddDir { path: "/w/more" })
+        st.tell(.Yolo { on: false })
+        st.tell(.Permissions { mode: .Edits })
+        let _ = st.until { e => e is .Mode { permissions, .. } && permissions == .Edits }
+        st.turn("make it")
+        assert st.done.contains("touch ../more/made") && !st.saw { e => e is .Permission { .. } }
+        assert st.model.asked.any { q => serde.encode(q).contains("The folder /w/more belongs to the work too.") }
+
+        // The rules in force, with one of the session's own.
+        st.tell(.Rule { verdict: .Allow, rule: "bash(sleep:*)", keep: .Session, remove: false })
+        st.tell(.Rules)
+        let _ = st.until { e => e is .Rules { list } && list.any { x => x.rule == "bash(sleep:*)" } }
+
+        // The agent says where things stand.
+        st.say("again")
+        let _ = st.until { e => e is .ToolStart { args, .. } && args.contains("sleep 9") }
+        st.tell(.WrapUp)
+        st.answer("Here is where things stand.")
+        assert st.last_asked().contains("say where things stand")
+    }
+}
+
+/// Without that folder the same command is a question.
+test "a file beside the project isnt changed unasked" {
+    let d = files([])
+    d.folder("/w/more")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = open(agent.mock.Script.new([agent.mock.bash("touch ../more/made"), agent.mock.says("Two.")]))
+        st.tell(.Permissions { mode: .Edits })
+        st.say("make it")
+        assert st.permission().detail == "touch ../more/made" && st.done == []
+    }
+}
+
+test "what the settings want asked about is a question, and runs once allowed" {
+    for ask in [false, true] {
+        let rules: Vec<str> = if ask { ["bash(echo:*)"] } else { [] }
+        provide { rt.Still, rt.Holds(files([("permissions", serde.string("ask")), ("ask", serde.texts(rules))]).all) } {
+            let st = open(agent.mock.Script.new([agent.mock.bash("echo joined"), agent.mock.says("ok")]))
+            st.prints("echo joined", "joined\n")
+            st.say("go")
+            if ask {
+                let p = st.permission()
+                assert p.detail == "echo joined" && st.done == []
+                st.tell(once(p.id))
+            }
+            st.idle()
+            assert st.done == ["echo joined"]
+            assert st.saw({ e => e is .Permission { .. } }) == ask
+            assert st.last_asked().contains("joined")
+        }
+    }
+}
+
+test "the model is told of a folders own skills and instructions once it is trusted" {
+    for trusted in [false, true] {
+        let folders: Vec<str> = if trusted { [WORK] } else { [] }
+        let d = files([("trusted", serde.texts(folders))])
+        d.put("$WORK/.agents/skills/greet/SKILL.md", "---\nname: greet\ndescription: How to greet\n---\nBe kind.\n")
+        d.put("$WORK/AGENTS.md", "Always say please.\n")
+        provide { rt.Still, rt.Holds(d.all) } {
+            let st = open(says(["hi"]))
+            st.turn("hello")
+            let system = st.model.last("system")
+            assert system.contains("- greet: How to greet") == trusted
+            assert system.contains("Always say please.") == trusted
+        }
+    }
+}
+
+test "a chat that came from Copilot CLI hears that until something was counted for it" {
+    let d = files([])
+    d.put(std.path.join(agent.session_dir(HOME, "theirs"), "session.json"), serde.encode(agent.SessionInfo { id: "theirs", cwd: WORK, origin: agent.Origin { how: agent.FROM_CLI, from: "theirs" } }))
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = open_with(says(["1"]), agent.Start { resume: "theirs", ..begin() })
+        st.turn("apple")
+        assert st.last_asked().contains(agent.elsewhere.TOLD)
+    }
+}

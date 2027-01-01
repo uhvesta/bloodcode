@@ -1,0 +1,331 @@
+/// Files of a test that are known before it begins. They are held in a plain array of bytes, as Blood
+/// keeps only what a test found out whose layers hold plain numbers: one with a `Vec`, a `str` or a lock
+/// in it, as `std.sys.MemFs`, makes the test run each time (anomalyco/blood#2345).
+///
+///     let disk = rt.Files.new()
+///     disk.put("/w/config.json", "{}")
+///     provide { rt.Still, rt.Holds(disk.all) } { … }
+///
+/// What is written to such a disk is taken and forgotten. What is to be written is best a value that a
+/// function gives, which a test can look at and put on the next disk.
+namespace rt
+
+/// How much the files of a test are together, with their names.
+pub const MOST_HELD: u64 = 65536
+
+priv const FILE: u8 = 1
+priv const LINK: u8 = 2
+priv const DIR: u8 = 3
+/// One that was put again further on.
+priv const GONE: u8 = 4
+
+/// A disk with nothing on it but `/w`.
+pub const NO_FILES: [u8; 65536] = [0; 65536]
+
+/// Each is its kind, its mode in two bytes, when it was written in four, how long its name is in two and
+/// what is in it in four, then the name, and then what is in it.
+pub struct Files {
+    pub all: [u8; 65536],
+    priv used: u64,
+}
+
+priv const HEAD: u64 = 13
+
+pub fn Files.new() -> Files { Files { all: [0; 65536], used: 0 } }
+
+/// A file, with the folders it is in.
+pub fn Files.put(mut d: Files, at: str, what: str) { d.add(FILE, 0o644, at, std.bytes.of_str(what)) }
+
+/// The same of bytes that need not be text.
+pub fn Files.put_bytes(mut d: Files, at: str, what: [u8]) { d.add(FILE, 0o644, at, what) }
+
+/// A file that may be run.
+pub fn Files.program(mut d: Files, at: str, what: str) { d.add(FILE, 0o755, at, std.bytes.of_str(what)) }
+
+pub fn Files.folder(mut d: Files, at: str) { d.add(DIR, 0o755, at, []) }
+
+/// A link at `at` that leads to `to`.
+pub fn Files.link(mut d: Files, to: str, at: str) { d.add(LINK, 0o777, at, std.bytes.of_str(to)) }
+
+/// The same to bytes that need not be text, where the disk answers as the real one does of such a link.
+pub fn Files.link_bytes(mut d: Files, to: [u8], at: str) { d.add(LINK, 0o777, at, to) }
+
+/// Who may do what with one that is there already.
+pub fn Files.mode(mut d: Files, at: str, mode: u64) {
+    if find(d.all, std.path.normalize(at)) is .Some(h) { d.number(h.kind_at + 1, 2, mode) } else { assert false }
+}
+
+/// When one that is there already was written, in seconds.
+pub fn Files.written(mut d: Files, at: str, seconds: u64) {
+    if find(d.all, std.path.normalize(at)) is .Some(h) { d.number(h.kind_at + 3, 4, seconds) } else { assert false }
+}
+
+/// Takes away what is at a place, and all that is in it.
+pub fn Files.gone(mut d: Files, at: str) {
+    let name = std.path.normalize(at)
+    let inside = "$name/"
+    for (there, h) in entries(d.all) { if there == name || there.starts_with(inside) { d.all[h.kind_at] = GONE } }
+}
+
+priv fn Files.add(mut d: Files, kind: u8, mode: u64, at: str, what: [u8]) {
+    let name = std.path.normalize(at)
+    // What comes later stands for what was there, as with a file that is written again.
+    if find(d.all, name) is .Some(old) { d.all[old.kind_at] = GONE }
+    let i = d.used
+    d.used += HEAD + name.len + what.len()
+    // The last byte stays nothing, where the reading ends.
+    assert d.used < MOST_HELD
+    d.all[i] = kind
+    d.number(i + 1, 2, mode)
+    d.number(i + 7, 2, name.len)
+    d.number(i + 9, 4, what.len())
+    let to = i + HEAD
+    for b in std.bytes.of_str(name) { d.all[to] = b; to += 1 }
+    for b in what { d.all[to] = b; to += 1 }
+}
+
+priv fn Files.number(mut d: Files, at: u64, bytes: u64, n: u64) {
+    for k in 0..bytes { d.all[at + k] = ((n >> (8 * k)) & 255).to_u8() }
+}
+
+priv fn number_at(all: [u8; 65536], at: u64, bytes: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..bytes { n = n | (all[at + k].to_u64() << (8 * k)) }
+    n
+}
+
+@derive(Copy)
+priv struct Held { kind: u8, mode: u64, written: u64, kind_at: u64, from: u64, to: u64 }
+
+/// Where the name of the one that begins at `i` ends, and where the next one begins. The bytes are put
+/// together here and not by `number_at`, as every search goes past every one.
+priv fn ends_of(all: [u8; 65536], i: u64) -> (u64, u64) {
+    let from = i + HEAD + all[i + 7].to_u64() + all[i + 8].to_u64() * 256
+    (from, from + all[i + 9].to_u64() + all[i + 10].to_u64() * 256 + all[i + 11].to_u64() * 65536 + all[i + 12].to_u64() * 16777216)
+}
+
+/// The one that begins at `i`, whose ends these are.
+priv fn held_at(all: [u8; 65536], i: u64, from: u64, to: u64) -> Held {
+    Held { kind: all[i], mode: number_at(all, i + 1, 2), written: number_at(all, i + 3, 4), kind_at: i, from, to }
+}
+
+/// Every entry in turn: its name, and where it is.
+priv fn entries(all: [u8; 65536]) -> Vec<(str, Held)> {
+    let out: Vec<(str, Held)> = []
+    let i: u64 = 0
+    while i < MOST_HELD && all[i] != 0 {
+        let (from, to) = ends_of(all, i)
+        if all[i] != GONE { out.push((std.text.from_utf8_lossy(all[i + HEAD..from]), held_at(all, i, from, to))) }
+        i = to
+    }
+    out
+}
+
+/// The one of this name. It compares bytes and doesn't make texts of all names, as `entries` does:
+/// every question about a file comes here, and most often several times.
+priv fn find(all: [u8; 65536], at: str) -> Option<Held> {
+    let name = std.bytes.of_str(at)
+    let i: u64 = 0
+    while i < MOST_HELD && all[i] != 0 {
+        let (from, to) = ends_of(all, i)
+        if all[i] != GONE && all[i + HEAD..from] == name { return .Some(held_at(all, i, from, to)) }
+        i = to
+    }
+    .None
+}
+
+priv const A_DIR: Held = Held { kind: DIR, mode: 0o755, written: 0, kind_at: 0, from: 0, to: 0 }
+
+/// What is at a place, links not followed. A folder is there if something is in it, and so is `/w`.
+priv fn at_place(all: [u8; 65536], at: str) -> Option<Held> {
+    if std.path.is_root(at) || at == "/w" { return .Some(A_DIR) }
+    let inside = "$at/"
+    let dir = inside == "/w/"
+    let (name, under) = (std.bytes.of_str(at), std.bytes.of_str(inside))
+    let i: u64 = 0
+    while i < MOST_HELD && all[i] != 0 {
+        let (from, to) = ends_of(all, i)
+        if all[i] != GONE {
+            let own = all[i + HEAD..from]
+            if own == name { return .Some(held_at(all, i, from, to)) }
+            if !dir && own.len() >= under.len() && own[..under.len()] == under { dir = true }
+        }
+        i = to
+    }
+    if dir { .Some(A_DIR) } else { .None }
+}
+
+/// The place without links: in the folders on the way, and with `last` at its end, too.
+priv fn real(all: [u8; 65536], path: str, last: bool) -> str fails { std.sys.IoError } {
+    if path == "" { fail std.sys.io(.NotFound, path) }
+    let at = std.path.normalize(path)
+    for _ in 0..40 {
+        let way = ""
+        let led: Option<str> = .None
+        let parts: Vec<str> = [p.clone() for p in std.text.split(at, "/") if p != ""]
+        for i in 0..parts.len() {
+            let p = parts[i].clone()
+            way = "$way/$p"
+            if i + 1 == parts.len() && !last { break }
+            if find(all, way) is .Some(h) && h.kind == LINK {
+                // Where a name is no text, following fails, and asking about what is behind finds nothing.
+                if !is_text(all, h) { fail std.sys.io(if last { std.sys.IoKind.Invalid } else { .NotFound }, path) }
+                let to = text_at(all, h)
+                let rest = std.text.join(parts[i + 1..].to_vec(), "/")
+                let base = if to.starts_with("/") { to } else { "${std.path.parent(way) ?? "/"}/$to" }
+                led = .Some(std.path.normalize("$base/$rest"))
+                break
+            }
+        }
+        match led {
+            .Some(next) => at = next
+            .None => return at
+        }
+    }
+    fail std.sys.io_of(std.os.ELOOP, path)
+}
+
+priv fn text_at(all: [u8; 65536], h: Held) -> str { std.text.from_utf8_lossy(all[h.from..h.to]) }
+
+priv fn is_text(all: [u8; 65536], h: Held) -> bool { (try bytes_at(all, h).into_str()).is_ok() }
+
+priv fn bytes_at(all: [u8; 65536], h: Held) -> Vec<u8> { all[h.from..h.to].to_vec() }
+
+priv fn there(all: [u8; 65536], path: str, last: bool) -> Held fails { std.sys.IoError } {
+    at_place(all, real(all, path, last)?) ?? fail std.sys.io(.NotFound, path)
+}
+
+priv fn kind_of(h: Held) -> std.sys.FileKind {
+    if h.kind == DIR { .Dir } else if h.kind == LINK { .Symlink } else { .File }
+}
+
+priv fn stat_of(h: Held) -> std.sys.Stat {
+    let of: u64 = if h.kind == DIR { 0o040000 } else if h.kind == LINK { 0o120000 } else { 0o100000 }
+    let written = std.time.Timestamp { ns: (h.written * SECOND).to_i64() }
+    std.sys.Stat { kind: kind_of(h), len: h.to - h.from, modified: written, changed: written, inode: h.kind_at + 2, mode: (of | h.mode).to_u16() }
+}
+
+priv fn file_at(all: [u8; 65536], path: str) -> Held fails { std.sys.IoError } {
+    let h = there(all, path, true)?
+    if h.kind == DIR { fail std.sys.io(.IsDir, path) }
+    h
+}
+
+priv fn first_part(name: str, from: u64) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(name)[from..] { if b == 47 { break }; out.push(b) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn listed(all: [u8; 65536], dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+    let at = real(all, dir, true)?
+    let h = at_place(all, at) ?? fail std.sys.io(.NotFound, dir)
+    if h.kind != DIR { fail std.sys.io_of(std.os.ENOTDIR, dir) }
+    let inside = if std.path.is_root(at) { "/" } else { "$at/" }
+    let names: Vec<str> = []
+    for (name, _) in entries(all) {
+        if !name.starts_with(inside) || name == inside { continue }
+        let rest = first_part(name, inside.len)
+        if !names.contains(rest) { names.push(rest) }
+    }
+    names.sort()
+    [std.sys.DirEntry { name: n.clone(), kind: kind_of(at_place(all, "$inside$n") ?? A_DIR), hidden: n.starts_with(".") } for n in names]
+}
+
+/// The number of an open file is where it is held.
+priv fn open_at(all: [u8; 65536], path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+    // One that is to be made may not be there.
+    if how is .CreateNew && (try there(all, path, false)).is_ok() { fail std.sys.io(.Exists, path) }
+    let writes = !(how is .Read | .ReadNonBlock | .ReadNonBlockNoFollow)
+    let id = if writes { NOWHERE } else { file_at(all, path)?.kind_at.to_u32() }
+    std.os.Fd.virtual(id) ?? fail std.sys.io(.Invalid, path)
+}
+
+priv fn opened(all: [u8; 65536], fd: std.os.Fd) -> Held fails { std.sys.IoError } {
+    let id = fd.borrow().virtual_id() ?? fail std.sys.io(.Invalid, "")
+    for (_, h) in entries(all) { if h.kind_at == id.to_u64() { return h } }
+    fail std.sys.io(.Invalid, "")
+}
+
+/// What is written goes nowhere.
+priv const NOWHERE: u32 = 999_999
+
+pub layer Holds(all: [u8; 65536]): std.sys.Fs {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        .None
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { bytes_at(all, file_at(all, path)?) }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(bytes_at(all, file_at(all, path)?)) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { bytes_at(all, file_at(all, path)?).into_str()? }
+    fn write(_path: str, _bytes: Vec<u8>) fails { std.sys.IoError } {}
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { listed(all, dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { stat_of(there(all, path, false)?) }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { stat_of(opened(all, fd)?) }
+    fn remove(_path: str) fails { std.sys.IoError } {}
+    fn rename(_from: str, _to: str) fails { std.sys.IoError } {}
+    fn create_dir_mode(_path: str, _mode: u32) fails { std.sys.IoError } {}
+    fn read_link(path: str) -> str fails { std.sys.IoError } { 
+        let h = there(all, path, false)?
+        if h.kind != LINK || !is_text(all, h) { fail std.sys.io(.Invalid, path) }
+        text_at(all, h)
+    }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { real(all, path, true)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { (try there(all, path, true)).is_ok() }
+    fn make_dir_all(_path: str) fails { std.sys.IoError } {}
+    fn remove_tree(_path: str) fails { std.sys.IoError } {}
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { open_at(all, path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {}
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {}
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } {}
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { stat_of(opened(all, fd)?).len }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 
+        let h = opened(all, fd)?
+        let from = h.from + at
+        if from >= h.to { return 0 }
+        let n = if h.to - from < len { h.to - from } else { len }
+        into.push_bytes(all[from..from + n])
+        n
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len() }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {}
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0u64) }
+    fn copy_file_with(_from: str, to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, to)
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { open_at(all, std.sys.os_path_vkey(path)?, how)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(bytes_at(all, file_at(all, std.sys.os_path_vkey(path)?)?)) }
+    fn write_os(_path: std.path.OsPath, _bytes: Vec<u8>) fails { std.sys.IoError } {}
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { stat_of(there(all, std.sys.os_path_vkey(path)?, false)?) }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { stat_of(there(all, std.sys.os_path_vkey(path)?, true)?) }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { (try there(all, std.sys.os_path_vkey(path)?, true)).is_ok() }
+    fn remove_os(_path: std.path.OsPath) fails { std.sys.IoError } {}
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {}
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let _ = std.sys.os_path_vkey(from)?
+        let _ = std.sys.os_path_vkey(to)?
+        fail std.sys.io(.Denied, to.display_safe())
+    }
+    fn create_dir_mode_os(_path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {}
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let eff: std.path.OsPath = if dir.len() == 0u64 { std.path.OsPath.from_str(".") } else { dir.clone() }
+        let k: str = std.sys.os_path_vkey(eff)?
+        if (try there(all, k, true)).is_ok() { () } else { fail std.sys.io(.NotFound, dir.display_safe()) }
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        let k: str = std.sys.os_path_vkey(path)?
+        let kind: std.sys.IoKind = if (try there(all, k, true)).is_ok() { .IsDir } else { .NotFound }
+        fail std.sys.io(kind, path.display_safe())
+    }
+    fn mmap_ro_fd(_fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "")
+    }
+}

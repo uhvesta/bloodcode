@@ -1,0 +1,710 @@
+/// That [[agent.mock.Mock]] says what the real runtime said in the recordings of scripts/tape.py, to the
+/// same script and the same user: all that the core hears, in the same order, with what the core reads of
+/// it, and every request to the model. The real one says what something is called, and its replies, and that a
+/// question is off, beside the rest, sooner or later as it comes, so only their own order counts, and
+/// for replies that of what was asked.
+namespace agent.honest
+
+/// What the core reads of an event, or nothing for one that it has no use for.
+fn read_of(kind: str, d: std.json.Value) -> Option<str> {
+    let keys: Vec<str> = match kind {
+        "user.message" => ["content", "delivery", "attachments"]
+        "assistant.turn_start" => []
+        "assistant.message_delta" => ["deltaContent"]
+        "assistant.message" => ["content", "toolRequests"]
+        "assistant.usage" => ["model", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "initiator", "copilotUsage"]
+        "tool.execution_start" => ["toolCallId", "toolName", "arguments", "parentToolCallId"]
+        "external_tool.requested" => ["toolCallId", "toolName", "arguments"]
+        "tool.execution_complete" => ["toolCallId", "success", "result", "error"]
+        "permission.requested" => ["permissionRequest"]
+        "permission.completed" => ["toolCallId", "result"]
+        "session.usage_info" => ["tokenLimit", "currentTokens"]
+        "session.warning" => ["warningType", "message"]
+        "session.idle" => ["aborted", "mode"]
+        "session.title_changed" => ["title"]
+        "session.error" => ["errorType", "errorCode", "message", "statusCode", "remediation"]
+        "session.info" => ["infoType"]
+        "session.model_change" => ["newModel", "reasoningEffort", "contextTier"]
+        "session.managed_settings_resolved" => []
+        "session.resume" => []
+        "session.compaction_start" => []
+        "session.compaction_complete" => ["success", "summaryContent", "compactionTokensUsed", "error"]
+        "session.snapshot_rewind" => []
+        "model.call_failure" => ["statusCode", "transportErrorKind"]
+        "assistant.turn_retry" => ["reason"]
+        "abort" => []
+        // How often that is asked goes by the time it takes.
+        "=" if d.get_view("processing") is .Some(_) => return .None
+        "=" => ["modelId", "success", "answer", "removed", "updated", "aborted", "items", "steeringMessages", "summaryContent"]
+        "!" => []
+        _ => return .Some("$kind: nobody said what the core reads of it")
+    }
+    let out = kind.clone()
+    for k in keys {
+        let .Ok(v) = try d.get(k) else { continue }
+        if v is .Null { continue }
+        if v is .Bool(on) && !on { continue }
+        // What the core has no eye for, some of it words for a person.
+        if v is .Object { .. } { for other in ["toolDescription", "reason", "modelDisplayName", "duration"] { serde.drop_key(mut v, other) } }
+        if v is .List { .. } { v = serde.list([bare(i) for i in serde.items_of(v)]) }
+        out.push(" $k=${serde.encode(copilot.sorted(v))}")
+    }
+    .Some(out)
+}
+
+fn bare(v: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    for other in ["type", "intentionSummary", "displayName"] { serde.drop_key(mut out, other) }
+    out
+}
+
+/// Which of the orders it belongs to.
+fn row_of(said: str) -> u64 { if said.starts_with("=") { 1 } else if said.starts_with("!") { 3 } else if said.starts_with("session.title_changed") { 2 } else if said.contains("\"kind\":\"cancelled\"") { 4 } else { 0 } }
+
+fn told_on(tape: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // That of an abort may come after those to later calls.
+    let replies: std.BTreeMap<u64, str> = std.BTreeMap.new()
+    for l in text.lines(tape) {
+        let .List { items } = serde.parse(l) ?? .Null else { continue }
+        let one: Option<str> = match items[0].as_str() ?? "" {
+            "<" => read_of(items[1].as_str() ?? "", items[3])
+            "=" => read_of("=", items[2])
+            "!" => read_of("!", .Null)
+            _ => .None
+        }
+        let .Some(t) = one else { continue }
+        if row_of(t) == 1 { replies.insert(items[1].as_u64() ?? 0, t) } else { out.push(t) }
+    }
+    // Where a turn is stopped at a question, its end comes at times before the word of that.
+    for i in 1..out.len() {
+        let (a, b) = (out[i - 1].clone(), out[i].clone())
+        if a.starts_with("session.idle aborted=true") && (b == "abort" || b.starts_with("session.info infoType=\"cancellation\"")) { out[i - 1] = b; out[i] = a }
+    }
+    for (_, t) in replies.entries_cloned() { out.push(t.clone()) }
+    out
+}
+
+/// The requests to the model, each by its model, how much is as in the one before, and the rest.
+fn asked_on(tape: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines(tape) {
+        let .List { items } = serde.parse(l) ?? .Null else { continue }
+        if (items[0].as_str() ?? "") != "?" { continue }
+        out.push("${items[1].as_str() ?? ""} ${serde.encode(items[2])} ${serde.encode(copilot.sorted(items[3]))} ${serde.encode(items[4])}")
+    }
+    out
+}
+
+fn asked_of(asked: Vec<std.json.Value>) -> Vec<str> {
+    let (out, was, before): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+    for r in asked {
+        let now: Vec<str> = []
+        for m in serde.items_of(r.under("messages")) { if m.text("role") != "system" { now.push(serde.encode(copilot.sorted(m))) } }
+        let same: u64 = 0
+        while same < was.len() && same < now.len() && was[same] == now[same] { same += 1 }
+        // Whether the prompt is that of the request before, and whether the tools are.
+        let head = [""].to_vec()
+        for m in serde.items_of(r.under("messages")) { if m.text("role") == "system" { head[0].push(serde.encode(m)) } }
+        head.push(serde.encode(r.under("tools")))
+        let alike = if before.is_empty() { serde.list([serde.flag(false), serde.flag(false)]) } else { serde.list([serde.flag(head[0] == before[0]), serde.flag(head[1] == before[1])]) }
+        let model = if r.text("reasoning_effort") == "" { r.text("model").to_owned() } else { "${r.text("model")} ${r.text("reasoning_effort")}" }
+        out.push("$model $same [${std.text.join([t.clone() for t in now[same..]], ",")}] ${serde.encode(alike)}")
+        was = now
+        before = head
+    }
+    out
+}
+
+/// The same, where a long text on the tape was cut, tokens are counted only nearly, and the names of
+/// files with what was said go by what the time was.
+fn alike(got: str, want: str) -> bool {
+    if got == want { return true }
+    if text.split_once(want, " currentTokens=") is .Some((a, n)) {
+        let (b, m) = text.split_once(got, " currentTokens=") ?? return false
+        let (n, m) = (std.num.parse_u64(n) ?? 0, std.num.parse_u64(m) ?? 0)
+        return a == b && m * 5 >= n * 4 && m * 4 <= n * 5
+    }
+    let at: u64 = 0
+    let parts = want.split("\u{2026}")
+    for i in 0..parts.len() {
+        let .Ok(found) = try got[at..].find(parts[i]) else { return false }
+        if i == 0 && found != 0 { return false }
+        at += found + parts[i].len()
+    }
+    parts.len() > 1
+}
+
+fn part_at(what: str, got: Vec<str>, want: Vec<str>) -> str {
+    for i in 0..std.num.max(got.len(), want.len()) {
+        let (a, b) = (if i < got.len() { got[i].clone() } else { "nothing" }, if i < want.len() { want[i].clone() } else { "nothing" })
+        if !alike(a, b) { return "$what $i is for the mock\n  $a\nand for the runtime\n  $b" }
+    }
+    ""
+}
+
+/// Without the names that come from chance.
+fn plain(said: str, session: str) -> str {
+    let out = said.replace("/sessions/$session/", "/sessions/ID/")
+    for before in ["{{compacted:", "/pills/"] {
+        let parts = out.split(before)
+        out = parts[0].clone()
+        for p in parts[1..] { out.push("${before}PILL${p[6..]}") }
+    }
+    out
+}
+
+/// Without the count that comes at times after a summary, and at times not.
+fn counted(said: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in said {
+        if t.starts_with("session.usage_info") && !out.is_empty() && out[out.len() - 1].starts_with("session.compaction_complete") { continue }
+        out.push(t.clone())
+    }
+    out
+}
+
+/// Where the two part, or nothing.
+fn parts(st: agent.stage.Stage, tape: str) -> str {
+    let got: Vec<str> = []
+    for (kind, d) in st.heard { if read_of(kind, d) is .Some(t) { got.push(plain(t, st.core.session)) } }
+    let (got, want) = (counted(got), counted(told_on(tape)))
+    for row in 0..5 {
+        let out = part_at("word", [t.clone() for t in got if row_of(t) == row], [t.clone() for t in want if row_of(t) == row])
+        if out != "" { return out }
+    }
+    { part_at("request", asked_of(st.model.asked).map({ r => plain(r, st.core.session) }), asked_on(tape)) }
+}
+
+fn disk(permissions: str) -> [u8; 65536] { agent.stage.files([("permissions", serde.string(permissions))]).all }
+
+test "honest: several calls in one answer" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let both = agent.mock.says("I look twice.").and_calls("bash", agent.play.js("{'command': 'touch a'}")).and_calls("bash", agent.play.js("{'command': 'touch b'}")).cached(40).costs(1200)
+        let st = agent.stage.open(agent.mock.Script.new([
+            both, agent.mock.says("And now").garbled("bash"), agent.mock.call("nothing", agent.play.js("{'a': 1}")), agent.mock.call("bash", agent.play.js("{'cmd': 'ls'}")), agent.mock.says("Done with it."),
+        ]))
+        st.say("look")
+        let (a, _) = (st.permission().id, st.permission())
+        st.tell(agent.stage.answers(a, .Deny, "not this one", "", .Session))
+        st.idle()
+        assert parts(st, agent.tapes.SEVERAL) == ""
+    }
+}
+
+test "honest: a call is refused without a word" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("touch a"), agent.mock.says("Then not.")]))
+        st.say("look")
+        st.tell(agent.stage.answers(st.permission().id, .Deny, "", "", .Session))
+        st.idle()
+        st.turn("go on")
+        assert parts(st, agent.tapes.REFUSED) == ""
+    }
+}
+
+test "honest: a model in trouble" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let all = [agent.mock.Say.fails_with(402, "Nothing left"), agent.mock.Say.fails_with(404, "No such model"), agent.mock.Say.fails_with(400, "Too much"), agent.mock.Say.fails_with(529, "Overloaded"), agent.mock.says("green"), agent.mock.says("one two three four five").cut_after(2), agent.mock.says("whole")].to_vec()
+        let st = agent.stage.open(agent.mock.Script.new(all))
+        for t in ["one", "two", "three", "four", "five"] { st.turn(t) }
+        assert parts(st, agent.tapes.TROUBLE) == ""
+    }
+}
+
+priv fn stays(say: agent.mock.Say, tape: str) -> str needs { rt.World } {
+    let st = agent.stage.open(agent.mock.Script.new([]).when("go", [say.clone()]))
+    st.turn("go")
+    parts(st, tape)
+}
+
+test "honest: a model that stays in trouble" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        assert stays(agent.mock.Say.fails_with(500, "Overloaded"), agent.tapes.LASTING) == ""
+        assert stays(agent.mock.says("one two three four five").cut_after(2), agent.tapes.CUT) == ""
+        assert stays(agent.mock.says(""), agent.tapes.EMPTY) == ""
+        assert stays(agent.mock.Say.fails_with(413, "Too large"), agent.tapes.TOOLONG) == ""
+    }
+}
+
+test "honest: a summary and another model" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo hi"), agent.mock.says("Said."), agent.mock.says("After."), agent.mock.says("Other.")]).when("KEEP-THIS", [agent.mock.says("<summary>KEPT</summary>")]))
+        st.prints("echo hi", "hi\n")
+        st.turn("say hi")
+        st.tell(.Compact { focus: "KEEP-THIS", with: "", label: "", from: "", to: "", show: false })
+        let _ = st.until { e => e is .Pill { .. } }
+        st.turn("go on")
+        st.tell(.Model { id: "other", effort: "high" })
+        let _ = st.until { e => e is .ModelChanged { .. } }
+        st.turn("and you?")
+        assert parts(st, agent.tapes.SUMMED) == ""
+    }
+}
+
+test "honest: a session is opened again" {
+    let (left, heard) = provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo hi"), agent.mock.says("Said."), agent.mock.says("Back.")]))
+        st.prints("echo hi", "hi\n")
+        st.turn("say hi")
+        (st.close(), st.heard)
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        st.turn("go on")
+        heard.append_move(std.mem.take(mut st.heard))
+        st.heard = heard
+        assert parts(st, agent.tapes.RESUMED) == ""
+    }
+}
+
+test "honest: a summary in the middle of a turn" {
+    provide { rt.Still, rt.Holds(agent.stage.files([("compact_at", serde.string("10k")), ("compact_keep", serde.string("KEEP-THIS: the count"))]).all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("seq 1 6000"), agent.mock.bash("echo after"), agent.mock.says("Done."), agent.mock.bash("seq 1 6000"), agent.mock.bash("echo after"), agent.mock.says("Again.")]).when("KEEP-THIS", [agent.mock.says("<summary>KEPT</summary>")]))
+        st.prints("seq 1 6000", count_to(6000))
+        st.prints("echo after", "after\n")
+        st.tell(.Intent { to: .Pin, text: "All of it is counted." })
+        st.turn("count")
+        st.tell(.Intent { to: .Unpin, text: "" })
+        st.turn("again")
+        assert parts(st, agent.tapes.MIDDLE) == ""
+    }
+}
+
+fn count_to(n: u64) -> str {
+    let out = ""
+    for i in 1..n + 1 { out.push("$i\n") }
+    out
+}
+
+test "honest: a summary that fails" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Said."), agent.mock.says("Still.")]).when("KEEP-THIS", [agent.mock.Say.fails_with(400, "Too much")]))
+        st.turn("say hi")
+        st.tell(.Compact { focus: "KEEP-THIS", with: "", label: "", from: "", to: "", show: false })
+        let _ = st.until { e => e is .Uncompacted }
+        st.turn("go on")
+        assert parts(st, agent.tapes.UNSUMMED) == ""
+    }
+}
+
+test "honest: questions on the side" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Hello."), agent.mock.says("Because."), agent.mock.says("Half."), agent.mock.says("Whole.")]).when("NOT MET", [agent.mock.says("NOT MET: half is missing"), agent.mock.says("MET: all there")]))
+        st.turn("hello")
+        st.tell(.Btw { text: "why though?" })
+        let _ = st.until { e => e is .Aside { .. } }
+        st.tell(.Goal { text: "make it whole" })
+        st.idle()
+        st.rest()
+        assert parts(st, agent.tapes.ASIDE) == ""
+    }
+}
+
+test "honest: what waits for the next step" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo it; sleep 1"), agent.mock.says("ok"), agent.mock.says("late")]))
+        st.runs("echo it; sleep 1", agent.stage.Ran { out: "it\n", ms: 1000 })
+        st.say("go")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.say("one")
+        st.hears()
+        st.say("two")
+        let _ = st.until { e => e is .Queue { list, .. } && list.map({ q => q.text.clone() }) == ["one\ntwo"] }
+        st.tell(.TakeBack { id: 0, to: 1 })
+        let _ = st.until { e => e is .TakenBack { .. } }
+        st.say("three")
+        st.tell(.Prompt { text: "and then", queue: true })
+        st.idle()
+        st.idle()
+        assert parts(st, agent.tapes.WAITS) == ""
+    }
+}
+
+test "honest: questions and their answers" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("touch denied"), agent.mock.bash("touch one"), agent.mock.bash("touch two"), agent.mock.says("ok")]))
+        st.say("touch things")
+        st.tell(agent.stage.answers(st.permission().id, .Deny, "not that one", "", .Session))
+        let p = st.permission()
+        st.say("be careful")
+        st.hears()
+        st.tell(agent.stage.answers(p.id, .Always, "", "bash(touch:*)", .Session))
+        st.idle()
+        assert parts(st, agent.tapes.QUESTIONS) == ""
+    }
+}
+
+test "honest: edits are let go from the question about one" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo b > x"), agent.mock.bash("mkdir y && rm x"), agent.mock.bash("echo b > ../elsewhere"), agent.mock.says("ok")]))
+        st.say("change it")
+        st.tell(agent.stage.once(st.permission().id))
+        st.tell(.Permissions { mode: .Edits })
+        let _ = st.permission()
+        // The engine ends the turn so when its session is closed.
+        st.model.hears(agent.Outgoing { method: "session.abort", params: serde.none(), ask: .Other })
+        st.rest()
+        assert parts(st, agent.tapes.EDITS) == ""
+    }
+}
+
+test "honest: stopping and steering" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo start; sleep 20"), agent.mock.bash("echo start; sleep 1"), agent.mock.says("ok"), agent.mock.says("ok"), agent.mock.says("ok")]))
+        st.runs("echo start; sleep 20", agent.stage.Ran { out: "start\n", ms: 20_000 })
+        st.runs("echo start; sleep 1", agent.stage.Ran { out: "start\n", ms: 1000 })
+        st.prints("echo mine", "mine\n")
+        st.say("wait")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.tell(.Abort)
+        assert st.until({ e => e is .Idle { .. } }) == protocol.Event.Idle { aborted: true }
+        st.say("again")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.say("and be quick")
+        st.idle()
+        st.tell(.Shell { command: "echo mine", share: true })
+        let _ = st.until { e => e is .ToolEnd { .. } }
+        st.turn("see that?")
+        assert parts(st, agent.tapes.STOPPING) == ""
+    }
+}
+
+test "honest: autopilot goes on until it is done" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("First step."), agent.mock.bash("echo more"), agent.mock.says("Second step."), agent.mock.says("DONE")]))
+        st.prints("echo more", "more\n")
+        st.tell(.Mode { mode: .Autopilot })
+        st.turn("do it all")
+        assert parts(st, agent.tapes.AUTOPILOT) == ""
+    }
+}
+
+test "honest: the model asks the user" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.call("ask", agent.play.js("{'question': 'Which one?', 'choices': ['red', 'blue']}")), agent.mock.says("Blue it is.")]))
+        st.say("paint it")
+        if st.until({ e => e is .Question { .. } }) is .Question { id, .. } { st.tell(protocol.Command.reply(id, "blue")) }
+        st.idle()
+        assert parts(st, agent.tapes.ASKS) == ""
+    }
+}
+
+test "honest: a model that fails is explained" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let no = agent.mock.Say.fails_with(401, "bad key")
+        let st = agent.stage.open(agent.mock.Script.new([]).when("again", [agent.mock.says("fine now")]).when("hello", [no]))
+        st.say("hello")
+        st.idle()
+        st.turn("again")
+        assert parts(st, agent.tapes.FAILS) == ""
+    }
+}
+
+test "honest: a step that is given up" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Too late.").after(20_000), agent.mock.says("Heard you.")]))
+        st.say("go")
+        st.hears()
+        st.say("hurry up")
+        st.hears()
+        st.tell(.Force)
+        st.tell(.ForceStop)
+        st.answer("Heard you.")
+        st.idle()
+        assert parts(st, agent.tapes.STEPPED) == ""
+    }
+}
+
+test "honest: a session goes back" {
+    let (left, heard, to) = provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("a"), agent.mock.says("b"), agent.mock.says("c")]))
+        st.turn("one")
+        st.turn("two")
+        let at = st.points()[1].id.clone()
+        st.tell(.Rewind { at, talk: true, files: false, mine: false })
+        let (to, _) = st.moved()
+        (st.copy_named(to), st.heard, to)
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        assert st.core.session == to && st.user_texts() == ["one"]
+        st.turn("three")
+        st.tell(.Fork { at: "" })
+        let _ = st.moved()
+        heard.append_move(std.mem.take(mut st.heard))
+        st.heard = heard
+        assert parts(st, agent.tapes.REWOUND) == ""
+    }
+}
+
+test "honest: a picture goes along" {
+    let d = agent.stage.files([])
+    d.put_bytes("/w/work/dot.png", DOT)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo it; sleep 1"), agent.mock.says("ok"), agent.mock.bash("echo image:dot.png"), agent.mock.says("red")]))
+        st.runs("echo it; sleep 1", agent.stage.Ran { out: "it\n", ms: 1000 })
+        st.say("go")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.prints("echo image:dot.png", "image:dot.png\n")
+        st.say("look at @dot.png")
+        st.hears()
+        st.say("and at @./dot.png too")
+        st.idle()
+        st.turn("and @dot.png again")
+        assert parts(st, agent.tapes.PICTURED) == ""
+    }
+}
+
+/// A red square, 8 by 8, the same as in testkit.
+const DOT: [u8; 75] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248,
+    207, 192, 128, 21, 97, 23, 29, 180, 18, 0, 40, 255, 63, 193, 110, 236, 223, 97, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]
+
+test "honest: a rate limit" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.Say.fails_with(429, "Slow down"), agent.mock.Say.fails_with(429, "Slow down")]).when("Never mind", [agent.mock.says("fine")]))
+        st.say("go")
+        let _ = st.until { e => e is .Note { text: t } && t.contains("rate limit") }
+        st.hears()
+        st.tell(.Abort)
+        st.idle()
+        st.turn("Never mind")
+        assert parts(st, agent.tapes.LIMITED) == ""
+    }
+}
+
+test "honest: a summary that is stopped" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Said."), agent.mock.says("Still.")]).when("KEEP-THIS", [agent.mock.says("<summary>KEPT</summary>").after(20_000)]))
+        st.turn("say hi")
+        st.tell(.Compact { focus: "KEEP-THIS", with: "", label: "", from: "", to: "", show: false })
+        st.hears()
+        st.tell(.Abort)
+        let _ = st.until { e => e is .Uncompacted }
+        st.turn("go on")
+        assert parts(st, agent.tapes.UNSAID) == ""
+    }
+}
+
+test "honest: a session is closed in a turn" {
+    let (left, heard) = provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo it; sleep 20"), agent.mock.says("Back.")]))
+        st.runs("echo it; sleep 20", agent.stage.Ran { out: "it\n", ms: 20_000 })
+        st.say("go")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        (st.close(), st.heard)
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        st.turn("go on")
+        heard.append_move(std.mem.take(mut st.heard))
+        st.heard = heard
+        assert parts(st, agent.tapes.LEFT) == ""
+    }
+}
+
+test "honest: hooks see what is to run" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let st = agent.stage.open(agent.mock.Script.new([
+            agent.mock.bash("touch bad"), agent.mock.bash("touch odd1"), agent.mock.bash("touch odd2"), agent.mock.bash("touch fine"), agent.mock.bash("touch other"),
+            agent.mock.call("agent", agent.play.js("{'task': ' '}")), agent.mock.bash("touch odd3"), agent.mock.says("ok"),
+        ]))
+        for (of, says, why) in [("touch bad", "deny", "not on a Friday"), ("touch odd", "ask", "It looks odd."), ("touch fine", "allow", "It is fine.")] { st.model.hooks.push(agent.mock.Hook { of: of.clone(), says: says.clone(), why: why.clone() }) }
+        st.say("go")
+        for (how, why) in [(protocol.Decision.Once, "It looks odd."), (.Deny, "It looks odd."), (.Once, "")] {
+            let p = st.permission()
+            assert if why == "" { p.why == "" } else { p.why.contains(why) }
+            st.tell(agent.stage.answers(p.id, how, "", "", .Session))
+        }
+        st.tell(agent.stage.answers(st.permission().id, .Deny, "not on my watch", "", .Session))
+        st.idle()
+        assert !st.done.contains("touch odd3")
+        assert parts(st, agent.tapes.HOOKED) == ""
+    }
+}
+
+test "honest: an answer is stopped halfway" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("one two three four five"), agent.mock.says("Fine.")]))
+        st.say("count")
+        let read = ""
+        while !read.contains("two") { if st.until({ e => e is .Delta { .. } }) is .Delta { text: t } { read.push(t) } }
+        st.tell(.Abort)
+        st.idle()
+        st.turn("go on")
+        assert parts(st, agent.tapes.HALF) == ""
+    }
+}
+
+/// What a session of a server says, as far as the core reads it.
+priv fn theirs_of(kind: str, d: std.json.Value) -> str {
+    let (of, keys): (std.json.Value, Vec<str>) = match kind {
+        "permission.requested" => (d.under("permissionRequest").clone(), ["kind", "serverName", "toolName", "args"])
+        "permission.completed" => (d.under("result").clone(), ["kind", "feedback"])
+        "elicitation.requested" => (d.clone(), ["message", "requestedSchema", "elicitationSource"])
+        _ => (d.clone(), ["action", "content"])
+    }
+    let out = kind.clone()
+    for k in keys {
+        let .Ok(v) = try of.get(k) else { continue }
+        out.push(" $k=${serde.encode(copilot.sorted(v))}")
+    }
+    out
+}
+
+test "honest: a server's call and what it asks" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let add = agent.mock.of_server("sums", "add", agent.play.js("{'a': 2, 'b': 3}"))
+        let ask = agent.mock.of_server("sums", "add", agent.play.js("{'a': 15, 'b': 1}"))
+        // The session is open before the server was started once, to see what it has.
+        let st = agent.stage.open_served(agent.mock.Script.new([add.clone(), agent.mock.says("5"), ask, agent.mock.says("asked"), add, agent.mock.says("not then")]), agent.stage.begin(), [agent.stage.unknown("sums")], false)
+        st.gives("sums/add", agent.stage.Gives { text: "sum=5" })
+        st.say("add")
+        st.tell(agent.stage.once(st.permission().id))
+        st.idle()
+        st.gives("sums/add", agent.stage.Gives { text: "got {answer}", asks: agent.play.js("{'message': 'Which way?', 'requestedSchema': {'type': 'object', 'properties': {'way': {'type': 'string', 'enum': ['up', 'even']}}, 'required': ['way']}}") })
+        st.say("and ask")
+        st.tell(agent.stage.once(st.permission().id))
+        if st.until({ e => e is .Question { .. } }) is .Question { id, .. } {
+            let filled: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+            filled.insert("way", ["even"])
+            st.tell(.Reply { id: id.clone(), text: "", filled, how: .Answer })
+        }
+        st.idle()
+        st.say("again")
+        st.tell(agent.stage.answers(st.permission().id, .Deny, "not now", "", .Session))
+        st.idle()
+        let want: Vec<str> = []
+        for l in text.lines(agent.tapes.SERVED) {
+            let .List { items } = serde.parse(l) ?? .Null else { continue }
+            if (items[0].as_str() ?? "") != "<s" { continue }
+            let kind = items[1].as_str() ?? ""
+            if kind != "session.mcp_server_status_changed" { want.push(theirs_of(kind, items[2])) }
+        }
+        assert part_at("of the server", st.theirs.map({ t => theirs_of(t.0, t.1) }), want) == ""
+        assert parts(st, agent.tapes.SERVED) == ""
+    }
+}
+
+test "honest: a question in a copy" {
+    let d = agent.stage.files([("effort", serde.string("low"))])
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Hello.").tokens(9_000).cached(8_900), agent.mock.says("Because.").tokens(9_000).cached(8_900), agent.mock.says("Bye.")]))
+        let k = agent.stage.keeping(mut st)
+        k.turn(mut st, "words, ".repeat(3000))
+        k.btw(mut st, "why though?")
+        let _ = k.until(mut st) { e => e is .Aside { .. } }
+        k.turn(mut st, "bye")
+        // One word over and over is counted far otherwise than text, so the counts are left out.
+        st.heard.retain { h => h.0 != "session.usage_info" }
+        let tape = [l.to_owned() for l in text.lines(agent.tapes.COPY) if !l.contains("\"session.usage_info\"")]
+        assert parts(st, std.text.join(tape, "\n")) == ""
+    }
+}
+
+test "honest: a runtime that dies in a turn" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let kills: str = "for p in $$(pgrep copilot); do ps eww $$p | grep -q \"BLOODCODE_HOME=$$BLOODCODE_HOME \" && kill -9 $$p; done; sleep 20"
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo hi"), agent.mock.says("Said."), agent.mock.bash(kills), agent.mock.says("back"), agent.mock.says("and on")]))
+        st.prints("echo hi", "hi\n")
+        st.runs(kills, agent.stage.Ran { ms: 20_000 })
+        let r = agent.stage.resting()
+        r.turn(mut st, "say hi")
+        st.say("break it")
+        while st.ran.len() < 2 && st.step() {}
+        r.lose(mut st)
+        st.idle()
+        st.turn("go on")
+        assert parts(st, agent.tapes.DIED) == ""
+    }
+}
+
+/// What the stage of a session that is gone is told is what the runtime says.
+test "honest: a session whose conversation is gone" {
+    let why = ""
+    for l in text.lines(agent.tapes.GONE) {
+        let .List { items } = serde.parse(l) ?? .Null else { continue }
+        if (items[0].as_str() ?? "") == "!!" { why = "${items[1].as_str() ?? ""}: ${items[2].as_str() ?? ""}" }
+    }
+    assert why.starts_with("session.resume: ") && why.contains("Session not found")
+}
+
+test "honest: a pill that comes back" {
+    let d = agent.stage.files([])
+    d.put_bytes("/w/work/dot.png", DOT)
+    let (st, id) = provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("A dot."), agent.mock.bash("echo start; sleep 30"), agent.mock.says("After.")]).when("KEEP-THIS", [agent.mock.says("<summary>KEPT</summary>")]))
+        st.runs("echo start; sleep 30", agent.stage.Ran { out: "start\n", ms: 30_000 })
+        st.turn("look at @dot.png")
+        st.say("sleep")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.tell(.Abort)
+        st.idle()
+        st.tell(.Compact { focus: "KEEP-THIS", with: "", label: "", from: "", to: "", show: false })
+        let .Pill { id, .. } = st.until({ e => e is .Pill { .. } }) else { return agent.never("no pill") }
+        (move st, id.clone())
+    }
+    let later = agent.stage.files([])
+    later.put_bytes("/w/work/dot.png", DOT)
+    for (path, what) in st.core.wrote { later.put(path, what) }
+    provide { rt.Still, rt.Holds(later.all) } {
+        st.tell(.ReadPill { id: id.clone() })
+        let kinds = ""
+        if st.until({ e => e is .PillRead { .. } }) is .PillRead { events, .. } { for x in events { kinds.push("${protocol.Happened.of(x.clone()).to_params().text("event")} ") } }
+        assert kinds == "user sent answer user sent tool_start "
+        st.tell(.Uncompact { id })
+        let _ = st.until { e => e is .PillGone { .. } }
+        st.turn("and now?")
+        assert parts(st, agent.tapes.PILLED) == ""
+    }
+}
+
+test "honest: a session beside another" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let script = agent.mock.Script.new([agent.mock.call("agent", agent.play.js("{'task': 'count'}")), agent.mock.says("Counted.")])
+        let st = agent.stage.open(script.when("You are a sub-agent", [agent.mock.bash("echo 7"), agent.mock.says("seven")]))
+        st.prints("echo 7", "7\n")
+        st.turn("split it")
+        assert parts(st, agent.tapes.HANDED) == ""
+    }
+}
+
+test "honest: nobody at the address" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("hello")]))
+        st.turn("Hi")
+        st.model.gone = true
+        st.say("Paint the fence")
+        st.tell(.Prompt { text: "Then the door", queue: true })
+        st.idle()
+        assert parts(st, agent.tapes.NOBODY) == ""
+    }
+}
+
+/// What the recording was asked of a copy's name, and what came of it.
+test "honest: a name with quotes is refused" {
+    let (asked, said): (Vec<str>, Vec<str>) = ([], [])
+    for l in text.lines(agent.tapes.QUOTED) {
+        let .List { items } = serde.parse(l) ?? .Null else { continue }
+        let kind = items[0].as_str() ?? ""
+        if kind == ">" && (items[2].as_str() ?? "") == "sessions.fork" { asked.push(items[3].text("name").to_owned()) }
+        if kind == "!" { said.push(items[2].as_str() ?? "") }
+    }
+    let m = agent.mock.Mock.new(agent.mock.Script.new([]))
+    let got: Vec<str> = []
+    let copies: u64 = 0
+    for name in asked {
+        m.hears(agent.Outgoing { method: "sessions.fork", params: serde.obj([("sessionId", serde.string("s")), ("name", serde.string(name))]), ask: .Other })
+        while m.next() is .Some(w) {
+            match w {
+                .Reply { result: .Ok(_), .. } => copies += 1
+                .Reply { result: .Err(e), .. } => got.push("${e}.")
+                _ => {}
+            }
+        }
+    }
+    assert asked.len() == 3 && copies == 1
+    assert got == said
+}

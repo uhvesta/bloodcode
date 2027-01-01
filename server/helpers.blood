@@ -45,15 +45,24 @@ struct Clear {
     id: std.json.Value
 }
 
+/// What `shell.list` answers with these shells.
+fn shells_line(id: std.json.Value, shells: Vec<(str, str, str, i32, i32)>) -> str needs { rt.World } {
+    let all: Vec<std.json.Value> = []
+    for (sid, session, cwd, front, pid) in shells {
+        all.push(serde.to_value(protocol.ShellInfo { id: sid.clone(), session: session.clone(), cwd: cwd.clone(), runs: shell_runs(front, pid) }))
+    }
+    protocol.reply_line(id, serde.obj([("shells", serde.list(all))]))
+}
+
 struct Jobs { waiting: std.VecDeque<Job> = std.VecDeque.new(), at_work: u64 = 0 }
 
 /// The hub's end.
-linear struct Helpers { priv desk: folder.Desk, priv pending: server.conductor.PendingBridge, priv room: storage.Room, priv jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, priv notes: std.sync.Sink<Note>, priv crew: rt.Crew }
+linear struct Helpers { priv library: Library, priv desk: folder.Desk, priv pending: server.conductor.PendingBridge, priv room: storage.Room, priv jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, priv notes: std.sync.Sink<Note>, priv crew: rt.Crew }
 
-priv linear struct Helper { desk: folder.Desk, pending: server.conductor.PendingBridge, room: storage.Room, jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, notes: std.sync.Sink<Note> }
+priv linear struct Helper { library: Library, desk: folder.Desk, pending: server.conductor.PendingBridge, room: storage.Room, jobs: std.sync.Shared<std.sync.Mutex<Jobs>>, notes: std.sync.Sink<Note> }
 
-fn Helpers.new(home: str, env: Map<str, str>, shelf: Shelf, names: Names, pending: server.conductor.PendingBridge, room: storage.Room, notes: std.sync.Sink<Note>) -> Helpers {
-    Helpers { room: room.share(), desk: folder.Desk.new(home, env, shelf, names), pending: pending.share(), jobs: std.sync.Shared.new_mutex(Jobs {}), notes: notes.share(), crew: rt.Crew.new() }
+fn Helpers.new(home: str, env: Map<str, str>, library: Library, names: Names, pending: server.conductor.PendingBridge, room: storage.Room, notes: std.sync.Sink<Note>) -> Helpers {
+    Helpers { room: room.share(), library: library.share(), desk: folder.Desk.new(home, env, Shelf.new(), names), pending: pending.share(), jobs: std.sync.Shared.new_mutex(Jobs {}), notes: notes.share(), crew: rt.Crew.new() }
 }
 
 fn Helpers.sweep(mut h: Helpers) { h.crew.sweep() }
@@ -68,7 +77,7 @@ fn Helpers.do(mut h: Helpers, move job: Job) needs { rt.World } {
         true
     }
     if !more { return }
-    let w = Helper { desk: h.desk.share(), pending: h.pending.share(), room: h.room.share(), jobs: h.jobs.share(), notes: h.notes.share() }
+    let w = Helper { library: h.library.share(), desk: h.desk.share(), pending: h.pending.share(), room: h.room.share(), jobs: h.jobs.share(), notes: h.notes.share() }
     match std.sys.Thread.spawn(move w, rt.named("helps"), { move w => Helper.run(move w) }) {
         .Ok(t) => h.crew.keep(move t)
         // No room for one: here and now.
@@ -79,7 +88,7 @@ fn Helpers.do(mut h: Helpers, move job: Job) needs { rt.World } {
 /// Has the disk looked through by a thread of its own, which everybody else goes before.
 fn Helpers.measure(mut h: Helpers) needs { rt.World } {
     h.crew.sweep()
-    let w = Helper { desk: h.desk.share(), pending: h.pending.share(), room: h.room.share(), jobs: h.jobs.share(), notes: h.notes.share() }
+    let w = Helper { library: h.library.share(), desk: h.desk.share(), pending: h.pending.share(), room: h.room.share(), jobs: h.jobs.share(), notes: h.notes.share() }
     match std.sys.Thread.spawn(move w, rt.named("measures"), { move w => rt.Machine.last_in_line(); Helper.measures(move w) }) {
         .Ok(t) => h.crew.keep(move t)
         // Another time.
@@ -88,44 +97,48 @@ fn Helpers.measure(mut h: Helpers) needs { rt.World } {
 }
 
 priv fn Helper.measures(move w: Helper) needs { rt.World } {
-    if storage.measure(w.desk, w.room, w.notes) { storage.by_itself(w.desk, w.room, w.notes) }
+    provide { Records.Live(w.library) } { if storage.measure(w.desk, w.room, w.notes) { storage.by_itself(w.desk, w.room, w.notes) } }
     Helper.drop(move w)
 }
 
 priv fn Helper.drop(move w: Helper) needs { rt.World } {
-    let Helper { desk, pending, room, jobs, notes } = move w
+    let Helper { library, desk, pending, room, jobs, notes } = move w
     storage.Room.release(move room)
     server.conductor.PendingBridge.release(move pending)
     folder.Desk.release(move desk)
+    Library.release(move library)
     std.sync.Shared.release_mutex(move jobs)
     std.sync.Sink.release(move notes)
 }
 
 /// Waits for all of them.
 fn Helpers.end(move h: Helpers) needs { rt.World } {
-    let Helpers { desk, pending, room, jobs, notes, crew } = move h
+    let Helpers { library, desk, pending, room, jobs, notes, crew } = move h
     rt.Crew.end(move crew)
     storage.Room.release(move room)
     server.conductor.PendingBridge.release(move pending)
     folder.Desk.release(move desk)
+    Library.release(move library)
     std.sync.Shared.release_mutex(move jobs)
     std.sync.Sink.release(move notes)
 }
 
 priv fn Helper.run(move w: Helper) needs { rt.World } {
-    while true {
-        let job: Option<Job> = w.jobs.with_mutex { mut j =>
-            let next = j.waiting.pop_front()
-            if next is .None { j.at_work -= 1 }
-            next
+    provide { Records.Live(w.library) } {
+        while true {
+            let job: Option<Job> = w.jobs.with_mutex { mut j =>
+                let next = j.waiting.pop_front()
+                if next is .None { j.at_work -= 1 }
+                next
+            }
+            let .Some(job) = job else { break }
+            do_job(w.desk, w.pending, w.room, w.notes, job)
         }
-        let .Some(job) = job else { break }
-        do_job(w.desk, w.pending, w.room, w.notes, job)
     }
     Helper.drop(move w)
 }
 
-priv fn do_job(d: folder.Desk, pending: server.conductor.PendingBridge, room: storage.Room, notes: std.sync.Sink<Note>, job: Job) needs { rt.World } {
+priv fn do_job(d: folder.Desk, pending: server.conductor.PendingBridge, room: storage.Room, notes: std.sync.Sink<Note>, job: Job) needs { Served } {
     match job {
         .Away { who, id, task } => away(d, notes, who, id, task)
         .Delete { who, id, ids, force, open } => delete(d, notes, who, id, ids, force, open)
@@ -168,13 +181,7 @@ priv fn do_job(d: folder.Desk, pending: server.conductor.PendingBridge, room: st
             let prompts = prompts_above(d.shelf, d.home, d.env, name)
             let _ = notes.send(.TellAbove { who, id: id.clone(), prompts })
         }
-        .ShellList { who, id, shells } => {
-            let all: Vec<std.json.Value> = []
-            for (sid, session, cwd, front, pid) in shells {
-                all.push(serde.to_value(protocol.ShellInfo { id: sid.clone(), session: session.clone(), cwd: cwd.clone(), runs: shell_runs(front, pid) }))
-            }
-            let _ = notes.send(.Say { who, line: protocol.reply_line(id, serde.obj([("shells", serde.list(all))])) })
-        }
+        .ShellList { who, id, shells } => { let _ = notes.send(.Say { who, line: shells_line(id, shells) }) }
         .Conductor { who, id, method, p, live } => {
             let now = agent.now_ms()
             let r = try server.conductor.handle_rpc_async_with(d.shelf, pending, d.home, d.env, live, method, p, now)
@@ -194,7 +201,18 @@ priv fn do_job(d: folder.Desk, pending: server.conductor.PendingBridge, room: st
     }
 }
 
-priv fn away(d: folder.Desk, notes: std.sync.Sink<Note>, who: u64, id: std.json.Value, t: folder.Task) needs { rt.World } {
+/// What those who follow a session hear of a file that its user wrote: `was` is what it held before,
+/// and `done` what was answered.
+fn user_wrote(t: folder.Task, was: Option<protocol.FileText>, done: str) -> Option<server.Note> {
+    let .Write { cwd, path, text: new, stamp, .. } = t else { return .None }
+    let f = was?
+    if f.stamp != stamp || f.text == new { return .None }
+    let .Ok(now) = try serde.decode<protocol.FileText>(done) else { return .None }
+    if now.changed { return .None }
+    .Some(.UserWrote { path: server.joined(cwd, path), diff: agent.filetools.shown(f.text, new), new: f.gone })
+}
+
+priv fn away(d: folder.Desk, notes: std.sync.Sink<Note>, who: u64, id: std.json.Value, t: folder.Task) needs { Served } {
     let changes = t is .About | .Archive | .Pull
     let moves = t is .Archive || (t is .About { change, .. } && change is .Move | .Stand)
     let sets = t is .Set
@@ -211,9 +229,7 @@ priv fn away(d: folder.Desk, notes: std.sync.Sink<Note>, who: u64, id: std.json.
     if t is .Archive { on, force, .. } && on && force {
         if (try serde.decode<protocol.Archived>(done)) is .Ok(a) { let _ = notes.send(.PutAway(a.sessions.clone())) }
     }
-    if t is .Write { cwd, path, text: new, stamp, .. } && was is .Some(f) && f.stamp == stamp && f.text != new && (try serde.decode<protocol.FileText>(done)) is .Ok(now) && !now.changed {
-        let _ = notes.send(.UserWrote { path: server.joined(cwd, path), diff: agent.filetools.shown(f.text, new), new: f.gone })
-    }
+    if user_wrote(t, was, done) is .Some(n) { let _ = notes.send(n) }
     if moves { let _ = notes.send(.Moved) } else if changes { let _ = notes.send(.Changed) }
     if sets { let _ = notes.send(.Set) }
     if t is .PullDo { name, .. } | .PullUnland { name } | .PullPublish { name, .. } { let _ = notes.send(.Pulls([name.clone()])) }
@@ -238,13 +254,13 @@ priv fn away(d: folder.Desk, notes: std.sync.Sink<Note>, who: u64, id: std.json.
 
 /// Takes the folders of deleted sessions away. It was looked before whether anything would be
 /// lost, but that is a while ago: somebody may have begun to work there, or something is new.
-priv fn clear(d: folder.Desk, notes: std.sync.Sink<Note>, c: Clear, open: Vec<str>) needs { rt.World } {
+priv fn clear(d: folder.Desk, notes: std.sync.Sink<Note>, c: Clear, open: Vec<str>) needs { Served } {
     let r = try clear_all(d, c, open)
     let _ = notes.send(.Say { who: c.who, line: reply_of(c.id, match r { .Ok(_) => .Ok(serde.none()), .Err(e) => .Err(e) }) })
     let _ = notes.send(.Moved)
 }
 
-priv fn clear_all(d: folder.Desk, c: Clear, open: Vec<str>) needs { rt.World } fails { protocol.RpcError } {
+priv fn clear_all(d: folder.Desk, c: Clear, open: Vec<str>) needs { Served } fails { protocol.RpcError } {
     for f in c.folders {
         if open.any({ o => rt.is_in(o, f) }) || d.shelf.list(d.home).any({ s => rt.is_in(s.cwd, f) }) { continue }
         let new: Vec<str> = if c.force { [] } else { agent.losses(f) }
@@ -256,26 +272,53 @@ priv fn clear_all(d: folder.Desk, c: Clear, open: Vec<str>) needs { rt.World } f
 priv fn delete(d: folder.Desk, notes: std.sync.Sink<Note>, who: u64, id: std.json.Value, ids: Vec<str>, force: bool, open: Vec<str>) needs { rt.World } {
     let lost = tree.lost_with(d.home, ids, open)
     let r = try delete_all(d, ids, force, lost)
-    if r is .Ok(_) && !lost.folders.is_empty() {
-        let _ = notes.send(.Clear(Clear { folders: lost.folders.clone(), force, who, id: id.clone() }))
-        return
+    match after_delete(r, lost, force, who, id) {
+        .Clear(c) => { let _ = notes.send(.Clear(c)) }
+        .Say { line, moved } => {
+            let _ = notes.send(.Say { who, line })
+            if moved { let _ = notes.send(.Moved) }
+        }
     }
-    let _ = notes.send(.Say { who, line: reply_of(id, match r { .Ok(_) => .Ok(serde.none()), .Err(e) => .Err(protocol.RpcError.failed(e.why.clone())) }) })
-    if !(r is .Err(e) && !e.tried) { let _ = notes.send(.Moved) }
 }
 
+/// What the hub is to hear once a delete is over: folders that go first, or else the answer and
+/// whether the list of sessions is another one.
+enum AfterDelete {
+    Clear(Clear)
+    Say { line: str, moved: bool }
+}
+
+fn after_delete(r: Result<(), Undeleted>, lost: protocol.Losses, force: bool, who: u64, id: std.json.Value) -> AfterDelete {
+    if r is .Ok(_) && !lost.folders.is_empty() { return .Clear(Clear { folders: lost.folders.clone(), force, who, id: id.clone() }) }
+    let line = reply_of(id, match r { .Ok(_) => .Ok(serde.none()), .Err(e) => .Err(protocol.RpcError.failed(e.why.clone())) })
+    .Say { line, moved: !(r is .Err(e) && !e.tried) }
+}
+
+/// Why sessions are not deleted unless it is forced.
+fn would_lose(force: bool, lost: protocol.Losses) -> Option<str> { if force || lost.losses.is_empty() { .None } else { .Some("This would be lost: ${std.text.join(lost.losses, "; ")}.") } }
+
 /// Fails with whether something was done by then.
-priv struct Undeleted { why: str, tried: bool }
+struct Undeleted { why: str, tried: bool }
 
 priv fn delete_all(d: folder.Desk, ids: Vec<str>, force: bool, lost: protocol.Losses) needs { rt.World } fails { Undeleted } {
-    if !force && !lost.losses.is_empty() { fail Undeleted { why: "This would be lost: ${std.text.join(lost.losses, "; ")}.", tried: false } }
-    // Those of chats about a change, where nothing lies but what they tried.
-    let tried: Vec<str> = []
-    for id in ids { if agent.load_session(d.home, id) is .Some(s) && s.about != "" { if agent.space_of(d.home, s.cwd) is .Some(space) { tried.push(space) } } }
-    let c = agent.Config.load(d.env) catch { e => fail Undeleted { why: "${e.text()}.", tried: true } }
-    let left = agent.delete_sessions(c, d.env, ids) catch { e => fail Undeleted { why: e.why.clone(), tried: true } }
+    delete_with(d.home, d.env, ids, force, lost, { c => match try agent.delete_sessions(c, d.env, ids) { .Ok(left) => .Ok(left), .Err(e) => .Err(e.why.clone()) } })?
+}
+
+/// The same with `delete` for what the runtime does: it gives those that it couldn't delete.
+fn delete_with(home: str, env: Map<str, str>, ids: Vec<str>, force: bool, lost: protocol.Losses, delete: agent.Config -> Result<Vec<(str, str)>, str>) needs { rt.World } fails { Undeleted } {
+    if would_lose(force, lost) is .Some(why) { fail Undeleted { why, tried: false } }
+    let tried = tried_in(home, ids)
+    let c = agent.Config.load(env) catch { e => fail Undeleted { why: "${e.text()}.", tried: true } }
+    let left = match delete(c) { .Ok(left) => left, .Err(why) => fail Undeleted { why, tried: true } }
     for space in tried { let _ = try agent.remove_space(space) }
     if !left.is_empty() { fail Undeleted { why: "${left[0].0} can't be deleted: ${left[0].1}.", tried: true } }
+}
+
+/// The folders of the chats about a change among these, where nothing lies but what they tried.
+fn tried_in(home: str, ids: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let tried: Vec<str> = []
+    for id in ids { if agent.load_session(home, id) is .Some(s) && s.about != "" { if agent.space_of(home, s.cwd) is .Some(space) { tried.push(space) } } }
+    tried
 }
 
 /// Files that clients sent stay for this long, in nanoseconds.

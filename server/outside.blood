@@ -1,0 +1,444 @@
+/// All that the hub has of the world: the wires of its clients, the engines of its sessions, its
+/// helpers and shells, and the thread that it is. The [[Hub]] itself is what is known; each step of it
+/// says in [[Hub.post]] what is to be done, and that is done here.
+namespace server
+
+/// A port of this machine, and the word that opens it.
+linear struct Port { listener: std.os.Fd, token: str }
+
+/// Where the hub gets its messages.
+linear struct Inbox { notes: std.sync.Channel<Note>, reports: std.sync.Channel<agent.Report> }
+
+fn Inbox.new() -> Inbox { Inbox { notes: std.sync.Channel.new(0), reports: std.sync.Channel.new(0) } }
+
+fn Inbox.end(move i: Inbox) {
+    let Inbox { notes, reports } = move i
+    std.sync.Channel.release(move notes)
+    std.sync.Channel.release(move reports)
+}
+
+/// What the hub's thread begins with.
+linear struct Begins { s: Serving, env: Map<str, str>, listener: std.os.Fd, port: Option<Port>, inbox: Inbox, lock: std.os.Fd, over: std.sync.Sink<()> }
+
+/// Where there is no thread for it.
+fn Begins.drop(move b: Begins) needs { rt.World } {
+    let Begins { listener, port, inbox, lock, over, .. } = move b
+    std.sys.Net.close_quiet(move listener)
+    if move port is .Some(p) { Port.close(move p) }
+    Inbox.end(move inbox)
+    std.sys.Fs.close_quiet(move lock)
+    std.sync.Sink.release(move over)
+}
+
+priv fn Port.close(move p: Port) needs { std.sys.Net } {
+    let Port { listener, token: _ } = move p
+    std.sys.Net.close_quiet(move listener)
+}
+
+linear struct Engine { id: str, agent: agent.Agent }
+
+linear struct Outside {
+    h: Hub
+    wires: Wires
+    gone: Leavers
+    engines: Vec<Engine>
+    /// Where the engines that have just started are, until the post says so.
+    made: std.sync.Shared<std.sync.Mutex<Vec<agent.Agent>>>
+    common: agent.Common
+    helpers: Helpers
+    shells: Shells
+    /// What is known of the disk.
+    room: storage.Room
+    names: Names
+    pending: server.conductor.PendingBridge
+    notes: std.sync.Sink<Note>
+}
+
+/// Until the server is told to stop, or nobody needs it any more.
+fn run_hub(move b: Begins) needs { rt.World } {
+    let Begins { s, env, listener, port, inbox, lock, over } = move b
+    // The folder it serves stays its own.
+    env.insert("BLOODCODE_HOME", s.home.clone())
+    let token = if port is .Some(p) { p.token.clone() } else { "" }
+    let library = Library.new()
+    let common = agent.Common.staying(rests_after(env) * STAYS)
+    let made = std.sync.Shared.new_mutex(Vec.new_linear<agent.Agent>())
+    let asks: std.sync.Channel<agent.Start> = std.sync.Channel.new(1)
+    let answers: std.sync.Channel<Result<Started, agent.CantStart>> = std.sync.Channel.new(1)
+    let tells = asks.sink()
+    let starter = Starter { asks: move asks, answers: answers.sink(), common: common.share(), reports: inbox.reports.sink(), made: made.share(), trace: s.trace.clone() }
+    // Without a thread for it no session starts, and who asks is told so.
+    let starts: Option<std.sys.Thread<()>> = match std.sys.Thread.spawn(move starter, rt.named("starts"), { move s => Starter.run(move s) }) {
+        .Ok(t) => .Some(move t)
+        .Err(e) => { Starter.end(rt.arg_of(move e)); .None }
+    }
+    provide { Records.Live(library), Starts.Live(tells, answers) } {
+        let names = Names.new()
+        let pending = server.conductor.PendingBridge.new()
+        let room = storage.Room.new()
+        let notes = inbox.notes.sink()
+        let helpers = Helpers.new(s.home, env, library, names, pending, room, notes)
+        let o = Outside {
+            h: Hub.new(s, env, token), wires: Wires.new(), gone: Leavers.new(), engines: Vec.new_linear<Engine>(), made: made.share(), common: move common,
+            helpers: move helpers, shells: Shells.new(), room: move room, names: move names, pending: move pending, notes: move notes,
+        }
+        o.h.ours = agent.installed_runtime(o.h.s.home)
+        o.h.look_at_intents()
+        o.carry_out()
+        let slot = std.sync.IoSlot.new()
+        let doors = Doors { listener: .Some(move listener), port: move port }
+        inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => o.run(mut slot, notes, reports, mut doors) } }
+        Doors.end(move doors)
+        let _ = try std.sync.IoSlot.close(move slot)
+        Outside.end(move o)
+    }
+    std.sync.Sink.release(move tells)
+    match move starts {
+        .Some(t) => std.sys.Thread.join(move t)
+        .None => {}
+    }
+    std.sync.Channel.release(move answers)
+    std.sync.Shared.release_mutex_with(move made) { move all => Vec.drain_with(move all) { move a => agent.Agent.close(move a) } }
+    Library.release(move library)
+    Inbox.end(move inbox)
+    let _ = try std.sys.Fs.remove(protocol.socket_path(s.home))
+    std.sys.Fs.close_quiet(move lock)
+    let _ = over.send(())
+    std.sync.Sink.release(move over)
+}
+
+/// Lets go of all that it has. The sessions are over by then.
+priv fn Outside.end(move o: Outside) needs { rt.World } {
+    let Outside { wires, gone, engines, made, common, helpers, shells, room, names, pending, notes, h: _ } = move o
+    let gone = move gone
+    Vec.drain_with(move engines) { move e => Engine.end(move e) }
+    agent.Common.end(move common)
+    Shells.end(move shells)
+    Wires.end(move wires, mut gone)
+    Leavers.end(move gone, std.sys.Clock.now() + LAST_WORDS)
+    Helpers.end(move helpers)
+    storage.Room.release(move room)
+    server.conductor.PendingBridge.release(move pending)
+    Names.release(move names)
+    std.sync.Shared.release_mutex_with(move made) { move all => Vec.drain_with(move all) { move a => agent.Agent.close(move a) } }
+    std.sync.Sink.release(move notes)
+}
+
+/// Lets go of it. It is over by then, or this waits until it is.
+priv fn Engine.end(move e: Engine) {
+    let Engine { agent: a, id: _ } = move e
+    agent.Agent.close(move a)
+}
+
+priv fn Outside.engine(o: Outside, session: str) -> Option<u64> {
+    for i in 0..o.engines.len_linear() { if o.engines[i].id == session { return .Some(i) } }
+    .None
+}
+
+/// Does what the steps want done, and what follows from that.
+priv fn Outside.carry_out(mut o: Outside) needs { Served } {
+    while !o.h.post.is_empty() {
+        let .Some(p) = o.h.post.pop_front() else { return }
+        o.deliver(move p)
+    }
+}
+
+priv fn Outside.deliver(mut o: Outside, move p: Post) needs { Served } {
+    o.traces_post(p)
+    match move p {
+        .Send { peer, line } => if o.wires.at(peer) is .Some(i) { if !o.wires.all[i].send(line) { o.h.drop_peer(peer) } }
+        .Refuse { peer, line } => if o.wires.take(peer) is .Some(w) { Wire.refuse(move w, line, mut o.gone) }
+        .Drop { peer } => if o.wires.take(peer) is .Some(w) { Wire.drop(move w, mut o.gone) }
+        .Cut { peer } => if o.wires.at(peer) is .Some(i) { o.wires.all[i].cut(mut o.gone) }
+        .Hears { peer } => if o.wires.at(peer) is .Some(i) { o.wires.all[i].speak() }
+        .Link { peer, old, first, got } => {
+            let before: Option<Wire> = if old is .Some(id) { o.wires.take(id) } else { .None }
+            match move o.wires.take(peer) {
+                .Some(w) => {
+                    // Without all of its lines a client can't go on, and it is told by being let go.
+                    if !w.link(move before, mut o.gone, first, got) { o.h.drop_peer(peer) }
+                    o.wires.add(move w)
+                }
+                .None => if move before is .Some(w) { Wire.drop(move w, mut o.gone) }
+            }
+        }
+        .Pong { peer, got, line } => if o.wires.at(peer) is .Some(i) { o.wires.all[i].ping(got, line) }
+        .Give { session, peer, c } => {
+            let took = if o.engine(session) is .Some(i) { o.engines[i].agent.command(c.clone()) } else { false }
+            if !took && o.h.at(session) is .Some(i) { o.h.live[i].story.too_late(peer, c) }
+        }
+        .Order { session, c } => if o.engine(session) is .Some(i) { let _ = o.engines[i].agent.command(c) }
+        .Draft { session, main, text } => {
+            let took = if o.engine(session) is .Some(i) { o.engines[i].agent.command(.Intent { to: .Draft, text: text.clone() }) } else { false }
+            if !took { let _ = try agent.keep_draft(o.h.s.home, main, text) }
+        }
+        .Word { session, w } => if o.engine(session) is .Some(i) { let _ = o.engines[i].agent.word(w) }
+        .Leave { session } => if o.engine(session) is .Some(i) { o.engines[i].agent.leave() }
+        .End { session } => if o.engine(session) is .Some(i) { if (try o.engines.remove(i)) is .Ok(e) { Engine.end(move e) } }
+        .Started { session, how: _ } => o.adopt(session)
+        .Made(_) => {}
+        .DropCode { at } => server.prs.drop_code(o.h.s.home, at)
+        .Vacate(space) => rt.remove_dir(space) ?? ()
+        .Help(job) => o.helpers.do(move job)
+        .Note(n) => { let _ = o.notes.send(move n) }
+        .Uses(all) => o.room.used_by(move all)
+        .Measure { again } => {
+            if again { o.room.in.with_mutex { mut s => s.wanted = true } } else { o.room.load(o.h.s.home) }
+            o.helpers.measure()
+        }
+        .Shell { peer, id, name, p } => {
+            if (try o.in_shell(peer, id, name, p)) is .Err(e) { o.h.reply(peer, id, .Err(e)) }
+            o.h.shell_cwds = o.shells.cwds()
+        }
+        .ShellWrote { shell } => {
+            o.shell_wrote(shell)
+            o.h.shell_cwds = o.shells.cwds()
+        }
+        .SweepShells { there } => {
+            o.shells.sweep { p => there.contains(p) }
+            o.h.shell_cwds = o.shells.cwds()
+        }
+        .ShellsMoved { old, new } => o.shells.moved(old, new)
+    }
+}
+
+/// Takes in the engine of a session that has just started.
+priv fn Outside.adopt(mut o: Outside, session: str) {
+    // What is linear can't be taken out of a lock by itself, so all of them are.
+    let all = Vec.new_linear<agent.Agent>()
+    o.made.with_mutex { mut m => std.mem.swap(mut all, mut m) }
+    Vec.drain_with(move all) { move a => o.engines.push_linear(Engine { id: a.id.clone(), agent: move a }) }
+}
+
+/// The ways in.
+linear struct Doors { listener: Option<std.os.Fd>, port: Option<Port> }
+
+priv fn Doors.end(move d: Doors) needs { std.sys.Net } {
+    d.close()
+    let Doors { listener, port } = move d
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move port is .Some(p) { Port.close(move p) }
+}
+
+priv fn Doors.close(mut d: Doors) needs { std.sys.Net } {
+    if std.mem.replace(mut d.listener, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if std.mem.replace(mut d.port, .None) is .Some(p) { Port.close(move p) }
+}
+
+priv fn Outside.run(mut o: Outside, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>, mut doors: Doors) needs { Starts, Served } {
+    let said = slot.chan<Note>(notes)
+    let happened = slot.chan<agent.Report>(reports)
+    let ways: Vec<std.sync.WaitSource> = []
+    let listener_idx: Option<u64> = .None
+    let port_idx: Option<u64> = .None
+    if doors.listener is .Some(fd) {
+        if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
+            listener_idx = .Some(2 + ways.len())
+            ways.push(src)
+        }
+    }
+    if doors.port is .Some(p) {
+        if (try slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
+            port_idx = .Some(2 + ways.len())
+            ways.push(src)
+        }
+    }
+    o.serve(mut slot, said, happened, ways, listener_idx, port_idx, doors)
+    // From here on nobody is taken in. One that knocks meanwhile, such as a client that was just let
+    // go of, would wait for an answer, and not every system tells it when the door is taken away.
+    for src in ways { let _ = try slot.remove(src) }
+    doors.close()
+    o.room.stop()
+    o.trace("stops", "", "")
+    o.h.stops()
+    o.carry_out()
+    o.last(mut slot, said, happened)
+    let _ = slot.remove_chan<Note>(move said)
+    let _ = slot.remove_chan<agent.Report>(move happened)
+}
+
+priv fn Outside.serve(mut o: Outside, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>, ways: Vec<std.sync.WaitSource>, listener_idx: Option<u64>, port_idx: Option<u64>, doors: Doors) needs { Starts, Served } {
+    let sources: Vec<std.sync.WaitSource> = [said.source(), happened.source()]
+    for src in ways { sources.push(src) }
+    let times = Times.new(std.sys.Clock.now())
+    o.h.mind_tree()
+    o.carry_out()
+    while !o.h.stopping {
+        o.h.wakes_up(mut times)
+        // What has come meanwhile is dealt with before anyone is let go of.
+        let (any, asked) = (false, false)
+        loop {
+            let some = false
+            if slot.chan_recv<Note>(said) is .Ok(n) { o.traces_note(n); o.h.take(n); o.carry_out(); some = true; asked = true }
+            if slot.chan_recv<agent.Report>(happened) is .Ok(r) {
+                if !(r is .Happened) { asked = true }
+                o.traces_report(r)
+                let over: Option<str> = if r is .Happened { session, h } && h.event is .Idle { .Some(session.clone()) } else { .None }
+                o.h.hear(r)
+                o.carry_out()
+                // What the hub notes of a turn's end it writes itself.
+                if over is .Some(session) { o.traces_file("about", session, "about.json") }
+                some = true
+            }
+            if !some { break }
+            any = true
+        }
+        o.h.room_at = o.room.in.with_mutex { mut s => s.now.at }
+        if any || asked { o.trace("round", "", "$any $asked") }
+        let leaving = o.h.comes_round(mut times, any, asked)
+        o.carry_out()
+        // One whom a sweep just dropped, or a step told to stop, leaves before the next wait.
+        let .Some(due) = leaving else { break }
+        o.gone.sweep()
+        o.helpers.sweep()
+        let now = std.sys.Clock.now()
+        let until = std.sync.wait_clock_ns() + if due > now { due - now } else { 0 }
+        let ready = rt.wait_any(mut slot, sources, .Some(until)) catch { _ => break }
+        if listener_idx is .Some(idx) && ready == .Some(idx.to_u32()) { if doors.listener is .Some(l) { if (try rt.Sockets.accept(l)) is .Ok(fd) { o.welcome(move fd, false) } } }
+        if port_idx is .Some(idx) && ready == .Some(idx.to_u32()) { if doors.port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) {
+            // On a Mac it wouldn't, as its listener doesn't.
+            let _ = try std.sys.Net.set_nonblocking(fd, false)
+            o.welcome(move fd, true)
+        } } }
+    }
+}
+
+priv fn Outside.welcome(mut o: Outside, move fd: std.os.Fd, strange: bool) needs { rt.World } {
+    let .Some(id) = o.h.welcomes(strange) else { std.sys.Net.close_quiet(move fd); return }
+    match move Wire.new(id, move fd, strange, o.notes.share()) {
+        .Some(w) => o.wires.add(move w)
+        .None => { let _ = o.h.peers.take(id) }
+    }
+}
+
+/// The sessions write their files and end, but nobody waits for them any longer than that takes.
+priv fn Outside.last(mut o: Outside, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>) needs { Starts, Served } {
+    let until = std.sync.wait_clock_ns() + GOODBYE
+    while !o.h.live.is_empty() {
+        let some = false
+        if slot.chan_recv<Note>(said) is .Ok(n) {
+            some = true
+            if !(n is .Line | .Left | .Shell) {
+                o.traces_note(n)
+                o.h.take(n)
+            }
+        }
+        if slot.chan_recv<agent.Report>(happened) is .Ok(r) { some = true; o.traces_report(r); o.h.hear(r) }
+        o.carry_out()
+        if some { continue }
+        let ready = rt.wait_any(mut slot, [said.source(), happened.source()], .Some(until)) catch { _ => break }
+        if ready is .None { break }
+    }
+}
+
+// ── What is written down for a test ([[Serving.trace]]) ─────────────────────────────────────
+
+priv fn Outside.trace(o: Outside, kind: str, who: str, what: str) needs { rt.World } {
+    if o.h.s.trace != "" { append_trace(o.h.s.trace, trace_line(kind, who, what)) }
+}
+
+fn append_trace(at: str, line: str) needs { rt.World } {
+    let _ = try {
+        let fd = rt.open_mode(at, .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "$line\n")?
+    }
+}
+
+priv fn Outside.traces_note(o: Outside, n: Note) needs { rt.World } {
+    match n {
+        .Line { peer, text } => o.trace("<", "$peer", text)
+        .Say { who, line } => o.trace("say", "$who", line)
+        .Left { peer } => o.trace("left", "$peer", "")
+        .Stop => o.trace("stop", "", "")
+        .Changed => o.trace("changed", "", "")
+        .Moved => o.trace("moved", "", "")
+        .Set => o.trace("set", "", "")
+        .PutAway(ids) => o.trace("away", "", std.text.join(ids, " "))
+        .Took { session, any, says } => o.trace("took", session, serde.encode(serde.obj([("any", serde.flag(any)), ("says", serde.texts(says))])))
+        // Nothing that records has any other, but for those that come round by the clock.
+        _ => {}
+    }
+}
+
+priv fn Outside.traces_report(o: Outside, r: agent.Report) needs { rt.World } {
+    match r {
+        .Happened { session, h } => {
+            // The engine wrote these by now, which the hub reads.
+            if h.event is .Moved { to, .. } { o.traces_record(to) }
+            if h.event is .Idle | .Title(_) { o.traces_record(session) }
+            o.trace("e", session, serde.encode(h.to_params()))
+        }
+        .Past { session, all } => o.trace("past", session, serde.encode(serde.list([protocol.Happened.of(e.clone()).to_params() for e in all])))
+        .Wants { session, want } => match want {
+            .Bounds(b) => o.trace("bounds", session, serde.encode(bounds_value(b)))
+            .Gone { session: other } => o.trace("gone", session, other)
+            // No test that records has one.
+            .Errand(_) => o.trace("errand", session, "")
+        }
+        .Ended { session } => {
+            o.traces_record(session)
+            o.trace("ended", session, "")
+        }
+    }
+}
+
+priv fn Outside.traces_record(o: Outside, session: str) needs { rt.World } { o.traces_file("record", session, "session.json") }
+
+priv fn Outside.traces_file(o: Outside, kind: str, session: str, name: str) needs { rt.World } {
+    if o.h.s.trace == "" { return }
+    if agent.text_of_file(std.path.join(agent.session_dir(o.h.s.home, session), name)) is .Some(all) { o.trace(kind, session, all) }
+}
+
+priv fn Outside.traces_post(o: Outside, p: Post) needs { rt.World } {
+    if o.h.s.trace != "" && traced(p) is .Some(line) { append_trace(o.h.s.trace, line) }
+}
+
+/// The line that says of a post what a test of it looks at, if it is one of those.
+fn traced(p: Post) -> Option<str> {
+    match p {
+        .Send { peer, line } => .Some(trace_line(">", "$peer", line))
+        .Give { session, c, .. } => .Some(trace_command("give", session, c))
+        .Order { session, c } => .Some(trace_command("order", session, c))
+        .Draft { session, .. } => .Some(trace_line("draft", session, ""))
+        .Word { session, .. } => .Some(trace_line("word", session, ""))
+        .Leave { session } => .Some(trace_line("leave", session, ""))
+        .End { session } => .Some(trace_line("end", session, ""))
+        .Started { session, how } => .Some(trace_line("start", session, how.resume))
+        .Help(job) => .Some(trace_line("help", "", job_named(job)))
+        _ => .None
+    }
+}
+
+priv fn job_named(j: Job) -> str {
+    match j {
+        .Away { .. } => "away"
+        .Delete { .. } => "delete"
+        .Clear { .. } => "clear"
+        .Look(_) => "look"
+        .Rb(_) => "rb"
+        .Pull(_) => "pull"
+        .Move { .. } => "move"
+        .Drop { .. } => "drop"
+        .Tidy { .. } => "tidy"
+        .Sweep { .. } => "sweep"
+        .Follow { .. } => "follow"
+        .Settle => "settle"
+        .Disk { .. } => "disk"
+        .TellAbove { .. } => "tell"
+        .ShellList { .. } => "shells"
+        .Conductor { .. } => "conductor"
+    }
+}
+
+fn bounds_value(b: agent.Bounds) -> std.json.Value {
+    serde.obj([("permissions", serde.string(b.permissions.name())), ("plan", serde.flag(b.plan)), ("rules", serde.to_value(b.rules))])
+}
+
+priv fn trace_command(kind: str, session: str, c: protocol.Command) -> str {
+    let (name, params) = c.to_params()
+    trace_line(kind, session, "$name ${serde.encode(params)}")
+}
+
+/// One line of the trace: what kind it is, whom it is about, and what was said.
+fn trace_line(kind: str, who: str, what: str) -> str { "$kind\t$who\t${text.trim(what)}" }

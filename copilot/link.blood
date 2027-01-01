@@ -14,7 +14,7 @@ pub struct How {
 /// A runtime at work. It is somebody's thread that [[Link.run]] is called on, and it is gone when
 /// that returns.
 pub linear struct Link<M> {
-    priv common: std.sync.Shared<std.sync.Mutex<State<M>>>
+    priv common: std.sync.Shared<std.sync.Mutex<Common<M>>>
     priv said: std.sync.Channel<Out>
     priv pid: i32
     priv from: std.os.Fd
@@ -30,7 +30,7 @@ const LAST_BREATH: u64 = 1_000_000_000
 const LOOK: u64 = 500_000_000
 
 /// Starts a runtime, which has a number so that it can be told from others.
-pub fn start<M: ?Discard + std.Portable + Hears>(how: How, nr: u64) -> (Client<M>, Link<M>) needs { std.sys.Fs, std.sys.Process, rt.Pipes, rt.Groups } fails { std.sys.IoError } {
+pub fn start<M: ?Discard + std.Portable + std.Storable + Hears>(how: How, nr: u64) -> (Client<M>, Link<M>) needs { std.sys.Fs, std.sys.Process, rt.Programs, rt.Pipes, rt.Groups } fails { std.sys.IoError } {
     std.sys.Process.ignore_sigpipe()
     let (from, into) = rt.pipe()?
     // It has it by then, and holds it alone.
@@ -51,15 +51,15 @@ pub fn start<M: ?Discard + std.Portable + Hears>(how: How, nr: u64) -> (Client<M
     // A Ctrl-C in the terminal is for the front end, so it has a group of its own.
     let pid = rt.launch_io(argv, how.env.clone(), in_from.borrow().raw_fd(), into.borrow().raw_fd(), err_raw)?
     let said: std.sync.Channel<Out> = std.sync.Channel.new(0)
-    let common = std.sync.Shared.new_mutex(State.new<M>(nr, pid.to_u32(), said.sink()))
+    let common = std.sync.Shared.new_mutex(Common.new<M>(nr, pid.to_u32(), said.sink()))
     let client = Client { common: common.share() }
     (move client, Link { common: move common, said: move said, pid, from: move from, to: move to })
 }
 
 /// Reads and writes until the runtime is gone, which this sees to.
-pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Threads, std.sys.Clock, rt.Groups, rt.Pipes } {
+pub fn Link.run<M: ?Discard + std.Portable + std.Storable + Hears>(move l: Link<M>) needs { std.sys.Fs, std.sys.Process, rt.Programs, std.sys.Poll, std.sys.Threads, std.sys.Clock, rt.Groups, rt.Pipes } {
     let Link { common, said, pid, from, to } = move l
-    defer std.sync.Shared.release_mutex_with(move common) { move s => State.end(move s) }
+    defer std.sync.Shared.release_mutex_with(move common) { move c => Common.end(move c) }
     defer std.sync.Channel.release(move said)
     defer std.sys.Fs.close_quiet(move from)
     let to_opt: Option<std.os.Fd> = .Some(move to)
@@ -79,13 +79,13 @@ pub fn Link.run<M: ?Discard + std.Portable + Hears>(move l: Link<M>) needs { std
         exit
     }
     over(common, exit)
-    let patience: u64 = if common.with_mutex({ mut s => s.dies }) { 0 } else { GOODBYE }
+    let time = patience(common.with_mutex({ mut c => c.s.dies }))
     if move std.mem.replace(mut to_opt, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
-    end_child(pid, exit is .Some, patience)
+    end_child(pid, exit is .Some, time)
 }
 
 /// What a link has in hand.
-priv struct Pump {
+struct Pump {
     frames: Frames
     bytes: std.bytes.Bytes
     /// What the pipe had no room for, from `at` on.
@@ -99,7 +99,7 @@ priv struct Pump {
 }
 
 /// Until it ended, or can't be talked to any more. Gives how it ended, where it has.
-priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<State<M>>>, mut slot: std.sync.IoSlot, words: std.sync.ChanSource<Out>, src: std.sync.WaitSource, ends: Option<std.sync.WaitSource>, from: std.os.Fd, mut to: Option<std.os.Fd>, pid: i32) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Threads, std.sys.Clock, rt.Groups, rt.Pipes } {
+priv fn Pump.go<M: ?Discard + std.Portable + std.Storable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<Common<M>>>, mut slot: std.sync.IoSlot, words: std.sync.ChanSource<Out>, src: std.sync.WaitSource, ends: Option<std.sync.WaitSource>, from: std.os.Fd, mut to: Option<std.os.Fd>, pid: i32) -> Option<std.sys.Exit> needs { std.sys.Fs, std.sys.Process, rt.Programs, std.sys.Poll, std.sys.Threads, std.sys.Clock, rt.Groups, rt.Pipes } {
     let looked = std.sync.wait_clock_ns()
     let ended = false
     let dst: Option<std.sync.WaitSource> = .None
@@ -108,13 +108,7 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
         // All that is to be said by now goes out in one piece.
         loop {
             match slot.chan_recv<Out>(words) {
-                .Ok(.Frame(f)) => if !p.shut {
-                    if p.at >= p.rest.len() { p.rest = f; p.at = 0 }
-                    else {
-                        if p.at > 0 { p.rest = p.rest[p.at..].to_vec(); p.at = 0 }
-                        p.rest.append_copy(f)
-                    }
-                }
+                .Ok(.Frame(f)) => if !p.shut { p.queue(move f) }
                 .Ok(.Look) => {}
                 .Err(_) => break
             }
@@ -123,22 +117,18 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
 
         let now = std.sync.wait_clock_ns()
         let dies = false
-        let ends_at = common.with_mutex { mut s =>
-            dies = s.dies
-            if s.stage == .Up && s.ends_at is .Some(t) && t <= now { s.begin_end() }
-            if s.stage == .Ending && (p.until is .None) { p.until = .Some(now + GOODBYE) }
-            // It writes its files once it hears no more.
-            if s.stage == .Ending && !p.shut && ((p.until ?? 0) <= now || !s.is_letting_go()) && p.rest.is_empty() { p.shut = true }
-            if s.stage == .Up { s.ends_at } else { Option.None }
+        let ends_at = common.with_mutex { mut c =>
+            dies = c.s.dies
+            let ends_at = c.s.look(now, mut p.until, mut p.shut, p.rest.is_empty())
+            c.deliver()
+            ends_at
         }
         if dies { return .None }
-        if p.shut && p.until is .Some(_) && !p.closed {
-            p.closed = true
+        if p.closes(now) {
             if std.mem.replace(mut dst, .None) is .Some(w) { let _ = try slot.remove(w) }
             if move std.mem.replace(mut to, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
-            p.until = .Some(now + GOODBYE)
         }
-        if p.closed && (p.until ?? 0) <= now { return .None }
+        if p.gives_up(now) { return .None }
 
         // Only keep stdin registered for EPOLLOUT while buffered bytes are waiting, so epoll_wait
         // never spins when the pipe is writable and idle.
@@ -150,7 +140,7 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
             let _ = try slot.remove(w)
         }
 
-        if ended || p.closed || (ends is .None && now >= looked + LOOK) {
+        if p.looks(now, looked, ended, ends is .Some) {
             looked = now
             if rt.Groups.ended(pid) is .Some(exit) {
                 // What it said before that is still there.
@@ -162,10 +152,7 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
             }
         }
 
-        // It is told of a moment before the system knows how it ended.
-        let look: Option<u64> = if ended { .Some(now + rt.MILLI) } else if ends is .Some { .None } else { .Some(looked + if p.closed { CLOSING } else { LOOK }) }
-        let due: Option<u64> = .None
-        for t in [look, ends_at, p.until] { if t is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
+        let due = p.wakes_at(now, looked, ended, ends is .Some, ends_at)
         let sources: Vec<std.sync.WaitSource> = [src, words.source()]
         let end_idx: u32 = 99
         if !ended && ends is .Some(e) { end_idx = sources.len().to_u32(); sources.push(e) }
@@ -176,13 +163,50 @@ priv fn Pump.go<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.syn
     }
 }
 
+/// Whether its input is to be closed now, which it is once after it was told nothing more. It has
+/// [[GOODBYE]] from then.
+fn Pump.closes(mut p: Pump, now: u64) -> bool {
+    if !(p.shut && p.until is .Some(_) && !p.closed) { return false }
+    p.closed = true
+    p.until = .Some(now + GOODBYE)
+    true
+}
+
+/// Whether it had its time to end by itself.
+fn Pump.gives_up(p: Pump, now: u64) -> bool { p.closed && (p.until ?? 0) <= now }
+
+/// Whether it is to be asked now if it ended: where the system said so, or it is to go, or the system
+/// doesn't tell and it was not asked for a while since `looked`. `told`: whether the system does.
+fn Pump.looks(p: Pump, now: u64, looked: u64, ended: bool, told: bool) -> bool { ended || p.closed || (!told && now >= looked + LOOK) }
+
+/// Until when there is nothing to do unless something comes.
+fn Pump.wakes_at(p: Pump, now: u64, looked: u64, ended: bool, told: bool, ends_at: Option<u64>) -> Option<u64> {
+    // It is told of a moment before the system knows how it ended.
+    let look: Option<u64> = if ended { .Some(now + rt.MILLI) } else if told { .None } else { .Some(looked + if p.closed { CLOSING } else { LOOK }) }
+    let due: Option<u64> = .None
+    for t in [look, ends_at, p.until] { if t is .Some(t) { due = .Some(std.num.min(due ?? t, t)) } }
+    due
+}
+
+/// How long it gets to end once it can't be talked to: none where it is to go at once.
+fn patience(dies: bool) -> u64 { if dies { 0 } else { GOODBYE } }
+
 /// How long there has to be nothing in the pipe of one that ended.
 const LAST_WORDS: u64 = 50_000_000
 /// How often it is looked whether it is gone, once it is to go.
 const CLOSING: u64 = 20_000_000
 
+/// Puts a message behind what waits to be written.
+fn Pump.queue(mut p: Pump, move f: Vec<u8>) {
+    if p.at >= p.rest.len() { p.rest = f; p.at = 0 }
+    else {
+        if p.at > 0 { p.rest = p.rest[p.at..].to_vec(); p.at = 0 }
+        p.rest.append_copy(f)
+    }
+}
+
 /// Writes what the pipe has room for. Whether there is still somebody at its other end.
-priv fn Pump.flush(mut p: Pump, to: Option<std.os.Fd>) -> bool needs { rt.Pipes } {
+fn Pump.flush(mut p: Pump, to: Option<std.os.Fd>) -> bool needs { rt.Pipes } {
     if p.at >= p.rest.len() { return true }
     let .Some(fd) = to else { return false }
     while p.at < p.rest.len() {
@@ -197,7 +221,7 @@ priv fn Pump.flush(mut p: Pump, to: Option<std.os.Fd>) -> bool needs { rt.Pipes 
 }
 
 /// Reads what there is, and takes in the messages that are whole. Whether there may be more.
-priv fn Pump.read<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<State<M>>>, from: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Threads } {
+priv fn Pump.read<M: ?Discard + std.Portable + std.Storable + Hears>(mut p: Pump, common: std.sync.Shared<std.sync.Mutex<Common<M>>>, from: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Threads } {
     p.bytes.clear()
     let n = std.sys.Fs.read_some_max(from, mut p.bytes, 262_144) catch { _ => return false }
     if n == 0 { return false }
@@ -225,19 +249,19 @@ priv fn Pump.read<M: ?Discard + std.Portable + Hears>(mut p: Pump, common: std.s
 /// one of its own makes them.
 const MUCH: u64 = 1 << 19
 
-priv linear struct Large<M> { body: Vec<u8>, common: std.sync.Shared<std.sync.Mutex<State<M>>> }
+priv linear struct Large<M> { body: Vec<u8>, common: std.sync.Shared<std.sync.Mutex<Common<M>>> }
 
-priv fn Large.hear<M: ?Discard + std.Portable + Hears>(move l: Large<M>) -> bool {
+priv fn Large.hear<M: ?Discard + std.Portable + std.Storable + Hears>(move l: Large<M>) -> bool {
     let Large { body, common } = move l
     let well = hear(common, body)
-    std.sync.Shared.release_mutex_with(move common) { move s => State.end(move s) }
+    std.sync.Shared.release_mutex_with(move common) { move c => Common.end(move c) }
     well
 }
 
 /// Takes in a message, if it is one.
-priv fn hear<M: ?Discard + std.Portable + Hears>(common: std.sync.Shared<std.sync.Mutex<State<M>>>, body: [u8]) -> bool {
+priv fn hear<M: ?Discard + std.Portable + std.Storable + Hears>(common: std.sync.Shared<std.sync.Mutex<Common<M>>>, body: [u8]) -> bool {
     let m: Option<Message> = .Some(message_of(body) catch { _ => return false })
-    common.with_mutex { mut s => if std.mem.replace(mut m, .None) is .Some(m) { s.take_in(m) } }
+    common.with_mutex { mut c => if std.mem.replace(mut m, .None) is .Some(m) { c.s.take_in(m); c.deliver() } }
     true
 }
 
@@ -264,18 +288,12 @@ priv fn wait_within(pid: i32, budget_ns: u64) -> Option<std.sys.Exit> needs { st
 }
 
 /// Tells everybody. What was asked has no answer now.
-priv fn over<M: ?Discard + std.Portable + Hears>(common: std.sync.Shared<std.sync.Mutex<State<M>>>, exit: Option<std.sys.Exit>) {
-    common.with_mutex { mut s =>
-        s.stage = .Over
-        s.exit = exit
-        s.fail_all(cut_off())
-        s.close()
-        while !s.waiting.is_empty_linear() { let nr = s.waiting[0].nr; s.wake(nr, .Err(cut_off())) }
-    }
+priv fn over<M: ?Discard + std.Portable + std.Storable + Hears>(common: std.sync.Shared<std.sync.Mutex<Common<M>>>, exit: Option<std.sys.Exit>) {
+    common.with_mutex { mut c => c.s.over(exit); c.deliver() }
 }
 
 /// Lets it write its files, then ends it. What it left running goes on.
-priv fn end_child(pid: i32, gone: bool, patience: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, rt.Groups } {
+priv fn end_child(pid: i32, gone: bool, patience: u64) needs { std.sys.Fs, std.sys.Process, rt.Programs, std.sys.Poll, std.sys.Clock, rt.Groups } {
     if !gone {
         if wait_within(pid, patience) is .None {
             let _ = try std.sys.Process.kill(pid.to_u64(), 9)

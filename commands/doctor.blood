@@ -1,0 +1,266 @@
+/// `bloodcode doctor`: looks at everything a session needs and says what to do about what is missing.
+/// What it prints can go into a bug report: it holds no keys, and names the home folder `~`.
+namespace commands.doctor
+
+struct Report {
+    /// The home folder, which is named `~`.
+    me: str
+    lines: str = ""
+    bad: u64 = 0
+}
+
+priv fn Report.homeless(r: Report, words: str) -> str {
+    if r.me == "" { return words[0..].clone() }
+    // Not where it is only a part of another folder's name.
+    let out = ""
+    let done: u64 = 0
+    let from: u64 = 0
+    while (try words[from..].find(r.me)) is .Ok(n) {
+        let at = from + n
+        let end = at + r.me.len()
+        from = end
+        let next = end
+        while next < words.len() && words[next..].starts_with(".") { next += 1 }
+        if !ends_named(words[..at]) && !begins_named(words[next..]) {
+            out.push(words[done..at])
+            out.push("~")
+            done = end
+        }
+    }
+    out.push(words[done..])
+    out
+}
+
+priv fn is_named(c: u32) -> bool { text.is_word(c) || c == '-' || c == '_' }
+
+priv fn begins_named(s: str) -> bool {
+    for c in s.chars() { return is_named(c) }
+    false
+}
+
+priv fn ends_named(s: str) -> bool {
+    if s == "" { return false }
+    let at = s.len() - 1
+    while !s.is_char_boundary(at) { at -= 1 }
+    begins_named(s[at..])
+}
+
+priv fn Report.line(mut r: Report, mark: str, what: str) {
+    let what = r.homeless(what)
+    r.lines.push("  $mark${std.text.repeat(" ", 5 - mark.len())} $what\n")
+}
+
+priv fn Report.fine(mut r: Report, what: str) { r.line("ok", what) }
+
+/// Something that doesn't keep a session from working.
+priv fn Report.hint(mut r: Report, what: str, fix: str) {
+    r.line("note", what)
+    r.line("", fix)
+}
+
+priv fn Report.wrong(mut r: Report, what: str, fix: str) {
+    r.bad += 1
+    r.line("FIX", what)
+    r.line("", fix)
+}
+
+priv fn which(name: str, env: Map<str, str>) -> Option<str> needs { std.sys.Fs } { (try rt.on_path(name, env.lookup("PATH") ?? return .None)).ok() }
+
+/// What the report says of things that are found out by running a program or asking the server.
+pub struct Outside {
+    /// Where the runtime is looked for, see [[agent.find_runtime]].
+    pub runtime: str = ""
+    /// What this machine is, as [[agent.platform]] says it.
+    pub platform: str
+    /// This program's own file.
+    pub program: str
+    /// The other copies of it, each with the version that it says.
+    pub others: Vec<(str, str)> = []
+    /// Who is signed in, where there is a runtime to ask.
+    pub sign_in: Option<agent.SignIn> = .None
+    pub server: Server = .Down
+    /// Where the grammars are, how many load and what is wrong with the others.
+    pub colors: Option<(str, u64, Vec<str>)> = .None
+}
+
+pub enum Server { Down, Up(protocol.ServerInfo), Bad(str) }
+
+pub fn print(env: Map<str, str>, cwd: str, out: Outside) -> u8 needs { commands.Front } {
+    let (words, code) = report(env, cwd, out)
+    commands.put(words)
+    code
+}
+
+/// All of [[Outside]] but the grammars, which [[cli.doctor]] looks at.
+pub fn outside(env: Map<str, str>) -> Outside needs { commands.Front } {
+    let me = env.lookup("HOME") ?? ""
+    let home = agent.home_dir(env)
+    let this = commands.server.program()
+    let own = rt.canonical(this) ?? this.clone()
+    let others: Vec<(str, str)> = []
+    for p in client.copies(env.lookup("PATH") ?? "", me) { if (rt.canonical(p) ?? p.clone()) != own { others.push((p.clone(), client.version_at(p))) } }
+    let runtime = ""
+    let sign_in: Option<agent.SignIn> = .None
+    if (try agent.Config.load(env)) is .Ok(c) {
+        runtime = agent.find_runtime(c, env) ?? ""
+        if runtime != "" && rt.exists(runtime) { sign_in = .Some(agent.find_sign_in(runtime, env)) }
+    }
+    Outside { platform: agent.platform(), runtime, program: this, others, sign_in, server: server_now(home) }
+}
+
+priv fn server_now(home: str) -> Server needs { rt.World } {
+    let c = client.connect(home) catch { _ => return .Down }
+    let info = try c.call_within("server.info", serde.none(), client.WHO)
+    client.Client.end(move c)
+    match info {
+        .Ok(v) => match try serde.from_value<protocol.ServerInfo>(v) {
+            .Ok(i) => .Up(i)
+            .Err(e) => .Bad(serde.text(e))
+        }
+        .Err(e) => .Bad(e.text())
+    }
+}
+
+/// The report, and the number to end with.
+pub fn report(env: Map<str, str>, cwd: str, out: Outside) -> (str, u8) needs { rt.World } {
+    let r = Report { me: env.lookup("HOME") ?? "" }
+    let home = agent.home_dir(env)
+    let config: Option<agent.Config> = match try agent.Config.load(env) {
+        .Ok(c) => {
+            r.fine("settings: ${c.path()}${if rt.exists(c.path()) { "" } else { ", which isn't there yet" }}")
+            for n in c.notes { r.hint(n, "See bloodcode config for the settings there are.") }
+            .Some(c.clone())
+        }
+        .Err(e) => {
+            r.wrong(e.text(), "Edit the file, or move it away to start with the defaults.")
+            .None
+        }
+    }
+    if (try rt.stat(home)) is .Ok(st) && st.mode.to_u32() & 0o077 != 0 {
+        let at = text.tilde(home, r.me)
+        r.hint("$at can be read by other users", "chmod 700 $at")
+    }
+    programs(mut r, env, out.program, out.others)
+    tools(mut r, env)
+    if config is .Some(c) { runtime(mut r, c, env, out.runtime, out.sign_in) }
+    server(mut r, out.server, out.program)
+    if config is .Some(c) { folder(mut r, c, env, cwd) }
+    colors(mut r, out.colors)
+    let term = var(env, "TERM")
+    r.fine("terminal: $term, program ${var(env, "TERM_PROGRAM")}, color ${var(env, "COLORTERM")}${if var(env, "TMUX") == "none" { "" } else { ", in tmux" }}")
+
+    let all = "bloodcode ${protocol.VERSION} on ${out.platform}\n${text.trim_end(r.lines)}"
+    for name in ["server", "runtime"] {
+        let path = agent.log_path(home, name)
+        let whole = read_tail(path, 32768)
+        let whole = text.trim_end(whole).to_owned()
+        let lines = text.lines(whole)
+        let last: Vec<str> = []
+        for i in lines.len().saturating_sub(8)..lines.len() { last.push(text.cut(lines[i].to_owned(), 300)) }
+        let tail = commands.secrets.without_secrets(std.text.join(last, "\n"))
+        if !text.is_blank(tail) { all.push("\n\nThe end of ${text.tilde(path, r.me)}:\n${r.homeless(tail)}") }
+    }
+    if r.bad == 0 {
+        all.push("\n\nEverything a chat needs is here.")
+        return (all, 0)
+    }
+    all.push("\n\n${r.bad} to fix, marked FIX.")
+    (all, 1)
+}
+
+priv fn read_tail(path: str, most: u64) -> str needs { std.sys.Fs } {
+    let .Ok(st) = try rt.stat(path) else { return "" }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return "" }
+    defer std.sys.Fs.close_quiet(move fd)
+    let from = st.len.saturating_sub(most)
+    let some = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, from, most, mut some) catch { _ => return "" }
+    std.text.from_utf8_lossy(some.view_of())
+}
+
+/// Whether the grammars that code has its colors from came with this program, and can be loaded.
+priv fn colors(mut r: Report, found: Option<(str, u64, Vec<str>)>) {
+    let fix = "Without them such code has no colors, and all else works. Install bloodcode again."
+    let .Some((from, good, wrong)) = found else { r.hint("the grammars that code has its colors from aren't beside the program", fix); return }
+    if wrong.is_empty() { r.fine("colors of code: $good languages, from $from") } else { r.hint("grammars that can't be loaded: ${std.text.join(wrong, "; ")}", fix) }
+}
+
+priv fn var(env: Map<str, str>, name: str) -> str { if env.lookup(name) is .Some(v) && v != "" { v.clone() } else { "none" } }
+
+/// The other `bloodcode` programs, one of which may run where another is meant.
+priv fn programs(mut r: Report, env: Map<str, str>, this: str, others: Vec<(str, str)>) needs { std.sys.Fs } {
+    r.fine("program: $this, ${protocol.VERSION}")
+    for (p, v) in others { r.line("note", "another bloodcode: $p, ${if v == "" { "which doesn't say its version" } else { v.clone() }}") }
+    if others.is_empty() { return }
+    let runs = if which("bloodcode", env) is .Some(p) { "A terminal runs $p, the first on the PATH. " } else { "" }
+    r.line("", "${runs}Only what installed a copy keeps it up to date, so delete those you don't need.")
+}
+
+priv fn tools(mut r: Report, env: Map<str, str>) needs { std.sys.Fs } {
+    match which("bash", env) {
+        .Some(p) => r.fine("bash: $p")
+        .None => r.wrong("bash isn't on the PATH", "It runs the model's commands. Install bash.")
+    }
+    match which("git", env) {
+        .Some(p) => r.fine("git: $p")
+        .None => r.hint("git isn't on the PATH", "Without it there is no /undo and no diff of a turn. Install git.")
+    }
+}
+
+/// Whether the runtime works, and who is signed in.
+priv fn runtime(mut r: Report, c: agent.Config, env: Map<str, str>, program: str, asked: Option<agent.SignIn>) needs { rt.World } {
+    let found: Option<agent.SignIn> = if program != "" && rt.exists(program) { asked } else { .None }
+    let .Some(found) = found else {
+        r.wrong("the Copilot runtime isn't installed", "Run bloodcode setup.")
+        return
+    }
+    r.fine("Copilot runtime: $program")
+    if found is .Broken { why } {
+        r.wrong(why, "Run bloodcode setup again.")
+        return
+    }
+    if !c.provider.is_null() {
+        let key = c.provider.text("api_key_env").to_owned()
+        if key != "" && (env.lookup(key) ?? "") == "" { r.wrong("the provider's key isn't in this shell's environment", "Set $key.") } else { r.fine("your own model provider") }
+        if c.model == "" { r.wrong("your own provider needs a model", "bloodcode config model NAME") }
+        return
+    }
+    signed_in(mut r, found)
+}
+
+/// What the report says of the sign-in.
+fn signed_in(mut r: Report, found: agent.SignIn) {
+    match found {
+        .In { who, passed_over } => {
+            r.fine("signed in to GitHub Copilot as $who")
+            if !passed_over.is_empty() { r.hint("Copilot doesn't take the token in ${std.text.join(passed_over, " or ")}", "bloodcode passes it over and uses the sign-in above.") }
+        }
+        .Nobody { refused } => {
+            let what = if refused.is_empty() { "no GitHub sign-in was found" } else { "Copilot doesn't take the token in ${std.text.join(refused, " or ")}, and no other sign-in was found" }
+            r.wrong(what, "Run bloodcode login, or gh auth login.")
+        }
+        .Unknown { why } => r.wrong("your GitHub sign-in can't be checked: $why", "Check the network.")
+        .Broken { .. } => {}
+    }
+}
+
+priv fn server(mut r: Report, at: Server, program: str) needs { std.sys.Fs } {
+    match at {
+        .Down => r.fine("server: not running; a chat starts it")
+        .Up(i) => {
+            r.fine("server: ${i.version}, ${i.sessions} open")
+            if !client.is_same(i, program) { r.hint("the server is of another build", "It makes way once its chats are done, or with bloodcode stop.") }
+        }
+        .Bad(why) => r.wrong("the server doesn't answer: $why", "Run bloodcode stop, then start again.")
+    }
+}
+
+priv fn folder(mut r: Report, c: agent.Config, env: Map<str, str>, cwd: str) needs { rt.Disk } {
+    let k = agent.Kit.gather(c, env, cwd)
+    let trust = if !k.changed.is_empty() { "trusted, but some of its files changed since, so /trust is needed again" } else if k.place.trusted { "trusted" } else { "not trusted, so what it brings isn't loaded" }
+    r.fine("this folder: $cwd, $trust")
+    let on: u64 = 0
+    for (name, _) in commands.show.members(k.mcp) { if !k.servers_off.has(name) { on += 1 } }
+    r.line("", "${k.skills.len()} skills, ${k.agents.len()} agents, ${k.prompts.len()} commands, ${k.plugins.len()} plugins, $on MCP servers")
+    for n in k.notes { if !c.notes.contains(n) { r.line("note", n) } }
+}

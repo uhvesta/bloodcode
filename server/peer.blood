@@ -1,390 +1,96 @@
-/// One client, and the wire that it is on. A client that asked for it with `link.begin` stays when
-/// its wire is cut, and goes on with the next one.
+/// One client, as far as it is plain values. Its wire is a [[Wire]]. A client that asked for it with
+/// `link.begin` stays when its wire is cut, and goes on with the next one.
 namespace server
 
-/// A client that sends a longer line, or reads so slowly that this much waits, is dropped.
-priv const MOST_HELD: u64 = 268_435_456
-/// How much waits for one whose wire is cut.
-priv const MOST_AWAY: u64 = 33_554_432
-/// The longest line of one that hasn't shown the token.
-priv const MOST_STRANGE: u64 = 16_384
-/// How soon that one has to show it, and how long one that lost its wire may take to come back.
+/// How soon one that is unknown has to show the token, and how long one that lost its wire may take
+/// to come back.
 priv const INTRODUCTION: u64 = 10 * rt.SECOND
 priv const AWAY: u64 = 30 * 60 * rt.SECOND
-/// How much goes out in one piece, where there are many short lines.
-priv const PIECE_OUT: u64 = 65_536
 
-/// What the hub and the writer have in common.
-struct Out {
-    lines: protocol.link.Outbox
-    /// Lines of the connection itself, which go first and aren't counted.
-    own: Vec<str> = []
-    /// Counts the wires. What still runs for an earlier one takes no lines any more.
-    wire: u64 = 0
-    away: bool = false
-    closed: bool = false
-}
-
-/// The hub's end of a connection. [[Peer.drop]] closes it, once what waits is sent.
-linear struct Peer {
-    priv out: std.sync.Shared<std.sync.Mutex<Out>>
-    /// The socket for [[rt.Wires.cut]], until the wire is cut.
-    priv fd: Option<std.os.Fd>
-    /// The writing end of the wire, until it is known which lines go there first.
-    priv to: Option<std.os.Fd>
-    /// Tells the writer that there is more.
-    priv more: Option<std.sync.Sink<()>>
-    priv writer: Option<std.sys.Thread<()>>
-    priv reader: Option<std.sys.Thread<()>>
-    /// It has yet to show the token.
-    priv strange: std.sync.Shared<std.sync.Atomic<u32>>
-    /// The name of a connection that outlives its wire, and how many lines came by it.
-    priv link: Option<str>
+struct Peer {
     /// The number of its wire.
     id: u64
     /// The number of the client, which stays when it comes back by another wire.
     who: u64
-    taken: u64
+    /// It has yet to show the token.
+    strange: bool
+    /// The name of a connection that outlives its wire.
+    link: Option<str> = .None
+    /// Its wire is cut.
+    away: bool = false
+    /// How many lines came by it.
+    taken: u64 = 0
     /// When it was heard of last.
-    priv heard: u64
+    heard: u64
     /// The sessions it gets the events of, and those whose writing it follows.
-    watching: Vec<str>
+    watching: Vec<str> = []
     /// It asked for the list of sessions, and hears when that changes.
-    lists: bool
+    lists: bool = false
     /// It shows the intents.
-    intents: bool
+    intents: bool = false
     /// It shows pull requests.
-    pulls: bool
+    pulls: bool = false
     /// The session whose end its user has before their eyes.
-    looks: str
-    pairing: Vec<str>
+    looks: str = ""
+    pairing: Vec<str> = []
     /// The sessions whose steps it gets.
-    following: Vec<str>
+    following: Vec<str> = []
 }
 
-/// Reads from the wire.
-linear struct Reader {
-    peer: u64
-    fd: std.os.Fd
-    strange: std.sync.Shared<std.sync.Atomic<u32>>
-    hub: std.sync.Sink<Note>
-}
+/// One that just connected.
+fn Peer.new(id: u64, strange: bool, now: u64) -> Peer { Peer { id, who: id, strange, heard: now } }
 
-fn Reader.run(move r: Reader) needs { std.sys.Net } {
-    let Reader { peer, fd, strange, hub } = move r
-    let lines = protocol.Lines.new()
-    let r#buf = std.bytes.Bytes.with_capacity(65_536)
-    while true {
-        r#buf.clear()
-        let n = std.sys.Net.recv_upto(fd, mut r#buf, 65_536) catch { _ => 0 }
-        if n == 0 { break }
-        let most = if is_on(strange) { MOST_STRANGE } else { MOST_HELD }
-        lines.feed(r#buf)
-        let too_long = false
-        for text in move lines.take() {
-            if text.len() > most { too_long = true; break }
-            let _ = hub.send(.Line { peer, text })
-        }
-        if too_long || lines.len() > most { break }
-    }
-    let _ = hub.send(.Left { peer })
-    std.sync.Sink.release(move hub)
-    std.sync.Shared.release_atomic(move strange)
-    std.sys.Net.close_quiet(move fd)
-}
-
-priv fn is_on(a: std.sync.Shared<std.sync.Atomic<u32>>) -> bool { a.with { v => v.load(.Relaxed) } != 0 }
-
-/// Sends what there is to send, as long as the wire holds.
-linear struct Writer {
-    out: std.sync.Shared<std.sync.Mutex<Out>>
-    wire: u64
-    fd: std.os.Fd
-    more: std.sync.Channel<()>
-}
-
-priv enum Next { Send(str), Wait, Over, Gone }
-
-fn Writer.run(move w: Writer) needs { std.sys.Net, rt.Wires } {
-    let Writer { out, wire, fd, more } = move w
-    // Nobody is left who could tell of more.
-    let alone = false
-    while true {
-        match out.with_mutex({ mut o => o.next(wire) }) {
-            .Send(s) => { if (try std.sys.Net.send(fd, s)).is_err() { break } }
-            .Gone => break
-            .Over => { rt.Wires.cut(fd); break }
-            .Wait => {
-                if alone { break }
-                if (try more.recv()).is_err() { alone = true }
-            }
-        }
-    }
-    std.sync.Channel.release(move more)
-    std.sync.Shared.release_mutex(move out)
-    std.sys.Net.close_quiet(move fd)
-}
-
-priv fn Out.next(mut o: Out, wire: u64) -> Next {
-    if o.wire != wire { return .Gone }
-    let s = ""
-    if !o.own.is_empty() {
-        for l in std.mem.replace(mut o.own, []) { s.push(l) }
-    } else {
-        while s.len() < PIECE_OUT {
-            let .Some(l) = o.lines.take() else { break }
-            if s.is_empty() { s = l } else { s.push(l) }
-        }
-    }
-    if !s.is_empty() { .Send(s) } else if o.closed { .Over } else { .Wait }
-}
-
-/// Takes in whoever connected.
-fn Peer.new(id: u64, move fd: std.os.Fd, strange: bool, move hub: std.sync.Sink<Note>) -> Option<Peer> needs { rt.World } {
-    let from = rt.Wires.second(fd) catch { _ => { std.sys.Net.close_quiet(move fd); std.sync.Sink.release(move hub); return .None } }
-    let to = rt.Wires.second(fd) catch { _ => { std.sys.Net.close_quiet(move fd); std.sys.Net.close_quiet(move from); std.sync.Sink.release(move hub); return .None } }
-    let unknown = std.sync.Shared.new_atomic<u32>(if strange { 1 } else { 0 })
-    let r = Reader { peer: id, fd: move from, strange: unknown.share(), hub: move hub }
-    let reader = match std.sys.Thread.spawn(move r, rt.named("reads"), { move r => Reader.run(move r) }) {
-        .Ok(t) => t
-        .Err(e) => {
-            let Reader { fd: from, strange, hub, peer: _ } = rt.arg_of(move e)
-            std.sys.Net.close_quiet(move from)
-            std.sys.Net.close_quiet(move to)
-            std.sys.Net.close_quiet(move fd)
-            std.sync.Sink.release(move hub)
-            std.sync.Shared.release_atomic(move strange)
-            std.sync.Shared.release_atomic(move unknown)
-            return .None
-        }
-    }
-    .Some(Peer {
-        out: std.sync.Shared.new_mutex(Out { lines: protocol.link.Outbox.new(false) }), fd: .Some(move fd), to: .Some(move to), more: .None, writer: .None, reader: .Some(move reader),
-        strange: move unknown, link: .None, id, who: id, taken: 0, heard: std.sys.Clock.now(), watching: [], lists: false, intents: false, pulls: false, looks: "", pairing: [], following: [],
-    })
-}
-
-fn Peer.is_strange(p: Peer) -> bool { is_on(p.strange) }
+fn Peer.is_strange(p: Peer) -> bool { p.strange }
 
 /// Whether this is the connection of that name.
 fn Peer.is(p: Peer, link: str) -> bool { p.link is .Some(l) && l == link }
 
 /// Whether it is time to give it up: it didn't show the token soon, or didn't come back.
-fn Peer.overdue(p: Peer) -> bool needs { std.sys.Clock } {
-    let most = if p.is_strange() { INTRODUCTION } else if p.link is .Some(_) && p.out.with_mutex({ o => o.away }) { AWAY } else { return false }
-    std.sys.Clock.now() > p.heard + most
+fn Peer.overdue(p: Peer, now: u64) -> bool {
+    let most = if p.strange { INTRODUCTION } else if p.link is .Some(_) && p.away { AWAY } else { return false }
+    now > p.heard + most
 }
 
-/// It said something. The lines of a client that knows no links go out from here on.
-fn Peer.hears(mut p: Peer) needs { rt.World } {
-    p.heard = std.sys.Clock.now()
-    p.speak()
-}
-
-priv fn Peer.speak(mut p: Peer) needs { rt.World } {
-    let .Some(fd) = std.mem.replace(mut p.to, .None) else { return }
-    let wire = p.out.with_mutex { mut o => o.wire }
-    let more: std.sync.Channel<()> = std.sync.Channel.new(1)
-    let tells = more.sink()
-    let w = Writer { out: p.out.share(), wire, fd: move fd, more: move more }
-    match std.sys.Thread.spawn(move w, rt.named("writes"), { move w => Writer.run(move w) }) {
-        .Ok(t) => {
-            // There was none before.
-            if std.mem.replace(mut p.writer, .Some(move t)) is .Some(was) { std.sys.Thread.join(move was) }
-            if std.mem.replace(mut p.more, .Some(move tells)) is .Some(was) { std.sync.Sink.release(move was) }
-        }
-        .Err(e) => {
-            // Without a thread for it, the client is told by being let go.
-            let Writer { out, fd, more, wire: _ } = rt.arg_of(move e)
-            std.sync.Sink.release(move tells)
-            std.sync.Channel.release(move more)
-            std.sync.Shared.release_mutex(move out)
-            rt.Wires.cut(fd)
-            std.sys.Net.close_quiet(move fd)
-        }
-    }
-}
-
-/// Makes it a connection that outlives its wire, or goes on with the one `old` that it was.
-/// `false` when some of the lines that the client wants aren't there any more.
-fn Peer.link(mut p: Peer, begin: protocol.link.Begin, move old: Option<Peer>, mut gone: Leavers, made: u64 -> str) -> bool needs { rt.World } {
-    p.strange.with { v => v.store(0, .Relaxed) }
-    p.heard = std.sys.Clock.now()
-    p.link = .Some(begin.link.clone())
-    if move old is .Some(old) {
-        // Nothing may go out by the old wire any more.
-        let _ = old.cut(mut gone)
-        std.mem.swap(mut p.out, mut old.out)
-        p.taken = old.taken
-        p.who = old.who
-        p.watching = std.mem.replace(mut old.watching, [])
-        p.lists = old.lists
-        p.intents = old.intents
-        p.pulls = old.pulls
-        p.looks = old.looks.clone()
-        p.pairing = std.mem.replace(mut old.pairing, [])
-        p.following = std.mem.replace(mut old.following, [])
-        Peer.drop(move old, mut gone)
-    }
-    let first = made(p.taken)
-    let there = p.out.with_mutex { mut o =>
-        o.lines.keep()
-        o.away = false
-        o.own = [first.clone()]
-        o.lines.resume(begin.got)
-    }
-    p.speak()
-    there
-}
-
-/// Says why it can't come in, and closes.
-fn Peer.refuse(move p: Peer, why: str, mut gone: Leavers) needs { rt.World } {
-    p.out.with_mutex { mut o => o.own.push(why.clone()) }
-    p.speak()
-    Peer.drop(move p, mut gone)
-}
-
-/// The wire is gone. `false` when the client went with it.
-fn Peer.cut(mut p: Peer, mut gone: Leavers) -> bool needs { rt.World } {
-    if p.link is .None { return false }
-    p.out.with_mutex { mut o =>
-        o.away = true
-        o.wire += 1
-    }
-    p.end_wire(mut gone)
-    true
-}
-
-/// Lets go of the wire at once, with what is on its way there.
-priv fn Peer.end_wire(mut p: Peer, mut gone: Leavers) needs { rt.World } {
-    if std.mem.replace(mut p.to, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    if std.mem.replace(mut p.fd, .None) is .Some(fd) {
-        rt.Wires.cut(fd)
-        std.sys.Net.close_quiet(move fd)
-    }
-    p.end_threads(mut gone)
-}
-
-priv fn Peer.end_threads(mut p: Peer, mut gone: Leavers) {
-    if std.mem.replace(mut p.more, .None) is .Some(s) { std.sync.Sink.release(move s) }
-    if std.mem.replace(mut p.writer, .None) is .Some(t) { gone.crew.keep(move t) }
-    if std.mem.replace(mut p.reader, .None) is .Some(t) { gone.crew.keep(move t) }
-}
-
-/// The client has this many lines, and wants to know how many are here.
-fn Peer.ping(mut p: Peer, got: u64) needs { std.sys.Clock } {
-    if p.link is .None { return }
-    p.heard = std.sys.Clock.now()
-    let pong = protocol.link.link_line(protocol.link.PONG, protocol.link.Got { got: p.taken })
-    p.out.with_mutex { mut o =>
-        o.lines.got(got)
-        o.own.push(pong.clone())
-    }
-    p.tell()
-}
-
-priv fn Peer.tell(p: Peer) { if p.more is .Some(s) { let _ = s.try_send(()) } }
-
-/// Sends a line. `false` says that the client is gone, or too slow to go on with.
-fn Peer.send(p: Peer, line: str) -> bool {
-    let took = p.out.with_mutex { mut o =>
-        let most = if o.away { MOST_AWAY } else { MOST_HELD }
-        if o.closed || o.lines.held() >= most { return false }
-        o.lines.push(line.clone())
-        true
-    }
-    if took { p.tell() }
-    took
-}
-
-/// Closes the connection. What was sent still goes out, while the hub goes on.
-fn Peer.drop(move p: Peer, mut gone: Leavers) needs { rt.World } {
-    p.out.with_mutex { mut o => o.closed = true }
-    p.tell()
-    if p.fd is .Some(fd) { rt.Wires.deafen(fd) }
-    let Peer { out, fd, to, more, writer, reader, strange, .. } = move p
-    if move more is .Some(s) { std.sync.Sink.release(move s) }
-    if move reader is .Some(t) { gone.crew.keep(move t) }
-    // Whoever knows no links and said nothing has heard nothing.
-    if move to is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    match move fd {
-        .Some(fd) => match move writer {
-            .Some(writer) => gone.last.push_linear(Leaver { fd: move fd, writer: move writer })
-            .None => std.sys.Net.close_quiet(move fd)
-        }
-        .None => if move writer is .Some(t) { gone.crew.keep(move t) }
-    }
-    std.sync.Shared.release_atomic(move strange)
-    std.sync.Shared.release_mutex(move out)
-}
-
-/// Connections that are over but for what they still have to say.
-linear struct Leavers { crew: rt.Crew, last: Vec<Leaver> }
-
-priv linear struct Leaver { fd: std.os.Fd, writer: std.sys.Thread<()> }
-
-fn Leavers.new() -> Leavers { Leavers { crew: rt.Crew.new(), last: Vec.new_linear<Leaver>() } }
-
-/// Lets go of those that are done.
-fn Leavers.sweep(mut l: Leavers) needs { std.sys.Net } {
-    let all = std.mem.replace(mut l.last, Vec.new_linear<Leaver>())
-    Vec.drain_with(move all) { move one => if one.writer.is_finished() { Leaver.end(move one) } else { l.last.push_linear(move one) } }
-    l.crew.sweep()
-}
-
-priv fn Leaver.end(move l: Leaver) needs { std.sys.Net } {
-    let Leaver { fd, writer } = move l
-    std.sys.Thread.join(move writer)
-    std.sys.Net.close_quiet(move fd)
-}
-
-/// Waits until what was sent is on its way, but not longer than `until`.
-fn Leavers.end(move l: Leavers, until: u64) needs { rt.World } {
-    while !l.last.is_empty_linear() && std.sys.Clock.now() < until {
-        std.sys.Clock.sleep(std.time.millis(1))
-        l.sweep()
-    }
-    let Leavers { crew, last } = move l
-    Vec.drain_with(move last) { move one =>
-        rt.Wires.cut(one.fd)
-        Leaver.end(move one)
-    }
-    rt.Crew.end(move crew)
+/// Goes on as the client that `old` was, which keeps what it watches.
+fn Peer.goes_on(mut p: Peer, mut old: Peer) {
+    p.taken = old.taken
+    p.who = old.who
+    p.watching = std.mem.replace(mut old.watching, [])
+    p.lists = old.lists
+    p.intents = old.intents
+    p.pulls = old.pulls
+    p.looks = old.looks.clone()
+    p.pairing = std.mem.replace(mut old.pairing, [])
+    p.following = std.mem.replace(mut old.following, [])
 }
 
 /// All who are connected.
-linear struct Peers { all: Vec<Peer> }
+struct Peers { all: Vec<Peer> = [] }
 
-fn Peers.new() -> Peers { Peers { all: Vec.new_linear<Peer>() } }
-fn Peers.len(p: Peers) -> u64 { p.all.len_linear() }
+fn Peers.new() -> Peers { Peers {} }
+fn Peers.len(p: Peers) -> u64 { p.all.len() }
 fn Peers.at(p: Peers, id: u64) -> Option<u64> {
-    for i in 0..p.all.len_linear() { if p.all[i].id == id { return .Some(i) } }
+    for i in 0..p.all.len() { if p.all[i].id == id { return .Some(i) } }
     .None
 }
 /// Whether one of them is like that.
 fn Peers.any(p: Peers, is: Peer -> bool) -> bool {
-    for i in 0..p.all.len_linear() { if is(p.all[i]) { return true } }
+    for i in 0..p.all.len() { if is(p.all[i]) { return true } }
     false
 }
 
-fn Peers.ids(p: Peers) -> Vec<u64> { [p.all[i].id for i in 0..p.all.len_linear()] }
+fn Peers.ids(p: Peers) -> Vec<u64> { [p.all[i].id for i in 0..p.all.len()] }
 
 /// The numbers of the clients that watch a session.
-fn Peers.watchers(p: Peers, session: str) -> Vec<u64> { [p.all[i].who for i in 0..p.all.len_linear() if p.all[i].watching.contains(session)] }
-
-/// Lets go of all of them.
-fn Peers.end(move p: Peers, mut gone: Leavers) needs { rt.World } {
-    let Peers { all } = move p
-    Vec.drain_with(move all) { move one => Peer.drop(move one, mut gone) }
-}
+fn Peers.watchers(p: Peers, session: str) -> Vec<u64> { [p.all[i].who for i in 0..p.all.len() if p.all[i].watching.contains(session)] }
 
 fn Peers.has(p: Peers, id: u64) -> bool { p.at(id) is .Some(_) }
 /// The wire of the client with this number.
 fn Peers.of(p: Peers, who: u64) -> Option<u64> {
-    for i in 0..p.all.len_linear() { if p.all[i].who == who { return .Some(p.all[i].id) } }
+    for i in 0..p.all.len() { if p.all[i].who == who { return .Some(p.all[i].id) } }
     .None
 }
-fn Peers.add(mut p: Peers, move one: Peer) { p.all.push_linear(move one) }
+fn Peers.add(mut p: Peers, move one: Peer) { p.all.push(move one) }
 fn Peers.take(mut p: Peers, id: u64) -> Option<Peer> {
     let .Some(i) = p.at(id) else { return .None }
     (try p.all.remove(i)).ok()

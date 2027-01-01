@@ -85,6 +85,7 @@ def main():
     fb.font.recalcTimestamp = False
     fb.save(HERE / "fonts" / "Icons.otf")
     rows = "\n".join(f'    ("{n}", "\\u{{{c:X}}}")' for n, c in sorted(names))
+    arms = "\n".join(f'        "{n}" => "\\u{{{c:X}}}"' for n, c in sorted(names))
     (HERE / "icon.blood").write_text(f"""/// The letters of Icons.otf. Written by scripts/icons.py.
 namespace boxes
 
@@ -94,14 +95,11 @@ pub const ICON_NAMES: [(str, str); {len(names)}] = [
 
 /// The letter of an icon, such as "octicon/git-merge"; "" if there is no such icon.
 pub fn icon(name: str) -> str {{
-    let lo: u64 = 0
-    let hi: u64 = {len(names)}
-    while lo < hi {{
-        let mid = (lo + hi) / 2
-        if ICON_NAMES[mid].0 == name {{ return ICON_NAMES[mid].1.clone() }}
-        if name < ICON_NAMES[mid].0 {{ hi = mid }} else {{ lo = mid + 1 }}
+    // Reading one of `ICON_NAMES` copies all of them, and icons are looked up with every drawing.
+    match name {{
+{arms}
+        _ => ""
     }}
-    ""
 }}
 """)
 

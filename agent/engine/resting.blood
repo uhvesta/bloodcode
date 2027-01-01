@@ -38,6 +38,13 @@ fn Rests.forget(mut r: Rests, who: str) {
     let _ = r.waking.remove(who)
 }
 
+/// The runtime is asked for `method`, which is to be answered. One that signs in as another account
+/// holds it, so that it doesn't leave from then on.
+fn Rests.asks(mut r: Rests, method: str) {
+    r.asked += 1
+    if method == "session.account.setActive" { r.holds = true }
+}
+
 fn Rests.opens(mut r: Rests, who: str, again: bool) { let _ = if again { r.unproven.insert(who.clone()) } else { r.unproven.remove(who) } }
 
 /// Whether the core is to hear of this. What the runtime tells as it opens a session again is no news,
@@ -69,11 +76,13 @@ fn Engine.rests_at(e: Engine) -> Option<u64> {
     .Some(since + after)
 }
 
-/// Nothing is at work here that the runtime has a part in.
-priv fn Engine.is_idle(e: Engine) -> bool needs { rt.World } {
-    if e.rests.asked != 0 || e.warmth.under_way || e.rests.placing || !e.rests.waking.is_empty() || !e.core.is_idle() { return false }
-    e.has_idle_subs()
+/// Nothing is at work here that the runtime has a part in. `warming`: a request that reads the cache
+/// is on its way. `subs_idle`: no sub-agent is at work or waits for a place.
+fn nothing_at_work(r: Rests, warming: bool, core: agent.Core, subs_idle: bool) -> bool needs { rt.Disk } {
+    r.asked == 0 && !warming && !r.placing && r.waking.is_empty() && core.is_idle() && subs_idle
 }
+
+priv fn Engine.is_idle(e: Engine) -> bool needs { rt.World } { nothing_at_work(e.rests, e.warmth.under_way, e.core, e.has_idle_subs()) }
 
 fn Engine.has_idle_subs(e: Engine) -> bool needs { rt.World } {
     if !e.waiting_subs.is_empty() { return false }
@@ -89,22 +98,29 @@ priv fn Engine.kept_at(e: Engine, who: str) -> str { std.path.join(agent.elsewhe
 /// Whether the runtime has written down what was said in the session.
 fn Engine.is_written(e: Engine, who: str) -> bool needs { std.sys.Fs } { (try rt.stat(std.path.join(e.kept_at(who), "events.jsonl"))) is .Ok(st) && st.len > 0 }
 
+/// Whether nothing is lost when it leaves its runtime now. `stuck`: something of it can't be written,
+/// so it is only there. `unwritten`: a session has said something that the runtime didn't write down.
+fn may_leave(r: Rests, stuck: bool, idle: bool, unwritten: bool) -> bool { !r.holds && !stuck && idle && !unwritten }
+
 /// Whether nothing is lost when it leaves its runtime now.
 fn Engine.can_leave(e: Engine) -> bool needs { rt.World } {
-    if e.runtime is .None || e.rests.holds || e.full || e.unkept || !e.is_idle() { return false }
-    // What can't be written is only there.
+    if e.runtime is .None { return false }
+    let unwritten = false
     for o in e.sessions {
         let is_new = if o.who == e.core.session { e.core.is_new() } else if e.sub_at(o.who) is .Some(i) { e.subs[i].core.is_new() } else { true }
-        if !is_new && !e.is_written(o.who) { return false }
+        if !is_new && !e.is_written(o.who) { unwritten = true }
     }
-    true
+    may_leave(e.rests, e.full || e.unkept, e.is_idle(), unwritten)
 }
 
 /// It leaves its runtime as soon as that has answered what it was asked, so what is said can wait.
-fn Engine.renews_soon(e: Engine) -> bool needs { rt.World } {
-    if e.rests.holds || e.full || e.unkept || !e.core.is_idle() || !e.has_idle_subs() { return false }
-    e.can_leave() || e.rests.asked != 0 || e.warmth.under_way || e.rests.placing || !e.rests.waking.is_empty()
+/// `leaves`: it may right now.
+fn leaves_soon(r: Rests, stuck: bool, warming: bool, core: agent.Core, subs_idle: bool, leaves: bool) -> bool needs { rt.Disk } {
+    if r.holds || stuck || !core.is_idle() || !subs_idle { return false }
+    leaves || r.asked != 0 || warming || r.placing || !r.waking.is_empty()
 }
+
+fn Engine.renews_soon(e: Engine) -> bool needs { rt.World } { leaves_soon(e.rests, e.full || e.unkept, e.warmth.under_way, e.core, e.has_idle_subs(), e.can_leave()) }
 
 fn Engine.rest_if_idle(mut e: Engine) needs { rt.World } {
     if !e.can_leave() { return }
@@ -121,7 +137,7 @@ fn Engine.leave_runtime(mut e: Engine) needs { rt.World } {
     let .Some(lease) = move was else { return }
     e.warmth.setup = .None
     let open = std.mem.replace(mut e.sessions, [])
-    for o in open { e.rests.away.insert(o.who.clone()) }
+    e.rests.leaves(open.map({ o => o.who.clone() }))
     let until = std.sys.Clock.now() + GOODBYE
     for o in open {
         let left = until.saturating_sub(std.sys.Clock.now())
@@ -135,18 +151,33 @@ fn Engine.leave_runtime(mut e: Engine) needs { rt.World } {
     agent.Lease.leave(move lease)
 }
 
+/// Whether this is the first message to a session that was opened again, which the runtime may fail to
+/// write down without a word.
+fn Rests.must_try(r: Rests, who: str, method: str) -> bool { method == "session.send" && r.unproven.contains(who) }
+
+/// As the runtime says it where it says something.
+fn cant_append(dir: str, why: str) -> str { "Failed to persist session events: Failed to append to JSONL file ${std.path.join(dir, "events.jsonl")}: $why" }
+
 /// Why the runtime would lose this. Where it can't write down the first message to a session that it
 /// opened again, it says nothing, and never answers.
 fn Engine.would_lose(mut e: Engine, who: str, c: agent.Outgoing) -> Option<str> needs { rt.World } {
-    if c.method != "session.send" || !e.rests.unproven.contains(who) { return .None }
+    if !e.rests.must_try(who, c.method) { return .None }
     let dir = e.kept_at(who)
-    let .Err(err) = try agent.room_in(dir) else {
-        let _ = e.rests.unproven.remove(who)
-        return .None
-    }
-    // As the runtime says it where it says something.
-    .Some("Failed to persist session events: Failed to append to JSONL file ${std.path.join(dir, "events.jsonl")}: ${rt.io_told(err)}")
+    let room: Result<(), str> = match try agent.room_in(dir) { .Ok(_) => .Ok(()), .Err(err) => .Err(rt.io_told(err)) }
+    e.rests.tried(who, dir, room)
 }
+
+/// What came of trying whether anything can be written in `dir`, where it keeps the session.
+fn Rests.tried(mut r: Rests, who: str, dir: str, room: Result<(), str>) -> Option<str> {
+    match room {
+        .Ok(_) => { let _ = r.unproven.remove(who); .None }
+        .Err(why) => .Some(cant_append(dir, why))
+    }
+}
+
+/// Whether a session is opened with what was said in it, and not as a new one. One that `wakes` from
+/// a rest is, where the runtime has `said` of it.
+fn must_resume(resuming: bool, wakes: bool, said: bool) -> bool { resuming || wakes && said }
 
 priv linear struct Placing { runtimes: agent.Runtimes<Said>, id: str, on: agent.Needs, to: std.sync.Sink<Said> }
 
@@ -180,27 +211,44 @@ fn Engine.call_later(mut e: Engine, who: str, move c: agent.Outgoing) needs { rt
     e.wake(who)
 }
 
+/// It is on a runtime again. Gives who is to be opened there: those that a call waits for, and `main`.
+fn Rests.placed(r: Rests, main: str) -> Vec<str> {
+    let who: Vec<str> = []
+    for c in r.calls { who.push(c.0.clone()) }
+    who.push(main.clone())
+    who
+}
+
 fn Engine.is_placed(mut e: Engine, move place: Result<agent.Lease<Said>, agent.Why>) needs { rt.World } {
     e.rests.placing = false
     match move place {
         .Ok(lease) => {
             e.take_place(move lease)
-            let who: Vec<str> = []
-            for c in e.rests.calls { who.push(c.0.clone()) }
-            who.push(e.core.session.clone())
-            for w in who { e.wake(w) }
+            for w in e.rests.placed(e.core.session) { e.wake(w) }
         }
         .Err(err) => e.cant_wake(err.text)
     }
 }
 
-/// The session is open again, or can't be for that reason.
-fn Engine.is_awake(mut e: Engine, who: str, r: Result<copilot.Session, agent.CantOpen>) needs { rt.World } {
-    e.rests.forget(who)
+/// The opening of `who` is over. Gives the calls that waited for it.
+fn Rests.opened(mut r: Rests, who: str) -> Vec<agent.Outgoing> {
+    r.forget(who)
     let theirs: Vec<agent.Outgoing> = []
     let others: Vec<(str, agent.Outgoing)> = []
-    for c in move std.mem.replace(mut e.rests.calls, []) { if c.0 == who { theirs.push(c.1.clone()) } else { others.push(c) } }
-    e.rests.calls = others
+    for c in move std.mem.replace(mut r.calls, []) { if c.0 == who { theirs.push(c.1.clone()) } else { others.push(c) } }
+    r.calls = others
+    theirs
+}
+
+/// It couldn't be opened, so it stays away, and `calls` that waited for it get no other answer.
+fn Rests.stays_away(mut r: Rests, who: str, calls: u64) {
+    r.away.insert(who.clone())
+    r.asked = r.asked.saturating_sub(calls)
+}
+
+/// The session is open again, or can't be for that reason.
+fn Engine.is_awake(mut e: Engine, who: str, r: Result<copilot.Session, agent.CantOpen>) needs { rt.World } {
+    let theirs = e.rests.opened(who)
     // One that waited for this goes out now.
     if who == e.core.session { e.warmth.waits = false }
     let why = ""
@@ -214,26 +262,55 @@ fn Engine.is_awake(mut e: Engine, who: str, r: Result<copilot.Session, agent.Can
         }
         .Err(w) => why = w.text()
     }
-    e.rests.away.insert(who.clone())
+    // Where the main one can't be opened, it ends, and what it was asked for is asked anew by whoever
+    // opens it next.
+    e.rests.stays_away(who, if who == e.core.session { 0 } else { theirs.len() })
     if who == e.core.session { return e.cant_wake(why) }
-    for c in move theirs {
-        e.rests.asked = e.rests.asked.saturating_sub(1)
-        e.with(who) { mut core, now, mut fx => core.reply(c.ask.clone(), .Err(why.clone()), now, mut fx) }
-    }
+    for c in move theirs { e.with(who) { mut core, now, mut fx => core.reply(c.ask.clone(), .Err(why.clone()), now, mut fx) } }
 }
+
+/// What the user hears where the turn can't go on after its runtime ended.
+fn gave_up_on_runtime() -> protocol.Event { .Error { text: "The Copilot runtime stopped by itself. What was said is kept.\nGo on with /retry.", way: .Retry } }
+
+/// What the user hears where it can't be opened again.
+fn cant_resume(why: str) -> protocol.Event { .Error { text: "The chat can't be resumed: $why\nWhat was said is kept. Try again with /retry.", way: .Retry } }
 
 /// What it is to do is written down, and goes on once it is opened anew.
 priv fn Engine.cant_wake(mut e: Engine, why: str) {
-    e.tell(.Error { text: "The chat can't be resumed: $why\nWhat was said is kept. Try again with /retry.", way: .Retry })
+    e.tell(cant_resume(why))
     e.ended = true
 }
 
 /// It goes on neither by itself nor on another runtime.
 priv fn cant_go_on(c: agent.Core) -> bool needs { rt.Disk } { !c.is_idle() && !c.can_go_on() }
 
-/// The runtime ended by itself. Where nothing was at work on it that is no loss. Others may have
-/// been, so a turn goes on by itself, and in the end on a runtime that no other session is on.
-/// `false` says that this isn't possible.
+/// The sessions leave their runtime.
+fn Rests.leaves(mut r: Rests, open: Vec<str>) { for who in open { r.away.insert(who.clone()) } }
+
+/// What follows when the runtime ends by itself.
+enum Lost {
+    /// Nothing was at work there that would be missed.
+    Rest
+    /// It can't go on, and ends.
+    GiveUp
+    /// What was at work goes on elsewhere.
+    GoOn
+}
+
+/// The runtime is gone, with the sessions `open` on it. `idle`: nothing was at work there. `alone`: no
+/// other session was on it. Where others may have been the cause, a turn goes on by itself, and in the
+/// end on a runtime that no other session is on.
+fn runtime_lost(mut r: Rests, open: Vec<str>, idle: bool, alone: bool, core: agent.Core, subs: Vec<agent.Core>) -> Lost needs { rt.Disk } {
+    r.leaves(open)
+    r.waking = Set.new()
+    if idle && !r.holds { return .Rest }
+    if alone || r.holds || cant_go_on(core) { return .GiveUp }
+    for s in subs { if cant_go_on(s) { return .GiveUp } }
+    r.asked = r.calls.len()
+    .GoOn
+}
+
+/// The runtime ended by itself. `false` says that it can't go on.
 fn Engine.goes_on_without(mut e: Engine) -> bool needs { rt.World } {
     let idle = e.is_idle()
     let was = std.mem.replace(mut e.runtime, .None)
@@ -241,15 +318,16 @@ fn Engine.goes_on_without(mut e: Engine) -> bool needs { rt.World } {
     let alone = lease.is_alone()
     lease.client.part(e.port)
     let _ = agent.Lease.release(move lease)
-    for o in move std.mem.replace(mut e.sessions, []) { e.rests.away.insert(o.who) }
-    e.rests.waking = Set.new()
+    let open = std.mem.replace(mut e.sessions, []).map({ o => o.who.clone() })
     e.calls = []
     e.openings = []
-    if idle && !e.rests.holds { return true }
-    if alone || e.rests.holds || cant_go_on(e.core) { return false }
-    for i in 0..e.subs.len() { if cant_go_on(e.subs[i].core) { return false } }
+    let below = e.subs.map { s => s.core.clone() }
+    match runtime_lost(mut e.rests, open, idle, alone, e.core, below) {
+        .Rest => return true
+        .GiveUp => return false
+        .GoOn => {}
+    }
     e.common.runtimes.hurt(e.core.session)
-    e.rests.asked = e.rests.calls.len()
     e.stop_all(agent.core.BY_RUNTIME, true)
     let all = e.subs.map { s => s.core.session.clone() }
     all.push(e.core.session.clone())

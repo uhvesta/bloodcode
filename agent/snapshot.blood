@@ -95,16 +95,57 @@ priv fn joined(paths: Vec<str>) -> str {
     out
 }
 
+/// Where the copies of a project are, and for how long each lot of them is kept.
+@derive(Eq, Show)
+pub struct Place {
+    pub ours: str
+    pub at: str
+    pub lock: str
+    /// The repository of those that are made now.
+    pub dir: str
+    pub period: u64
+    pub stays: u64
+    /// Who may do what with the folders. It has copies of files that nobody else may be able to read
+    /// where they are.
+    pub mode: u32
+}
+
+/// `days` is how long the user keeps them, and `now` is in milliseconds.
+pub fn place_of(home: str, root: str, days: u64, now: u64) -> Place {
+    let ours = std.path.join(home, "snapshots")
+    let at = std.path.join(ours, shadow_name(root))
+    // Copies are kept for one such time and the one after it.
+    let stays = std.num.max(days, 1) * agent.keeps.DAY_MS
+    let period = now / stays
+    Place { lock: std.path.join(at, "bloodcode.lock"), dir: std.path.join(at, "$period"), ours, at, period, stays, mode: 0o700 }
+}
+
+/// The variables Git gets to start from: those of this process, without those that steer Git.
+pub fn clean_env(move own: Map<str, str>) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in move own.into_entries() { if !k.starts_with("GIT_") { env.insert(k, v) } }
+    env.insert("LC_ALL", "C")
+    env
+}
+
+/// From here on nothing that the user has set up for Git holds.
+pub fn leave_theirs(mut env: Map<str, str>) {
+    env.insert("GIT_CONFIG_GLOBAL", "/dev/null")
+    env.insert("GIT_CONFIG_NOSYSTEM", "1")
+    env.insert("GIT_TERMINAL_PROMPT", "0")
+}
+
+/// From here on Git works on bloodcode's repository at `dir`.
+pub fn work_on(mut env: Map<str, str>, dir: str, root: str) {
+    leave_theirs(mut env)
+    env.insert("GIT_DIR", dir.clone())
+    env.insert("GIT_WORK_TREE", root.clone())
+}
+
 /// Opens the copies of the project at `root`, making a place for them if there is none.
 pub fn Shadow.open(home: str, root: str) -> Shadow needs { rt.World } fails { SnapError } {
-    let ours = std.path.join(home, "snapshots")
-    let place = std.path.join(ours, shadow_name(root))
-    // Copies are kept for one such time and the one after it.
-    let stays = std.num.max(agent.keeps.rewind_days(home), 1) * agent.keeps.DAY_MS
-    let period = agent.now_ms() / stays
-    // It has copies of files that nobody else may be able to read where they are.
-    rt.make_dirs(place, 0o700) catch { e => fail io(e, place, "made") }
-    let at = std.path.join(place, "bloodcode.lock")
+    let Place { ours, at: place, lock: at, dir, period, stays, mode } = place_of(home, root, agent.keeps.rewind_days(home), agent.now_ms())
+    rt.make_dirs(place, mode) catch { e => fail io(e, place, "made") }
     let held = rt.open_mode(at, .Truncate, 0o666) catch { e => fail io(e, at, "written") }
     match try std.sys.Fs.lock(held, .Exclusive) {
         .Ok(_) => ()
@@ -113,10 +154,7 @@ pub fn Shadow.open(home: str, root: str) -> Shadow needs { rt.World } fails { Sn
             fail io(e, at, "locked")
         }
     }
-    let env: Map<str, str> = Map.new()
-    for (k, v) in move rt.Own.env().into_entries() { if !k.starts_with("GIT_") { env.insert(k, v) } }
-    env.insert("LC_ALL", "C")
-    let s = Shadow { root: root.clone(), dir: std.path.join(place, "$period"), env, held: move held }
+    let s = Shadow { root: root.clone(), dir, env: clean_env(move rt.Own.env()), held: move held }
     match try s.begin(ours, place, period, stays) {
         .Ok(_) => s
         .Err(e) => {
@@ -134,7 +172,7 @@ pub fn Shadow.close(move s: Shadow) needs { std.sys.Fs } {
 
 priv fn Shadow.begin(mut s: Shadow, ours: str, place: str, period: u64, stays: u64) needs { rt.World } fails { SnapError } {
     if rt.exists(std.path.join(s.dir, "ready")) {
-        s.own_env()
+        work_on(mut s.env, s.dir, s.root)
         // One that was killed left its own lock behind.
         rt.remove_file(std.path.join(s.dir, "index.lock")) ?? ()
         return
@@ -143,35 +181,18 @@ priv fn Shadow.begin(mut s: Shadow, ours: str, place: str, period: u64, stays: u
     // What the project's own repository holds needn't be copied.
     let theirs = s.ask(["rev-parse", "--path-format=absolute", "--git-path", "objects"])
     let format = s.ask(["rev-parse", "--show-object-format"])
-    if format == "" { format = "sha1" }
     let ignored = s.ask(["config", "--path", "core.excludesFile"])
     let exclude = s.ask(["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])
-    let sources: Vec<str> = []
-    if theirs != "" { sources.push(theirs) }
     // Those before it. There is one, or two where their user has just wanted them kept for another time.
-    for d in std.sys.Fs.list(place) ?? [] { if is_period(d.name) && d.name != "$period" { sources.push(std.path.join(place, "${d.name}/objects")) } }
-    s.leave_theirs()
-    let _ = s.git(["init", "--quiet", "--bare", "--object-format=$format", s.dir.clone()], "")?
-    s.own_env()
-    for (key, value) in [
-        ("core.bare", "false"),
-        ("core.hooksPath", "/dev/null"),
-        ("core.fsmonitor", "false"),
-        ("core.autocrlf", "false"),
-        ("core.compression", "1"),
-        ("core.precomposeUnicode", "false"),
-        ("gc.auto", "0"),
-    ] { let _ = s.git(["config", key.clone(), value.clone()], "")? }
-    // Without one of the user's own, Git's usual place for their rules holds.
-    if ignored != "" { let _ = s.git(["config", "core.excludesFile", ignored], "")? }
+    let earlier: Vec<str> = []
+    for d in std.sys.Fs.list(place) ?? [] { if is_period(d.name) && d.name != "$period" { earlier.push(d.name.clone()) } }
     let rules = if exclude == "" { "" } else { std.sys.Fs.read_text(exclude) ?? "" }
-    for (file, what) in [
-        ("objects/info/alternates", "${std.text.join(sources, "\n")}\n"),
-        ("info/exclude", rules),
-        // The files as they are, whatever the project has Git turn them into.
-        ("info/attributes", "* -text -filter -ident -working-tree-encoding\n"),
-        ("ready", "${s.root}\n"),
-    ] {
+    let new = setup(s.dir, s.root, format, theirs, ignored, rules, place, earlier)
+    leave_theirs(mut s.env)
+    let _ = s.git(new.init.clone(), "")?
+    work_on(mut s.env, s.dir, s.root)
+    for (key, value) in new.config { let _ = s.git(["config", key.clone(), value.clone()], "")? }
+    for (file, what) in new.files {
         let at = std.path.join(s.dir, file)
         let d = std.path.parent(at) ?? ""
         rt.make_dirs(d, 0o777) catch { e => fail io(e, d, "made") }
@@ -179,24 +200,49 @@ priv fn Shadow.begin(mut s: Shadow, ours: str, place: str, period: u64, stays: u
     }
 }
 
+/// How the repository for copies is made: Git is run with `init`, then told each of `config`, and then
+/// `files` are written in it, in this order.
+@derive(Eq, Show)
+pub struct Setup {
+    pub init: Vec<str>
+    pub config: Vec<(str, str)>
+    pub files: Vec<(str, str)>
+}
+
+/// `format`, `theirs` (their objects), `ignored` (their file of rules) and `rules` are what the project's
+/// repository said, each empty where it said nothing. `earlier` are the names of older lots of copies.
+pub fn setup(dir: str, root: str, format: str, theirs: str, ignored: str, rules: str, place: str, earlier: Vec<str>) -> Setup {
+    let sources: Vec<str> = []
+    if theirs != "" { sources.push(theirs.clone()) }
+    for name in earlier { sources.push(std.path.join(place, "$name/objects")) }
+    let config: Vec<(str, str)> = [
+        ("core.bare", "false"),
+        // Nothing that the project names is run.
+        ("core.hooksPath", "/dev/null"),
+        ("core.fsmonitor", "false"),
+        ("core.autocrlf", "false"),
+        ("core.compression", "1"),
+        ("core.precomposeUnicode", "false"),
+        ("gc.auto", "0"),
+    ]
+    // Without one of the user's own, Git's usual place for their rules holds.
+    if ignored != "" { config.push(("core.excludesFile", ignored.clone())) }
+    Setup {
+        init: ["init", "--quiet", "--bare", "--object-format=${if format == "" { "sha1" } else { format }}", dir.clone()]
+        config,
+        files: [
+            ("objects/info/alternates", "${std.text.join(sources, "\n")}\n")
+            ("info/exclude", rules.clone())
+            // The files as they are, whatever the project has Git turn them into.
+            ("info/attributes", "* -text -filter -ident -working-tree-encoding\n")
+            ("ready", "$root\n")
+        ]
+    }
+}
+
 /// What Git says, or nothing.
 priv fn Shadow.ask(s: Shadow, args: Vec<str>) -> str needs { rt.World } {
     match try s.git(args, "") { .Ok(t) => text.trim(t).to_owned(), .Err(_) => "" }
-}
-
-/// From here on nothing that the user has set up for Git holds.
-priv fn Shadow.leave_theirs(mut s: Shadow) {
-    s.env.insert("GIT_CONFIG_GLOBAL", "/dev/null")
-    s.env.insert("GIT_CONFIG_NOSYSTEM", "1")
-    s.env.insert("GIT_TERMINAL_PROMPT", "0")
-}
-
-/// From here on Git works on bloodcode's repository.
-priv fn Shadow.own_env(mut s: Shadow) {
-    s.leave_theirs()
-    let (dir, root) = (s.dir.clone(), s.root.clone())
-    s.env.insert("GIT_DIR", dir)
-    s.env.insert("GIT_WORK_TREE", root)
 }
 
 priv fn Shadow.git(s: Shadow, args: Vec<str>, input: str) -> str needs { rt.World } fails { SnapError } { s.git_at(args, input, "")? }
@@ -227,43 +273,73 @@ priv fn Shadow.look(s: Shadow, path: str) -> Option<std.sys.Stat> needs { std.sy
     (try std.sys.Fs.stat(std.path.join(s.root, path))).ok()
 }
 
+/// Which of the files that Git names go into a copy.
+@derive(Eq, Show)
+pub struct Sorted {
+    /// Those to copy, and how big they are together.
+    pub there: Vec<str> = []
+    pub bytes: u64 = 0
+    /// Those that the copy has no more.
+    pub gone: Vec<str> = []
+    /// Those that are there and can't go in.
+    pub skipped: Vec<str> = []
+}
+
+/// Sorts what `ls-files -z` told, leaving out files that are bigger than `most`.
+pub fn Shadow.sort(s: Shadow, listed: str, most: u64) -> Sorted needs { std.sys.Fs } {
+    let out = Sorted {}
+    let links: Map<str, bool> = Map.new()
+    for path in listed.split("\0") {
+        // With a slash at its end it is a repository of its own.
+        if path == "" || path.ends_with("/") { continue }
+        let m: Option<std.sys.Stat> = if s.behind_link(path, mut links) { .None } else { s.look(path) }
+        if m is .Some(m) && (m.kind is .Symlink || m.kind is .File && m.len <= most) {
+            out.bytes += m.len
+            out.there.push(path.clone())
+        } else {
+            if m is .Some(m) && !(m.kind is .Dir) { out.skipped.push(path.clone()) }
+            out.gone.push(path.clone())
+        }
+    }
+    out
+}
+
+/// What is wrong where there is more to copy at once than is taken on.
+pub fn too_much(files: u64, bytes: u64) -> Option<SnapError> {
+    if files > MOST_FILES || bytes > MOST_BYTES { .Some(SnapError.TooMuch { files, bytes: text.count(bytes) }) } else { .None }
+}
+
+/// What Git is told so that its index has `gone` no more and `there` as it is.
+pub fn index_steps(gone: Vec<str>, there: Vec<str>) -> Vec<(Vec<str>, str)> {
+    let out: Vec<(Vec<str>, str)> = []
+    if !gone.is_empty() { out.push((["update-index", "-z", "--force-remove", "--stdin"], joined(gone))) }
+    if !there.is_empty() { out.push((["update-index", "-z", "--add", "--replace", "--stdin"], joined(there))) }
+    out
+}
+
+/// Whether the list of files may come out right without the index. A crash can damage it. It only spares
+/// work, and without one all is read anew.
+pub fn index_may_be_at_fault(e: SnapError) -> bool { e is .Git { .. } }
+
 /// Copies what changed since the last time, and names the tree of it all.
 pub fn Shadow.take(s: Shadow) -> Snap needs { rt.World } fails { SnapError } {
     let list: Vec<str> = ["ls-files", "-z", "--others", "--modified", "--exclude-standard"]
     let listed = s.git(list, "") catch {
         e => {
-            // A crash can damage the index. It only spares work, and without one all is read anew.
-            if !(e is .Git { .. }) || (try rt.remove_file(std.path.join(s.dir, "index"))).is_err() { fail e }
+            if !index_may_be_at_fault(e) || (try rt.remove_file(std.path.join(s.dir, "index"))).is_err() { fail e }
             s.git(list, "")?
         }
     }
-    let gone: Vec<str> = []
-    let there: Vec<str> = []
-    let skipped: Vec<str> = []
-    let links: Map<str, bool> = Map.new()
-    let bytes: u64 = 0
-    for path in move listed.split("\0") {
-        // With a slash at its end it is a repository of its own.
-        if path == "" || path.ends_with("/") { continue }
-        let m: Option<std.sys.Stat> = if s.behind_link(path, mut links) { .None } else { s.look(path) }
-        if m is .Some(m) && (m.kind is .Symlink || m.kind is .File && m.len <= MOST_FILE) {
-            bytes += m.len
-            there.push(path)
-        } else {
-            if m is .Some(m) && !(m.kind is .Dir) { skipped.push(path.clone()) }
-            gone.push(path)
-        }
-    }
-    if there.len() > MOST_FILES || bytes > MOST_BYTES { fail SnapError.TooMuch { files: there.len(), bytes: text.count(bytes) } }
-    let remove: Vec<str> = ["update-index", "-z", "--force-remove", "--stdin"]
-    let add: Vec<str> = ["update-index", "-z", "--add", "--replace", "--stdin"]
-    if !gone.is_empty() { let _ = s.git(remove, joined(gone))? }
-    if !there.is_empty() && (try s.git(add, joined(there))).is_err() {
+    let Sorted { there, bytes, gone, skipped } = s.sort(listed, MOST_FILE)
+    if too_much(there.len(), bytes) is .Some(e) { fail e }
+    for (args, input) in index_steps(gone, []) { let _ = s.git(args, input)? }
+    let failed = false
+    for (args, input) in index_steps([], there.clone()) { failed = (try s.git(args, input)).is_err() }
+    if failed {
         // Some can't be read, or went away in the meantime.
         let can: Vec<str> = []
         for p in move there { if s.can_be_read(p) { can.push(p) } else { skipped.push(p) } }
-        let _ = s.git(remove, joined(skipped))?
-        let _ = s.git(add, joined(can))?
+        for (args, input) in index_steps(skipped.clone(), can) { let _ = s.git(args, input)? }
     }
     Snap { tree: text.trim(s.git(["write-tree"], "")?).to_owned(), skipped }
 }
@@ -350,7 +426,7 @@ pub fn Shadow.unpack(s: Shadow, from: str) needs { rt.World } fails { SnapError 
 priv fn Shadow.behind_link(s: Shadow, path: str, mut known: Map<str, bool>) -> bool needs { std.sys.Fs } {
     let at = path.rfind("/") catch { _ => return false }
     let dir = path[0..at].clone()
-    if known.get_view(dir) is .Some(k) { return k.to_owned() }
+    if known.get_view(dir) is .Some(k) { return k }
     let link = s.behind_link(dir, mut known) || s.look(dir) is .Some(m) && m.kind is .Symlink
     known.insert(dir, link)
     link
@@ -377,11 +453,21 @@ pub fn Shadow.diff(s: Shadow, a: str, b: str, of: Vec<str>) -> str needs { rt.Wo
     text.cut_bytes(s.git(args, "")?, MOST_DIFF)
 }
 
-/// What taking back `turns`, the oldest first, would do to the files as they are now.
-pub fn Shadow.plan(s: Shadow, turns: Vec<TurnFiles>) -> Plan needs { rt.World } fails { SnapError } {
-    let now = s.take()?
+/// What one turn did, and what happened after it.
+@derive(Eq, Show)
+pub struct Turned {
+    pub did: Vec<protocol.FileChange> = []
+    /// From its end to the start of the next turn that is taken back, or to now.
+    pub since: Vec<protocol.FileChange> = []
+    /// Files that no copy around it has.
+    pub skipped: Vec<str> = []
+    pub loose: bool = false
+}
+
+/// Which of the changes `back`, which lead from the files as they are to what was there before the
+/// first turn, taking the turns back makes.
+pub fn chosen(now: Snap, turns: Vec<Turned>, back: Vec<protocol.FileChange>) -> Plan {
     let plan = Plan { now: now.clone() }
-    if turns.is_empty() { return plan }
     // What the turns touched, and what changed outside them.
     let touched: Set<str> = Set.new()
     let others: Set<str> = Set.new()
@@ -389,18 +475,15 @@ pub fn Shadow.plan(s: Shadow, turns: Vec<TurnFiles>) -> Plan needs { rt.World } 
     let rules = false
     for i in 0..turns.len() {
         let t = turns[i]
-        for c in move s.changes(t.before.tree, t.after.tree)? {
+        for c in t.did {
             if c.path == ".gitignore" || c.path.ends_with("/.gitignore") { rules = true }
             if t.loose { let _ = others.insert(c.path.clone()) }
             let _ = touched.insert(c.path.clone())
         }
-        let next = if i + 1 < turns.len() { turns[i + 1].before.clone() } else { now.clone() }
-        for c in move s.changes(t.after.tree, next.tree)? { let _ = others.insert(c.path.clone()) }
-        for p in t.before.skipped { let _ = hidden.insert(p.clone()) }
-        for p in t.after.skipped { let _ = hidden.insert(p.clone()) }
-        for p in next.skipped { let _ = hidden.insert(p.clone()) }
+        for c in t.since { let _ = others.insert(c.path.clone()) }
+        for p in t.skipped { let _ = hidden.insert(p.clone()) }
     }
-    for c in move s.changes(now.tree, turns[0].before.tree)? {
+    for c in back {
         if !touched.contains(c.path) { continue }
         if hidden.contains(c.path) {
             plan.left.push(c.path.clone())
@@ -408,68 +491,125 @@ pub fn Shadow.plan(s: Shadow, turns: Vec<TurnFiles>) -> Plan needs { rt.World } 
         }
         // Where the rules on what Git ignores changed, a file that looks new may have been there.
         let mine = others.contains(c.path) || rules && c.kind == "deleted"
-        plan.files.push(protocol.FileChange { mine, ..c })
+        plan.files.push(protocol.FileChange { mine, ..c.clone() })
     }
     plan
+}
+
+/// What taking back `turns`, the oldest first, would do to the files as they are now.
+pub fn Shadow.plan(s: Shadow, turns: Vec<TurnFiles>) -> Plan needs { rt.World } fails { SnapError } {
+    let now = s.take()?
+    if turns.is_empty() { return Plan { now } }
+    let told: Vec<Turned> = []
+    for i in 0..turns.len() {
+        let t = turns[i]
+        let did = s.changes(t.before.tree, t.after.tree)?
+        let next = if i + 1 < turns.len() { turns[i + 1].before.clone() } else { now.clone() }
+        let since = s.changes(t.after.tree, next.tree)?
+        let skipped: Vec<str> = []
+        for snap in [t.before.clone(), t.after.clone(), next] { skipped.append_cloned(snap.skipped) }
+        told.push(Turned { did, since, skipped, loose: t.loose })
+    }
+    let back = s.changes(now.tree, turns[0].before.tree)?
+    chosen(now, told, back)
+}
+
+/// What [[Shadow.restore]] is about to do.
+@derive(Eq, Show)
+pub struct Putting {
+    pub now: Snap
+    /// Files to remove, and to write.
+    pub gone: Vec<str> = []
+    pub back: Vec<str> = []
+    /// Who may read each file that is replaced.
+    pub modes: Vec<(str, u32)> = []
+}
+
+/// What restoring `paths` to the tree `to` takes, and that it can be done. Where there is something to
+/// write, it leaves the index `restore-index` with that tree.
+pub fn Shadow.putting(s: Shadow, to: str, seen: str, paths: Vec<str>) -> Putting needs { rt.World } fails { SnapError } {
+    let want: Set<str> = Set.new()
+    for p in paths { let _ = want.insert(p.clone()) }
+    let now = s.take()?
+    for c in move s.changes(seen, now.tree)? { if want.contains(c.path) { fail SnapError.Changed(c.path.clone()) } }
+    let out = Putting { now: now.clone() }
+    // Git keeps only whether a file is a program; who may read it is taken from the one it replaces.
+    for c in move s.changes(now.tree, to)? {
+        if !want.contains(c.path) { continue }
+        if c.kind == "deleted" { out.gone.push(c.path.clone()); continue }
+        if s.look(c.path) is .Some(m) && m.kind is .File { out.modes.push((c.path.clone(), m.mode.to_u32() & 0o666)) }
+        out.back.push(c.path.clone())
+    }
+    if out.back.is_empty() { return out }
+    // A tree of its own to take them from; it also shows that their contents are still there.
+    let index = std.path.join(s.dir, "restore-index")
+    rt.remove_file(index) ?? ()
+    let _ = s.git_at(["read-tree", to.clone()], "", index)?
+    let staged = s.git_at(["ls-files", "-z", "--stage"], "", index)?
+    let ids: Vec<str> = []
+    for l in std.text.split_views(staged, "\0") {
+        let .Some((head, p)) = text.split_once(l, "\t") else { continue }
+        let meta = head.to_owned()
+        if !want.contains(p) { continue }
+        let words = std.text.split_views(meta, " ")
+        if words.len() > 1 { ids.push(words[1].to_owned()) }
+    }
+    if !s.lacks(ids)?.is_empty() { fail SnapError.Gone }
+    out
 }
 
 /// Makes `paths` what they were in the tree `to`. `seen` is the tree the user decided on: when
 /// one of the files has changed since, nothing is done.
 pub fn Shadow.restore(s: Shadow, to: str, seen: str, paths: Vec<str>) -> Restored needs { rt.World } fails { SnapError } {
-    let want: Set<str> = Set.new()
-    for p in paths { let _ = want.insert(p.clone()) }
-    let now = s.take()?
-    for c in move s.changes(seen, now.tree)? { if want.contains(c.path) { fail SnapError.Changed(c.path.clone()) } }
-    let gone: Vec<str> = []
-    let back: Vec<str> = []
-    // Git keeps only whether a file is a program; who may read it is taken from the one it replaces.
-    let modes: Vec<(str, u32)> = []
-    for c in move s.changes(now.tree, to)? {
-        if !want.contains(c.path) { continue }
-        if c.kind == "deleted" { gone.push(c.path.clone()); continue }
-        if s.look(c.path) is .Some(m) && m.kind is .File { modes.push((c.path.clone(), m.mode.to_u32() & 0o666)) }
-        back.push(c.path.clone())
-    }
-    if back.is_empty() { for p in gone { s.drop_file(p) } }
-    else {
-        // A tree of its own to take them from; it also shows that their contents are still there.
+    let Putting { now, gone, back, modes } = s.putting(to, seen, paths.clone())?
+    for p in gone { s.drop_file(p) }
+    if !back.is_empty() {
         let index = std.path.join(s.dir, "restore-index")
-        rt.remove_file(index) ?? ()
-        let _ = s.git_at(["read-tree", to.clone()], "", index)?
-        let staged = s.git_at(["ls-files", "-z", "--stage"], "", index)?
-        let ids: Vec<str> = []
-        for l in std.text.split_views(staged, "\0") {
-            let .Some((head, p)) = text.split_once(l, "\t") else { continue }
-            let meta = head.to_owned()
-            if !want.contains(p) { continue }
-            let words = std.text.split_views(meta, " ")
-            if words.len() > 1 { ids.push(words[1].to_owned()) }
-        }
-        if !s.lacks(ids)?.is_empty() { fail SnapError.Gone }
-        for p in gone { s.drop_file(p) }
         // What it couldn't put back shows in the comparison below.
         let _ = try s.git_at(["checkout-index", "-f", "-q", "-z", "--stdin"], joined(back), index)
         rt.remove_file(index) ?? ()
         for (p, bits) in modes {
             if s.look(p) is .Some(m) && m.kind is .File {
-                rt.set_mode(std.path.join(s.root, p), bits | m.mode.to_u32() & 0o111) ?? ()
+                rt.set_mode(std.path.join(s.root, p), mode_kept(bits, m.mode.to_u32())) ?? ()
             }
         }
     }
     let after = s.take()?
+    let still = s.changes(after.tree, to)?
+    restored(now, after, paths, back.len() + gone.len(), still)
+}
+
+/// Who may do what with a file that was put back: what `before` said of reading and writing, and whether
+/// it is a program as the file that `is` there now says.
+pub fn mode_kept(before: u32, is: u32) -> u32 { before & 0o666 | is & 0o111 }
+
+/// What came of restoring `paths`, of which `tried` were written or removed, when `still` differs from
+/// what was wanted.
+pub fn restored(now: Snap, after: Snap, paths: Vec<str>, tried: u64, still: Vec<protocol.FileChange>) -> Restored {
+    let want: Set<str> = Set.new()
+    for p in paths { let _ = want.insert(p.clone()) }
     let failed: Vec<str> = []
-    for c in move s.changes(after.tree, to)? { if want.contains(c.path) { failed.push(c.path.clone()) } }
-    Restored { now, after, count: (back.len() + gone.len()).saturating_sub(failed.len()), failed }
+    for c in still { if want.contains(c.path) { failed.push(c.path.clone()) } }
+    Restored { now: now.clone(), after: after.clone(), count: tried.saturating_sub(failed.len()), failed }
+}
+
+/// The folders that a file is in, the nearest first.
+pub fn folders_of(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let dir = std.path.parent(path) ?? ""
+    while dir != "" {
+        out.push(dir.clone())
+        dir = std.path.parent(dir) ?? ""
+    }
+    out
 }
 
 /// Removes a file, and the folders that are empty without it.
 priv fn Shadow.drop_file(s: Shadow, path: str) needs { std.sys.Fs } {
     if (try rt.remove_file(std.path.join(s.root, path))).is_err() { return }
     // One that holds something stays, because it can't be removed.
-    let dir = std.path.parent(path) ?? ""
-    while dir != "" {
+    for dir in folders_of(path) {
         if (try rt.remove_dir(std.path.join(s.root, dir))).is_err() { return }
-        dir = std.path.parent(dir) ?? ""
     }
 }
 
@@ -479,7 +619,7 @@ pub fn pack_args() -> Vec<str> { ["pack-objects", "--revs", "--thin", "--delta-b
 pub fn unpack_args() -> Vec<str> { ["index-pack", "--stdin", "--fix-thin"] }
 
 /// Runs Git, and says why it failed.
-pub fn run_with(p: rt.Program) needs { std.sys.Fs, std.sys.Process } fails { agent.Why } {
+pub fn run_with(p: rt.Program) needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { agent.Why } {
     let r = p.run() catch { e => fail agent.said("git can't be started: ${rt.io_text(e)}") }
     if r.ok { return }
     fail agent.said(text.first_line(last_said(r.err), 200))

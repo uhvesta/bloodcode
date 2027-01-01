@@ -1,76 +1,219 @@
-/// Methods that need no runtime, asked as a front end asks them.
+/// Methods that need no runtime, as the hub takes them from a front end.
 namespace server.tests
 
-priv fn has_critic(v: std.json.Value) -> bool { serde.encode(testkit.at(v, "kinds")).contains("\"critic\"") }
+priv const SMALL_HOME: str = "/w/home"
+priv const SMALL_WORK: str = "/w/work"
 
-@timeout(ms: 60000)
-test "files settings and kinds without a session" {
-    provide { rt.Real } {
-        let b = bare(.None)?
-        let work = b.work.clone()
-        let f = front_at(b.home)
-        let _ = sh(work, "git init -q -b main && echo one > a.txt && echo no > left && echo left > .gitignore && git add . && git commit -qm first && git remote add origin https://github.com/some/thing.git")
-        testkit.alike(f.ok("folder.files", params([("cwd", work.clone())])), j("{'files': ['.gitignore', 'a.txt']}"))
-        assert f.ok("folder.github", params([("cwd", work.clone())])).text("repo") == "some/thing"
-        assert testkit.text_at(f.ok("review.list", params([("cwd", work.clone())])), "checkouts.0") == work
-
-        let put = f.ok("file.put", params([("name", "one.png"), ("data", server.base64.encode("abc"))])).text("path").to_owned()
-        assert put.starts_with(b.home) && (agent.text_of_file(put) ?? "") == "abc"
-        assert f.no("file.put", params([("name", "x"), ("data", "YW=j")])).contains("Base64")
-
-        let _ = f.ok("settings.set", params([("key", "theme"), ("value", "light")]))
-        let all = f.ok("settings.get", j("{}"))
-        let list = testkit.at(all, "settings")
-        let theme = ""
-        for i in 0..list.len() { if testkit.text_at(list, "$i.key") == "theme" { theme = testkit.text_at(list, "$i.value") } }
-        assert theme == "light"
-
-        assert !has_critic(f.ok("kinds.get", params([("cwd", work.clone())])))
-        assert has_critic(f.ok("kinds.add", params([("cwd", work.clone()), ("name", "critic"), ("of", "side")])))
-        let set = f.ok("kinds.set", params([("cwd", work.clone()), ("name", "critic"), ("key", "description"), ("value", "Finds fault")]))
-        assert serde.encode(set).contains("Finds fault")
-        assert !has_critic(f.ok("kinds.remove", params([("cwd", work.clone()), ("name", "critic")])))
-        b.end(f)
+/// Git in the folder `SMALL_WORK`, as the real one answered in a checkout with `a.txt`, `.gitignore` and
+/// an ignored file `left`, whose `origin` is on GitHub and was never fetched.
+priv layer Git.Small: rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        let line = std.text.join(p.args.clone(), " ")
+        if line.contains("ls-files") { return rt.Ran { ok: true, out: "H .gitignore\0H a.txt\0", err: "" } }
+        if line.contains("--show-toplevel") { return rt.Ran { ok: true, out: "$SMALL_WORK\n", err: "" } }
+        if line.contains("symbolic-ref") { return rt.Ran { ok: true, out: "main\n", err: "" } }
+        rt.Ran { ok: false, out: "", err: "" }
     }
 }
 
-/// A connection that outlives its wire: what was said meanwhile comes on the next one, once.
-priv fn both(s: str, a: str, b: str) -> bool { s.contains(a) && s.contains(b) }
+priv fn small_env() -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/w")
+    env.insert("BLOODCODE_HOME", SMALL_HOME.clone())
+    env
+}
 
-@timeout(ms: 60000)
+priv fn small_disk() -> rt.Files {
+    let d = rt.Files.new()
+    d.put("$SMALL_WORK/.git/config", "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/some/thing.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n")
+    d.put("$SMALL_WORK/a.txt", "one\n")
+    d.folder(SMALL_HOME)
+    d
+}
+
+/// What the hub does with a request of a client without a session: the work that it hands to a helper.
+priv fn handed(mut h: server.Hub, method: str, p: std.json.Value) -> server.folder.Task needs { server.Starts, server.Served } {
+    let peer = h.welcomes(false) ?? 0
+    h.answer(peer, serde.encode(serde.obj([("jsonrpc", serde.string("2.0")), ("id", serde.num(1)), ("method", serde.string(method)), ("params", p.clone())])))
+    while h.post.pop_front() is .Some(post) {
+        if post is .Help(.Away { task, .. }) { return task.clone() }
+    }
+    agent.never("$method isn't handed on")
+}
+
+/// The same, done.
+priv fn small_reply(mut h: server.Hub, method: str, p: std.json.Value) -> std.json.Value needs { server.Starts, server.Served } fails { protocol.RpcError } {
+    let t = handed(mut h, method, p)
+    json(server.folder.alone(SMALL_HOME, small_env(), t)?)
+}
+
+priv fn has_critic(v: std.json.Value) -> bool { serde.encode(testkit.at(v, "kinds")).contains("\"critic\"") }
+
+priv fn setting_of(all: std.json.Value, key: str) -> str {
+    let list = testkit.at(all, "settings")
+    for i in 0..list.len() { if testkit.text_at(list, "$i.key") == key { return testkit.text_at(list, "$i.value") } }
+    ""
+}
+
+test "files settings and kinds without a session" {
+    let disk = small_disk()
+    // What each change writes, which the next step finds on its disk.
+    let theme = ""
+    let added: Vec<agent.ToDisk> = []
+    provide { rt.Still, rt.Holds(disk.all), server.Records.Fresh, server.Starts.Played(false) } {
+        provide { Git.Small } {
+            let h = server.Hub.new(server.Serving { home: SMALL_HOME.clone(), build: "test" }, small_env(), "token")
+            let of = params([("cwd", SMALL_WORK.clone())])
+            testkit.alike(small_reply(mut h, "folder.files", of)?, j("{'files': ['.gitignore', 'a.txt']}"))
+            assert small_reply(mut h, "folder.github", of)?.text("repo") == "some/thing"
+            assert testkit.text_at(small_reply(mut h, "review.list", of)?, "checkouts.0") == SMALL_WORK
+
+            let put = small_reply(mut h, "file.put", params([("name", "one.png"), ("data", server.base64.encode("abc"))]))?.text("path").to_owned()
+            assert put.starts_with(SMALL_HOME)
+            let (at, bytes) = server.folder.received(SMALL_HOME, "one.png", server.base64.encode("abc"), "id")?
+            assert at == "$SMALL_HOME/received/id-one.png" && (std.text.from_utf8(bytes) ?? "") == "abc"
+            assert (try small_reply(mut h, "file.put", params([("name", "x"), ("data", "YW=j")]))) is .Err(e) && e.message.contains("Base64")
+
+            assert handed(mut h, "settings.set", params([("key", "theme"), ("value", "light")])) == .Set { key: "theme", value: "light" }
+            let c = server.folder.set_to(small_env(), "theme", "light")?
+            theme = agent.changed_text(c.path(), "theme", { _ => serde.string("light") })?
+
+            assert !has_critic(small_reply(mut h, "kinds.get", of)?)
+            assert handed(mut h, "kinds.add", params([("cwd", SMALL_WORK.clone()), ("name", "critic"), ("of", "side")])) == .Kinds { cwd: SMALL_WORK.clone(), change: .Add { name: "critic", of: "side", models: "" } }
+            added = agent.adding_kind(c, small_env(), SMALL_WORK, "critic", "side", "")?
+            let _ = small_reply(mut h, "kinds.add", params([("cwd", SMALL_WORK.clone()), ("name", "critic"), ("of", "side")]))?
+        }
+    }
+    let (kind, words) = written(added)
+    let next = small_disk()
+    next.put("$SMALL_HOME/config.json", theme)
+    next.put(kind, words)
+    let set: Vec<agent.ToDisk> = []
+    provide { rt.Still, rt.Holds(next.all), server.Records.Fresh, server.Starts.Played(false) } {
+        provide { Git.Small } {
+            let h = server.Hub.new(server.Serving { home: SMALL_HOME.clone(), build: "test" }, small_env(), "token")
+            let of = params([("cwd", SMALL_WORK.clone())])
+            assert setting_of(small_reply(mut h, "settings.get", j("{}"))?, "theme") == "light"
+            assert has_critic(small_reply(mut h, "kinds.get", of)?)
+            let change = params([("cwd", SMALL_WORK.clone()), ("name", "critic"), ("key", "description"), ("value", "Finds fault")])
+            assert handed(mut h, "kinds.set", change) == .Kinds { cwd: SMALL_WORK.clone(), change: .Set { name: "critic", key: "description", value: .Some("Finds fault") } }
+            let c = agent.Config.load(small_env())?
+            set = agent.setting_kind(c, small_env(), SMALL_WORK, "critic", "description", .Some("Finds fault"))?
+            assert handed(mut h, "kinds.remove", params([("cwd", SMALL_WORK.clone()), ("name", "critic")])) == .Kinds { cwd: SMALL_WORK.clone(), change: .Remove { name: "critic" } }
+            assert agent.removing_kind(c, small_env(), SMALL_WORK, "critic")? == [.Remove(kind.clone())]
+        }
+    }
+    let (_, words) = written(set)
+    let described = small_disk()
+    described.put(kind, words)
+    provide { rt.Still, rt.Holds(described.all) } {
+        assert serde.encode(json(server.folder.alone(SMALL_HOME, small_env(), .Kinds { cwd: SMALL_WORK.clone(), change: .None })?)).contains("Finds fault")
+    }
+    // The kind is gone once its file is.
+    let removed = small_disk()
+    provide { rt.Still, rt.Holds(removed.all) } {
+        assert !has_critic(json(server.folder.alone(SMALL_HOME, small_env(), .Kinds { cwd: SMALL_WORK.clone(), change: .None })?))
+    }
+}
+
+/// The file that a change writes, and what it writes into it.
+priv fn written(changes: Vec<agent.ToDisk>) -> (str, str) {
+    for c in changes { if c is .Whole { path, text } { return (path.clone(), text.clone()) } }
+    agent.never("nothing is written")
+}
+
+test "a link goes on with what the client hasn't got, and only for one that may" {
+    // A stranger has to name the link and show the token.
+    let begin = protocol.link.Begin { link: "one", token: "right" }
+    assert server.lets_in(begin, true, "right") && server.lets_in(protocol.link.Begin { link: "one" }, false, "right")
+    assert !server.lets_in(begin, true, "other") && !server.lets_in(protocol.link.Begin { link: "one" }, true, "") && !server.lets_in(protocol.link.Begin { token: "right" }, false, "right")
+
+    let o = server.Out { lines: protocol.link.Outbox.new(false) }
+    assert o.go_on("made", 0)
+    o.lines.push("answer")
+    assert o.next(0) is .Send(a) && a == "made"
+    assert o.next(0) is .Send(a) && a == "answer"
+    assert o.next(0) is .Wait
+    // The wire is cut. What ran for it is done, and the next one gets what the client says it lacks.
+    o.cut()
+    assert o.away && o.next(0) is .Gone
+    assert o.go_on("known", 0) && !o.away
+    assert o.next(1) is .Send(a) && a == "known"
+    assert o.next(1) is .Send(a) && a == "answer"
+    assert o.next(1) is .Wait
+    // One that says it has more than was sent can't go on.
+    o.cut()
+    assert !o.go_on("known", 2)
+    o.closed = true
+    o.own = []
+    o.lines.got(1)
+    assert o.next(2) is .Over
+}
+
+/// A connection that outlives its wire, as the hub and the lines that wait for a wire make it: what was
+/// said meanwhile comes on the next one, once. That a socket carries these lines is in `server.real`.
+priv struct Wired { h: server.Hub, out: server.Out }
+
+/// Does what the hub wants done with the lines, as the server's wires do.
+priv fn Wired.carries(mut w: Wired) needs { server.Starts, server.Served } {
+    while w.h.post.pop_front() is .Some(post) {
+        match post {
+            .Send { line, .. } => w.out.lines.push(line.clone())
+            .Link { first, got, .. } => assert w.out.go_on(first, got)
+            .Pong { got, line, .. } => { w.out.lines.got(got); w.out.own.push(line.clone()) }
+            .Cut { .. } => w.out.cut()
+            .Shell { peer, id, name, .. } => {
+                assert name == "list"
+                if w.h.who_is(peer) is .Some(who) { w.h.take(.Say { who, line: server.shells_line(id.clone(), []) }) }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// All that the wire has to send now.
+priv fn Wired.said(mut w: Wired) -> str {
+    let s = ""
+    while w.out.next(w.out.wire) is .Send(more) { s.push(more) }
+    s
+}
+
+/// A client on a new wire of its socket.
+priv fn Wired.connects(mut w: Wired) -> u64 needs { server.Starts, server.Served } {
+    let peer = w.h.welcomes(false) ?? 0
+    w.h.answer(peer, "{\"jsonrpc\":\"2.0\",\"method\":\"link.begin\",\"params\":{\"link\":\"one\",\"got\":0}}\n")
+    peer
+}
+
 test "a connection goes on over another wire" {
-    provide { rt.Real } {
-        let b = bare(.None)?
-        let f = front_at(b.home)
-        let begin = "{\"jsonrpc\":\"2.0\",\"method\":\"link.begin\",\"params\":{\"link\":\"one\",\"got\":0}}\n"
-        let one = std.bytes.Bytes.new()
-        let first = rt.Sockets.connect(protocol.socket_path(b.home)) catch { e => testkit.stop(rt.io_text(e)) }
-        let _ = try std.sys.Net.send(first, begin)
-        let _ = try std.sys.Net.send(first, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shell.list\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"link.ping\",\"params\":{\"got\":0}}\n")
-        let until = std.sys.Clock.now() + PATIENCE
+    let disk = small_disk()
+    provide { rt.Still, rt.Holds(disk.all), server.Records.Fresh, server.Starts.Played(false) } {
+        let w = Wired { h: server.Hub.new(server.Serving { home: SMALL_HOME.clone(), build: "test" }, small_env(), "token"), out: server.Out { lines: protocol.link.Outbox.new(false) } }
+        let first = w.connects()
+        w.h.answer(first, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shell.list\"}\n")
+        w.h.answer(first, "{\"jsonrpc\":\"2.0\",\"method\":\"link.ping\",\"params\":{\"got\":0}}\n")
+        w.carries()
+        let said = w.said()
+        check(said.contains("link.made") && said.contains("\"known\":false") && said.contains("link.pong") && said.contains("\"shells\":[]"), said)
         // What the wire says of itself goes ahead of the answers.
-        while !both(std.text.from_utf8_lossy(one.view_of()), "link.pong", "\"shells\"") && std.sys.Clock.now() < until { let _ = try std.sys.Net.recv_upto(first, mut one, 65_536) }
-        std.sys.Net.close_quiet(move first)
-        let said = std.text.from_utf8_lossy(one.view_of())
-        check(said.contains("link.made") && said.contains("\"known\":false") && said.contains("\"shells\":[]"), said)
+        assert said.split("link.pong")[0].len < said.split("\"shells\"")[0].len
 
-        // It says that it got nothing, so the answer comes once more.
-        let two = std.bytes.Bytes.new()
-        let next = rt.Sockets.connect(protocol.socket_path(b.home)) catch { e => testkit.stop(rt.io_text(e)) }
-        let _ = try std.sys.Net.send(next, begin)
-        while !std.text.from_utf8_lossy(two.view_of()).contains("\"shells\"") && std.sys.Clock.now() < until { let _ = try std.sys.Net.recv_upto(next, mut two, 65_536) }
-        let said = std.text.from_utf8_lossy(two.view_of())
+        // The wire is cut. The next one says that it got nothing, so the answer comes once more.
+        w.h.take(.Left { peer: first })
+        w.carries()
+        assert w.out.away
+        let next = w.connects()
+        w.carries()
+        let said = w.said()
         check(said.contains("\"known\":true") && times(said, "\"shells\":[]") == 1, said)
         // Once it leaves for good, its name is new again.
-        let _ = try std.sys.Net.send(next, "{\"jsonrpc\":\"2.0\",\"method\":\"link.end\"}\n")
-        while (std.sys.Net.recv_upto(next, mut two, 65_536) ?? 0) > 0 {}
-        std.sys.Net.close_quiet(move next)
-        let three = std.bytes.Bytes.new()
-        let last = rt.Sockets.connect(protocol.socket_path(b.home)) catch { e => testkit.stop(rt.io_text(e)) }
-        let _ = try std.sys.Net.send(last, begin)
-        while !std.text.from_utf8_lossy(three.view_of()).contains("link.made") && std.sys.Clock.now() < until { let _ = try std.sys.Net.recv_upto(last, mut three, 65_536) }
-        std.sys.Net.close_quiet(move last)
-        check(std.text.from_utf8_lossy(three.view_of()).contains("\"known\":false"), std.text.from_utf8_lossy(three.view_of()))
-        b.end(f)
+        w.h.answer(next, "{\"jsonrpc\":\"2.0\",\"method\":\"link.end\"}\n")
+        w.carries()
+        assert w.h.peers.len() == 0
+        w.out = server.Out { lines: protocol.link.Outbox.new(false) }
+        let _ = w.connects()
+        w.carries()
+        let said = w.said()
+        check(said.contains("\"known\":false"), said)
     }
 }

@@ -1,0 +1,619 @@
+/// The server's hub, played: a test says what its windows ask and what the engines of its sessions
+/// report, and looks at what they get. It goes through the real steps of [[server.Hub]]; only what is
+/// done with the world is played, which [[server.Post]] says. The names are those of the rig with a
+/// real server, so that a test reads the same: `p.say(f, id, "go")` for `f.say(id, "go")`.
+///
+///     let p = Play.new()
+///     let f = p.front()
+///     let id = p.begin(f, p.new_session())
+///     p.say(f, id, "go")
+///     p.emit(id, .Busy)
+///
+/// The disk is held in memory. [[Play.files]] says what is on it: what the hub and the helpers say they
+/// did to the disk is done to it between two steps, and other writes are forgotten.
+namespace server.tests
+
+const HOME: str = "/w/home"
+const WORK: str = "/w/work"
+
+/// A clock that is where the test says, in nanoseconds.
+layer Clock.Stands(at: u64): std.sys.Clock {
+    fn now() -> u64 { at }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at.to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Chance that goes by the time on the clock, so that what is made at two times has two names. What is
+/// made twice in one step has one.
+layer Chance.At(at: u64): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(at, n) }
+}
+
+/// A window, and what it has got.
+struct Window {
+    peer: u64
+    last: u64 = 0
+    /// What came and nobody looked at yet.
+    events: std.VecDeque<(str, protocol.Happened)> = std.VecDeque.new()
+    seen: Vec<(str, protocol.Happened)> = []
+    answers: Map<u64, Result<std.json.Value, protocol.RpcError>> = Map.new()
+    /// The hub closed its wire.
+    over: bool = false
+}
+
+struct Play {
+    hub: server.Hub
+    files: rt.Files
+    env: Map<str, str>
+    now: u64 = 1_800_000_000_000_000_000
+    /// When the hub does what comes round by itself.
+    times: server.Times
+    windows: Vec<Window> = []
+    /// What the engines were told, and nobody looked at yet.
+    orders: std.VecDeque<server.Post> = std.VecDeque.new()
+    /// What the helpers were given to do, and nobody looked at yet.
+    jobs: std.VecDeque<server.Job> = std.VecDeque.new()
+    /// The sessions that were started, with what they began with.
+    started: Vec<(str, agent.Start)> = []
+    /// All that the hub said and wanted done, as the server writes that down ([[server.Serving.trace]]).
+    said: Vec<str> = []
+    /// Whether every step ends with what the loop of the server does once all that came is dealt with.
+    /// A test that plays what was written down of a server says when that was, and with what.
+    rounds: bool = true
+    came: bool = true
+    asked: bool = true
+    /// The number of the recorded run whose starts give what they gave there.
+    recorded: Option<u64> = .None
+    /// Who has a shell open, for a test that puts somebody there.
+    watching: Vec<server.Watcher> = []
+}
+
+/// A server that has just begun, on a disk with a folder to work in.
+fn Play.new() -> Play { Play.on(rt.Files.new()) }
+
+fn Play.on(move files: rt.Files) -> Play {
+    files.folder(HOME)
+    files.folder(WORK)
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/w".clone())
+    env.insert("BLOODCODE_HOME", HOME.clone())
+    let now: u64 = 1_800_000_000_000_000_000
+    let hub: Option<server.Hub> = .None
+    provide { rt.Still, rt.Holds(files.all) } { provide { Clock.Stands(now) } { hub = .Some(fresh_hub(env)) } }
+    Play { hub: hub ?? agent.never("no hub"), files, env, now, times: server.Times.new(now) }
+}
+
+priv fn fresh_hub(env: Map<str, str>) -> server.Hub needs { rt.World } {
+    // What a layer needs, the function that provides it has to hold: a block around it isn't enough.
+    let hub: Option<server.Hub> = .None
+    provide { server.Records.Fresh } { hub = .Some(server.Hub.new(server.Serving { home: HOME, build: "test" }, env, "token")) }
+    hub ?? agent.never("no hub")
+}
+
+/// What makes the hub do a step.
+enum Step {
+    /// One more client is at the socket.
+    Front
+    Take(server.Note)
+    Hear(agent.Report)
+    /// Nothing came, and it is time to look at what comes round.
+    Wake
+    /// The server's loop is over.
+    Stops
+}
+
+/// Has the hub do one step, and then does what it wants done. Gives the number of a new client.
+fn Play.step(mut p: Play, move what: Step) -> u64 {
+    let peer: u64 = 0
+    let keeps = p.keeps_steps()
+    if p.recorded is .Some(run) {
+        provide { rt.Still, rt.Holds(p.files.all) } { provide { Clock.Stands(p.now), Chance.At(p.now), Starts.Recorded(run) } { peer = p.run(move what) } }
+    } else {
+        provide { rt.Still, rt.Holds(p.files.all) } { provide { Clock.Stands(p.now), Chance.At(p.now), server.Starts.Played(keeps) } { peer = p.run(move what) } }
+    }
+    peer
+}
+
+/// The folder that the next chat without one will get, by the time on the clock. It is there from now on,
+/// since a held disk doesn't keep that it was made.
+fn Play.space_to_come(mut p: Play) -> str {
+    let at = ""
+    provide { rt.Still, rt.Holds(p.files.all) } { provide { Chance.At(p.now) } { at = agent.make_space(HOME) catch { e => agent.never(rt.io_told(e)) } } }
+    p.files.folder(at)
+    at
+}
+
+/// Whether a session that starts now keeps its steps, as the settings on the disk have it.
+fn Play.keeps_steps(p: Play) -> bool {
+    let keeps = false
+    provide { rt.Still, rt.Holds(p.files.all) } { keeps = (try agent.Config.load(p.env)) is .Ok(c) && c.keeps_steps() }
+    keeps
+}
+
+fn Play.run(mut p: Play, move what: Step) -> u64 needs { rt.World, server.Starts } {
+    let peer: u64 = 0
+    provide { server.Records.Fresh } {
+        p.hub.wakes_up(mut p.times)
+        match move what {
+            .Front => peer = p.hub.welcomes(false) ?? 0
+            .Take(n) => p.hub.take(n)
+            .Hear(r) => p.hub.hear(r)
+            .Wake => {}
+            .Stops => p.hub.stops()
+        }
+        // What the loop of the server does once all that came is dealt with. It looks its sessions over
+        // at once, also where the server would wait a moment for more.
+        if p.rounds { let _ = p.hub.comes_round(mut p.times, p.came, p.asked) }
+        p.carries_out()
+    }
+    peer
+}
+
+/// Does what the hub said is wanted.
+fn Play.carries_out(mut p: Play) needs { rt.World, server.Starts } {
+    provide { server.Records.Fresh } {
+        while p.hub.post.pop_front() is .Some(one) {
+            if server.traced(one) is .Some(line) { p.said.push(line) }
+            match move one {
+                .Send { peer, line } => p.got(peer, line)
+                .Refuse { peer, line } => { p.got(peer, line); p.closed(peer) }
+                .Drop { peer } => p.closed(peer)
+                .Started { session, how } => {
+                    // One that is taken up again has its record already.
+                    if how.resume == "" { p.record(session, how) }
+                    p.started.push((session.clone(), how.clone()))
+                }
+                .Made(change) => p.makes(change)
+                .Help(job) => p.jobs.push_back(job)
+                .Note(n) => if p.rounds { p.hub.take(n) }
+                // As [[server.Shells.moved]] does with each shell.
+                .ShellsMoved { old, new } => server.renumbered(mut p.watching, old, new)
+                .Hears { .. } | .Cut { .. } | .Pong { .. } | .Uses(_) | .Measure { .. } | .Shell { .. } | .ShellWrote { .. } | .SweepShells { .. } => {}
+                order => p.orders.push_back(move order)
+            }
+        }
+    }
+}
+
+/// Does to the held disk what was done to the disk.
+fn Play.makes(mut p: Play, change: agent.ToDisk) {
+    match change {
+        .Folders { path, .. } => p.files.folder(path)
+        .Whole { path, text } | .InPlace { path, text } => p.files.put(path, text)
+        .Append { path, text, .. } => {
+            let was = p.read(path) ?? ""
+            p.files.put(path, "$was$text")
+        }
+        .Copy { path, bytes, .. } => p.files.put(path, std.text.from_utf8_lossy(bytes.view_of()))
+        .Remove(path) => p.files.gone(path)
+        .RemoveTree(path) => p.files.gone(path)
+        .Rename { from, to } => {
+            let was = p.read(from) ?? return
+            p.files.gone(from)
+            p.files.put(to, was)
+        }
+    }
+}
+
+fn Play.makes_all(mut p: Play, made: Vec<agent.ToDisk>) { for change in made { p.makes(change.clone()) } }
+
+/// What a file holds, if it is there.
+fn Play.read(p: Play, path: str) -> Option<str> {
+    let out: Option<str> = .None
+    provide { rt.Still, rt.Holds(p.files.all) } { out = agent.text_of_file(path) }
+    out
+}
+
+priv fn Play.got(mut p: Play, peer: u64, line: str) {
+    for i in 0..p.windows.len() {
+        if p.windows[i].peer != peer || p.windows[i].over { continue }
+        match try protocol.read_frame(text.trim(line).to_owned()) {
+            .Ok(.Event { session, happened }) => p.windows[i].events.push_back((session, happened))
+            .Ok(.Reply { id, result }) => p.windows[i].answers.insert(id, .Ok(result))
+            .Ok(.Fault { id, error }) => p.windows[i].answers.insert(id, .Err(error))
+            _ => {}
+        }
+    }
+}
+
+priv fn Play.closed(mut p: Play, peer: u64) { for i in 0..p.windows.len() { if p.windows[i].peer == peer { p.windows[i].over = true } } }
+
+/// Writes down a session as its engine does when it starts.
+priv fn Play.record(mut p: Play, id: str, how: agent.Start) {
+    let at = p.now / 1_000_000
+    let s = agent.SessionInfo { id: id.clone(), cwd: how.cwd.clone(), model: how.model.clone(), used: at, created: at }
+    s.owed = agent.Owed {}
+    // One that an agent started says whose it is.
+    if how.maker != "" && how.side == "" { s.origin = agent.Origin { from: how.maker.clone(), how: "agent" } }
+    p.files.put(std.path.join(agent.session_dir(HOME, id), "session.json"), serde.encode(s))
+}
+
+// ── Windows ──
+
+/// One more window.
+fn Play.front(mut p: Play) -> u64 {
+    let peer = p.step(.Front)
+    p.windows.push(Window { peer })
+    p.windows.len() - 1
+}
+
+/// Its window is gone.
+fn Play.drop(mut p: Play, f: u64) {
+    let peer = p.windows[f].peer
+    let _ = p.step(.Take(.Left { peer }))
+    p.windows[f].over = true
+}
+
+/// Asks for something, and gives the number of the request.
+fn Play.send(mut p: Play, f: u64, method: str, params: std.json.Value) -> u64 {
+    p.windows[f].last += 1
+    let (peer, n) = (p.windows[f].peer, p.windows[f].last)
+    let _ = p.step(.Take(.Line { peer, text: text.trim(protocol.request_line(n, method, params)).to_owned() }))
+    n
+}
+
+fn Play.answer(mut p: Play, f: u64, id: u64) -> std.json.Value fails { protocol.RpcError } {
+    match p.windows[f].answers.remove(id) {
+        .Some(r) => r?
+        .None => agent.never("request $id isn't answered yet. What came:\n${p.told(f)}")
+    }
+}
+
+/// Why a request that was sent can't be done.
+fn Play.answer_no(mut p: Play, f: u64, id: u64) -> str {
+    if (try p.answer(f, id)) is .Err(e) { return e.message.clone() }
+    agent.never("request $id can be done")
+}
+
+fn Play.call(mut p: Play, f: u64, method: str, params: std.json.Value) -> std.json.Value fails { protocol.RpcError } {
+    let id = p.send(f, method, params)
+    p.answer(f, id)?
+}
+
+/// The answer to one that has to go well.
+fn Play.ok(mut p: Play, f: u64, method: str, params: std.json.Value) -> std.json.Value {
+    p.call(f, method, params) catch { e => agent.never("$method: ${e.message}") }
+}
+
+/// Why it can't be done.
+fn Play.no(mut p: Play, f: u64, method: str, params: std.json.Value) -> str {
+    if (try p.call(f, method, params)) is .Err(e) { return e.message.clone() }
+    agent.never("$method: it can be done")
+}
+
+fn Play.told(p: Play, f: u64) -> str {
+    let out = ""
+    for (s, h) in p.windows[f].seen { out.push("  $s ${serde.encode(h.to_params())}\n") }
+    out
+}
+
+/// The next event that fits among those that have come.
+fn Play.until_one(mut p: Play, f: u64, fits: (str, protocol.Happened) -> bool) -> (str, protocol.Happened) {
+    while p.windows[f].events.pop_front() is .Some(e) {
+        p.windows[f].seen.push(e.clone())
+        if fits(e.0, e.1) { return (e.0.clone(), e.1.clone()) }
+    }
+    agent.never("it never came. What did:\n${p.told(f)}")
+}
+
+fn Play.until(mut p: Play, f: u64, fits: protocol.Event -> bool) -> (str, protocol.Event) {
+    let (s, h) = p.until_one(f, { _, h => fits(h.event) })
+    (s, h.event)
+}
+
+fn Play.ready(mut p: Play, f: u64) { let _ = p.until(f, { e => e is .Ready }) }
+
+/// Waits for the end of a session's own turn, and says whose.
+fn Play.idle(mut p: Play, f: u64) -> str { p.until_one(f, { _, h => h.agent is .None && h.event is .Idle }).0 }
+
+fn Play.saw(p: Play, f: u64, fits: protocol.Event -> bool) -> bool { p.windows[f].seen.any { s => fits(s.1.event) } }
+
+fn Play.count(p: Play, f: u64, fits: (str, protocol.Event) -> bool) -> u64 {
+    let n: u64 = 0
+    for (s, h) in p.windows[f].seen { if fits(s, h.event) { n += 1 } }
+    n
+}
+
+// ── Sessions ──
+
+fn Play.vars(p: Play) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    for k in p.env.keys() { out.insert(k.clone(), p.env.lookup(k) ?? "") }
+    out
+}
+
+/// A second goes by, without the hub being woken.
+fn Play.tick(mut p: Play) { p.now += 1_000_000_000 }
+
+/// So many seconds go by, and the hub is woken as the server is: what is due by then is done, among it
+/// the rounds, the timers of its agents and the look for what is no longer needed.
+fn Play.pass(mut p: Play, seconds: u64) {
+    p.now += seconds * 1_000_000_000
+    let _ = p.step(.Wake)
+}
+
+/// The number by which the server knows a window, which is how its commands are signed.
+fn Play.who(p: Play, f: u64) -> u64 { p.hub.who_is(p.windows[f].peer) ?? agent.never("that window is gone") }
+
+/// A turn of a session, as its engine reports it.
+fn Play.turn(mut p: Play, f: u64, session: str, text: str) {
+    p.say(f, session, text)
+    assert p.given(session).any { c => c is .Prompt { text: t, .. } && t == text }
+    // As [[agent.Core.enter]] says it: the message shows, and then the turn is on.
+    p.emit(session, .User { text: text.clone() })
+    p.emit(session, .Busy)
+    p.emit(session, .Answer { text: "ok" })
+    p.used(session, text)
+    p.emit(session, .Idle { aborted: false })
+    let of = p.idle(f)
+    assert of == session
+}
+
+/// Opens one and has a turn there.
+fn Play.talked(mut p: Play, f: u64, o: protocol.OpenSession, text: str) -> str {
+    let id = p.begin(f, o)
+    p.turn(f, id, text)
+    id
+}
+
+/// What an engine notes in the record of a session at a message: the time, and a title after the first.
+fn Play.used(mut p: Play, session: str, said: str) {
+    p.tick()
+    let old: Option<agent.SessionInfo> = .None
+    provide { rt.Still, rt.Holds(p.files.all) } { old = agent.load_session(HOME, session) }
+    let s = old ?? agent.never("no record")
+    if s.title == "" {
+        s.title = said.clone()
+        p.emit(session, .Title(said.clone()))
+    }
+    s.used = p.now / 1_000_000
+    s.owed = agent.Owed {}
+    p.files.put(std.path.join(agent.session_dir(HOME, session), "session.json"), serde.encode(s))
+}
+
+// ── Helpers ──
+
+/// The request that waits longest for a helper. The other jobs stay in [[Play.jobs]]. A test says by
+/// which method it is done: one function does every kind of task, so that only what that takes is part
+/// of the test.
+fn Play.away(mut p: Play) -> (u64, std.json.Value, server.folder.Task) {
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        match move job {
+            .Away { who, id, task } => return (who, id, task)
+            other => p.jobs.push_back(move other)
+        }
+    }
+    agent.never("no request waits for a helper")
+}
+
+/// Hands in what came of a request.
+fn Play.replies(mut p: Play, who: u64, id: std.json.Value, done: Result<str, protocol.RpcError>) {
+    let line = match done { .Ok(t) => protocol.reply_text(id, t), .Err(e) => protocol.fault_line(id, e) }
+    let _ = p.step(.Take(.Say { who, line }))
+}
+
+/// The look for what the agent of a session sent, which waits longest for a helper.
+fn Play.look(mut p: Play) -> server.reviews.Look {
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        match move job {
+            .Look(l) => return l
+            other => p.jobs.push_back(move other)
+        }
+    }
+    agent.never("nothing is to be looked for")
+}
+
+/// Hands in what a helper found, with what it wrote on the disk by then.
+fn Play.took(mut p: Play, session: str, took: server.reviews.Took) {
+    p.makes_all(took.made)
+    if took.any || !took.says.is_empty() { let _ = p.step(.Take(.Took { session: session.clone(), any: took.any, says: took.says.clone() })) }
+}
+
+/// What review-base's part of a helper was given, which waits longest.
+fn Play.rb_job(mut p: Play) -> server.RbJob {
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        match move job {
+            .Rb(j) => return j
+            other => p.jobs.push_back(move other)
+        }
+    }
+    agent.never("nothing is to be done with review-base")
+}
+
+/// Whether something waits to be done with review-base. The jobs stay where they are.
+fn Play.rb_waits(mut p: Play) -> bool {
+    let found = false
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        if job is .Rb(_) { found = true }
+        p.jobs.push_back(move job)
+    }
+    found
+}
+
+/// A helper lists the sessions.
+fn Play.lists(mut p: Play) {
+    let (who, id, task) = p.away()
+    let done = ""
+    provide { rt.Still, rt.Holds(p.files.all) } { provide { Clock.Stands(p.now) } { done = listed_there(p.env, task) } }
+    p.replies(who, id, .Ok(done))
+}
+
+priv fn listed_there(env: Map<str, str>, task: server.folder.Task) -> str needs { rt.World } {
+    let done = ""
+    provide { server.Records.Fresh } {
+        if task is .List { cwd, elsewhere, near, open, places } {
+            done = serde.encode(server.folder.sessions_listed(server.Shelf.new(), HOME, env, cwd, near, elsewhere, open, places))
+        } else { agent.never<()>("it isn't a list that is asked for") }
+    }
+    done
+}
+
+/// A helper puts a session away or takes it back.
+fn Play.archives(mut p: Play) {
+    let (who, id, task) = p.away()
+    let done: Result<str, protocol.RpcError> = .Ok("")
+    let wrote: Vec<(str, str)> = []
+    provide { rt.Still, rt.Holds(p.files.all) } { provide { Clock.Stands(p.now) } { done = archived_there(task, mut wrote) } }
+    for (path, text) in wrote { p.files.put(path, text) }
+    p.replies(who, id, done)
+}
+
+priv fn archived_there(task: server.folder.Task, mut wrote: Vec<(str, str)>) -> Result<str, protocol.RpcError> needs { rt.World } {
+    let done: Result<str, protocol.RpcError> = .Ok("")
+    provide { server.Records.Fresh } {
+        if task is .Archive { session, on, force, busy } {
+            match try server.tree.archived(server.Shelf.new(), HOME, session, on, force, busy) {
+                .Ok((a, files)) => {
+                    for one in files { wrote.push(one.clone()) }
+                    done = .Ok(serde.encode(a))
+                }
+                .Err(e) => done = .Err(e)
+            }
+        } else { agent.never<()>("nothing is to be put away") }
+    }
+    done
+}
+
+/// A helper writes a conversation to a file.
+fn Play.exports(mut p: Play) {
+    let (who, id, task) = p.away()
+    let done: Result<str, protocol.RpcError> = .Ok("")
+    let made: Vec<agent.ToDisk> = []
+    provide { rt.Still, rt.Holds(p.files.all) } {
+        if task is .Export { cwd, path, title, log, .. } {
+            done = try { serde.encode(serde.obj([("path", serde.string(server.folder.export(cwd, path, title, log, mut made)?))])) }
+        } else { agent.never<()>("nothing is to be written out") }
+    }
+    p.makes_all(made)
+    p.replies(who, id, done)
+}
+
+/// A helper looks at a folder.
+fn Play.looks_at_folder(mut p: Play) {
+    let (who, id, task) = p.away()
+    let done: Result<str, protocol.RpcError> = .Ok("")
+    provide { rt.Still, rt.Holds(p.files.all) } {
+        if task is .Folder { cwd, trust } {
+            done = try { serde.encode(server.folder.folder(p.env, server.folder.folder_of(cwd)?, trust)?) }
+        } else { agent.never<()>("no folder is asked about") }
+    }
+    p.replies(who, id, done)
+}
+
+/// Git as it answers about [[WORK]] while that is in no repository, and once it is.
+layer Git.Worktrees(inside: bool): rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        let all = std.text.join(p.args.clone(), " ")
+        if !inside { return rt.Ran { ok: false, out: "", err: "fatal: not a git repository (or any of the parent directories): .git\n" } }
+        match all {
+            "git -C /w/work rev-parse --show-toplevel" => rt.Ran { ok: true, out: "/w/work\n", err: "" }
+            "git -C /w/work check-ref-format --branch x" => rt.Ran { ok: true, out: "x\n", err: "" }
+            "git -C /w/work show-ref --verify --quiet refs/heads/x" => rt.Ran { ok: false, out: "", err: "" }
+            "git -C /w/work worktree add -b x /w/work.worktrees/x" => rt.Ran { ok: true, out: "", err: "" }
+            _ => rt.Ran { ok: false, out: "", err: "not recorded: $all" }
+        }
+    }
+}
+
+/// A helper makes a working tree.
+fn Play.makes_worktree(mut p: Play, inside: bool) {
+    let (who, id, task) = p.away()
+    let done: Result<str, protocol.RpcError> = .Ok("")
+    provide { rt.Still, rt.Holds(p.files.all) } { provide { Git.Worktrees(inside) } {
+        if task is .Worktree { cwd, name } {
+            match try { agent.open_worktree(server.folder.folder_of(cwd) catch { e => agent.never(e.message) }, name)? } {
+                .Ok(w) => done = .Ok(serde.encode(w.at))
+                .Err(e) => done = .Err(protocol.RpcError.failed("${e.text()}."))
+            }
+        } else { agent.never<()>("no working tree is asked for") }
+    } }
+    p.replies(who, id, done)
+}
+
+fn Play.sessions(mut p: Play, f: u64) -> Vec<protocol.SessionEntry> {
+    let n = p.send(f, "session.list", serde.obj([("cwd", serde.string(""))]))
+    p.lists()
+    let said = p.answer(f, n) catch { e => agent.never(e.message) }
+    (serde.from_value<protocol.SessionList>(said) catch { e => agent.never<protocol.SessionList>(serde.text(e)) }).sessions
+}
+
+fn Play.entry(mut p: Play, f: u64, id: str) -> protocol.SessionEntry {
+    for s in p.sessions(f) { if s.id == id { return s.clone() } }
+    agent.never("it isn't listed")
+}
+
+fn Play.new_session(p: Play) -> protocol.OpenSession { protocol.OpenSession { cwd: WORK, env: p.vars() } }
+fn Play.again(p: Play, id: str) -> protocol.OpenSession { protocol.OpenSession { resume: id.clone(), env: p.vars() } }
+
+fn Play.open_as(mut p: Play, f: u64, o: protocol.OpenSession) -> protocol.Opened {
+    serde.from_value<protocol.Opened>(p.ok(f, "session.open", serde.to_value(o))) catch { e => agent.never(serde.text(e)) }
+}
+
+fn Play.open(mut p: Play, f: u64, o: protocol.OpenSession) -> str { p.open_as(f, o).session }
+
+/// Opens it, has its engine say that it is ready, and waits for that.
+fn Play.begin(mut p: Play, f: u64, o: protocol.OpenSession) -> str {
+    let id = p.open(f, o)
+    p.emit(id, .Ready { model: "claude-sonnet-4.5", effort: "", cwd: WORK, resumed: o.resume != "", mode: .Chat, permissions: .Ask, lent: [] })
+    p.ready(f)
+    id
+}
+
+fn Play.command(mut p: Play, f: u64, session: str, c: protocol.Command) {
+    let params = c.to_params()
+    serde.put_key(mut params.1, "session", serde.string(session))
+    let _ = p.ok(f, "session.${params.0}", params.1)
+}
+
+fn Play.say(mut p: Play, f: u64, session: str, text: str) { p.command(f, session, .Prompt { text: text.clone(), queue: false }) }
+
+fn Play.leave(mut p: Play, f: u64, session: str) { let _ = p.ok(f, "session.leave", serde.obj([("session", serde.string(session))])) }
+fn Play.close(mut p: Play, f: u64, session: str) { let _ = p.ok(f, "session.close", serde.obj([("session", serde.string(session))])) }
+
+/// Stops the server as a window does.
+fn Play.end(mut p: Play, f: u64) {
+    let done = p.ok(f, "server.stop", serde.obj([("force", serde.flag(true))]))
+    assert done.flag("stopped") && p.hub.stopping
+}
+
+// ── Engines ──
+
+/// The engine of a session reports this.
+fn Play.happened(mut p: Play, session: str, what: protocol.Happened) {
+    let _ = p.step(.Hear(.Happened { session: session.clone(), h: what.clone() }))
+}
+
+fn Play.emit(mut p: Play, session: str, e: protocol.Event) { p.happened(session, protocol.Happened.of(e.clone())) }
+
+/// The engine of a session is over.
+fn Play.ended(mut p: Play, session: str) { let _ = p.step(.Hear(.Ended { session: session.clone() })) }
+
+/// The commands that the engine of a session was given since the last look.
+fn Play.given(mut p: Play, session: str) -> Vec<protocol.Command> {
+    let out: Vec<protocol.Command> = []
+    for _ in 0..p.orders.len() {
+        let .Some(o) = p.orders.pop_front() else { break }
+        match move o {
+            .Give { session: s, peer, c } => if s == session { out.push(c.clone()) } else { p.orders.push_back(.Give { session: s, peer, c }) }
+            .Order { session: s, c } => if s == session { out.push(c.clone()) } else { p.orders.push_back(.Order { session: s, c }) }
+            other => p.orders.push_back(move other)
+        }
+    }
+    out
+}
+
+/// Whether its engine was told to end once it did all that it was told before.
+fn Play.leaves(mut p: Play, session: str) -> bool {
+    let told = false
+    for _ in 0..p.orders.len() {
+        let .Some(o) = p.orders.pop_front() else { break }
+        if o is .Leave { session: s } && s == session { told = true }
+        p.orders.push_back(move o)
+    }
+    told
+}

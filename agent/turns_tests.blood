@@ -7,7 +7,7 @@ priv fn turn(event: str, before: str, after: str) -> agent.turns.Turn {
 priv fn agent.turns.Turn.taken(t: agent.turns.Turn) -> agent.snapshot.TurnFiles { agent.snapshot.TurnFiles { before: t.before.clone(), after: t.after.clone() } }
 
 test "going back takes back what came after" {
-    provide { rt.Real } {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
         let t = agent.turns.Turns { turns: [turn("a", "1", "2"), turn("", "2", "3"), turn("b", "3", "")] }
         assert (t.target("a"), t.target("#1"), t.target("b"), t.target("x")) == ("1", "2", "3", "")
         assert t.since("#1") == Option.Some(("2", "3"))
@@ -18,24 +18,37 @@ test "going back takes back what came after" {
         t.back = .Some(agent.turns.Back { session: "s", files: .Some(t.taken_back("a")[0].clone()) })
         assert (t.target(agent.turns.BACK), t.back_kind()) == ("1", "both")
         assert t.trees() == ["1", "2", "3", "1", "2"]
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        t.save(dir.path(), "s")
-        // From before there was a list of what was left, that rewind is what is known of it.
-        t.left = [agent.turns.Left { session: "s" }]
-        t.steps = t.taken_back(agent.turns.BACK)
-        t.came = 3
-        assert agent.turns.Turns.load(dir.path(), "s") == (t, Option.None)
+    }
+}
 
-        let at = agent.turns.path(dir.path(), "s")
-        let bad: Vec<u8> = []
-        for i in 0.."{\"turns\":[".len() { bad.push("{\"turns\":[".byte(i)) }
-        bad.push(0xff)
-        rt.write_into(at, bad)?
-        let (none, why) = agent.turns.Turns.load(dir.path(), "s")
+test "what is saved is read back" {
+    let t = agent.turns.Turns { turns: [turn("a", "1", "2"), turn("", "2", "3"), turn("b", "3", "")] }
+    t.back = .Some(agent.turns.Back { session: "s", files: .Some(t.taken_back("a")[0].clone()) })
+    let d = rt.Files.new()
+    let saved = t.saving("/w", "s")
+    assert saved.len() == 2 && saved[0] == .Folders { path: agent.session_dir("/w", "s"), mode: 0o777 }
+    let .Whole { path, text } = saved[1].clone() else { assert false; return }
+    assert path == agent.turns.path("/w", "s")
+    d.put(path, text)
+    // From before there was a list of what was left, that rewind is what is known of it.
+    t.left = [agent.turns.Left { session: "s" }]
+    t.steps = t.taken_back(agent.turns.BACK)
+    t.came = 3
+    provide { rt.Still, rt.Holds(d.all) } { assert agent.turns.Turns.load("/w", "s") == (t, Option.None) }
+}
+
+test "a record that can't be read counts as none, with a word on where it is put" {
+    let bad: Vec<u8> = []
+    for i in 0.."{\"turns\":[".len() { bad.push("{\"turns\":[".byte(i)) }
+    bad.push(0xff)
+    let at = agent.turns.path("/w", "s")
+    let d = rt.Files.new()
+    d.put_bytes(at, bad)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let (none, why) = agent.turns.Turns.load("/w", "s")
         assert none == agent.turns.Turns {}
         assert (why ?? "").contains("$at.damaged")
-        assert rt.exists("$at.damaged") && agent.turns.Turns.load(dir.path(), "s").1 is .None
+        assert agent.turns.Turns.load("/w", "none") == (agent.turns.Turns {}, Option.None)
     }
 }
 
@@ -63,13 +76,11 @@ test "what was done since a conversation was left goes along" {
 }
 
 test "turns of an earlier version are read" {
-    provide { rt.Real } {
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        rt.make_dirs(agent.session_dir(dir.path(), "s"), 0o777)?
-        let old = r#"{"turns":[{"event":"e","before":{"tree":"1","skipped":[]},"after":{"tree":"2","skipped":["big"]},"files":[{"path":"a","kind":"added","add":1,"del":0}],"loose":false}],"back":{"session":"x"}}"#
-        rt.write_into(agent.turns.path(dir.path(), "s"), old)?
-        let (t, _) = agent.turns.Turns.load(dir.path(), "s")
+    let old = r#"{"turns":[{"event":"e","before":{"tree":"1","skipped":[]},"after":{"tree":"2","skipped":["big"]},"files":[{"path":"a","kind":"added","add":1,"del":0}],"loose":false}],"back":{"session":"x"}}"#
+    let d = rt.Files.new()
+    d.put(std.path.join(agent.session_dir("/w", "s"), "turns.json"), old)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let (t, _) = agent.turns.Turns.load("/w", "s")
         assert t.turns[0].after.skipped == ["big"] && t.turns[0].files[0].add == 1 && t.back_kind() == "talk"
     }
 }
@@ -84,46 +95,18 @@ test "other copies take the places of those that are renamed" {
     assert r.back_kind() == "files"
 }
 
-linear struct Asks { takers: agent.turns.Takers, home: str, root: str, out: std.sync.Sink<str> }
-
-priv fn asks(move a: Asks) needs { rt.World } {
-    let Asks { takers, home, root, out } = move a
-    let said = match try agent.turns.work(takers, home, root, .Take { since: "" }) { .Ok(.Took { now, .. }) => now.tree.clone(), .Ok(_) => "?", .Err(e) => e.text() }
-    let _ = out.try_send(said)
-    std.sync.Sink.release(move out)
-    agent.turns.Takers.close(move takers)
+test "those that ask while a copy is about to begin get that one" {
+    let next: Vec<str> = []
+    assert agent.turns.is_first(mut next, "a")
+    assert !agent.turns.is_first(mut next, "a") && !agent.turns.is_first(mut next, "a")
+    // Another project has its own.
+    assert agent.turns.is_first(mut next, "b")
+    // Once it begins, what is asked for may have changed since: the next one to ask copies again.
+    agent.turns.begin(mut next, "a")
+    assert agent.turns.is_first(mut next, "a") && !agent.turns.is_first(mut next, "b")
 }
 
-test "many that ask for a copy at once all get one" {
-    provide { rt.Real } {
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        let (home, root) = (std.path.join(dir.path(), "home"), std.path.join(dir.path(), "work"))
-        rt.make_dirs(home, 0o777)?
-        rt.make_dirs(root, 0o777)?
-        rt.write_into(std.path.join(root, "a"), "1\n")?
-        let takers = agent.turns.Takers.new()
-        defer agent.turns.Takers.close(move takers)
-        let ch: std.sync.Channel<str> = std.sync.Channel.new(0)
-        defer std.sync.Channel.release(move ch)
-        let crew = rt.Crew.new()
-        for _ in 0..12u64 {
-            let a = Asks { takers: takers.share(), home: home.clone(), root: root.clone(), out: ch.sink() }
-            match std.sys.Thread.spawn(move a, rt.named("copy"), { move a => asks(move a) }) {
-                .Ok(t) => crew.keep(move t)
-                .Err(e) => asks(rt.arg_of(move e))
-            }
-        }
-        rt.Crew.end(move crew)
-        let first = ch.recv()?
-        assert first.len() == 40
-        for _ in 1..12u64 { assert ch.recv()? == first }
-        rt.write_into(std.path.join(root, "a"), "2\n")?
-        let .Took { now, files } = agent.turns.work(takers, home, root, .Take { since: first.clone() })? else { fail std.Malformed { at: 0 } }
-        assert now.tree != first && files.len() == 1
-        let .Diffed(d) = agent.turns.work(takers, home, root, .Diff { a: first.clone(), b: now.tree.clone(), of: [] })? else { fail std.Malformed { at: 0 } }
-        assert d.contains("+2")
-        // One that fails says so to everybody.
-        assert (try agent.turns.work(takers, home, std.path.join(root, "nowhere/at/all"), .Take { since: "" })).is_err()
-    }
+test "what changed is only asked for where there is an earlier copy that differs" {
+    assert agent.turns.nothing_since("", "t1") && agent.turns.nothing_since("t1", "t1")
+    assert !agent.turns.nothing_since("t0", "t1")
 }

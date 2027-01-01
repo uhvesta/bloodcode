@@ -90,7 +90,7 @@ fn gh_some(env: Map<str, str>, args: Vec<str>, what: str) -> std.json.Value need
     said_in(out.out)?
 }
 
-priv fn asks_gh(env: Map<str, str>, args: Vec<str>, input: str) -> rt.Ran needs { rt.World } fails { protocol.RpcError } {
+fn asks_gh(env: Map<str, str>, args: Vec<str>, input: str) -> rt.Ran needs { rt.World } fails { protocol.RpcError } {
     let all: Vec<str> = ["api"]
     let far = ""
     for i in 0..args.len() {
@@ -127,7 +127,7 @@ priv fn state_of(v: std.json.Value) -> str {
 }
 
 /// A pull request as GitHub has it now.
-priv fn look_up(env: Map<str, str>, url: str) -> (str, u64, std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+fn look_up(env: Map<str, str>, url: str) -> (str, u64, std.json.Value) needs { rt.World } fails { protocol.RpcError } {
     let .Some((repo, n)) = protocol.pull_of(url) else { fail protocol.RpcError.bad("\"$url\" isn't a pull request on GitHub.") }
     let v = gh_json(env, ["repos/$repo/pulls/$n"], "", "pull request $repo#$n")?
     (repo, n, v)
@@ -140,14 +140,20 @@ fn kept_pull(home: str, repo: str, n: u64) -> str { std.path.join(home, "pulls/$
 const FRESH: u64 = 60_000
 
 /// Reads a pull request, from what is kept of it unless `again`.
-fn read(shelf: server.Shelf, home: str, env: Map<str, str>, url: str, again: bool) -> protocol.Pulled needs { rt.World } fails { protocol.RpcError } {
+fn read(shelf: server.Shelf, home: str, env: Map<str, str>, url: str, again: bool) -> protocol.Pulled needs { server.Served } fails { protocol.RpcError } {
     if !again && protocol.pull_of(url) is .Some((repo, n)) && was_read(home, repo, n) is .Some(p) { return p }
     let (repo, n, v) = look_up(env, url)?
     // What was said there comes along. Without that it can be read as well.
     let said = std.sys.Thread.spawn((env.clone(), "$repo#$n"), rt.named("talk"), { move of => server.talk.talk(of.0, of.1) ?? protocol.PullTalk {} })
     let diff = try changes(env, repo, n)
     let talk = match said { .Ok(t) => std.sys.Thread.join(move t), .Err(_) => protocol.PullTalk {} }
-    let diff = diff?
+    taken(shelf, home, env, url, repo, n, v, diff?, move talk)?
+}
+
+/// Puts together a pull request as GitHub has it (`v`), its changes and what was said there, and
+/// keeps that.
+fn taken(shelf: server.Shelf, home: str, env: Map<str, str>, url: str, repo: str, n: u64, v: std.json.Value, whole: str, move talk: protocol.PullTalk) -> protocol.Pulled needs { server.Served } fails { protocol.RpcError } {
+    let diff = whole.clone()
     if diff.len() > MOST_DIFF { diff = diff[0..diff.floor_char_boundary(MOST_DIFF)].clone() }
     let title = text.one_line(v.text("title"))
     // Without its commits it can be read as well.
@@ -234,8 +240,13 @@ priv fn commit(c: std.json.Value) -> protocol.Commit {
 
 /// The user's own pull requests that are open, and those of others that wait for them.
 fn list(env: Map<str, str>) -> protocol.PullList needs { rt.World } fails { protocol.RpcError } {
-    let out = protocol.PullList {}
     let (all, trouble) = server.waiting.ask(env, [], ["asked", "assigned", "team"], [])?
+    listed(all, trouble)?
+}
+
+/// Those of an answer, each with whose it is.
+fn listed(all: Vec<protocol.ReviewEntry>, trouble: str) -> protocol.PullList fails { protocol.RpcError } {
+    let out = protocol.PullList {}
     if all.is_empty() && trouble != "" { fail failed(trouble) }
     for w in all {
         let p = protocol.PullEntry { name: w.pull.name.clone(), title: w.pull.title.clone(), by: w.pull.by.clone(), draft: w.pull.state is .Draft, ago: w.ago, why: w.why }
@@ -486,7 +497,7 @@ fn file_at(env: Map<str, str>, name: str, path: str, at: str) -> str needs { rt.
 }
 
 /// The pull request that a session is about. A copy of a session is about the same.
-fn pull_for(shelf: server.Shelf, home: str, session: str) -> Option<protocol.PullOf> needs { rt.World } {
+fn pull_for(shelf: server.Shelf, home: str, session: str) -> Option<protocol.PullOf> needs { server.Served } {
     let id = session.clone()
     for _ in 0..50 {
         if shelf.about(home, id).pull is .Some(p) { return .Some(p) }
@@ -569,15 +580,9 @@ enum server.PullJob {
     Do { who: u64, id: std.json.Value, name: str, session: str, cwd: str, env: Map<str, str>, pull: protocol.PullOf, words: str, threads: Vec<(protocol.Thread, str)>, verdict: Option<protocol.PullVerdict> }
 }
 
-priv fn answers(notes: std.sync.Sink<server.Note>, who: u64, id: std.json.Value, move v: std.json.Value) { let _ = notes.send(.Say { who, line: server.reply_of(id, .Ok(v)) }) }
-
-fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: std.sync.Sink<server.Note>) needs { rt.World } {
+fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: std.sync.Sink<server.Note>) needs { server.Served } {
     match j {
-        .CheckOut { ticket, env, url } => {
-            let here = if protocol.pull_of(url) is .Some((repo, n)) { server.prs.code_for(home, env, "$repo#$n") } else { Option<(str, protocol.PullOf)>.None }
-            let got = if protocol.local_of(url) is .Some(_) { try server.prs.check_out(home, env, url) } else { try { here ?? check_out(home, env, url)? } }
-            let _ = notes.send(.Pull(.Ready { ticket, got }))
-        }
+        .CheckOut { ticket, env, url } => { let _ = notes.send(.Pull(.Ready { ticket, got: try fetched(home, env, url) })) }
         .Chain { env, of } => {
             let out: Vec<(str, Vec<protocol.Pull>)> = []
             let known: Map<str, protocol.Pull> = Map.new()
@@ -597,34 +602,57 @@ fn server.PullJob.run(j: server.PullJob, shelf: server.Shelf, home: str, notes: 
         // Without an answer it shows what was known before, and is asked again later.
         .Look { session, env, pull } => if (try look(env, pull)) is .Ok(pull) { let _ = notes.send(.Pull(.Seen { session: session.clone(), pull, hears: "" })) }
         .Do { who, id, name, session, cwd, env, pull, words, threads, verdict } => {
-            try {
+            let done: Result<Vec<server.Note>, protocol.RpcError> = try {
                 if name == "post" {
-                    // They are about the commit that their writer read.
-                    let at = pull.clone()
-                    let goes = threads.clone()
-                    if cwd == "" {
-                        let now = read(shelf, home, env, pull.name, false)?
-                        if pull.head != "" && pull.head != now.head { fail failed("There are new commits since you looked at it. See what is new, then send your review.") }
-                        at.head = now.head.clone()
-                        goes = placed(now.diff, threads)?
-                    }
-                    let url = post(env, at, words, goes, verdict)?
-                    answers(notes, who, id, serde.obj([("url", serde.string(url))]))
-                    let _ = notes.send(.Posted { session: session.clone(), ids: threads.map({ t => t.0.id }), judged: if verdict is .Some(v) { .Some((pull.name.clone(), v, words.clone())) } else { .None } })
-                    return
-                }
-                let now = if name == "look" { look(env, pull)? } else { update(env, cwd, pull)? }
-                let hears = ""
-                if name == "update" && now.head != pull.head {
+                    // Without a checkout its writer saw it as it was read.
+                    let seen: Option<protocol.Pulled> = if cwd == "" { .Some(read(shelf, home, env, pull.name, false)?) } else { .None }
+                    posted(env, who, id, session, pull, words, threads, verdict, seen)?
+                } else {
+                    let (out, moved) = brought(env, who, id, name, session, cwd, pull)?
                     // What is kept of its diff is an old one now.
-                    let _ = try read(shelf, home, env, pull.name, true)
-                    hears = "The pull request has new commits, and the checkout is at ${if now.head.len() >= 9 { now.head[0..9].clone() } else { now.head.clone() }} now."
+                    if moved { let _ = try read(shelf, home, env, pull.name, true) }
+                    out
                 }
-                answers(notes, who, id, serde.obj([("pull", serde.to_value(now))]))
-                let _ = notes.send(.Pull(.Seen { session: session.clone(), pull: now, hears }))
-            } catch { e => { let _ = notes.send(.Say { who, line: server.reply_of(id, .Err(e)) }) } }
+            }
+            match move done {
+                .Ok(all) => for n in move all { let _ = notes.send(move n) }
+                .Err(e) => { let _ = notes.send(.Say { who, line: server.reply_of(id, .Err(e)) }) }
+            }
         }
     }
+}
+
+/// Where a new session about `url` works: a checkout that is there for its page, or one made for it.
+fn fetched(home: str, env: Map<str, str>, url: str) -> (str, protocol.PullOf) needs { rt.World } fails { protocol.RpcError } {
+    if protocol.local_of(url) is .Some(_) { return server.prs.check_out(home, env, url)? }
+    if protocol.pull_of(url) is .Some((repo, n)) && server.prs.code_for(home, env, "$repo#$n") is .Some(there) { return there }
+    check_out(home, env, url)?
+}
+
+priv fn answer(who: u64, id: std.json.Value, move v: std.json.Value) -> server.Note { .Say { who, line: server.reply_of(id, .Ok(v)) } }
+
+/// Posts what was agreed to, and says what the hub hears of it. `seen` is the pull request as its
+/// writer read it, where no checkout says which commit they saw.
+fn posted(env: Map<str, str>, who: u64, id: std.json.Value, session: str, pull: protocol.PullOf, words: str, threads: Vec<(protocol.Thread, str)>, verdict: Option<protocol.PullVerdict>, seen: Option<protocol.Pulled>) -> Vec<server.Note> needs { rt.World } fails { protocol.RpcError } {
+    // They are about the commit that their writer read.
+    let at = pull.clone()
+    let goes = threads.clone()
+    if seen is .Some(now) {
+        if pull.head != "" && pull.head != now.head { fail failed("There are new commits since you looked at it. See what is new, then send your review.") }
+        at.head = now.head.clone()
+        goes = placed(now.diff, threads)?
+    }
+    let url = post(env, at, words, goes, verdict)?
+    [answer(who, id, serde.obj([("url", serde.string(url))])), .Posted { session: session.clone(), ids: threads.map({ t => t.0.id }), judged: if verdict is .Some(v) { .Some((pull.name.clone(), v, words.clone())) } else { .None } }]
+}
+
+/// Looks at the pull request of a session, or brings its checkout there. Gives what the hub hears of
+/// it, and whether the checkout has other commits now.
+fn brought(env: Map<str, str>, who: u64, id: std.json.Value, name: str, session: str, cwd: str, pull: protocol.PullOf) -> (Vec<server.Note>, bool) needs { rt.World } fails { protocol.RpcError } {
+    let now = if name == "look" { look(env, pull)? } else { update(env, cwd, pull)? }
+    let moved = name == "update" && now.head != pull.head
+    let hears = if moved { "The pull request has new commits, and the checkout is at ${if now.head.len() >= 9 { now.head[0..9].clone() } else { now.head.clone() }} now." } else { "" }
+    ([answer(who, id, serde.obj([("pull", serde.to_value(now))])), .Pull(.Seen { session: session.clone(), pull: now, hears })], moved)
 }
 
 /// Checks out what a new session is about, and opens it then.
@@ -635,7 +663,7 @@ fn server.Hub.open_pull(mut h: server.Hub, peer: u64, id: std.json.Value, o: pro
     h.help(.Pull(.CheckOut { ticket, env: h.env_of(o), url: o.pull.clone() }))
 }
 
-fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { rt.World } {
+fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { server.Starts, server.Served } {
     match p {
         .Ready { ticket, got } => {
             let .Some((peer, id, o)) = h.pulls.waiting.remove(ticket) else { return }
@@ -644,17 +672,17 @@ fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { rt.World } {
                 .Ok((at, p)) => {
                     if !h.peers.has(peer) {
                         if p.is_local() { return }
-                        server.prs.drop_code(h.s.home, at)
+                        h.post.push_back(.DropCode { at: at.clone() })
                         return
                     }
-                    h.begin_with(peer, id, protocol.OpenSession { cwd: at.clone(), ..o }, .Some(p.clone()))
+                    h.begin_with(peer, id, protocol.OpenSession { cwd: at.clone(), ..o }, .Some(p.clone()), .None)
                 }
             }
         }
         .Chained(all) => h.chained(all)
         .Seen { session, pull, hears } => {
             if pull_for(h.shelf, h.s.home, session) != .Some(pull.clone()) {
-                let _ = try server.tree.set_pull(h.shelf, h.s.home, session, pull)
+                if (try server.tree.set_pull(h.shelf, h.s.home, session, pull)) is .Ok(about) { h.writes_about(session, about) }
                 h.publish(session, protocol.Happened.of(.Pull { pull: pull.clone() }))
             }
             if hears != "" { h.tell(session, .Heard { text: hears.clone() }) }
@@ -663,16 +691,16 @@ fn server.Hub.pulled(mut h: server.Hub, p: server.Pull) needs { rt.World } {
 }
 
 /// Where a session works and what it is about.
-priv fn server.Hub.about_pull(h: server.Hub, session: str) -> (str, protocol.PullOf, Map<str, str>) needs { rt.World } fails { protocol.RpcError } {
+priv fn server.Hub.about_pull(h: server.Hub, session: str) -> (str, protocol.PullOf, Map<str, str>) needs { server.Served } fails { protocol.RpcError } {
     let none = "This chat isn't about a pull request. /pr LINK starts one that is."
     let pull = pull_for(h.shelf, h.s.home, session) ?? fail failed(none)
-    if h.at(session) is .Some(i) { return (h.live[i].cwd.clone(), pull, h.env_of_live(i).to_owned()) }
+    if h.at(session) is .Some(i) { return (h.live[i].story.cwd.clone(), pull, h.env_of_live(i).to_owned()) }
     let s = agent.load_session(h.s.home, session) ?? fail failed(none)
     (s.cwd.clone(), pull, h.env.clone())
 }
 
 /// Looks whether those that somebody watches have something new, though not all the time.
-fn server.Hub.look_at_pulls(mut h: server.Hub) needs { rt.World } {
+fn server.Hub.look_at_pulls(mut h: server.Hub) needs { server.Served } {
     for s in h.pulls.looked.keys() { if !h.is_live(s) { let _ = h.pulls.looked.remove(s) } }
     let due: Vec<str> = []
     for s in h.pulls.looked.keys() { if h.is_watched(s) && h.pulls.looked.lookup(s) is .Some(at) && std.sys.Clock.now() > at + LOOK_AGAIN { due.push(s.clone()) } }
@@ -680,7 +708,7 @@ fn server.Hub.look_at_pulls(mut h: server.Hub) needs { rt.World } {
 }
 
 /// Looks what is new about the pull request of an open session, if it has one.
-fn server.Hub.look_at_pull(mut h: server.Hub, session: str) needs { rt.World } {
+fn server.Hub.look_at_pull(mut h: server.Hub, session: str) needs { server.Served } {
     let .Ok((_, pull, env)) = try h.about_pull(session) else { return }
     h.pulls.looked.insert(session.clone(), std.sys.Clock.now())
     h.help(.Pull(.Look { session: session.clone(), env, pull }))
@@ -693,7 +721,7 @@ priv fn wanted_notes(p: std.json.Value) -> Vec<protocol.PullNote> fails { protoc
 }
 
 /// Posts on one that no chat has to be about, with what its user came to if they say so.
-fn server.Hub.post_on(mut h: server.Hub, peer: u64, id: std.json.Value, name: str, session: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+fn server.Hub.post_on(mut h: server.Hub, peer: u64, id: std.json.Value, name: str, session: str, p: std.json.Value) needs { server.Served } fails { protocol.RpcError } {
     if protocol.local_of(name) is .Some(_) { fail failed("It is on this computer alone, so there is nowhere to post.") }
     let verdict: Option<protocol.PullVerdict> = if p.under("verdict") is .Null { .None } else { .Some(serde.from_value<protocol.PullVerdict>(p.under("verdict")) catch { e => fail protocol.RpcError.bad("pull.post: \"verdict\": ${serde.text(e)}.") }) }
     let threads = h.threads_for(session, wanted_notes(p)?)?
@@ -702,12 +730,12 @@ fn server.Hub.post_on(mut h: server.Hub, peer: u64, id: std.json.Value, name: st
 }
 
 /// What `pull.NAME` does with the pull request of a session.
-fn server.Hub.with_pull(mut h: server.Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+fn server.Hub.with_pull(mut h: server.Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { server.Served } fails { protocol.RpcError } {
     let session = p.text("session").to_owned()
     let (cwd, pull, env) = h.about_pull(session)?
     let threads: Vec<(protocol.Thread, str)> = []
     if name == "post" { threads = h.threads_for(session, wanted_notes(p)?)? }
-    if name == "update" && h.at(session) is .Some(i) && h.live[i].working() { fail failed("The agent is working in the checkout. Update once it is done.") }
+    if name == "update" && h.at(session) is .Some(i) && h.live[i].story.working() { fail failed("The agent is working in the checkout. Update once it is done.") }
     let .Some(who) = h.who_is(peer) else { return }
     h.help(.Pull(.Do { who, id: id.clone(), name: name.clone(), session, cwd, env, pull, words: p.text("text").to_owned(), threads, verdict: .None }))
 }

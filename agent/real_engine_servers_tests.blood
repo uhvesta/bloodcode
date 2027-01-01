@@ -1,0 +1,401 @@
+/// The lines of the engine's own thread about MCP servers, rests, the warm cache and questions on the
+/// side. Most are held on an engine whose methods are called one by one, so nothing goes by the clock
+/// or by which thread comes first.
+namespace agent.real.engine
+
+/// An engine that is on no runtime, and what it tells.
+priv linear struct Bench {
+    e: agent.engine.Engine
+    told: rt.Mail<agent.Report>
+    common: agent.Common
+    me: str
+}
+
+priv fn Bench.new(how: agent.Start) -> Bench needs { rt.World } {
+    let told: rt.Mail<agent.Report> = rt.Mail.new()
+    let common = agent.Common.staying(60 * rt.SECOND)
+    let b = match try agent.begun(how) { .Ok(b) => move b, .Err(why) => agent.never(why.why) }
+    let e = agent.engine.Engine.new(b, common.share(), rt.Mail.new<agent.engine.Said>(), told.sink())
+    let me = e.core.session.clone()
+    Bench { e, told: move told, common: move common, me }
+}
+
+priv fn Bench.end(move b: Bench) needs { rt.World } {
+    let Bench { e, told, common, me: _ } = move b
+    agent.engine.Engine.give_up(move e)
+    for _ in rt.Mail.close(move told) {}
+    agent.Common.end(move common)
+}
+
+/// What it told since this was last asked.
+priv fn Bench.events(mut b: Bench) -> Vec<protocol.Event> {
+    let out: Vec<protocol.Event> = []
+    while move b.told.ready() is .Some(r) { if r is .Happened { h, .. } { out.push(h.event.clone()) } }
+    out
+}
+
+/// Takes what comes to it until it told what `fits` holds for.
+priv fn Bench.until(mut b: Bench, what: str, fits: protocol.Event -> bool) needs { rt.World } {
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    let seen = ""
+    loop {
+        let now = b.events()
+        for v in now { seen.push(serde.encode(v)) }
+        if now.any({ v => fits(v) }) { return }
+        match move b.e.mail.next(.Some(until)) {
+            .Some(m) => b.e.take(move m)
+            .None => { assert (what.clone(), seen.clone()) == ("", "") }
+        }
+    }
+}
+
+/// How many tokens the model read for this kind of use.
+priv fn Bench.read(mut b: Bench, of: str) -> u64 needs { rt.World } {
+    let _ = b.events()
+    b.e.command(.Usage)
+    for v in b.events() { if v is .Spending { spending } { return serde.to_value(spending).under("session").under(of).num("input") } }
+    agent.never("the spending never came")
+}
+
+/// On a runtime, with its session open there.
+priv fn Bench.opened(mut b: Bench) needs { rt.World } {
+    b.place()
+    b.e.open(b.me.clone(), false)
+    let until = std.sys.Clock.now() + 10 * rt.SECOND
+    while b.e.sessions.is_empty() {
+        match move b.e.mail.next(.Some(until)) {
+            .Some(m) => b.e.take(move m)
+            .None => { agent.never<()>("it never opened") }
+        }
+    }
+}
+
+priv fn Bench.place(mut b: Bench) needs { rt.World } {
+    match try b.common.runtimes.place(b.me, b.e.on) {
+        .Ok(lease) => b.e.take_place(move lease)
+        .Err(why) => { agent.never<()>(why.text) }
+    }
+}
+
+priv fn Bench.runtime_nr(b: Bench) -> u64 { if b.e.runtime is .Some(l) { l.nr } else { 0 } }
+
+/// A question on the side of `who`, as the core asks it.
+priv fn aside(who: str) -> agent.Outgoing { agent.Outgoing { method: "session.ui.ephemeralQuery", params: serde.obj([("sessionId", serde.string(who)), ("question", serde.string("why though?"))]), ask: .Aside { question: "why though?" } } }
+
+priv fn used() -> std.json.Value { serde.obj([("model", serde.string("scripted")), ("inputTokens", serde.num(100)), ("outputTokens", serde.num(10)), ("cacheReadTokens", serde.num(8900)), ("cacheWriteTokens", serde.num(0)), ("duration", serde.num(0))]) }
+
+priv fn one_server(who: str) -> Vec<(str, Vec<agent.Served>)> { [(who.clone(), [agent.Served { name: "sums" }].to_vec())] }
+
+test "an engine hears what comes of its servers, its timers and its cache, and what it is told meanwhile" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = start_in(t.path())?
+        let home = t.join("home")?
+        rt.write_into(std.path.join(home, "cache.toml"), "[models.\"script*\"]\nlasts = \"2s\"\nbefore = \"1s\"\n")?
+        let config = agent.text_of_file(std.path.join(home, "config.json")) ?? ""
+        let b = Bench.new(start)
+        defer Bench.end(move b)
+        let me = b.me.clone()
+
+        // The list of models never came: the session goes on without the sizes.
+        assert b.e.core.profile is .None
+        b.e.want_sizes = [(me.clone(), 0u64)]
+        b.e.run()
+        assert b.e.core.profile is .Some(_) && b.e.want_sizes.is_empty()
+
+        // A call that waits for its server is shown to wait, and what can't be called off is said.
+        b.e.serves.push(agent.engine.Serve { who: me.clone(), call: "1", label: "sums/add" })
+        let _ = b.events()
+        b.e.take(agent.engine.Said.server(me, .Waits { call: "1", text: "sums is starting" }))
+        assert b.events().any { v => v is .ToolOutput { id, text: said } && id == "1" && said == "sums is starting\n" }
+        b.e.take(agent.engine.Said.serves(me, "1"))
+        assert b.events().any { v => v is .Note { text: said } && said.starts_with("sums/add can't be called off") }
+        // One that nobody waits for any more gets no answer, whenever the runtime asks for it.
+        b.e.leave_served(me)
+        b.e.take(agent.engine.Said.served(me, "1", agent.serving.Given.told("five")))
+        assert b.e.serves.is_empty() && b.e.tools.early.is_empty()
+
+        // It is time to keep the cache, and the session rests: it is opened again first.
+        assert agent.engine.warm_settings(mut b.e.warmth, home, .Some(true)) is .None
+        b.e.warmth.heard("assistant.usage", "u1", used(), true, 0, 0)
+        b.e.warmth.heard("assistant.message", "a1", serde.obj([]), true, 0, 0)
+        b.e.rests.away.insert(me.clone())
+        b.e.keep_warm()
+        assert b.e.rests.placing && b.e.warmth.waits
+        // Once it is open the request waits no longer, and a chat that was named before anything was
+        // said is named again.
+        b.e.core.named = true
+        b.e.core.title = "Plum"
+        b.e.is_awake(me.clone(), .Ok(copilot.nowhere()))
+        assert !b.e.warmth.waits
+        assert b.e.rests.calls.any { c => c.1.method == "session.name.set" }
+        // Keeping it warm was turned off meanwhile.
+        assert b.e.warmth.on
+        rt.write_into(std.path.join(home, "config.json"), config.replace("{", "{\"keep_warm\":false,"))?
+        b.e.keep_warm()
+        assert !b.e.warmth.on
+        // Servers were turned off elsewhere, and one that rests hears of it without waking.
+        b.e.rests.away.insert(me.clone())
+        rt.write_into(std.path.join(home, "config.json"), config.replace("{", "{\"mcp_off\":[\"sums\"],"))?
+        b.e.word(.Servers)
+        assert b.e.core.servers.off.has("sums")
+        let _ = b.e.rests.away.remove(me)
+        b.e.rests.calls = []
+        b.e.rests.placing = false
+
+        // What the model wrote of a call so far is passed on when its time is up.
+        b.e.writes.set(true)
+        let piece = serde.obj([("toolCallId", serde.string("w1")), ("toolName", serde.string("write")), ("inputDelta", serde.string("{\"pa"))])
+        let _ = b.events()
+        let _ = b.e.writes.sees(me, "assistant.tool_call_delta", piece, std.sys.Clock.now())
+        assert b.events().is_empty()
+        b.e.tell_pieces()
+        assert b.events().any { v => v is .Writing { piece: p, .. } && p == "{\"pa" }
+
+        // What reading the cache took is counted, and what a question in a copy took.
+        b.e.warmed(agent.engine.Warmed { ping: agent.warm.Ping { answer: "a1", model: "scripted" }, used: .Ok(used()), from: 0, wall: 0 })
+        assert b.read("warming") == 100
+        b.e.asked_beside(agent.engine.AskedAside { call: aside(me), got: .Ok(agent.warm.Asked { answer: "Because.", used: .Some(used()) }) })
+        assert b.read("talk") == 100
+
+        // While it is about to leave its runtime, what it was told waits.
+        b.e.core.ready = true
+        b.e.rests.asked = 1
+        b.e.after_renew = [.Rename { title: "Pears" }]
+        b.e.renew()
+        assert b.e.after_renew.len() == 1 && b.e.core.title == "Plum"
+        b.e.rests.asked = 0
+        b.e.renew()
+        assert b.e.after_renew.is_empty() && b.e.core.title == "Pears"
+
+        // With hooks gone, or another profile, its servers end, to begin anew.
+        b.e.serving = one_server(me)
+        b.e.outdated = true
+        // Nothing of the runtime is waited for, as the calls of this one have nowhere to go.
+        b.e.rests.asked = 0
+        b.e.offer_again()
+        assert b.e.serving.is_empty() && !b.e.outdated
+        b.e.serving = one_server(me)
+        b.e.change_profile(agent.FIRST)
+        assert b.e.serving.is_empty()
+
+        // After all that was ever said went through it, its thread is to end for another one.
+        b.e.heavy = .None
+        b.e.replied(me, agent.engine.CallFor { ask: .Other, whole: true }, .Ok(serde.none()))
+        assert b.e.heavy is .Some(_)
+    }
+}
+
+test "on a runtime, what can't be opened is said, one wake opens once, and a rest forgives it" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = start_in(t.path())?
+        rt.make_dirs(t.join("home/profiles")?, 0o755)?
+        rt.write_into(t.join("home/profiles/adds.md")?, "---\ntools: [bash, gone/add]\n---\nYou add.")?
+
+        // A profile that names a server which isn't set up.
+        let b = Bench.new(agent.Start { profile: "adds", ..start.clone() })
+        b.place()
+        b.e.open(b.me.clone(), false)
+        b.until("why it can't be opened") { v => v is .Error { text: said, .. } && said.contains("isn't set up") }
+        b.end()
+
+        let b = Bench.new(start)
+        let me = b.me.clone()
+        b.place()
+        b.e.rests.away.insert(me.clone())
+        b.e.wake(me.clone())
+        b.e.wake(me.clone())
+        assert b.e.openings.len() == 1
+        let until = std.sys.Clock.now() + 10 * rt.SECOND
+        while b.e.sessions.is_empty() {
+            match move b.e.mail.next(.Some(until)) {
+                .Some(m) => b.e.take(move m)
+                .None => { agent.never<()>("it never opened") }
+            }
+        }
+        // Without a copy that answers, the runtime is asked after all.
+        b.e.asked_beside(agent.engine.AskedAside { call: aside(me), got: .Err(agent.said("no copy")) })
+        b.until("the answer") { v => v is .Aside { answer, .. } && answer == "On the side." }
+        // Only the session itself is asked in a copy, not one of a sub-agent's.
+        b.e.core.limit = 100_000
+        b.e.core.context = agent.warm.FEWEST
+        assert !b.e.asks_beside("a sub-agent", aside(me))
+        assert b.e.asks_beside(me, aside(me))
+        b.until("the copy's answer") { v => v is .Aside { answer, .. } && answer == "I heard." }
+
+        // One that was on runtimes which ended has one for itself, until it rested.
+        for _ in 0..2 { b.e.common.runtimes.hurt(me) }
+        // As far as the core knows, its session never opened: it was not started.
+        b.e.core.ready = true
+        b.e.rests.asked = 0
+        b.e.rest_if_idle()
+        assert b.e.runtime is .None
+        let lease = match try b.common.runtimes.place(me, b.e.on) { .Ok(l) => move l, .Err(why) => agent.never(why.text) }
+        assert !lease.is_alone()
+        let _ = agent.Lease.release(move lease)
+        b.end()
+    }
+}
+
+test "a runtime that doesn't let go of a session gets no more of them" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = start_in(t.path())?
+        start.env.insert("PLAYED_DEAF", "1")
+        let b = Bench.new(start)
+        b.opened()
+        let was = b.runtime_nr()
+        // It waits as long as the runtime may take.
+        b.e.leave_runtime()
+        b.place()
+        assert b.runtime_nr() != was
+        b.end()
+    }
+}
+
+/// An MCP server with an `add` and so many tools beside it that a model looks them up. It writes its
+/// process to its first file, and each call to the second.
+priv fn server_script() -> str {
+    let tools: Vec<str> = []
+    for name in ["add", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"] { tools.push("{\"name\":\"$name\",\"description\":\"Adds what it has, in the way that is called $name.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}") }
+    let listed = "{\"tools\":[${std.text.join(tools, ",")}]}"
+    r#"echo $$ >> "$1"
+while read -r l; do
+    case $l in
+        *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+        *'"tools/list"'*) r='LISTED' ;;
+        *'"tools/call"'*) echo call >> "$2"; r='{"content":[{"type":"text","text":"five"}]}' ;;
+        *'"id"'*) r='{}' ;;
+        *) continue ;;
+    esac
+    id=${l#*\"id\":}
+    echo "{\"jsonrpc\":\"2.0\",\"id\":${id%%[,\}]*},\"result\":$r}"
+done"#.replace("LISTED", listed)
+}
+
+priv fn server(dir: str, name: str, env: (str, str)) -> std.json.Value needs { std.sys.Fs } {
+    let args = [std.path.join(dir, "server"), std.path.join(dir, "$name.ran"), std.path.join(dir, "$name.calls")].to_vec()
+    serde.obj([("command", serde.string("sh")), ("args", serde.texts(args)), ("env", serde.obj([(env.0.clone(), serde.string(env.1))]))])
+}
+
+priv fn written(dir: str, name: str) -> Vec<str> needs { std.sys.Fs } { [l.to_owned() for l in text.lines(agent.text_of_file(std.path.join(dir, name)) ?? "")] }
+
+/// How many of the processes that wrote themselves down are still there.
+priv fn alive(dir: str, name: str) -> u64 needs { rt.World } {
+    let n: u64 = 0
+    for pid in written(dir, name) {
+        let r = (rt.Program { args: ["kill", "-0", pid.clone()] }).run() catch { _ => return 99 }
+        if r.ok { n += 1 }
+    }
+    n
+}
+
+/// The call and the session of the sub-agent that was started last.
+priv fn Chat.last_child(c: Chat) -> (str, str) {
+    let out = ("", "")
+    for h in c.seen { if h.event is .Child { call, child, .. } { out = (call.clone(), child.clone()) } }
+    assert out.0 != ""
+    out
+}
+
+/// Waits until it is known what the server has.
+priv fn Chat.knows(mut c: Chat, server: str) needs { rt.World } {
+    for _ in 0..1000 {
+        c.tell(.Mcp)
+        let e = c.until("the servers") { e => e is .Mcp { .. } }
+        if e is .Mcp { list, .. } && list.any({ m => m.name == server && !m.tools.is_empty() }) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    agent.never<()>("what $server has is not known")
+}
+
+/// What the call of the server's tool gave, the next time that one is over.
+priv fn Chat.sum(mut c: Chat) -> str needs { rt.World } {
+    let e = c.until("what the server gave") { e => e is .ToolEnd { output, .. } && (output.contains("five") || output.contains("MCP server")) }
+    if e is .ToolEnd { output, .. } { output.clone() } else { "" }
+}
+
+test "servers do for sub agents, for one that goes on by itself and after a stop as they should, and end with the session" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        let start = start_in(dir)?
+        let hold = std.path.join(dir, "hold")
+        rt.write_into(std.path.join(dir, "server"), server_script())?
+        rt.write_into(hold, "")?
+        let config = serde.parse(agent.text_of_file(std.path.join(dir, "home/config.json")) ?? "") ?? .Null
+        serde.put_key(mut config, "mcp_servers", serde.obj([("sums", server(dir, "sums", ("PLAYED_LINGER", "0.3"))), ("slow", server(dir, "slow", ("PLAYED_HOLD", hold.clone())))]))
+        rt.write_into(std.path.join(dir, "home/config.json"), serde.encode(config))?
+
+        let common = agent.Common.staying(0)
+        let s = Chat.open(start.clone(), common)
+        s.knows("sums")
+        let add = r#"[[["mcp",{"server":"sums","tool":"add","args":{}}]]]"#
+        let below = "do [[[\"agent\",{\"task\":${serde.encode(serde.string("do $add"))},\"title\":\"adds\"}]]]"
+        // A sub-agent calls what runs for the session that it is in, and the user sees how that is.
+        s.say(below)
+        assert s.sum().contains("five")
+        s.idle()
+        let (call, child) = s.last_child()
+        s.tell(.Mcp)
+        let shown = s.until("the servers") { e => e is .Mcp { .. } }
+        assert shown is .Mcp { list, .. } && list.any({ m => m.name == "sums" && m.status == "connected" })
+
+        // It goes on by itself, and from then on has servers of its own.
+        let _ = s.a.word(.Release { session: child.clone() })
+        for _ in 0..500 {
+            if s.wants.any({ w => w is .Gone { session } && session == child }) { break }
+            s.tell(.Usage)
+            let _ = s.until("the spending") { e => e is .Spending { .. } }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let before = written(dir, "sums.ran").len()
+        let own = Chat.open(agent.Start { resume: child.clone(), ..start.clone() }, common)
+        own.say("do $add")
+        assert own.sum().contains("five")
+        own.idle()
+        assert written(dir, "sums.ran").len() == before + 1
+        let _ = own.close()
+
+        // A server that was turned off is off for the sub-agents that are there.
+        s.say(below)
+        assert s.sum().contains("five")
+        s.idle()
+        let (second, _) = s.last_child()
+        s.tell(.McpSwitch { name: "sums", on: false })
+        let _ = s.until("the settings") { e => e is .Settings }
+        s.tell(.Say { agent: second.clone(), text: "do $add" })
+        assert s.sum().contains("turned this MCP server off")
+        // It works by itself, so no turn of the session ends with it.
+        let _ = s.until("the end of it") { e => e is .Answer { text: said } && said == "Done." }
+        s.tell(.McpSwitch { name: "sums", on: true })
+        let _ = s.until("the settings") { e => e is .Settings }
+
+        // A call that was stopped before its server was there is never made.
+        let slow = add.replace("sums", "slow")
+        s.say("do $slow")
+        // Whoever looks after the servers has the call by the time that it says so.
+        let _ = s.until("that the server is starting") { e => e is .ToolOutput { text: said, .. } && said.contains("slow is starting") }
+        s.tell(.Abort)
+        s.idle()
+        let _ = try rt.remove_file(hold)
+        s.say("do $slow")
+        assert s.sum().contains("five")
+        s.idle()
+        assert written(dir, "slow.calls").len() == 1
+
+        // Its servers are gone when the session says that it is over, however long they take.
+        s.say("do $add")
+        assert s.sum().contains("five")
+        s.idle()
+        assert alive(dir, "sums.ran") == 1
+        let _ = s.close()
+        assert alive(dir, "sums.ran") == 0
+        agent.Common.end(move common)
+    }
+}

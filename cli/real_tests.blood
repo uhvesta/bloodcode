@@ -1,0 +1,200 @@
+/// That the real system answers as the tests of `cli` and `term` take it to: a pseudo terminal with a
+/// shell in it, the threads that read it, and programs that are started. Names are in
+/// `scripts/real_tests.txt`.
+namespace cli.real
+
+priv fn fresh_folder() -> str needs { rt.World } {
+    // Short, as the server puts a socket below it.
+    let at = "/tmp/bc-real-${std.sys.Clock.now()}"
+    let _ = try rt.make_dirs("$at/work", 0o700)
+    let _ = try rt.make_dirs("$at/home", 0o700)
+    at
+}
+
+/// The environment of a window that finds nothing of this machine.
+priv fn env_of(at: str) -> Map<str, str> needs { rt.World } {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", at.clone())
+    env.insert("BLOODCODE_HOME", "$at/home")
+    env.insert("PATH", "/usr/bin:/bin")
+    env.insert("SSH_CONNECTION", "there")
+    env
+}
+
+/// One run with a real terminal and the real server, and no Copilot runtime: Ctrl-D at the question,
+/// Ctrl-Z in a shell, an editor that is broken off by Ctrl-C, another size, the terminal given back, and
+/// a program of the server's that is killed.
+@timeout(ms: 900000)
+test "the window in a real terminal" {
+    provide { rt.Real } {
+        let at = fresh_folder()
+        defer { let _ = try std.sys.Fs.remove_tree(at) }
+        let env = env_of(at)
+        let program = cli.kit.whole()
+
+        // Without a runtime it asks first, and Ctrl-D is a no.
+        let t = cli.pty.Window.run(program, [], "$at/work", env.clone())
+        defer cli.pty.Window.close(move t)
+        t.sees("[Y/n]")
+        t.press("\x04")
+        t.sees("Then install it with bloodcode setup")
+        assert t.wait() == 0
+
+        // One that is set, and is no runtime: there is no session, and the window is there.
+        rt.write_into("$at/home/config.json", std.bytes.of_str("{\"runtime\": \"/bin/false\"}"))?
+        defer { let _ = cli.kit.run_in([program.clone(), "stop", "--force"], "$at/work", env.clone()) }
+        // What a server that was killed left in a runtime's folder goes once the next one starts.
+        let gone = "$at/home/cache/servers/session-state/gone"
+        rt.make_dirs(gone, 0o700)?
+        rt.write_into("$gone/workspace.yaml", std.bytes.of_str("id: gone\nname: bloodcode's copy 2147483647 1000\nuser_named: true\n"))?
+        let shell = env.clone()
+        shell.insert("PROGRAM", program.clone())
+        shell.insert("BASH_SILENCE_DEPRECATION_WARNING", "1")
+        // What Ctrl-C does: all that the terminal shows gets the signal.
+        shell.insert("VISUAL", "kill -INT $$PPID; printf ' and more' >>")
+        let t = cli.pty.Window.run("/bin/bash", ["--norc", "--noprofile", "-i"], "$at/work", shell)
+        defer cli.pty.Window.close(move t)
+        // The bash of a Mac takes no prompt from outside. In two pieces, or what is typed looks like it.
+        t.sees("$$")
+        t.press("PS1='shell''> '\r")
+        t.sees("shell>")
+        t.press("$$PROGRAM\r")
+        t.sees("? keys")
+        t.press("half a thought")
+        t.sees("half a thought")
+        // Nothing goes on, and nothing is written. Each picture reached the terminal whole, and none
+        // began with an empty window.
+        while t.listen(400) {}
+        let had = t.raw.len()
+        cli.kit.wait(1000)
+        let _ = t.listen(1)
+        assert t.raw.len() == had
+        let said = t.said()
+        assert !said.contains("\x1b[2J")
+        let pictures = [p.clone() for p in said.split("\x1b[?2026h")]
+        assert pictures.len() > 2
+        for i in 1..pictures.len() {
+            // What goes to the terminal itself, such as a notification, may come between two.
+            let p = pictures[i]
+            let .Ok(at) = try p.find("\x1b[?2026l") else { testkit.stop<()>("picture $i has no end: $p"); continue }
+            let after = p[at + 8..].clone()
+            assert after == "" || after.starts_with("\x1b]")
+        }
+        t.press("\x1a")
+        t.until("the shell again", { s => !s.contains("? keys") && s.contains("shell>") })
+        t.press("echo $$((6 * 7))\r")
+        t.sees("42")
+        t.press("fg\r")
+        t.until("the window again", { s => s.contains("half a thought") && !s.contains("shell>") })
+        t.press("\x07")
+        t.sees("half a thought and more")
+        t.resize(60, 20)
+        t.until("the window in its new size", { s => s.contains("half a thought and more") && s.contains("Main chat") })
+        t.press("\x15\x04")
+        // It is not on the screen of the window, which was made anew with its size.
+        t.sees("shell>")
+        t.press("exit\r")
+        assert t.wait() == 0
+        for left in ["\x1b[?1049l", "\x1b[?1006l", "\x1b[?2004l"] { assert t.said().contains(left) }
+
+        // The server is still there. A reader of names that was killed doesn't take it along, and is
+        // started again.
+        rt.write_into("$at/work/a.py", std.bytes.of_str("def total():\n    return total()\n"))?
+        let c = cli.kit.connect("$at/home")
+        defer client.Client.end(move c)
+        let names = serde.obj([("root", serde.string("$at/work")), ("get", serde.string("names")), ("paths", serde.texts(["a.py"]))])
+        let v = c.call("code.names", names) catch { e => testkit.stop(e.text()) }
+        assert ((v.get("files") ?? .Null).get("a.py") ?? .Null).is_array()
+        let server = client.server_pid("$at/home") ?? testkit.stop("no server")
+        let _ = cli.kit.run_in(["/usr/bin/pkill", "-9", "-P", "$server"], "$at/work", env.clone())
+        cli.kit.wait(100)
+        let again = c.call("code.names", names) catch { _ => c.call("code.names", names) catch { e => testkit.stop(e.text()) } }
+        assert ((again.get("files") ?? .Null).get("a.py") ?? .Null).is_array()
+        assert (try c.call("code.names", serde.obj([("root", serde.string("$at/gone")), ("get", serde.string("names"))]))).is_err()
+        assert !std.sys.Fs.exists(gone)?
+    }
+}
+
+priv fn four_ends() -> [i32; 4] needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    let raw = (std.os.into_raw(move a), std.os.into_raw(move b))
+    let (c, d) = std.sys.Unix.pair()?
+    [raw.0, raw.1, std.os.into_raw(move c), std.os.into_raw(move d)]
+}
+
+/// The terminal's end is a pipe here. Keys that come are sent until the reader is stopped, and whoever
+/// waits for signals leaves the keys to who reads them: on a Mac its thread took them away from the
+/// other one, which then neither heard any nor ended.
+test "the threads that read the keys and wait for signals" {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live } {
+        for _ in 0..20 {
+            let mail: rt.Mail<term.FromTty> = rt.Mail.new()
+            defer { let _ = rt.Mail.close(move mail) }
+            let ends = four_ends()?
+            defer { for e in [ends[1], ends[2], ends[3]] { std.os.close_quiet(std.os.from_raw(e)) } }
+            let keys = term.start_reading(ends[1], mail.sink())?
+            let _ = try std.os.Libc.write(ends[0], "a\x1b[1;5C")
+            assert mail.next(.None) == .Some(.Event(.Key(term.KeyEvent.new(.Char('a'), 0))))
+            assert mail.next(.None) == .Some(.Event(.Key(term.KeyEvent.new(.Right, term.CONTROL))))
+            // The keys are waited for by now.
+            std.sys.Clock.sleep(std.time.millis(2))
+            let signals = match try term.tell_once(ends[3], mail.sink(), term.FromTty.Closed) {
+                .Ok(r) => move r
+                .Err(e) => { keys.stop(); fail e }
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+            let _ = try std.os.Libc.write(ends[0], "b")
+            assert mail.next(.Some(std.sys.Clock.now() + 20 * rt.SECOND)) is .Some(.Event(_))
+            let _ = try std.os.Libc.write(ends[2], "!")
+            assert mail.next(.Some(std.sys.Clock.now() + 20 * rt.SECOND)) == .Some(.Closed)
+            signals.stop()
+            keys.stop()
+            assert mail.ready() is .None
+            // The other end is gone.
+            let again = term.start_reading(ends[1], mail.sink())?
+            std.os.close_quiet(std.os.from_raw(ends[0]))
+            assert mail.next(.None) == .Some(.Closed)
+            again.stop()
+        }
+    }
+}
+
+@derive(Eq, Show) struct Said { line: Option<str> }
+impl term.StatusMail for Said { fn of_status(move line: Option<str>) -> Self { Said { line } } }
+
+/// A command that nobody waits for has its variables, and one that isn't there is told. The line of the
+/// status is what bash writes, on a thread of its own, as `commands/terminal_tests.blood` has it recorded.
+test "the programs of the user's own" {
+    provide { rt.Real } {
+        let at = fresh_folder()
+        defer { let _ = try std.sys.Fs.remove_tree(at) }
+        let out = "$at/work/told"
+        let l = term.Launched.new()
+        let done = l.start(["bash", "-c", "printf %s \"$$BLOODCODE_BODY in $$PWD\" > ${out}.new; mv ${out}.new $out"], "/", [("BLOODCODE_BODY", "a b")])
+        let missing = l.start(["no-such-program-at-all"], "", [])
+        let tries: u64 = 0
+        while !rt.exists(out) && tries < 500 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            tries += 1
+        }
+        term.Launched.leave(move l)
+        assert done && !missing
+        assert std.sys.Fs.read_text(out)? == "a b in /"
+
+        let recorded = "echo; printf '\\033[31mred\\033[0m %s\\nmore\\n' \"$$(cat)\""
+        assert term.status.run(recorded, "/", "{\"model\": \"m\"}") == .Some("red {\"model\": \"m\"}")
+        assert term.status.run("exit 1", "/", "{\"model\": \"m\"}") == .None
+        assert term.status.run("echo x", "/", "{\"model\": \"m\"}") == .Some("x")
+
+        let mail = rt.Mail.new<Said>()
+        let crew = rt.Crew.new()
+        let to = mail.sink()
+        let s = term.Status.new()
+        s.look("cat", term.State { model: "m", mode: .Chat, permissions: .Ask }, false, true, to, mut crew)
+        let a = mail.next(.None)
+        std.sync.Sink.release(move to)
+        rt.Crew.end(move crew)
+        let _ = rt.Mail.close(move mail)
+        assert a is .Some(x) && x.line is .Some(line) && line.starts_with("{\"session\":\"\",\"title\":\"\"")
+    }
+}

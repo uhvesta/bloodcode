@@ -1,0 +1,114 @@
+/// What only Git can show of local pull requests. Every decision about them has a kept test in
+/// server/prs, on what Git is taken to answer.
+namespace server.real
+
+/// Commits with fixed authors and times, so that they have the names that are recorded.
+priv const FIXED: str = r#"set -e
+export GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b.c GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b.c
+export GIT_AUTHOR_DATE='1798792044 +0000' GIT_COMMITTER_DATE='1798792044 +0000' GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+"#
+
+/// `gh`, which takes one pull request after the other and keeps what it was given.
+priv const GH: str = r#"#!/bin/sh
+[ "$*" = "api --method POST repos/acme/shop/pulls --input -" ] || exit 1
+cat > "$HOME/opened"; echo '{"number":143}'
+"#
+
+priv struct Bench { at: str, shop: str, home: str, env: Map<str, str> }
+
+priv fn Bench.sh(b: Bench, what: str) -> str needs { rt.World } fails { std.sys.IoError } {
+    let ran = rt.Program { args: ["/bin/sh", "-c", "$FIXED$what"], dir: b.shop.clone(), limit: 30 * rt.SECOND }.run()?
+    testkit.check(ran.ok, "$what: ${ran.err}")
+    ran.out
+}
+
+/// Git answers a question there as the kept tests take it to.
+priv fn Bench.answers(b: Bench, state: u64, questions: Vec<str>) needs { rt.World } {
+    for q in questions {
+        let real = agent.spaces.git(b.shop, q.split(" "))
+        let told = server.prs_tests.said(state, "/w/shop", q.clone())
+        testkit.check(real == (if told.ok { .Some(told.out.clone()) } else { .None }), "$q: ${real ?? "no"}")
+    }
+}
+
+priv fn Bench.send(b: Bench, session: str, branch: str, base: str) -> str needs { server.Served } {
+    let change = agent.review(b.shop, branch, base) catch { e => testkit.stop(e.text) }
+    let s = protocol.Sent { root: b.shop.clone(), branch: branch.clone(), base: base.clone(), title: text.upper(branch), body: .Some("Why."), files: 1, add: 1 }
+    server.prs.take(server.Shelf.new(), b.home, server.prs.shelves(b.env), session, s, .Some(change), agent.now_ms()) catch { e => testkit.stop(e.text) }
+}
+
+/// What a file holds.
+priv fn Bench.file(b: Bench, name: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(b.shop, name)) ?? "" }
+
+@timeout(ms: 60000)
+test "a local pull request is fetched, rebased, landed and published by the real Git" {
+    provide { rt.Real, server.Records.Fresh } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let at = rt.canonical(t.path())?
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", at.clone())
+        env.insert("PATH", "$at/bin:${rt.Own.env().lookup("PATH") ?? "/usr/bin:/bin"}")
+        let b = Bench { at: at.clone(), shop: "$at/shop", home: "$at/home", env }
+        rt.make_dirs("$at/bin", 0o700)?
+        rt.write_into("$at/bin/gh", GH)?
+        rt.set_mode("$at/bin/gh", 0o755)?
+        rt.write_into("$at/.gitconfig", "[url \"file://$at/hub/\"]\n\tinsteadOf = https://github.com/\n")?
+        rt.make_dirs(b.shop, 0o700)?
+        let _ = b.sh("git init -q --bare -b main ../hub/acme/shop.git && git init -qb main && git config user.name a && git config user.email a@b.c && echo one > a.txt && git add . && git commit -qm begin && git switch -qc mail && echo mail > mail.txt && git add . && git commit -qm 'Add mail'")?
+        let shelf = server.Shelf.new()
+        let a = agent.write_session(b.home, "Mail", b.shop, "")?
+        let c = agent.write_session(b.home, "Total", b.shop, "")?
+        b.answers(server.prs_tests.ON_MAIL, ["symbolic-ref --short -q HEAD", "merge-base HEAD main", "-c core.quotepath=off diff --no-ext-diff --no-textconv --no-color -M --ignore-submodules=dirty ${server.prs_tests.BEGIN} --", "log --reverse -200 --format=%H%x1f%an%x1f%at%x1f%s ${server.prs_tests.BEGIN}..HEAD --", "rev-parse --verify -q mail^{commit}", "ls-files -z --others --exclude-standard"])
+        let mail = b.send(a, "mail", "main")
+        let _ = b.sh("git switch -qc total && echo total > total.txt && git add . && git commit -qm 'Add total'")?
+        let total = b.send(c, "total", "mail")
+        // Something else is on main meanwhile, so that it lands as one commit.
+        let _ = b.sh("git switch -q main && echo x > other.txt && git add . && git commit -qm Other")?
+        b.answers(server.prs_tests.OTHER_ON_MAIN, ["merge-base ${server.prs_tests.OTHER} ${server.prs_tests.MAIL}", "merge-tree --write-tree --name-only --no-messages ${server.prs_tests.OTHER} ${server.prs_tests.MAIL}", "status --porcelain --ignore-submodules=dirty"])
+        let done = server.prs.land(shelf, b.home, b.env, mail, false) catch { e => testkit.stop(e.message) }
+        assert done == protocol.Landing { into: "main", above: [total.clone()] }
+        assert b.sh("git log --format=%s main && git show main:mail.txt")? == "MAIL\nOther\nbegin\nmail\n"
+
+        // What stands on it is put on top of it, but not while a file that this changes isn't committed.
+        let _ = b.sh("git switch -q total && echo mine > other.txt")?
+        let all = server.prs.follow(shelf, b.home, b.env, [])
+        assert all.len() == 1 && all[0].session == c && all[0].why.contains("isn't committed")
+        assert b.sh("git log --format=%s total")? == "Add total\nAdd mail\nbegin\n"
+        let _ = b.sh("rm other.txt")?
+        server.prs.change_kept(shelf, b.home, total, { mut k => k.follows = .Some(server.prs.Follows { from: server.prs_tests.MAIL, onto: "main" }) }) catch { e => testkit.stop<()>(e.message) }
+        let all = server.prs.follow(shelf, b.home, b.env, [])
+        assert all.len() == 1 && all[0].session == c && all[0].files.is_empty() && all[0].why == ""
+        assert b.sh("git log --format=%s total && git worktree list | wc -l | tr -d ' '")? == "Add total\nMAIL\nOther\nbegin\n1\n"
+
+        // What isn't committed stays behind when it lands anyway, and stays as it was when that is
+        // taken back.
+        rt.write_into(std.path.join(b.shop, "total.txt"), "2\n")?
+        assert (try server.prs.land(shelf, b.home, b.env, total, false)) is .Err(e) && e.message.contains("1 file in")
+        let done = server.prs.land(shelf, b.home, b.env, total, true) catch { e => testkit.stop(e.message) }
+        assert done.above.is_empty() && b.sh("git show main:total.txt")? == "total\n"
+        server.prs.unland(shelf, b.home, b.env, total) catch { e => testkit.stop<()>(e.message) }
+        assert b.file("total.txt") == "2\n" && b.sh("git log --format=%s main")? == "MAIL\nOther\nbegin\n"
+
+        // One that changed under another: Git says which files are in the way.
+        let _ = b.sh("git checkout -q total.txt && git switch -q main && git switch -qc bill && echo bill > bill.txt && git add . && git commit -qm 'Add bill' && git switch -qc sum && echo mine > bill.txt && git commit -qam Mine")?
+        let bill = b.send(a, "bill", "main")
+        let sum = b.send(c, "sum", "bill")
+        let _ = b.sh("git switch -q bill && echo theirs > bill.txt && git commit -qam Theirs")?
+        assert b.send(a, "bill", "main") == bill
+        let all = server.prs.follow(shelf, b.home, b.env, [])
+        assert all.len() == 1 && all[0].files == ["bill.txt"]
+        assert b.sh("git log --format=%s sum -1 && git worktree list | wc -l | tr -d ' '")? == "Mine\n1\n"
+        let _ = b.sh("git switch -q main && echo x > bill.txt && git add . && git commit -qm Own")?
+        assert (try server.prs.land(shelf, b.home, b.env, bill, false)) == .Ok(protocol.Landing { into: "main", conflicts: ["bill.txt"] })
+
+        // It goes to GitHub: the branches are pushed, and `gh` is given what was shown.
+        let _ = b.sh("git remote add origin https://github.com/acme/shop.git && git switch -qc send && echo send > send.txt && git add . && git commit -qm 'Add send'")?
+        let send = b.send(a, "send", "main")
+        let shown = server.prs.to_publish(shelf, b.home, b.env, send) catch { e => testkit.stop(e.message) }
+        let now = server.prs.publish(shelf, b.home, b.env, send, shown.mark) catch { e => testkit.stop(e.message) }
+        assert now.name == "acme/shop#143"
+        assert b.sh("git -C ../hub/acme/shop.git rev-parse refs/heads/send")? == b.sh("git rev-parse send")?
+        assert (agent.text_of_file("${b.at}/opened") ?? "").contains("\"head\":\"send\"")
+    }
+}

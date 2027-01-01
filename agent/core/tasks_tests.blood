@@ -1,0 +1,166 @@
+/// Whole tasks, with a scripted model and the runtime played by [[agent.mock.Mock]].
+namespace agent.tasks
+
+priv fn disk(permissions: str) -> [u8; 65536] { agent.stage.files([("permissions", serde.string(permissions))]).all }
+
+priv fn names(request: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in serde.items_of(request.under("tools")) { out.push(t.under("function").text("name").to_owned()) }
+    out
+}
+
+test "a task from start to end" {
+    let left = provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo hi there"), agent.mock.says("All done."), agent.mock.says("On it.")]))
+        st.prints("echo hi there", "hi there\n")
+        st.turn("say hi")
+        assert std.text.join(st.tool_ends(), "|") == "hi there\nexit 0"
+        assert st.model.asked.len() == 2
+        assert st.model.last("tool").starts_with("hi there\n[exit 0")
+        // The point of bloodcode: a prompt of a few hundred tokens, at about four bytes each.
+        let size = st.model.last("system", .Some(0)).len() + serde.encode(st.model.asked[0].under("tools")).len()
+        assert size > 1000 && size < 3400
+        assert names(st.model.asked[0]) == ["bash", "read", "edit", "write", "agent", "ask"]
+        st.close()
+    }
+    // A later session goes on with it.
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        assert st.user_texts() == ["say hi"]
+        let ends = st.tool_ends()
+        assert ends.len() == 1 && ends[0].starts_with("hi there\n[exit 0")
+        st.turn("go on")
+        let all = st.last_asked()
+        assert all.contains("say hi") && all.contains("go on")
+    }
+}
+
+test "questions and their answers" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("touch denied"), agent.mock.bash("touch one"), agent.mock.bash("touch two"), agent.mock.says("ok")]))
+        st.say("touch things")
+        let p = st.permission()
+        assert p.detail == "touch denied" && !p.suggest.is_empty() && p.edits
+        st.tell(agent.stage.answers(p.id, .Deny, "not that one", "", .Session))
+        let p = st.permission()
+        assert st.ran == []
+        assert st.model.last("tool").contains("not that one")
+        st.tell(agent.stage.answers(p.id, .Always, "", "bash(touch:*)", .Session))
+        st.idle()
+        assert st.done == ["touch one", "touch two"]
+    }
+}
+
+test "edits are let go from the question about one" {
+    provide { rt.Still, rt.Holds(disk("ask")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo b > x"), agent.mock.bash("mkdir y && rm x"), agent.mock.bash("echo b > ../elsewhere"), agent.mock.says("ok")]))
+        st.say("change it")
+        let p = st.permission()
+        assert p.edits
+        st.tell(agent.stage.once(p.id))
+        st.tell(.Permissions { mode: .Edits })
+        // The next is about a file elsewhere, which edits here don't cover.
+        let p = st.permission()
+        assert p.detail.contains("elsewhere") && !p.edits
+        assert st.done == ["echo b > x", "mkdir y && rm x"]
+    }
+}
+
+test "stopping and steering" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let ok = agent.mock.says("ok")
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash("echo start; sleep 20"), agent.mock.bash("echo start; sleep 1"), ok.clone(), ok.clone(), ok]))
+        st.runs("echo start; sleep 20", agent.stage.Ran { out: "start\n", ms: 20_000 })
+        st.runs("echo start; sleep 1", agent.stage.Ran { out: "start\n", ms: 1000 })
+        st.prints("echo mine", "mine\n")
+        st.say("wait")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.tell(.Abort)
+        assert st.until({ e => e is .Idle { .. } }) == protocol.Event.Idle { aborted: true }
+        st.say("again")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.say("and be quick")
+        st.idle()
+        assert st.last_asked().contains("and be quick")
+        st.tell(.Shell { command: "echo mine", share: true })
+        let _ = st.until { e => e is .ToolEnd { .. } }
+        st.turn("see that?")
+        let last = st.model.last("user")
+        assert last.contains("echo mine") && last.contains("see that?")
+    }
+}
+
+test "a command in the background tells of its end" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.call("bash", agent.play.js("{'command': 'sleep 0.6; echo built', 'background': true}")), agent.mock.says("It runs."), agent.mock.says("It is built.")]))
+        st.runs("sleep 0.6; echo built", agent.stage.Ran { out: "built\n", ms: 600 })
+        st.turn("build it")
+        assert st.model.last("tool").contains("running in the background as bg-1")
+        st.idle()
+        let last = st.model.last("user")
+        assert last.contains("built") && last.contains("exit 0")
+        // What the harness said isn't shown as the user's.
+        assert st.user_texts().len() == 1
+    }
+}
+
+test "autopilot goes on until it is done" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("First step."), agent.mock.bash("echo more"), agent.mock.says("Second step."), agent.mock.says("DONE")]))
+        st.tell(.Mode { mode: .Autopilot })
+        st.turn("do it all")
+        assert st.model.asked.len() == 4
+        assert st.saw { e => e is .Landed { how, .. } && how == "done" }
+        assert !st.told().contains("DONE")
+    }
+}
+
+test "a goal is checked after each turn" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let script = agent.mock.Script.new([agent.mock.bash("echo half"), agent.mock.says("Half."), agent.mock.bash("echo whole"), agent.mock.says("Whole.")])
+        let st = agent.stage.open(script.when("NOT MET", [agent.mock.says("NOT MET: half is missing"), agent.mock.says("MET: all there")]))
+        st.tell(.Goal { text: "make it whole" })
+        st.idle()
+        let states: Vec<protocol.GoalState> = []
+        for h in st.seen { if h.event is .Goal { state, .. } { states.push(state) } }
+        assert states.len() > 0 && states[0] is .On && states[states.len() - 1] is .Met
+        assert st.last_asked().contains("half is missing")
+    }
+}
+
+test "a second model looks at commands" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let script = agent.mock.Script.new([agent.mock.bash("make deploy"), agent.mock.bash("make publish"), agent.mock.says("ok")])
+        let st = agent.stage.open(script.when("You decide whether a coding agent may run", [agent.mock.says("ALLOW"), agent.mock.says("ASK: it publishes")]))
+        st.prints("make deploy", "deployed\n")
+        st.tell(.Permissions { mode: .Auto })
+        st.say("deploy it")
+        let p = st.permission()
+        assert "${p.detail}: ${p.why}" == "make publish: it publishes"
+        assert st.tool_ends()[0].starts_with("deployed")
+        st.tell(.Abort)
+        st.idle()
+    }
+}
+
+test "the model asks the user" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.call("ask", agent.play.js("{'question': 'Which one?', 'choices': ['red', 'blue']}")), agent.mock.says("Blue it is.")]))
+        st.say("paint it")
+        let .Question { id, choices, .. } = st.until({ e => e is .Question { .. } }) else { assert false; return }
+        assert choices.len() == 2
+        st.tell(protocol.Command.reply(id, "blue"))
+        st.idle()
+        assert st.model.last("tool").contains("blue")
+    }
+}
+
+test "a model that fails is explained" {
+    provide { rt.Still, rt.Holds(disk("all")) } {
+        let st = agent.stage.open(agent.mock.Script.new([]).when("again", [agent.mock.says("fine now")]).when("hello", [agent.mock.Say.fails_with(401, "bad key")]))
+        st.turn("hello")
+        assert st.saw { e => e is .Error { text: t, .. } && t.contains("api_key_env") }
+        st.turn("again")
+        assert st.answered() == ["fine now"]
+    }
+}

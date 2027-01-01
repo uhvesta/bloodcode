@@ -1,109 +1,309 @@
 namespace agent
 
-priv fn git_in(dir: str, args: str) -> str needs { rt.World } fails { std.sys.IoError } {
-    let all: Vec<str> = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
-    for a in args.split(" ") { all.push(a.clone()) }
-    let o = rt.Program { args: all, dir: dir.clone() }.run()?
-    assert o.ok
-    text.trim(o.out).to_owned()
-}
-
-/// What adding it fails with, or nothing.
-priv fn add_fails(home: str, source: str) -> str needs { rt.World } {
-    match try add_plugin(home, source) { .Ok(_) => "", .Err(e) => e.text() }
-}
-
-test "a plugin comes and goes" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("install")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let home = t.join("home")?
-        let source = t.join("mine")?
-        put_files(source, [("plugin.json", r#"{"name": "kit"}"#), ("skills/a/SKILL.md", "---\nname: a\ndescription: b\n---\n")])?
-        let added = add_plugin(home, source)?
-        assert added.plugin.name == "kit" && !added.plugin.runs()
-        assert rt.exists("${added.at}/skills/a/SKILL.md")
-        assert (try add_plugin(home, source)) is .Err(.There(n)) && n == "kit"
-        for name in ["../home", "", ".", "nope"] { assert (try remove_plugin(home, name)).is_err() }
-        remove_plugin(home, "kit")?
-        assert std.sys.Fs.list(plugins_dir(home))?.is_empty()
-        assert (try add_plugin(home, home)) is .Err(.NoPlugin(_))
+/// Git as it is asked for what is to be cloned: 0 takes a clone of a branch, 1 the three steps to
+/// a commit. Anything else fails and says what it was.
+layer Git.Clones(want: u64): rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        let all = std.text.join(p.args.clone(), " ")
+        let front = "git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "
+        let asked = text.strip_prefix(all, front) ?? ""
+        let taken = if want == 0 {
+            asked == "clone --quiet --depth 1 --branch next -- file:///r /w/work"
+        } else {
+            asked == "init --quiet -- /w/work" || asked == "-C /w/work fetch --quiet --depth 1 -- file:///r 0abc"
+                || asked == "-C /w/work checkout --quiet FETCH_HEAD"
+        }
+        rt.Ran { ok: taken, out: "", err: if taken { "" } else { "not asked for: $all" } }
     }
 }
 
-test "a plugin from a repository" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("install")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let from = t.join("tools.git")?
-        put_files(from, [("SKILL.md", "---\nname: s\ndescription: d\n---\n")])?
-        for args in ["init -q", "add .", "commit -q -m x"] { let _ = git_in(from, args)? }
-        let added = add_plugin(t.path(), "file://$from")?
-        assert added.plugin.name == "tools"
-        assert (try add_plugin(t.path(), "file:///nowhere/at/all")) is .Err(.Fetch { .. })
+/// What cloning fails with, or nothing.
+priv fn clone_says(want: u64, branch: str, commit: str) -> str {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } { provide { Git.Clones(want) } {
+        match try clone_to("/w/work", "file:///r", branch, commit) { .Ok(_) => "", .Err(e) => e.text.clone() }
+    } }
+}
+
+test "git is asked for a branch or for a commit" {
+    assert clone_says(0, "next", "") == ""
+    assert clone_says(1, "", "0abc") == ""
+    assert clone_says(1, "next", "").contains("not asked for")
+    // What begins like an option is no name, and nothing is asked.
+    assert clone_says(0, "--upload-pack=x", "") == "there is no such branch or commit"
+    assert clone_says(0, "", "--upload-pack=x") == "there is no such branch or commit"
+}
+
+test "a source that is no folder is an address" {
+    assert address_of("owner/repo") == ("https://github.com/owner/repo", "", "")
+    assert address_of("owner/repo:plugins/a#dev") == ("https://github.com/owner/repo", "dev", "plugins/a")
+    assert address_of("file:///x/tools.git#next") == ("file:///x/tools.git", "next", "")
+    assert address_of("git@host:o/r") == ("git@host:o/r", "", "")
+    assert address_of("awesome-copilot") == ("https://github.com/github/awesome-copilot", "marketplace", "")
+    // A plugin without a name is called after what it came from.
+    assert last_part("file:///x/tools.git/#next") == "tools"
+}
+
+const LIST: str = r#"{"plugins": [{"name": "a", "source": "./plugins/a"}, {"name": "out", "source": "../home"}, {"name": "b", "source": {"source": "url", "url": "file:///nowhere"}}, {"name": "far", "source": {"source": "npm", "package": "x"}}]}"#
+
+/// A marketplace, a folder of skills that no manifest names, and an empty one.
+priv fn sources() -> rt.Files {
+    let d = rt.Files.new()
+    d.put("/w/market/.claude-plugin/marketplace.json", LIST)
+    d.put("/w/market/plugins/a/plugin.json", r#"{"name": "a", "version": "1"}"#)
+    d.folder("/w/home")
+    d.folder("/w/empty")
+    for n in ["a", "b"] { d.put("/w/many/skills/$n/SKILL.md", "---\ndescription: d\n---\n") }
+    d
+}
+
+/// The folder of the plugin `name` of the marketplace, or why there is none.
+priv fn picked(name: str) -> str {
+    let d = sources()
+    provide { rt.Still, rt.Holds(d.all) } { provide { Git.Clones(0) } {
+        match try from_market("/w/home", "/w/work", "/w/market", name, "/w/market") { .Ok(at) => at, .Err(e) => e.text() }
+    } }
+}
+
+test "a plugin of a marketplace is the folder that its entry names" {
+    assert picked("a") == "/w/market/plugins/a"
+    for name in ["nope", "out"] { assert picked(name) == "There is no plugin $name in the marketplace /w/market" }
+    assert picked("b").starts_with("file:///nowhere can't be fetched: ")
+    assert picked("far").contains("npm")
+}
+
+test "a folder says what it is before it is put in" {
+    let d = sources()
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert (try manifest_wanted("/w/home", "/w/market", "m")) is .Err(e) && e.text().ends_with("a, out, b, far")
+        assert (try manifest_wanted("/w/home", "/w/empty", "e")) is .Err(.NoPlugin(_))
+        assert manifest_wanted("/w/home", "/w/market/plugins/a", "p")? is .None
+        let m = manifest_wanted("/w/home", "/w/many", "many")? ?? .Null
+        assert m.encode().contains("skills")
     }
 }
 
-test "a marketplace offers plugins and they are updated" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("install")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let home = t.join("home")?
-        let source = t.join("market")?
-        put_files(source, [
-            (".claude-plugin/marketplace.json",
-                r#"{"plugins": [{"name": "a", "source": "./plugins/a"}, {"name": "out", "source": "../home"}, {"name": "b", "source": {"source": "url", "url": "file:///nowhere"}}]}"#)
-            ("plugins/a/plugin.json", r#"{"name": "a", "version": "1"}"#)
-        ])?
-        assert add_fails(home, source).ends_with("a, out, b")
-        assert (try add_plugin(home, "nope@$source")) is .Err(.NotOffered { .. })
-        assert (try add_plugin(home, "out@$source")) is .Err(.NotOffered { .. })
-        assert (try add_plugin(home, "b@$source")) is .Err(.Fetch { .. })
-        assert add_plugin(home, "a@$source")?.plugin.version == "1"
-        assert updatable_plugins(home) == ["a"]
-        assert update_plugin(home, "a")? is .None
-        put_files(source, [("plugins/a/plugin.json", r#"{"name": "a", "version": "2"}"#)])?
-        assert update_plugin(home, "a")? is .Some(new) && new.plugin.version == "2"
-        assert update_plugin(home, "a")? is .None
-        // What can't be fetched leaves the plugin as it is.
-        std.sys.Fs.remove_tree(source)?
-        assert (try update_plugin(home, "a")).is_err()
-        assert read_plugin(home, "${plugins_dir(home)}/a") is .Some(_)
-        assert (try update_plugin(home, "../home")) is .Err(.Unknown { .. })
+test "only a plugin of bloodcode's folder is removed or updated" {
+    let d = rt.Files.new()
+    d.put("/w/home/plugins/kit/plugin.json", r#"{"name": "kit"}"#)
+    d.put("/w/home/plugins/got/plugin.json", r#"{"name": "got"}"#)
+    d.put("/w/home/plugins/got/.bloodcode-source", "owner/repo\n")
+    d.put("/w/home/plugins/own/plugin.json", r#"{"name": "own"}"#)
+    d.folder("/w/home/home")
+    provide { rt.Still, rt.Holds(d.all) } {
+        for name in ["../home", "", ".", "nope"] { assert (try remove_plugin("/w/home", name)) is .Err(.Unknown { .. }) }
+        assert (try remove_plugin("/w/home", "kit")).is_ok()
+        assert (try updatable("/w/home", "../home")) is .Err(.Unknown { .. })
+        assert (try updatable("/w/home", "own")) is .Err(.NoSource(_))
+        assert (try updatable("/w/home", "got")) is .Ok((_, source)) && source == "owner/repo"
+        assert updatable_plugins("/w/home") == ["got"]
     }
 }
 
-/// Repositories of skills, marketplaces whose entries are all there is of a plugin, branches
-/// and commits, as they are found in the open.
-test "what has no manifest is a plugin too" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("install")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let home = t.join("home")?
-        let source = t.join("many")?
-        for n in ["a", "b", "c"] { put_files(source, [("skills/$n/SKILL.md", "---\ndescription: d\n---\n")])? }
-        put_files(source, [(".gitignore", "built\n"), ("built/big", "x")])?
-        for args in ["init -q -b main", "add .", "commit -q -m x"] { let _ = git_in(source, args)? }
-        let first = git_in(source, "rev-parse HEAD")?
-        let a = add_plugin(home, source)?
-        assert a.plugin.name == "many" && a.plugin.skills.len() == 3
-        assert !rt.exists("${a.at}/built") && !rt.exists("${a.at}/.git")
-        assert update_plugin(home, "many")? is .None
+test "what is switched off is a list of names" {
+    let now = switched(switched(switched(.Null, "a", false), "a", false), "b", false)
+    assert now.encode() == "[\"a\",\"b\"]"
+    let now = switched(now, "a", true)
+    assert now.encode() == "[\"b\"]"
+    assert switched(now, "b", true) is .Null
+}
 
-        let list = "{\"plugins\": [
-            {\"name\": \"some\", \"source\": \"./\", \"strict\": false, \"skills\": [\"./skills/a\", \"./skills/b\"]},
-            {\"name\": \"old\", \"source\": {\"source\": \"git-subdir\", \"url\": \"file://$source\", \"path\": \"skills/c\", \"sha\": \"$first\"}},
-            {\"name\": \"far\", \"source\": {\"source\": \"npm\", \"package\": \"x\"}}]}"
-        put_files(source, [(".claude-plugin/marketplace.json", list)])?
-        for args in ["checkout -q -b next", "add .", "commit -q -m y"] { let _ = git_in(source, args)? }
-        let some = add_plugin(home, "some@file://$source#next")?
-        assert some.plugin.name == "some" && some.plugin.skills.len() == 2
-        assert update_plugin(home, "some")? is .None
-        let _ = git_in(source, "config uploadpack.allowAnySHA1InWant true")?
-        assert add_plugin(home, "old@$source")?.plugin.brings() == "1 skill"
-        assert add_fails(home, "far@$source").contains("npm")
-        assert (try add_plugin(home, "some@file://$source#--upload-pack=x")) is .Err(.Fetch { .. })
+/// `diff` finds a copy the same where `same` is 1. It is asked to leave out where it came from.
+layer Programs.Diff(same: u64): rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        let asked = std.text.join(p.args.clone(), " ") == "diff -rq --exclude .bloodcode-source --exclude .cheaphand-source --exclude .git -- /w/a /w/b"
+        let ok = asked && same == 1
+        rt.Ran { ok, out: "", err: if ok { "" } else { "differs" } }
     }
+}
+
+test "one that is there doesnt come again, and an update is what differs" {
+    let d = rt.Files.new()
+    d.put("/w/home/plugins/folder/plugin.json", r#"{"name": "kit"}"#)
+    provide { rt.Still, rt.Holds(d.all) } {
+        // By the name of its manifest, and by that of its folder.
+        for name in ["kit", "folder"] { assert (try vacant("/w/home", name)) is .Err(.There(n)) && n == name }
+        assert vacant("/w/home", "new")? == "/w/home/plugins/new"
+        provide { Programs.Diff(1) } { assert !differs("/w/a", "/w/b") }
+        provide { Programs.Diff(0) } { assert differs("/w/a", "/w/b") }
+    }
+}
+
+test "a plugin without a name is called after what it came from" {
+    let d = rt.Files.new()
+    d.put("/w/work/SKILL.md", "---\nname: s\ndescription: d\n---\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert fetched_in("/w/home", "/w/work", "/w/work", "file:///x/tools.git", "file:///x/tools.git")?.plugin.name == "tools"
+        // One in a folder of it has that folder's.
+        assert fetched_in("/w/home", "/w", "/w/work", "s", "file:///x/tools.git")?.plugin.name == "work"
+    }
+}
+
+test "what is switched off is read by name" {
+    let d = rt.Files.new()
+    d.put("/w/home/config.json", r#"{"plugins_off": ["a", "b"], "skills_off": ["s"]}"#)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let c = config_at("/w/home")?
+        assert c.plugins_off == ["a", "b"] && c.skills_off == ["s"]
+    }
+}
+
+/// `git clone` of an address where nothing is, as Git says it.
+pub const NO_REPOSITORY: str = "fatal: '/nowhere/at/all' does not appear to be a git repository\nfatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.\n"
+
+/// Where what is fetched goes first, on held files.
+const WORK: str = "/w/home/plugins/.new-0-0"
+
+/// The programs of the tests below: Git clones what is asked for, and `diff` finds a fetched copy
+/// another than the plugin that is there where `changed` is 1. Only `/nowhere` can't be cloned.
+/// Anything else fails and says what it was.
+layer Programs.Adds(changed: u64): rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        let all = std.text.join(p.args.clone(), " ")
+        let git = "git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=30 "
+        let yes = rt.Ran { ok: true, out: "", err: "" }
+        if all == "${git}clone --quiet --depth 1 -- file:///nowhere/at/all $WORK" || all == "${git}clone --quiet --depth 1 -- file:///nowhere $WORK" { return rt.Ran { ok: false, out: "", err: NO_REPOSITORY.clone() } }
+        // The three steps to a commit.
+        for one in ["init --quiet -- $WORK", "-C $WORK fetch --quiet --depth 1 -- file:///x/many.git 0abc", "-C $WORK checkout --quiet FETCH_HEAD"] {
+            if all == "$git$one" { return yes }
+        }
+        if all.starts_with("diff -rq --exclude .bloodcode-source --exclude .cheaphand-source --exclude .git -- /w/home/plugins/a $WORK") {
+            return rt.Ran { ok: changed == 0, out: "", err: if changed == 0 { "" } else { "differs" } }
+        }
+        rt.Ran { ok: false, out: "", err: "not asked for: $all" }
+    }
+}
+
+/// The plugin that adding `source` puts in, once what it names is in [[WORK]] on the disk `d`: its
+/// name, its version, how many skills it has and whether it runs programs. Or why there is none.
+priv fn adds(d: rt.Files, source: str) -> str {
+    let (name, at) = picked_from(source)
+    provide { rt.Still, rt.Holds(d.all) } { provide { Programs.Adds(0) } {
+        match try found_in("/w/home", WORK, WORK, name, at) {
+            .Ok(got) => match try vacant("/w/home", got.plugin.name) {
+                .Ok(to) => match try place_plugin(got, to) {
+                    .Ok(a) => "${a.plugin.name} ${a.plugin.version} ${a.plugin.skills.len()} ${a.plugin.runs()} at ${a.at}"
+                    .Err(e) => e.text()
+                }
+                .Err(e) => e.text()
+            }
+            .Err(e) => e.text()
+        }
+    } }
+}
+
+const SKILL: str = "---\nname: a\ndescription: b\n---\n"
+
+test "a source is a folder to copy or a repository to clone" {
+    let d = rt.Files.new()
+    d.put("/w/mine/plugin.json", r#"{"name": "kit"}"#)
+    d.folder("/w/home")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert way_to("/w/home", "/w/mine")? == .Folder("/w/mine")
+        // What has neither a manifest nor skills is no plugin.
+        assert (try way_to("/w/home", "/w/home")) is .Err(.NoPlugin("/w/home"))
+        assert (try way_to("/w/home", "/w/gone")) is .Err(.NoFolder("/w/gone"))
+        assert way_to("/w/home", "file:///x/tools.git#next")? == .Clone { address: "file:///x/tools.git", branch: "next", within: "" }
+    }
+    assert picked_from("a@/w/market") == ("a", "/w/market") && picked_from("some@file:///x/many.git#next") == ("some", "file:///x/many.git#next")
+    for all in ["git@host:o/r", "/w/mine", "o/r:p@q"] { assert picked_from(all) == ("", all.clone()) }
+}
+
+test "a plugin that was got takes its place, and none where there is one" {
+    let d = rt.Files.new()
+    d.put("$WORK/plugin.json", r#"{"name": "kit"}"#)
+    d.put("$WORK/skills/a/SKILL.md", SKILL)
+    assert adds(d, "/w/mine") == "kit  1 false at /w/home/plugins/kit"
+    // What is written with it for an update: the folder or address that it came from.
+    provide { rt.Still, rt.Holds(d.all) } { provide { Programs.Adds(0) } {
+        assert found_in("/w/home", WORK, WORK, "", "/w/mine")?.source == "/w/mine"
+        assert found_in("/w/home", WORK, WORK, "", "file:///x/tools.git")?.source == "file:///x/tools.git"
+    } }
+    d.put("/w/home/plugins/kit/plugin.json", r#"{"name": "kit"}"#)
+    assert adds(d, "/w/mine") == "There is a plugin kit already. Remove it first"
+    let tools = rt.Files.new()
+    tools.put("$WORK/SKILL.md", "---\nname: s\ndescription: d\n---\n")
+    assert adds(tools, "file:///x/tools.git").starts_with("tools ")
+    assert clone_says_at("file:///nowhere/at/all") == NO_REPOSITORY.trim()
+}
+
+/// What cloning an address into [[WORK]] fails with.
+priv fn clone_says_at(address: str) -> str {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } { provide { Programs.Adds(0) } {
+        match try clone_to(WORK, address, "", "") { .Ok(_) => "", .Err(e) => e.text.clone() }
+    } }
+}
+
+/// What came of putting what is now at [[WORK]] in the place of the plugin `a`.
+priv fn updates(d: rt.Files, changed: u64) -> str {
+    provide { rt.Still, rt.Holds(d.all) } { provide { Programs.Adds(changed) } {
+        match try found_in("/w/home", WORK, WORK, "a", "/w/market") {
+            .Ok(got) => match try replaced("/w/home/plugins/a", WORK, got) {
+                .Ok(.Some(new)) => new.plugin.version.clone()
+                .Ok(.None) => "the same"
+                .Err(e) => e.text()
+            }
+            .Err(e) => e.text()
+        }
+    } }
+}
+
+test "a plugin of a marketplace comes from a copy of it, and an update takes its place" {
+    let d = rt.Files.new()
+    d.put("$WORK/.claude-plugin/marketplace.json", LIST)
+    d.put("$WORK/plugins/a/plugin.json", r#"{"name": "a", "version": "1"}"#)
+    d.folder("/w/home")
+    for name in ["nope", "out"] { assert adds(d, "$name@/w/market") == "There is no plugin $name in the marketplace /w/market" }
+    assert adds(d, "b@/w/market").contains("can't be fetched: ")
+    assert adds(d, "/w/market").ends_with("a, out, b, far")
+    assert adds(d, "a@/w/market") == "a 1 0 false at /w/home/plugins/a"
+    // It is there, as adding it left it, and the marketplace has another one now.
+    d.put("/w/home/plugins/a/plugin.json", r#"{"name": "a", "version": "1"}"#)
+    d.put("/w/home/plugins/a/.bloodcode-source", "a@/w/market")
+    assert updates(d, 0) == "the same"
+    d.put("$WORK/plugins/a/plugin.json", r#"{"name": "a", "version": "2"}"#)
+    assert updates(d, 1) == "2"
+    // What can't be got fails before anything is moved.
+    d.put("/w/home/plugins/a/.bloodcode-source", "a@/w/gone")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let (_, source) = updatable("/w/home", "a")?
+        assert (try way_to("/w/home", picked_from(source).1)) is .Err(.NoFolder("/w/gone"))
+        assert updatable_plugins("/w/home") == ["a"] && read_plugin("/w/home", "/w/home/plugins/a") is .Some(_)
+    }
+}
+
+/// A marketplace as many are found in the open: on a branch, with an entry that is all there is of its
+/// plugin, one at a commit of a repository, and one of a kind that can't be fetched.
+const OPEN: str = r#"{"plugins": [
+    {"name": "some", "source": "./", "strict": false, "skills": ["./skills/a", "./skills/b"]},
+    {"name": "old", "source": {"source": "git-subdir", "url": "file:///x/many.git", "path": "skills/c", "sha": "0abc"}},
+    {"name": "far", "source": {"source": "npm", "package": "x"}}]}"#
+
+test "an entry of a marketplace may be all that says what a plugin has" {
+    let d = rt.Files.new()
+    d.put("$WORK/.claude-plugin/marketplace.json", OPEN)
+    // The entry is written down as its manifest, and that says which of the skills it has.
+    let some = rt.Files.new()
+    some.put("$WORK/.claude-plugin/marketplace.json", OPEN)
+    for n in ["a", "b", "c"] { some.put("$WORK/skills/$n/SKILL.md", "---\ndescription: d\n---\n") }
+    let manifest = ""
+    provide { rt.Still, rt.Holds(some.all) } {
+        let offer = offers_of(WORK)[0].clone()
+        let m = entry_manifest(WORK, offer, true) ?? .Null
+        assert m.text("name") == "some" && !m.under(ONLY_NAMED).is_null()
+        manifest = m.encode()
+    }
+    for n in ["a", "b", "c"] { d.put("$WORK/skills/$n/SKILL.md", "---\ndescription: d\n---\n") }
+    d.put("$WORK/${MANIFESTS[0]}", manifest)
+    assert adds(d, "some@file:///x/many.git#next") == "some  2 false at /w/home/plugins/some"
+    assert adds(d, "far@file:///x/many.git#next").contains("npm")
+    // What begins like an option is handed on as a branch, which is refused before Git is asked.
+    assert address_of("file:///x/many.git#--upload-pack=x").1 == "--upload-pack=x"
+    // One at a commit of a repository: the entry names the folder in it.
+    d.put("$WORK/skills/c/SKILL.md", "---\ndescription: d\n---\n")
+    let written = ""
+    provide { rt.Still, rt.Holds(d.all) } { written = (entry_manifest("$WORK/skills/c", offers_of(WORK)[1], false) ?? .Null).encode() }
+    d.put("$WORK/skills/c/${MANIFESTS[0]}", written)
+    assert adds(d, "old@/w/market").starts_with("old  1 false ")
 }
 
 priv fn config_at(home: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
@@ -112,18 +312,50 @@ priv fn config_at(home: str) -> Config needs { std.sys.Fs } fails { ConfigError 
     Config.load(env)?
 }
 
-test "what is switched off is remembered by name" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("install")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let home = t.path().clone()
-        switch_plugin(config_at(home)?, "a", false)?
-        switch_plugin(config_at(home)?, "a", false)?
-        switch_plugin(config_at(home)?, "b", false)?
-        switch_skill(config_at(home)?, "s", false)?
-        assert config_at(home)?.plugins_off == ["a", "b"] && config_at(home)?.skills_off == ["s"]
-        switch_plugin(config_at(home)?, "a", true)?
-        switch_skill(config_at(home)?, "s", true)?
-        assert config_at(home)?.plugins_off == ["b"] && config_at(home)?.skills_off.is_empty()
+test "switching something off and on again changes only its list in the settings" {
+    let d = rt.Files.new()
+    d.put("/w/home/config.json", r#"{"model": "m"}"#)
+    // What is written each time, which is what is read the next.
+    let was = r#"{"model": "m"}"#
+    for (key, name, on, plugins, skills) in [
+        ("plugins_off", "a", false, "a", ""), ("plugins_off", "a", false, "a", ""), ("plugins_off", "b", false, "a b", ""),
+        ("skills_off", "s", false, "a b", "s"), ("plugins_off", "a", true, "b", "s"), ("skills_off", "s", true, "b", ""),
+    ] {
+        let now = rt.Files.new()
+        now.put("/w/home/config.json", was)
+        provide { rt.Still, rt.Holds(now.all) } {
+            was = changed_text("/w/home/config.json", key.clone(), { v => switched(v, name.clone(), on) })?
+        }
+        let after = rt.Files.new()
+        after.put("/w/home/config.json", was)
+        provide { rt.Still, rt.Holds(after.all) } {
+            let c = config_at("/w/home")?
+            assert std.text.join(c.plugins_off, " ") == plugins && std.text.join(c.skills_off, " ") == skills && c.model == "m"
+        }
     }
+}
+
+/// That a session has what it brings is in agent/core/plugins_stage_tests.blood.
+test "a plugin of a marketplace brings all that it has" {
+    let d = rt.Files.new()
+    d.folder("/w/home")
+    d.put("$WORK/.claude-plugin/marketplace.json", r#"{"name": "m", "metadata": {"pluginRoot": "./plugins"}, "plugins": [{"name": "kit", "source": "kit"}]}"#)
+    let at = "$WORK/plugins/kit"
+    d.put("$at/.claude-plugin/plugin.json", r#"{"name": "kit", "skills": ["./more/ship"], "commands": {"go": {"content": "Go $ARGUMENTS in ${CLAUDE_PLUGIN_ROOT}."}}}"#)
+    d.put("$at/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\n---\nTidy.\n")
+    d.put("$at/more/ship/SKILL.md", "---\nname: ship\ndescription: Ships it\ndisable-model-invocation: true\n---\nShip.\n")
+    d.put("$at/hooks/hooks.json", r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}]}}"#)
+    d.put("$at/.mcp.json", r#"{"mcpServers": {"sums": {"command": "sums"}}}"#)
+    d.put("$at/tools/greet.json", r#"{"description": "Greets someone.", "parameters": {"properties": {"name": {"type": "string"}}}, "command": "echo hi"}"#)
+    d.put("$at/tools/tsconfig.json", r#"{"compilerOptions": {}}"#)
+    d.put("$at/profiles/notes.md", "# Not a profile\n")
+    d.put("$at/profiles/theirs.md", "---\nmodels: their-*\ntools: [bash, custom, mcp]\n---\nTheir way.\n{tools}\n")
+    d.program("$at/bin/kit-says", "#!/bin/sh\necho from the kit\n")
+    let (name, market) = picked_from("kit@/w/market")
+    provide { rt.Still, rt.Holds(d.all) } { provide { Programs.Adds(0) } {
+        let got = found_in("/w/home", WORK, WORK, name, market)?
+        let added = place_plugin(got, vacant("/w/home", "kit")?)?
+        assert added.at == "/w/home/plugins/kit"
+        assert added.plugin.brings() == "2 skills, 1 command, 1 profile, 1 tool, 1 MCP server, 1 hook file, 1 folder of programs"
+    } }
 }

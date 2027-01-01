@@ -8,7 +8,16 @@ and `<` for what it said, with the time in milliseconds.
 """
 import os, subprocess, sys, threading, time
 
-log = open(os.path.join(os.environ["WIRETAP_LOGS"], f"{time.time():.3f}-{os.getpid()}"), "w", buffering=1)
+def name():
+    """What scripts/tape.py calls the session, where the test says so."""
+    try:
+        with open(os.path.join(os.environ["BLOODCODE_HOME"], "tape")) as f:
+            return f.read() + "-"
+    except (KeyError, OSError):
+        return ""
+
+
+log = open(os.path.join(os.environ["WIRETAP_LOGS"], f"{name()}{time.time():.3f}-{os.getpid()}"), "w", buffering=1)
 real = subprocess.Popen([os.environ["WIRETAP_RUNTIME"], *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
 

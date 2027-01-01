@@ -24,7 +24,7 @@ pub fn handle_rpc(
     method: str,
     p: std.json.Value,
     now: u64,
-) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+) -> std.json.Value needs { server.Served } fails { protocol.RpcError } {
     handle_rpc_async(shelf, home, env, live_sessions, method, p, now)?.0
 }
 
@@ -37,7 +37,7 @@ pub fn handle_rpc_async(
     method: str,
     p: std.json.Value,
     now: u64,
-) -> (std.json.Value, BgAction) needs { rt.World } fails { protocol.RpcError } {
+) -> (std.json.Value, BgAction) needs { server.Served } fails { protocol.RpcError } {
     let tmp = PendingBridge.new()
     let r = try handle_rpc_async_with(shelf, tmp, home, env, live_sessions, method, p, now)
     PendingBridge.release(move tmp)
@@ -54,15 +54,29 @@ pub fn handle_rpc_async_with(
     method: str,
     p: std.json.Value,
     now: u64,
-) -> (std.json.Value, BgAction) needs { rt.World } fails { protocol.RpcError } {
+) -> (std.json.Value, BgAction) needs { server.Served } fails { protocol.RpcError } {
     let bg: BgAction = .None
     let val = handle_rpc_inner(shelf, pending, home, env, live_sessions, method, p, now, mut bg)?
     (val, bg)
 }
 
-priv fn handle_rpc_inner(
+/// What a request does on this machine beside the board.
+service OnHost {
+    /// Makes a working tree called `name` of the project at `cwd`, and says where it is.
+    fn worktree(cwd: str, name: str) -> str fails { protocol.RpcError };
+}
+
+layer OnHost.Live: OnHost needs { rt.World } {
+    fn worktree(cwd: str, name: str) -> str fails { protocol.RpcError } {
+        let w = agent.open_worktree(cwd, name) catch { e => fail protocol.RpcError.failed("worktree: ${e.text()}") }
+        w.at.clone()
+    }
+}
+
+/// What of it waits for no worker and needs nobody who is at work, or nothing for the others. The
+/// settings that are to be written too are put into `kept`.
+fn answered_at_once(
     shelf: server.Shelf,
-    pending: PendingBridge,
     home: str,
     env: Map<str, str>,
     live_sessions: Vec<str>,
@@ -70,8 +84,9 @@ priv fn handle_rpc_inner(
     p: std.json.Value,
     now: u64,
     mut bg: BgAction,
-) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
-    match method {
+    mut kept: Vec<(str, str)>,
+) -> Option<std.json.Value> needs { server.Served, OnHost } fails { protocol.RpcError } {
+    let out: std.json.Value = match method {
         "manifest.list" => {
             let store = shelf.held(|| Store.load(home, live_sessions))
             serde.to_value(store.two_tier())
@@ -91,20 +106,26 @@ priv fn handle_rpc_inner(
             let items = store.inbox()
             if items.is_empty() { serde.none() } else { serde.to_value(items[0].clone()) }
         }
+        "conductor.config" => {
+            let (config, updated_depth, updated_drivers) = config_changed(shelf, home, live_sessions, p, now)?
+            // The settings say it too, for the server that begins after this one.
+            if updated_depth is .Some(d) { kept.push(("conductor_max_depth", "$d")) }
+            if updated_drivers is .Some(drvs) {
+                let names: Vec<str> = [d.name() for d in drvs]
+                kept.push(("conductor_drivers", std.text.join(names, ", ")))
+            }
+            serde.to_value(config)
+        }
         "conductor.spawn" | "conductor.sub" => {
             let req = serde.from_value<protocol.SpawnRequest>(p) catch { e => fail protocol.RpcError.bad("$method: ${serde.text(e)}") }
             if method == "conductor.sub" && text.trim(req.parent_id) == "" {
                 fail protocol.RpcError.bad("conductor.sub requires \"parent_id\"")
             }
-            let allowed = shelf.held(|| Store.load(home, live_sessions).state.config.allows(req.driver))
-            if !allowed {
-                fail protocol.RpcError.bad("driver \"${req.driver.name()}\" is blocked by conductor_drivers setting")
-            }
+            shelf.held(|| try may_run(Store.load(home, live_sessions), req.driver))?
             let spawn_req = req.clone()
             if spawn_req.worktree && text.trim(spawn_req.cwd) != "" {
                 let slug = slug_of(spawn_req.title)
-                let wt = agent.open_worktree(spawn_req.cwd.clone(), slug.clone()) catch { e => fail protocol.RpcError.failed("worktree: ${e.text()}") }
-                spawn_req.cwd = wt.at.clone()
+                spawn_req.cwd = OnHost.worktree(spawn_req.cwd.clone(), slug.clone())?
                 if spawn_req.branch == "" { spawn_req.branch = slug }
             }
             let ws = shelf.held(|| {
@@ -117,85 +138,10 @@ priv fn handle_rpc_inner(
             }
             serde.to_value(ws)
         }
-        "conductor.send" => {
-            let id = p.text("id").to_owned()
-            let msg = p.text("message").to_owned()
-            let sync = p.flag("sync")
-            if text.trim(id) == "" || text.trim(msg) == "" {
-                fail protocol.RpcError.bad("conductor.send requires \"id\" and \"message\"")
-            }
-            let (ws_opt, allowed) = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                let w = store.get(id)
-                let ok = match w { .Some(x) => store.state.config.allows(x.driver), .None => false }
-                (w, ok)
-            })
-            let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$id not found") }
-            if !allowed {
-                fail protocol.RpcError.bad("driver \"${w.driver.name()}\" is blocked by conductor_drivers setting")
-            }
-            if sync {
-                let updated = dispatch_worker_sync(shelf, home, env, w.id.clone(), msg, now)?
-                serde.to_value(updated)
-            } else {
-                let working = shelf.held(|| {
-                    let store = Store.load(home, live_sessions)
-                    try store.set_state(w.id.clone(), .Working, "", "", now)
-                })?
-                bg = .WorkerTurn { ws_id: w.id.clone(), message: msg }
-                serde.to_value(working)
-            }
-        }
-        "conductor.stop" => {
-            let id = p.text("id").to_owned()
-            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.stop requires \"id\"") }
-            pending.cancel(protocol.normalize_ws_id(id.clone()))
-            let pid_to_kill: u64 = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                if store.get(id) is .Some(w) { w.pid } else { 0 }
-            })
-            if pid_to_kill > 0 { rt.Terminals.hang_up(pid_to_kill.to_i32()) }
-            let updated = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                let _ = try store.set_pid(id.clone(), 0, now)
-                try store.set_state(id, .Stopped, "stopped by user", "", now)
-            })?
-            serde.to_value(updated)
-        }
         "conductor.open_cmd" => {
             let id = p.text("id").to_owned()
             let store = shelf.held(|| Store.load(home, live_sessions))
-            let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
-            let cmd = protocol.open_command_line(w.driver, w.model, w.effort, w.session_id)
-            serde.obj([
-                ("id", serde.string(w.id)),
-                ("tier", serde.num(w.driver.tier().to_u64())),
-                ("protocol", serde.string(w.driver.protocol_name())),
-                ("command", serde.string(cmd)),
-                ("cwd", serde.string(w.cwd)),
-                ("host", serde.string(w.host)),
-                ("session_id", serde.string(w.session_id)),
-            ])
-        }
-        "conductor.answer" => {
-            let id = p.text("id").to_owned()
-            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.answer requires \"id\"") }
-            let choice_opt: Option<u64> = if p.get_view("choice") is .Some(_) && p.num("choice") > 0 { .Some(p.num("choice")) } else { .None }
-            let text_reply = p.text("text").to_owned()
-            let ws_opt = shelf.held(|| Store.load(home, live_sessions).get(id))
-            let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$id not found") }
-            let updated = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                try store.clear_question(w.id.clone(), .Working, now)
-            })?
-            // If a live structured worker (`codex app-server`, Claude Agent SDK, or ACP) is
-            // paused mid-turn waiting for this answer, deliver it directly with zero restart!
-            let delivered = pending.deliver(w.id.clone(), choice_opt ?? 0, text_reply.clone())
-            if !delivered {
-                let ans = if text_reply != "" { text_reply } else if choice_opt is .Some(n) { "Choice #$n" } else { "Approved" }
-                bg = .WorkerTurn { ws_id: w.id.clone(), message: ans }
-            }
-            serde.to_value(updated)
+            open_cmd_of(store, id)?
         }
         "conductor.state" => {
             let id = p.text("id").to_owned()
@@ -232,92 +178,249 @@ priv fn handle_rpc_inner(
             if lines.is_empty() { lines.push("Goal: ${w.goal}") }
             serde.to_value(protocol.PeekCard { workstream: w, lines, active_tool: "" })
         }
-        "conductor.config" => {
-            let spec = p.text("spec").to_owned()
-            let effort = p.text("effort").to_owned()
-            let has_depth = p.get_view("max_depth") is .Some(_)
-            let req_depth = p.num("max_depth")
-            if has_depth && req_depth > protocol.MAX_WORKSTREAM_DEPTH_CEILING.to_u64() {
-                fail protocol.RpcError.bad("max_depth must be 0 (unlimited) or 1 to ${protocol.MAX_WORKSTREAM_DEPTH_CEILING}")
-            }
-            let has_drivers = p.get_view("allowed_drivers") is .Some(_)
-            let parsed_drivers: Vec<protocol.DriverKind> = []
-            if has_drivers {
-                let raw_list = serde.texts_of(p.under("allowed_drivers"))
-                if raw_list.is_empty() && p.text("allowed_drivers") != "" {
-                    for part in p.text("allowed_drivers").to_owned().split(",") {
-                        let t = text.trim(part).to_owned()
-                        if t == "" { continue }
-                        let .Some(dk) = protocol.DriverKind.parse(t) else { fail protocol.RpcError.bad("unknown driver \"$t\"") }
-                        if !parsed_drivers.contains(dk) { parsed_drivers.push(dk) }
-                    }
-                } else {
-                    for item in raw_list {
-                        let .Some(dk) = protocol.DriverKind.parse(item) else { fail protocol.RpcError.bad("unknown driver \"$item\"") }
-                        if !parsed_drivers.contains(dk) { parsed_drivers.push(dk) }
-                    }
-                }
-            }
-            let updated_depth: Option<u8> = .None
-            let updated_drivers: Option<Vec<protocol.DriverKind>> = .None
-            let store = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                if spec != "" || effort != "" || has_depth || has_drivers {
-                    let (driver, model) = if spec != "" {
-                        match protocol.parse_driver_spec(spec) { .Ok(pair) => pair, .Err(e) => fail protocol.RpcError.bad(e) }
-                    } else {
-                        (store.state.config.driver, store.state.config.model.clone())
-                    }
-                    let next_depth = if has_depth { req_depth.to_u8() } else { store.state.config.max_depth }
-                    let next_allowed = if has_drivers { parsed_drivers.clone() } else { store.state.config.allowed_drivers.clone() }
-                    let cfg = protocol.ConductorConfig {
-                        driver,
-                        model,
-                        effort: if effort != "" { effort.clone() } else { store.state.config.effort.clone() },
-                        max_depth: next_depth,
-                        allowed_drivers: next_allowed.clone(),
-                        hot_cap: store.state.config.hot_cap,
-                        langserve_gate: store.state.config.langserve_gate,
-                        memory_budget_chars: store.state.config.memory_budget_chars,
-                    }
-                    if !cfg.allows(driver) {
-                        fail protocol.RpcError.bad("driver \"${driver.name()}\" is blocked by conductor_drivers setting")
-                    }
-                    store.set_config(cfg, now)?
-                    if has_depth { updated_depth = .Some(next_depth) }
-                    if has_drivers { updated_drivers = .Some(next_allowed) }
-                }
-                store
-            })?
-            if updated_depth is .Some(d) {
-                if (try agent.Config.load(env)).ok() is .Some(ac) {
-                    let _ = try agent.set_setting(ac, "conductor_max_depth", "$d")
-                }
-            }
-            if updated_drivers is .Some(drvs) {
-                if (try agent.Config.load(env)).ok() is .Some(ac) {
-                    let names: Vec<str> = [d.name() for d in drvs]
-                    let _ = try agent.set_setting(ac, "conductor_drivers", std.text.join(names, ", "))
-                }
-            }
-            serde.to_value(store.state.config)
-        }
         "conductor.drivers" => {
-            let all: Vec<protocol.DriverKind> = [.Copilot, .OpenCode, .Claude, .Agy, .Codex]
             let cfg = shelf.held(|| Store.load(home, live_sessions).state.config.clone())
-            let items: Vec<std.json.Value> = []
-            let path_env = env.lookup("PATH") ?? ""
-            for d in all {
-                items.push(serde.obj([
-                    ("driver", serde.string(d.name())),
-                    ("protocol", serde.string(d.protocol_name())),
-                    ("tier", serde.num(d.tier().to_u64())),
-                    ("acp_subscription", serde.flag(acp.uses_subscription_acp(d))),
-                    ("available", serde.flag(drivers.is_available_in(d, path_env))),
-                    ("allowed", serde.flag(cfg.allows(d))),
-                ]))
+            drivers_listed(cfg, env.lookup("PATH") ?? "")
+        }
+        "conductor.link" => {
+            let id = p.text("id").to_owned()
+            let done_opt: Option<u64> = if p.get_view("steps_done") is .Some(_) { .Some(p.num("steps_done")) } else { .None }
+            let total_opt: Option<u64> = if p.get_view("steps_total") is .Some(_) { .Some(p.num("steps_total")) } else { .None }
+            let ws = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                try store.link(
+                    id,
+                    p.text("deliverable").to_owned(),
+                    p.text("pr_name").to_owned(),
+                    p.text("pr_url").to_owned(),
+                    p.text("pr_state").to_owned(),
+                    p.text("intent_id").to_owned(),
+                    p.text("session_id").to_owned(),
+                    p.text("branch").to_owned(),
+                    done_opt,
+                    total_opt,
+                    now,
+                )
+            })?
+            serde.to_value(ws)
+        }
+        "conductor.board" => {
+            let snap = build_board(shelf, home, env, live_sessions)
+            serde.to_value(snap)
+        }
+        "router.undo" => {
+            let receipt = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                let .Some(prev) = store.last_undoable_receipt() else {
+                    fail protocol.RpcError.bad("no receipt to undo")
+                }
+                store.mark_receipt_undone(prev.receipt_id)?
+                let r = protocol.RouteReceipt {
+                    action: .Undo,
+                    target_id: prev.target_id.clone(),
+                    breadcrumb: prev.breadcrumb.clone(),
+                    reply: "Undid receipt #${prev.receipt_id} (was → #${prev.target_id}). Resend with @id <message> to reroute.",
+                    can_undo: false,
+                    at: now,
+                }
+                store.record_receipt(r)?
+            })?
+            serde.to_value(receipt)
+        }
+        "memory.append" => {
+            let kind_s = p.text("kind").to_owned()
+            let .Some(kind) = protocol.MemoryKind.parse(kind_s) else {
+                fail protocol.RpcError.bad("memory kind must be lesson, decision, handoff, or dont")
             }
-            serde.obj([("drivers", serde.list(items))])
+            let entry = protocol.MemoryEntry {
+                id: p.text("id").to_owned(),
+                kind,
+                repo: p.text("repo").to_owned(),
+                anchor_path: p.text("anchor_path").to_owned(),
+                anchor_symbol: p.text("anchor_symbol").to_owned(),
+                git_sha: p.text("git_sha").to_owned(),
+                text: p.text("text").to_owned(),
+                source_workstream: p.text("source_workstream").to_owned(),
+                created_at: now,
+                tags: serde.texts_of(p.under("tags")),
+                global: p.flag("global"),
+            }
+            if entry.git_sha == "" && p.text("cwd") != "" {
+                entry.git_sha = memory.current_sha(p.text("cwd").to_owned())
+            }
+            let saved = shelf.held(|| try memory.learn_entry(home, entry.clone()))?
+            serde.to_value(saved)
+        }
+        "memory.guardrails" => {
+            let repo = p.text("repo").to_owned()
+            let task = p.text("task").to_owned()
+            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
+            let limit = p.num("limit")
+            let all = shelf.held(|| memory.load(home))
+            let guards = memory.guardrails_for(all, repo, paths, task, if limit == 0 { 8 } else { limit })
+            let md = ""
+            for g in guards {
+                let tag_s = if g.hits > 1 { " (x${g.hits})" } else { "" }
+                md.push("- ${g.text}$tag_s\n")
+            }
+            serde.obj([
+                ("guardrails", serde.to_value(guards)),
+                ("markdown", serde.string(md)),
+            ])
+        }
+        "conductor.intent_context" => {
+            let topic = p.text("topic").to_owned()
+            let repo = p.text("repo").to_owned()
+            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
+            let board = build_board(shelf, home, env, live_sessions)
+            let related = if topic != "" {
+                shelf.held(|| Store.load(home, live_sessions).search(topic.clone(), 5))
+            } else {
+                []
+            }
+            let all_mem = shelf.held(|| memory.load(home))
+            intent_context_of(board, related, all_mem, topic, repo, paths)
+        }
+        "memory.list" => {
+            let all = shelf.held(|| memory.load(home))
+            serde.to_value(all)
+        }
+        "memory.recall" => {
+            let repo = p.text("repo").to_owned()
+            let cwd = p.text("cwd").to_owned()
+            let symbol = p.text("symbol").to_owned()
+            let goal = p.text("goal").to_owned()
+            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
+            let budget = p.num("budget_chars")
+            let all = shelf.held(|| memory.load(home))
+            // Refresh git drift counts for matching entries when cwd is provided.
+            if cwd != "" {
+                for e in mut all {
+                    if e.git_sha != "" && (repo == "" || e.repo == repo) {
+                        e.drift_commits = memory.drift_since(cwd, e.git_sha, e.anchor_path)
+                    }
+                }
+            }
+            let top = memory.recall(all, repo, paths, symbol, goal, budget, protocol.DEFAULT_MEMORY_MAX_ITEMS)
+            serde.obj([
+                ("entries", serde.to_value(top.clone())),
+                ("injection", serde.string(memory.format_injection(goal, top))),
+            ])
+        }
+        "chief.show" => chief_show(shelf, home, env, live_sessions, p)?
+        "memory.sync" => {
+            let incoming = serde.from_value<Vec<protocol.MemoryEntry>>(p.under("entries")) catch { e => fail protocol.RpcError.bad("memory.sync: ${serde.text(e)}") }
+            let added = shelf.held(|| memory.merge_remote(home, incoming))
+            serde.obj([("added", serde.num(added))])
+        }
+        _ => return .None
+    }
+    .Some(out)
+}
+
+/// Takes in what is asked to be set. Gives what holds now, and the depth and the drivers if they were
+/// among it.
+fn config_changed(shelf: server.Shelf, home: str, live_sessions: Vec<str>, p: std.json.Value, now: u64) -> (protocol.ConductorConfig, Option<u8>, Option<Vec<protocol.DriverKind>>) needs { server.Served } fails { protocol.RpcError } {
+    let ask = config_asked(p)?
+    shelf.held(|| {
+        let store = Store.load(home, live_sessions)
+        let (depth, allowed) = configured(mut store, ask, now)?
+        (store.state.config.clone(), depth, allowed)
+    })?
+}
+
+/// Marks the workstream `id` as stopped, and ends its terminal.
+fn stop_of(shelf: server.Shelf, home: str, live_sessions: Vec<str>, id: str, now: u64) -> std.json.Value needs { server.Served } fails { protocol.RpcError } {
+    let pid_to_kill: u64 = shelf.held(|| {
+        let store = Store.load(home, live_sessions)
+        if store.get(id) is .Some(w) { w.pid } else { 0 }
+    })
+    if pid_to_kill > 0 { rt.Terminals.hang_up(pid_to_kill.to_i32()) }
+    let updated = shelf.held(|| {
+        let store = Store.load(home, live_sessions)
+        try stopped(mut store, id.clone(), now)
+    })?
+    serde.to_value(updated)
+}
+
+/// Takes the question of a workstream as answered, which works again.
+fn taken_answer(shelf: server.Shelf, home: str, live_sessions: Vec<str>, id: str, now: u64) -> protocol.Workstream needs { server.Served } fails { protocol.RpcError } {
+    let ws_opt = shelf.held(|| Store.load(home, live_sessions).get(id))
+    let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$id not found") }
+    shelf.held(|| {
+        let store = Store.load(home, live_sessions)
+        try store.clear_question(w.id.clone(), .Working, now)
+    })?
+}
+
+/// What is still to be done with an answer: nothing where a worker that waited for it mid-turn got
+/// it, and otherwise a turn of the workstream's that says it.
+fn after_answer(delivered: bool, ws_id: str, choice: Option<u64>, said: str) -> BgAction {
+    if delivered { return .None }
+    .WorkerTurn { ws_id: ws_id.clone(), message: if said != "" { said.clone() } else if choice is .Some(n) { "Choice #$n" } else { "Approved" } }
+}
+
+priv fn handle_rpc_inner(
+    shelf: server.Shelf,
+    pending: PendingBridge,
+    home: str,
+    env: Map<str, str>,
+    live_sessions: Vec<str>,
+    method: str,
+    p: std.json.Value,
+    now: u64,
+    mut bg: BgAction,
+) -> std.json.Value needs { server.Served } fails { protocol.RpcError } {
+    let kept: Vec<(str, str)> = []
+    let at_once: Option<std.json.Value> = .None
+    provide { OnHost.Live } { at_once = answered_at_once(shelf, home, env, live_sessions, method, p, now, mut bg, mut kept)? }
+    for (key, value) in kept {
+        if (try agent.Config.load(env)).ok() is .Some(ac) { let _ = try agent.set_setting(ac, key, value) }
+    }
+    if at_once is .Some(v) { return v }
+    match method {
+        "conductor.stop" => {
+            let id = p.text("id").to_owned()
+            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.stop requires \"id\"") }
+            pending.cancel(protocol.normalize_ws_id(id.clone()))
+            stop_of(shelf, home, live_sessions, id, now)?
+        }
+        "conductor.answer" => {
+            let id = p.text("id").to_owned()
+            if text.trim(id) == "" { fail protocol.RpcError.bad("conductor.answer requires \"id\"") }
+            let choice_opt: Option<u64> = if p.get_view("choice") is .Some(_) && p.num("choice") > 0 { .Some(p.num("choice")) } else { .None }
+            let text_reply = p.text("text").to_owned()
+            let updated = taken_answer(shelf, home, live_sessions, id.clone(), now)?
+            // If a live structured worker (`codex app-server`, Claude Agent SDK, or ACP) is
+            // paused mid-turn waiting for this answer, deliver it directly with zero restart!
+            let delivered = pending.deliver(updated.id.clone(), choice_opt ?? 0, text_reply.clone())
+            bg = after_answer(delivered, updated.id.clone(), choice_opt, text_reply)
+            serde.to_value(updated)
+        }
+        "conductor.send" => {
+            let id = p.text("id").to_owned()
+            let msg = p.text("message").to_owned()
+            let sync = p.flag("sync")
+            if text.trim(id) == "" || text.trim(msg) == "" {
+                fail protocol.RpcError.bad("conductor.send requires \"id\" and \"message\"")
+            }
+            let w = shelf.held(|| {
+                let store = Store.load(home, live_sessions)
+                let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
+                may_run(store, w.driver)?
+                w
+            })?
+            if sync {
+                let updated = dispatch_worker_sync(shelf, home, env, w.id.clone(), msg, now)?
+                serde.to_value(updated)
+            } else {
+                let working = shelf.held(|| {
+                    let store = Store.load(home, live_sessions)
+                    try store.set_state(w.id.clone(), .Working, "", "", now)
+                })?
+                bg = .WorkerTurn { ws_id: w.id.clone(), message: msg }
+                serde.to_value(working)
+            }
         }
         "conductor.probe" | "conductor.acp_probe" => {
             let d_raw = p.text("driver").to_owned()
@@ -401,32 +504,6 @@ priv fn handle_rpc_inner(
                 ("workstream", serde.to_value(updated)),
             ])
         }
-        "conductor.link" => {
-            let id = p.text("id").to_owned()
-            let done_opt: Option<u64> = if p.get_view("steps_done") is .Some(_) { .Some(p.num("steps_done")) } else { .None }
-            let total_opt: Option<u64> = if p.get_view("steps_total") is .Some(_) { .Some(p.num("steps_total")) } else { .None }
-            let ws = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                try store.link(
-                    id,
-                    p.text("deliverable").to_owned(),
-                    p.text("pr_name").to_owned(),
-                    p.text("pr_url").to_owned(),
-                    p.text("pr_state").to_owned(),
-                    p.text("intent_id").to_owned(),
-                    p.text("session_id").to_owned(),
-                    p.text("branch").to_owned(),
-                    done_opt,
-                    total_opt,
-                    now,
-                )
-            })?
-            serde.to_value(ws)
-        }
-        "conductor.board" => {
-            let snap = build_board(shelf, home, env, live_sessions)
-            serde.to_value(snap)
-        }
         "router.send" => {
             let msg = p.text("message").to_owned()
             let dry = p.flag("dry_run")
@@ -440,124 +517,6 @@ priv fn handle_rpc_inner(
             }
             serde.to_value(receipt)
         }
-        "router.undo" => {
-            let receipt = shelf.held(|| {
-                let store = Store.load(home, live_sessions)
-                let .Some(prev) = store.last_undoable_receipt() else {
-                    fail protocol.RpcError.bad("no receipt to undo")
-                }
-                store.mark_receipt_undone(prev.receipt_id)?
-                let r = protocol.RouteReceipt {
-                    action: .Undo,
-                    target_id: prev.target_id.clone(),
-                    breadcrumb: prev.breadcrumb.clone(),
-                    reply: "Undid receipt #${prev.receipt_id} (was → #${prev.target_id}). Resend with @id <message> to reroute.",
-                    can_undo: false,
-                    at: now,
-                }
-                store.record_receipt(r)?
-            })?
-            serde.to_value(receipt)
-        }
-        "memory.append" => {
-            let kind_s = p.text("kind").to_owned()
-            let .Some(kind) = protocol.MemoryKind.parse(kind_s) else {
-                fail protocol.RpcError.bad("memory kind must be lesson, decision, handoff, or dont")
-            }
-            let entry = protocol.MemoryEntry {
-                id: p.text("id").to_owned(),
-                kind,
-                repo: p.text("repo").to_owned(),
-                anchor_path: p.text("anchor_path").to_owned(),
-                anchor_symbol: p.text("anchor_symbol").to_owned(),
-                git_sha: p.text("git_sha").to_owned(),
-                text: p.text("text").to_owned(),
-                source_workstream: p.text("source_workstream").to_owned(),
-                created_at: now,
-                tags: serde.texts_of(p.under("tags")),
-                global: p.flag("global"),
-            }
-            if entry.git_sha == "" && p.text("cwd") != "" {
-                entry.git_sha = memory.current_sha(p.text("cwd").to_owned())
-            }
-            let saved = shelf.held(|| try memory.learn_entry(home, entry.clone()))?
-            serde.to_value(saved)
-        }
-        "memory.guardrails" => {
-            let repo = p.text("repo").to_owned()
-            let task = p.text("task").to_owned()
-            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
-            let limit = p.num("limit")
-            let all = shelf.held(|| memory.load(home))
-            let guards = memory.guardrails_for(all, repo, paths, task, if limit == 0 { 8 } else { limit })
-            let md = ""
-            for g in guards {
-                let tag_s = if g.hits > 1 { " (x${g.hits})" } else { "" }
-                md.push("- ${g.text}$tag_s\n")
-            }
-            serde.obj([
-                ("guardrails", serde.to_value(guards)),
-                ("markdown", serde.string(md)),
-            ])
-        }
-        "conductor.intent_context" => {
-            let topic = p.text("topic").to_owned()
-            let repo = p.text("repo").to_owned()
-            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
-            let board = build_board(shelf, home, env, live_sessions)
-            let related = if topic != "" {
-                shelf.held(|| Store.load(home, live_sessions).search(topic.clone(), 5))
-            } else {
-                []
-            }
-            let all_mem = shelf.held(|| memory.load(home))
-            let guards = memory.guardrails_for(all_mem.clone(), repo.clone(), paths.clone(), topic.clone(), 8)
-            let recalled = memory.recall(all_mem, repo, paths, "", topic, protocol.DEFAULT_MEMORY_BUDGET_CHARS, 6)
-            serde.obj([
-                ("pulse", serde.obj([
-                    ("hot_count", serde.num(board.manifest.hot.len())),
-                    ("warm_count", serde.num(board.manifest.warm_count)),
-                    ("inbox_count", serde.num(board.inbox.len())),
-                    ("open_prs", serde.num(board.pulls.len())),
-                ])),
-                ("related_workstreams", serde.to_value(related)),
-                ("decisions_and_memory", serde.to_value(recalled)),
-                ("guardrails", serde.to_value(guards)),
-                ("template_hint", serde.string("Declarative outcome spec: lead with What + Why (observable state, not process), concrete checkable ## Done when items, and ## Leave alone / Do not do boundaries including learned guardrails.")),
-            ])
-        }
-        "memory.list" => {
-            let all = shelf.held(|| memory.load(home))
-            serde.to_value(all)
-        }
-        "memory.recall" => {
-            let repo = p.text("repo").to_owned()
-            let cwd = p.text("cwd").to_owned()
-            let symbol = p.text("symbol").to_owned()
-            let goal = p.text("goal").to_owned()
-            let paths = serde.from_value<Vec<str>>(p.under("paths")) ?? []
-            let budget = p.num("budget_chars")
-            let all = shelf.held(|| memory.load(home))
-            // Refresh git drift counts for matching entries when cwd is provided.
-            if cwd != "" {
-                for e in mut all {
-                    if e.git_sha != "" && (repo == "" || e.repo == repo) {
-                        e.drift_commits = memory.drift_since(cwd, e.git_sha, e.anchor_path)
-                    }
-                }
-            }
-            let top = memory.recall(all, repo, paths, symbol, goal, budget, protocol.DEFAULT_MEMORY_MAX_ITEMS)
-            serde.obj([
-                ("entries", serde.to_value(top.clone())),
-                ("injection", serde.string(memory.format_injection(goal, top))),
-            ])
-        }
-        "chief.show" => chief_show(shelf, home, env, live_sessions, p)?
-        "memory.sync" => {
-            let incoming = serde.from_value<Vec<protocol.MemoryEntry>>(p.under("entries")) catch { e => fail protocol.RpcError.bad("memory.sync: ${serde.text(e)}") }
-            let added = shelf.held(|| memory.merge_remote(home, incoming))
-            serde.obj([("added", serde.num(added))])
-        }
         _ => fail protocol.RpcError { code: protocol.RpcError.NO_METHOD, message: "There is no method $method." },
     }
 }
@@ -570,7 +529,7 @@ pub fn route_message(
     msg: str,
     dry_run: bool,
     now: u64,
-) -> protocol.RouteReceipt needs { rt.World } fails { protocol.RpcError } {
+) -> protocol.RouteReceipt needs { server.Served } fails { protocol.RpcError } {
     let start = std.sys.Clock.now()
     let (fp, cfg, manifest, warm_hits, mem_block) = shelf.held(|| {
         let store = Store.load(home, live_sessions)
@@ -819,7 +778,7 @@ pub fn build_board(
     home: str,
     env: Map<str, str>,
     live_sessions: Vec<str>,
-) -> protocol.BoardSnapshot needs { rt.World } {
+) -> protocol.BoardSnapshot needs { server.Served } {
     let raw_sessions = shelf.list(home)
     let raw_pulls = server.prs.all(shelf, home, env)
     let keeper = server.Keeper.load(home, env)
@@ -828,6 +787,19 @@ pub fn build_board(
         (store.two_tier(), store.inbox(), store.state.workstreams.clone())
     })
 
+    board_of(raw_sessions, raw_pulls, keeper.all().intents.clone(), move manifest, move inbox, all_ws, live_sessions)
+}
+
+/// Puts what there is together into one board.
+fn board_of(
+    raw_sessions: Vec<agent.SessionInfo>,
+    raw_pulls: Vec<protocol.Pull>,
+    intents: Vec<protocol.Intent>,
+    move manifest: protocol.TwoTierManifest,
+    move inbox: Vec<protocol.InboxItem>,
+    all_ws: Vec<protocol.Workstream>,
+    live_sessions: Vec<str>,
+) -> protocol.BoardSnapshot {
     // Index workstreams for auto-correlation.
     let ws_by_session: Map<str, str> = Map.new()
     let ws_by_intent: Map<str, str> = Map.new()
@@ -887,7 +859,7 @@ pub fn build_board(
     let outcomes: Vec<protocol.BoardOutcome> = []
     let outcome_by_ws: Map<str, (u64, u64, str)> = Map.new()
     let seen_ws_outcome: Set<str> = Set.new()
-    for it in keeper.all().intents {
+    for it in intents {
         if it.archived { continue }
         let done: u64 = 0
         for st in it.steps { if st.state is .Done { done += 1 } }
@@ -994,6 +966,140 @@ pub fn build_board(
     }
 }
 
+/// What `conductor.config` asks to be changed.
+struct ConfigAsk {
+    spec: str = ""
+    effort: str = ""
+    max_depth: Option<u64> = .None
+    drivers: Option<Vec<protocol.DriverKind>> = .None
+}
+
+fn config_asked(p: std.json.Value) -> ConfigAsk fails { protocol.RpcError } {
+    let spec = p.text("spec").to_owned()
+    let effort = p.text("effort").to_owned()
+    let has_depth = p.get_view("max_depth") is .Some(_)
+    let req_depth = p.num("max_depth")
+    if has_depth && req_depth > protocol.MAX_WORKSTREAM_DEPTH_CEILING.to_u64() {
+        fail protocol.RpcError.bad("max_depth must be 0 (unlimited) or 1 to ${protocol.MAX_WORKSTREAM_DEPTH_CEILING}")
+    }
+    let has_drivers = p.get_view("allowed_drivers") is .Some(_)
+    let parsed_drivers: Vec<protocol.DriverKind> = []
+    if has_drivers {
+        let raw_list = serde.texts_of(p.under("allowed_drivers"))
+        if raw_list.is_empty() && p.text("allowed_drivers") != "" {
+            for part in p.text("allowed_drivers").to_owned().split(",") {
+                let t = text.trim(part).to_owned()
+                if t == "" { continue }
+                let .Some(dk) = protocol.DriverKind.parse(t) else { fail protocol.RpcError.bad("unknown driver \"$t\"") }
+                if !parsed_drivers.contains(dk) { parsed_drivers.push(dk) }
+            }
+        } else {
+            for item in raw_list {
+                let .Some(dk) = protocol.DriverKind.parse(item) else { fail protocol.RpcError.bad("unknown driver \"$item\"") }
+                if !parsed_drivers.contains(dk) { parsed_drivers.push(dk) }
+            }
+        }
+    }
+    ConfigAsk { spec, effort, max_depth: if has_depth { .Some(req_depth) } else { .None }, drivers: if has_drivers { .Some(parsed_drivers) } else { .None } }
+}
+
+/// Makes the change in the store, and says the depth and the drivers that are to be set in the
+/// settings as well.
+fn configured(mut store: Store, ask: ConfigAsk, now: u64) -> (Option<u8>, Option<Vec<protocol.DriverKind>>) needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let (spec, effort) = (ask.spec.clone(), ask.effort.clone())
+    let (has_depth, req_depth) = match ask.max_depth { .Some(d) => (true, d), .None => (false, 0u64) }
+    let has_drivers = ask.drivers is .Some(_)
+    let parsed_drivers: Vec<protocol.DriverKind> = if ask.drivers is .Some(d) { d.clone() } else { [] }
+    let updated_depth: Option<u8> = .None
+    let updated_drivers: Option<Vec<protocol.DriverKind>> = .None
+    if spec != "" || effort != "" || has_depth || has_drivers {
+        let (driver, model) = if spec != "" {
+            match protocol.parse_driver_spec(spec) { .Ok(pair) => pair, .Err(e) => fail protocol.RpcError.bad(e) }
+        } else {
+            (store.state.config.driver, store.state.config.model.clone())
+        }
+        let next_depth = if has_depth { req_depth.to_u8() } else { store.state.config.max_depth }
+        let next_allowed = if has_drivers { parsed_drivers.clone() } else { store.state.config.allowed_drivers.clone() }
+        let cfg = protocol.ConductorConfig {
+            driver,
+            model,
+            effort: if effort != "" { effort.clone() } else { store.state.config.effort.clone() },
+            max_depth: next_depth,
+            allowed_drivers: next_allowed.clone(),
+            hot_cap: store.state.config.hot_cap,
+            langserve_gate: store.state.config.langserve_gate,
+            memory_budget_chars: store.state.config.memory_budget_chars,
+        }
+        if !cfg.allows(driver) {
+            fail protocol.RpcError.bad("driver \"${driver.name()}\" is blocked by conductor_drivers setting")
+        }
+        store.set_config(cfg, now)?
+        if has_depth { updated_depth = .Some(next_depth) }
+        if has_drivers { updated_drivers = .Some(next_allowed) }
+    }
+    (updated_depth, updated_drivers)
+}
+
+fn may_run(store: Store, driver: protocol.DriverKind) fails { protocol.RpcError } {
+    if !store.state.config.allows(driver) {
+        fail protocol.RpcError.bad("driver \"${driver.name()}\" is blocked by conductor_drivers setting")
+    }
+}
+
+fn stopped(mut store: Store, id: str, now: u64) -> protocol.Workstream needs { std.sys.Fs, rt.Errnos, rt.Owner } fails { protocol.RpcError } {
+    let _ = try store.set_pid(id.clone(), 0, now)
+    store.set_state(id, .Stopped, "stopped by user", "", now)?
+}
+
+fn open_cmd_of(store: Store, id: str) -> std.json.Value fails { protocol.RpcError } {
+    let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
+    let cmd = protocol.open_command_line(w.driver, w.model, w.effort, w.session_id)
+    serde.obj([
+        ("id", serde.string(w.id)),
+        ("tier", serde.num(w.driver.tier().to_u64())),
+        ("protocol", serde.string(w.driver.protocol_name())),
+        ("command", serde.string(cmd)),
+        ("cwd", serde.string(w.cwd)),
+        ("host", serde.string(w.host)),
+        ("session_id", serde.string(w.session_id)),
+    ])
+}
+
+/// Every driver, how it is spoken to, and whether it is there and allowed.
+fn drivers_listed(cfg: protocol.ConductorConfig, path_env: str) -> std.json.Value needs { std.sys.Fs } {
+    let all: Vec<protocol.DriverKind> = [.Copilot, .OpenCode, .Claude, .Agy, .Codex]
+    let items: Vec<std.json.Value> = []
+    for d in all {
+        items.push(serde.obj([
+            ("driver", serde.string(d.name())),
+            ("protocol", serde.string(d.protocol_name())),
+            ("tier", serde.num(d.tier().to_u64())),
+            ("acp_subscription", serde.flag(acp.uses_subscription_acp(d))),
+            ("available", serde.flag(drivers.is_available_in(d, path_env))),
+            ("allowed", serde.flag(cfg.allows(d))),
+        ]))
+    }
+    serde.obj([("drivers", serde.list(items))])
+}
+
+/// What is there to go by when an intent about `topic` is written.
+fn intent_context_of(board: protocol.BoardSnapshot, related: Vec<protocol.ManifestSearchHit>, all_mem: Vec<protocol.MemoryEntry>, topic: str, repo: str, paths: Vec<str>) -> std.json.Value {
+    let guards = memory.guardrails_for(all_mem.clone(), repo.clone(), paths.clone(), topic.clone(), 8)
+    let recalled = memory.recall(all_mem, repo, paths, "", topic, protocol.DEFAULT_MEMORY_BUDGET_CHARS, 6)
+    serde.obj([
+        ("pulse", serde.obj([
+            ("hot_count", serde.num(board.manifest.hot.len())),
+            ("warm_count", serde.num(board.manifest.warm_count)),
+            ("inbox_count", serde.num(board.inbox.len())),
+            ("open_prs", serde.num(board.pulls.len())),
+        ])),
+        ("related_workstreams", serde.to_value(related)),
+        ("decisions_and_memory", serde.to_value(recalled)),
+        ("guardrails", serde.to_value(guards)),
+        ("template_hint", serde.string("Declarative outcome spec: lead with What + Why (observable state, not process), concrete checkable ## Done when items, and ## Leave alone / Do not do boundaries including learned guardrails.")),
+    ])
+}
+
 priv fn has_path_traversal(target: str) -> bool {
     if target.contains("\0") { return true }
     let normalized = target.replace("\\", "/")
@@ -1024,7 +1130,7 @@ priv fn chief_show(
     env: Map<str, str>,
     live_sessions: Vec<str>,
     p: std.json.Value,
-) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+) -> std.json.Value needs { server.Served } fails { protocol.RpcError } {
     let kind = text.lower(text.trim(p.text("kind").to_owned()).to_owned())
     match kind {
         "markdown" | "diff" | "image" | "file" => {}
@@ -1156,7 +1262,7 @@ pub fn dispatch_worker_sync(
     ws_id: str,
     message: str,
     now: u64,
-) -> protocol.Workstream needs { rt.World } fails { protocol.RpcError } {
+) -> protocol.Workstream needs { server.Served } fails { protocol.RpcError } {
     dispatch_worker_inner(shelf, home, env, ws_id, message, now, { _, _ => .None })?
 }
 
@@ -1171,7 +1277,7 @@ pub fn dispatch_worker_live(
     ws_id: str,
     message: str,
     now: u64,
-) -> protocol.Workstream needs { rt.World } fails { protocol.RpcError } {
+) -> protocol.Workstream needs { server.Served } fails { protocol.RpcError } {
     dispatch_worker_inner(shelf, home, env, ws_id, message, now, { q, choices =>
         let ask_at = agent.now_ms()
         pending.register(ws_id.clone())
@@ -1201,7 +1307,7 @@ priv fn dispatch_worker_inner(
     message: str,
     now: u64,
     on_ask: (str, Vec<str>) -> Option<(u64, str)>,
-) -> protocol.Workstream needs { rt.World } fails { protocol.RpcError } {
+) -> protocol.Workstream needs { server.Served } fails { protocol.RpcError } {
     let (ws_opt, cfg, mem_block) = shelf.held(|| {
         let store = Store.load(home, [])
         let w = store.get(ws_id)

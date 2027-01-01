@@ -1,162 +1,119 @@
 namespace agent.job.tests
 
-priv fn job(dir: str, command: str) -> agent.Job needs { rt.Own } {
-    agent.Job { command: command.clone(), cwd: dir.clone(), env: rt.Own.env(), log: std.path.join(dir, "log"), home: dir.clone(), timeout: 20, limit: 1000 }
+priv fn run(timeout: u64, brief: bool, background: bool) -> agent.job.Going {
+    let j = agent.Job { command: "run", cwd: "/w", env: Map.new(), log: "/w/log", home: "/w", timeout, limit: 30_000, brief, background }
+    agent.job.Going.new(j, 1000)
 }
 
-priv linear struct Later { to: std.sync.Sink<agent.Control>, after: u64, what: agent.Control }
+priv const S: u64 = 1_000_000_000
 
-/// What the user saw of it, and how it went. After so many milliseconds it is told something.
-priv fn go(j: agent.Job, after: u64 = 0, what: Option<agent.Control> = .None) -> (str, agent.JobDone) needs { rt.World } {
-    let ch: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
-    let own = ch.sink()
-    let crew = rt.Crew.new()
-    if what is .Some(w) {
-        match std.sys.Thread.spawn(Later { to: ch.sink(), after, what: w.clone() }, rt.named("later"), { move l => send_late(move l) }) {
-            .Ok(t) => crew.keep(move t)
-            .Err(e) => send_late(rt.arg_of(move e))
-        }
-    }
-    let seen = ""
-    let done = agent.JobDone { status: "nothing came" }
-    j.run(ch) { n =>
-        match n {
-            .Output(t) => seen.push(t)
-            .Detached(t) => seen.push("<detached $t>")
-            .Done(d) => { done = d.clone() }
-        }
-    }
-    rt.Crew.end(move crew)
-    std.sync.Sink.release(move own)
-    std.sync.Channel.release(move ch)
-    (seen, done)
+test "a command is looked at by and by and has its time limit" {
+    let g = run(1, false, false)
+    let t = g.passed(1000)
+    assert (t, g.until()) == (agent.job.Turn { look: true }, 100_001_000)
+    assert g.passed(2000) == agent.job.Turn {}
+    assert g.passed(100_001_000).look
+    // The limit comes before the next look, and is kept.
+    assert g.passed(999_000_000).look && g.until() == S + 1000
+    let t = g.passed(S + 1000)
+    assert t == agent.job.Turn { stop: true }
+    assert (g.status, g.ok, g.over) == ("killed after 1s, its time limit", false, false)
+    let none = run(0, false, false)
+    assert !none.passed(9_000_000 * S).stop
 }
 
-priv fn send_late(move l: Later) needs { std.sys.Clock } {
-    let Later { to, after, what } = move l
-    std.sys.Clock.sleep(std.time.millis(after.to_i64()))
-    let _ = to.send(what)
-    std.sync.Sink.release(move to)
-}
-
-priv fn read(dir: str, name: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(dir, name)) ?? "?" }
-
-test "a command ends with its output and status" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let (_, d) = go(job(t.path(), "echo out; echo err >&2; cat; echo $$BLOODCODE$$CHEAPHAND; exit 3"))
-        assert (d.text, d.status, d.ok) == ("out\nerr\n11\n", "exit 3", false)
-        assert !rt.exists(t.join("log")?)
-        let (_, d) = go(agent.Job { cwd: t.join("gone")?, ..job(t.path(), "true") })
-        assert d.status.contains("is gone")
-        rt.remove_file(t.join("log")?)?
-        // What it is given it finds on its standard input, and nobody else finds it.
-        let (_, d) = go(agent.Job { input: "given", vars: [("A", "b c")], ..job(t.path(), "cat; echo; echo $$A; ls") })
-        assert (d.text, d.ok) == ("given\nb c\nlog\nrunning\n", true)
-    }
-}
-
-test "output shows while it comes" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let (news, d) = go(job(t.path(), "echo one; sleep 0.3; echo two; sleep 0.3"))
-        assert (news, d.text) == ("one\ntwo\n", "one\ntwo\n")
-        let (_, d) = go(job(t.path(), "printf 'a\\0b\\377'"))
-        assert d.text == "a\u{FFFD}b\u{FFFD}"
-    }
-}
-
-test "a time limit and a stop end everything it started" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let hold = "sleep 30 & echo $$! > pid; echo early; wait"
-        let (_, d) = go(agent.Job { timeout: 1, ..job(t.path(), hold) })
-        assert (d.text, d.status) == ("early\n", "killed after 1s, its time limit")
-        let (_, e) = go(job(t.path(), hold), 300, .Some(.Kill("stopped by the user")))
-        assert e.status == "stopped by the user"
-        if std.os.target() is .Linux {
-            let left: u64 = 50
-            // Killed, though perhaps not yet collected.
-            while left > 0 && (agent.text_of_file("/proc/${text.trim(read(t.path(), "pid"))}/stat") ?? ") Z").contains(") Z") == false {
-                left -= 1
-                std.sys.Clock.sleep(std.time.millis(10))
-            }
-            assert left > 0
-        }
-    }
+test "how it ended or why it was stopped is what is said" {
+    let g = run(20, false, false)
+    g.exited(.Code(3))
+    assert (g.over, g.status, g.ok, g.hands_on(30_000)) == (true, "exit 3", false, 30_000)
+    let g = run(20, false, false)
+    assert g.told(.Kill("stopped by the user"))
+    assert (g.over, g.status, g.ok) == (false, "stopped by the user", false)
 }
 
 test "one that goes on in the background has no limit" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let j = agent.Job { timeout: 1, ..job(t.path(), "echo a; sleep 1.5; echo b") }
-        let (news, d) = go(j, 400, .Some(.Detach))
-        assert (news, d.text, d.status) == ("a\n<detached a\n>", "a\nb\n", "exit 0")
-        assert rt.exists(t.join("log")?)
-    }
+    let g = run(1, false, false)
+    assert !g.told(.Detach)
+    assert g.passed(2000).detached && g.background
+    let t = g.passed(5 * S)
+    assert (t.detached, t.stop, g.until(), g.hands_on(30_000)) == (false, false, 5 * S + 100_000_000, 2000)
+    // One that begins there says nothing of going there.
+    let g = run(1, false, true)
+    assert !g.told(.Detach)
+    let t = g.passed(5 * S)
+    assert (t.detached, t.stop) == (false, false)
 }
 
 test "one that is to be brief goes on in the background after a moment" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let (news, d) = go(agent.Job { brief: true, ..job(t.path(), "echo a; sleep 2.7; echo b") })
-        assert (news, d.text, d.status) == ("a\n<detached a\n>", "a\nb\n", "exit 0")
-        rt.remove_file(t.join("log")?)?
-        let (news, d) = go(agent.Job { brief: true, ..job(t.path(), "echo a") })
-        assert !news.contains("detached") && d.text == "a\n"
-    }
+    let g = run(20, true, false)
+    assert !g.passed(2 * S + 999).detached
+    assert g.passed(2 * S + 1000).detached && g.background
+    let g = run(20, false, false)
+    assert !g.passed(9 * S).detached
 }
 
-/// It goes by when something was written, and a command can be quiet for weeks.
-test "the output of what still runs is not swept" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let dir = t.join("sessions/s")?
-        rt.make_dirs(dir, 0o755)?
-        let log = std.path.join(dir, "output-1-1.txt")
-        // The command is over, and what it left behind has the file.
-        let _ = go(agent.Job { log: log.clone(), background: true, ..job(t.path(), "echo a; sleep 30 & echo $$! > pid") })
-        let long_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 90 * 86_400_000_000_000 }
-        std.sys.Fs.set_times(log, .Omit, .At { value: long_ago })?
-        agent.sweep_output(t.path())
-        assert rt.exists(log)
-        std.sys.Process.kill(std.num.parse_u64(text.trim(read(t.path(), "pid")))?, 9)?
-        let tries: u64 = 0
-        while rt.exists(log) && tries < 200 {
-            tries += 1
-            std.sys.Clock.sleep(std.time.millis(10))
-            agent.sweep_output(t.path())
-        }
-        assert !rt.exists(log)
-    }
+test "output without end is ended" {
+    let g = run(20, false, false)
+    assert !g.wrote(1_073_741_824) && !g.too_long
+    assert g.wrote(1_073_741_825) && g.too_long
+    assert g.status.contains("the first 16 MB")
 }
 
-test "output without end is ended and fills no disk" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        // A file with a hole, which takes no room.
-        let (_, d) = go(job(t.path(), "echo a; dd if=/dev/zero bs=1 count=1 seek=1100000000 2>/dev/null; sleep 30"))
-        assert d.status.contains("the first 16 MB")
-        assert d.text.starts_with("a\n")
-        assert rt.stat(t.join("log")?)?.len == agent.job.KEPT_LOG
-        assert std.sys.Fs.list(t.join("running")?)?.len() == 0
+test "it is asked after ever less often where the system doesn't tell of its end" {
+    let g = run(20, false, false)
+    assert g.pause == 500_000
+    g.waited()
+    assert g.pause == 625_000
+    for _ in 0..40u64 { g.waited() }
+    assert g.pause == 20_000_000
+}
+
+test "output shows while it comes" {
+    let d = rt.Files.new()
+    d.put("/w/log", "one\ntwo\n")
+    d.put_bytes("/w/cut", [97, 0xc3])
+    provide { rt.Still, rt.Holds(d.all) } {
+        let shown: u64 = 0
+        assert agent.job.news("/w/log", mut shown, 4) == .Some("one\ntwo\n") && shown == 8
+        assert agent.job.news("/w/log", mut shown, 8) == .None
+        // A character of which only a part is there waits.
+        let shown: u64 = 0
+        assert agent.job.news("/w/cut", mut shown, 2) == .Some("a") && shown == 1
+        assert agent.job.news("/w/cut", mut shown, 2) == .None && shown == 1
+    }
+    // More than can be shown: the latest part, from the beginning of a line.
+    let shown: u64 = 10
+    assert !agent.job.skips(mut shown, 65_546) && shown == 10
+    assert agent.job.skips(mut shown, 70_000) && shown == 53_616
+    // It may begin within a character, and does not show a part of a line.
+    assert agent.job.shows([0xa9, 98, 10, 99, 10], true, mut shown) == .Some("\n…\n\nc\n") && shown == 53_621
+    assert agent.text_of_bytes([97, 0, 98, 0xff]) == "a\u{FFFD}b\u{FFFD}"
+}
+
+test "a command is told who runs it and has the job's variables" {
+    let given: Map<str, str> = Map.new()
+    given.insert("A", "a")
+    given.insert("PAGER", "less")
+    let j = agent.Job { command: "run", cwd: "/w", env: given, log: "/w/log", home: "/w", timeout: 1, limit: 1, vars: [("B", "b c"), ("GIT_PAGER", "mine")] }
+    let env = j.command_env()
+    assert (env.get("A") ?? "", env.get("B") ?? "") == ("a", "b c")
+    assert (env.get("BLOODCODE") ?? "", env.get("CHEAPHAND") ?? "", env.get("PAGER") ?? "", env.get("GIT_PAGER") ?? "") == ("1", "1", "cat", "mine")
+}
+
+test "a command that cant start says why" {
+    let d = rt.Files.new()
+    d.folder("/w/there")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert agent.job.not_started("/w/gone", "no").status.contains("/w/gone is gone")
+        assert agent.job.not_started("/w/there", "no such file").status == "bash can't be started: no such file"
     }
 }
 
 test "long output keeps its start and end" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let log = t.join("log")?
-        rt.write_into(log, "é".repeat(1000))?
-        let (said, whole) = agent.read_output(log, 100)
+    let d = rt.Files.new()
+    d.put("/w/log", "é".repeat(1000))
+    provide { rt.Still, rt.Holds(d.all) } {
+        let (said, whole) = agent.read_output("/w/log", 100)
         assert !whole && said.starts_with("éé") && said.ends_with("éé") && !said.contains("\u{FFFD}")
         assert said.contains("[... 1900 bytes left out; all of it is in ")
     }
@@ -167,15 +124,101 @@ test "characters arent cut in two" {
     for (b, n) in all { assert agent.job.whole_chars(b) == n }
 }
 
-test "nobody is left to tell, so it ends" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let ch: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
-        std.sync.Sink.release(ch.sink())
-        let told: u64 = 0
-        job(t.path(), "sleep 30").run(ch) { _ => told += 1 }
-        std.sync.Channel.release(move ch)
-        assert told == 0 && std.sys.Fs.list(t.join("running")?)?.len() == 0
+/// A command with this in the file of its output.
+priv fn wrote(all: str) -> rt.Files {
+    let d = rt.Files.new()
+    d.put("/w/log", all)
+    d
+}
+
+priv fn plain(timeout: u64, background: bool) -> agent.Job {
+    agent.Job { command: "run", cwd: "/w", env: Map.new(), log: "/w/log", home: "/w", timeout, limit: 30_000, background }
+}
+
+/// A round with `all` in the file at the time `now`: what is told, and whether it is over.
+priv fn round(mut g: agent.job.Going, j: agent.Job, all: str, ended: Option<std.sys.Exit>, now: u64, mut shown: u64) -> (Vec<agent.JobNews>, bool) {
+    let d = wrote(all)
+    provide { rt.Still, rt.Holds(d.all) } { g.round(j, ended, now, mut shown) { => .Some(all.len) } }
+}
+
+priv fn ending(g: agent.job.Going, j: agent.Job, all: str) -> (agent.JobDone, agent.job.OfLog) {
+    let d = wrote(all)
+    provide { rt.Still, rt.Holds(d.all) } { j.ending(g, 7) }
+}
+
+// What `echo one; sleep 0.3; echo two; sleep 0.3` writes, and when.
+test "output is told while it comes, and all of it at the end" {
+    let j = plain(20, false)
+    let g = agent.job.Going.new(j, 1000)
+    let shown: u64 = 0
+    assert round(mut g, j, "one\n", .None, 1000, mut shown) == ([.Output("one\n")], false)
+    assert round(mut g, j, "one\ntwo\n", .None, 2000, mut shown) == ([], false)
+    assert round(mut g, j, "one\ntwo\n", .None, 100_001_000, mut shown) == ([.Output("two\n")], false)
+    assert round(mut g, j, "one\ntwo\n", .Some(.Code(0)), 200_001_000, mut shown) == ([], true)
+    assert ending(g, j, "one\ntwo\n") == (agent.JobDone { text: "one\ntwo\n", status: "exit 0", ok: true, ms: 7 }, .Remove)
+}
+
+// `echo out; echo err >&2; cat; echo $$BLOODCODE$$CHEAPHAND; exit 3`, and with input `cat; echo; echo $$A; ls`.
+test "a command that failed says so, and its file is taken away once all of it was handed on" {
+    let j = plain(20, false)
+    let g = agent.job.Going.new(j, 1000)
+    let shown: u64 = 0
+    assert round(mut g, j, "out\nerr\n11\n", .Some(.Code(3)), 1000, mut shown) == ([], true)
+    assert ending(g, j, "out\nerr\n11\n") == (agent.JobDone { text: "out\nerr\n11\n", status: "exit 3", ok: false, ms: 7 }, .Remove)
+}
+
+// `sleep 30 & echo $$! > pid; echo early; wait`
+test "one that is ended keeps what it wrote, and is told why" {
+    let j = plain(20, false)
+    let g = agent.job.Going.new(j, 1000)
+    let shown: u64 = 0
+    assert round(mut g, j, "early\n", .None, 1000, mut shown) == ([.Output("early\n")], false)
+    assert g.told(.Kill("stopped by the user")) && !g.over
+    let (done, log) = ending(g, j, "early\n")
+    assert (done.text, done.status, done.ok, log) == ("early\n", "stopped by the user", false, .Remove)
+    // The same for one that runs out of time, which is ended in that round.
+    let j = plain(1, false)
+    let g = agent.job.Going.new(j, 1000)
+    let shown: u64 = 0
+    assert round(mut g, j, "early\n", .None, S + 1000, mut shown) == ([], true)
+    assert ending(g, j, "early\n").0.status == "killed after 1s, its time limit"
+}
+
+// `echo a; sleep 0.5; echo b`, sent to the background in between.
+test "one that goes on in the background tells what it wrote by then, and keeps its file" {
+    let j = plain(20, false)
+    let g = agent.job.Going.new(j, 1000)
+    let shown: u64 = 0
+    assert round(mut g, j, "a\n", .None, 1000, mut shown) == ([.Output("a\n")], false)
+    assert !g.told(.Detach)
+    assert round(mut g, j, "a\n", .None, 2000, mut shown) == ([.Detached("a\n")], false)
+    assert round(mut g, j, "a\nb\n", .None, 200_001_000, mut shown) == ([], false)
+    assert round(mut g, j, "a\nb\n", .Some(.Code(0)), 300_001_000, mut shown) == ([], true)
+    assert ending(g, j, "a\nb\n") == (agent.JobDone { text: "a\nb\n", status: "exit 0", ok: true, ms: 7 }, .Keep)
+}
+
+// `echo a; dd if=/dev/zero bs=1 count=1 seek=1100000000 2>/dev/null; sleep 30`
+test "one that wrote without end is ended, and only the start of its file stays" {
+    // Of a file of more than is handed on, of which a little stands for the gigabyte.
+    let j = agent.Job { limit: 12, ..plain(20, false) }
+    let g = agent.job.Going.new(j, 1000)
+    let all = "a\n${"\0".repeat(100)}"
+    let d = wrote(all)
+    let shown: u64 = 0
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert g.round(j, .None, 1000, mut shown) { => .Some(1_100_000_002) } == ([], true)
     }
+    let (done, log) = ending(g, j, all)
+    assert done.status.contains("the first 16 MB") && done.text.starts_with("a\n") && log == .Cut
+}
+
+// `head -c 30000000 /dev/zero | tr '\0' 'a'; echo; echo the end`, and random bytes with an escape and a zero.
+test "output without end and output that is no text reach the model cut to size" {
+    let all = "${"a".repeat(40_000)}\nthe end\n\u{1b}[31mred\u{7}\0"
+    let j = plain(20, false)
+    let (done, log) = ending(agent.job.Going.new(j, 1000), j, all)
+    assert done.text.len() < 31_000 && done.text.contains("the end") && !done.text.contains("\0") && log == .Keep
+    // A look at thirty million bytes tells only the latest of them.
+    let shown: u64 = 0
+    assert agent.job.skips(mut shown, 30_000_000) && 30_000_000 - shown <= 65_536
 }

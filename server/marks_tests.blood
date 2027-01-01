@@ -36,120 +36,294 @@ priv fn Front.comments(mut f: Front, id: str, words: str, says: str) -> Vec<prot
     f.threads(id, "change", "{'change': {'do': 'add', 'at': {'page': true}, 'code': '$words', 'text': '$says'}}")
 }
 
-@timeout(ms: 120000)
+priv const FOLDS_AT: str = "/w/home"
+
+/// The intent "pay" as a server keeps it: the tree, the versions of its page and what is folded away.
+struct Paged { t: protocol.Intents = protocol.Intents {}, v: protocol.Versions = protocol.Versions {}, folds: Vec<(str, str)> = [], now: u64 = 1_000 }
+
+fn paged_of(page: str) -> Paged {
+    let p = Paged {}
+    let _ = try p.t.add("pay", protocol.NewIntent { title: "Pay", text: page.clone() }, 0)
+    p.noted(.Written, 0)
+    p
+}
+
+fn Paged.page(p: Paged) -> protocol.Intent { if p.t.of("pay") is .Some(i) { i.to_owned() } else { protocol.Intent {} } }
+
+priv fn Paged.noted(mut p: Paged, did: protocol.Did, to: u64) {
+    if server.noted(mut p.v, p.page(), .You, did, to, p.now) is .Some(n) { if p.t.find("pay") is .Some(at) {
+        p.t.intents[at].version = n
+        p.t.intents[at].started = p.v.started
+    } }
+}
+
+fn Paged.disk(p: Paged) -> rt.Files {
+    let d = rt.Files.new()
+    let at = agent.session_dir(FOLDS_AT, "pay")
+    d.put(server.versions_path(FOLDS_AT, "pay"), serde.encode(p.v))
+    for (id, whole) in p.folds { d.put("$at/folds/$id.md", whole) }
+    d
+}
+
+/// A change of the page as the server makes it, or why it refuses.
+fn Paged.changes(mut p: Paged, c: protocol.IntentChange) -> Option<protocol.RpcError> {
+    let d = p.disk()
+    let waited = [i.id.clone() for i in p.t.intents if i.draft || !i.signed]
+    provide { rt.Still, rt.Holds(d.all) } {
+        match try server.paged(FOLDS_AT, p.page(), c) {
+            .Ok((to, keep)) => {
+                for (one, whole) in keep { p.folds.push((one.clone(), whole.clone())) }
+                if (try p.t.change("pay", to, p.now)) is .Err(e) { return .Some(server.failed(e)) }
+                for (_, did, back) in server.pages_noted(p.t, "pay", c, waited) { p.noted(did, back) }
+                .None
+            }
+            .Err(e) => .Some(e.clone())
+        }
+    }
+}
+
+/// What `intents.fold` answers, asked for the chat "pay": the text, or why there is none.
+priv fn Paged.fold(p: Paged, id: str) -> str {
+    let d = p.disk()
+    provide { rt.Still, rt.Holds(d.all) } {
+        match try server.fold_reply(FOLDS_AT, p.t, "pay", id) {
+            .Ok(v) => v.text("text").to_owned()
+            .Err(e) => "refused: ${e.message}"
+        }
+    }
+}
+
+/// Folds these words of the page away, and gives the id of that.
+priv fn Paged.folds_away(mut p: Paged, words: str, label: str) -> str {
+    let i = p.page()
+    let from = (try i.text.find(words)).ok() ?? i.text.len()
+    let known = protocol.folds_in(i.text)
+    let why = p.changes(.Fold { from, to: from + words.len(), label: label.clone(), was: i.version })
+    assert why is .None
+    for one in protocol.folds_in(p.page().text) { if !known.contains(one) { return one.clone() } }
+    ""
+}
+
 test "a text is folded away in every version of its page and comes back" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([])) else { return }
-        let f = r.front()
-        let id = f.add("Pay", NOTES, "")
-        let one = f.folds(id, "It takes a day, and nobody wants that.", "Too slow")
-        assert f.page(id).text == "Cards work.\n\nThe bank reads a file at two. {{compacted:$one|Too slow}}\n\n- [ ] A mail comes within a minute"
-        assert f.fold(id, one) == "It takes a day, and nobody wants that."
-        let two = f.folds(id, "The bank reads a file at two. {{compacted:$one|Too slow}}", "")
-        assert f.page(id).text.contains("{{compacted:$two|The bank reads a file at…}}")
-        let h = f.history(id)
-        assert h.versions[h.versions.len() - 1].says == "Folded away: The bank reads a file at…"
+    let p = paged_of(NOTES)
+    let one = p.folds_away("It takes a day, and nobody wants that.", "Too slow")
+    assert one != "" && p.page().text == "Cards work.\n\nThe bank reads a file at two. {{compacted:$one|Too slow}}\n\n- [ ] A mail comes within a minute"
+    assert p.fold(one) == "It takes a day, and nobody wants that."
+    let two = p.folds_away("The bank reads a file at two. {{compacted:$one|Too slow}}", "")
+    assert two != "" && p.page().text.contains("{{compacted:$two|The bank reads a file at…}}")
+    let h = p.v.list()
+    assert h.versions[h.versions.len() - 1].says == "Folded away: The bank reads a file at…"
 
-        // What is in a fold comes back there, and what the versions before have stays as it was.
-        let was = f.page(id).text
-        f.changes(id, .Unfold { id: one.clone() })
-        let new = protocol.folds_in(f.page(id).text)[0].clone()
-        assert new != two && f.fold(id, new) == "The bank reads a file at two. It takes a day, and nobody wants that."
-        f.changes(id, .Unfold { id: new })
-        assert f.page(id).text == NOTES
-        f.changes(id, .Text { text: was })
-        assert f.fold(id, protocol.folds_in(f.page(id).text)[0]).contains("{{compacted:$one|")
+    // What is in a fold comes back there, and what the versions before have stays as it was.
+    let was = p.page().text
+    assert p.changes(.Unfold { id: one.clone() }) is .None
+    let new = protocol.folds_in(p.page().text)[0].clone()
+    assert new != two && p.fold(new) == "The bank reads a file at two. It takes a day, and nobody wants that."
+    assert p.changes(.Unfold { id: new }) is .None
+    assert p.page().text == NOTES
+    assert p.changes(.Text { text: was }) is .None
+    assert p.fold(protocol.folds_in(p.page().text)[0]).contains("{{compacted:$one|")
 
-        // Whoever has an older page folds nothing, and what comes from elsewhere is only not here.
-        assert f.refused(id, .Fold { from: 0, to: 4, label: "", was: 1 }).code == protocol.RpcError.CLASH
-        f.changes(id, .Text { text: "See {{compacted:k7|From a knowledge base}}" })
-        assert f.no("intents.fold", serde.obj([("session", serde.string(id)), ("id", serde.string("k7"))])).contains("knowledge base")
-        assert f.refused(id, .Unfold { id: "k7" }).message.contains("knowledge base")
-        assert f.no("intents.fold", serde.obj([("session", serde.string(id)), ("id", serde.string("../versions"))])) != ""
-        r.end(f)
+    // Whoever has an older page folds nothing, and what comes from elsewhere is only not here.
+    assert p.changes(.Fold { from: 0, to: 4, label: "", was: 1 }) is .Some(e) && e.code == protocol.RpcError.CLASH
+    assert p.changes(.Text { text: "See {{compacted:k7|From a knowledge base}}" }) is .None
+    assert p.fold("k7").starts_with("refused: ") && p.fold("k7").contains("knowledge base")
+    assert p.changes(.Unfold { id: "k7" }) is .Some(e) && e.message.contains("knowledge base")
+    assert p.fold("../versions").starts_with("refused: ")
+}
+
+test "what is folded away is kept in a file" {
+    let none = rt.Files.new()
+    let page = ""
+    let writes: Vec<agent.ToDisk> = []
+    let id = ""
+    provide { rt.Still, rt.Holds(none.all) } {
+        let (done, one, whole) = server.folded("pay", NOTES, 0, 11, "Cards") catch { e => testkit.stop<(protocol.Folded, str, str)>(e.why) }
+        page = done.page.clone()
+        id = one.clone()
+        writes = server.fold_writes(FOLDS_AT, "pay", one, whole)
+        server.write_fold(FOLDS_AT, "pay", one, whole) catch { e => testkit.stop<()>(e.why) }
+        assert server.unfolded(FOLDS_AT, "pay", page) == page
+        assert server.fold_among(FOLDS_AT, protocol.Intents {}, "pay", one) == .None
+    }
+    let folds = "${agent.session_dir(FOLDS_AT, "pay")}/folds"
+    assert writes == [.Folders { path: folds.clone(), mode: 0o700 }, .Whole { path: "$folds/$id.md", text: "Cards work." }]
+    let after = rt.Files.new()
+    after.put("$folds/$id.md", "Cards work.")
+    provide { rt.Still, rt.Holds(after.all) } {
+        assert server.unfolded(FOLDS_AT, "pay", page) == NOTES
+        assert server.fold_among(FOLDS_AT, protocol.Intents {}, "pay", id) == .Some("Cards work.")
     }
 }
 
-priv fn reads(mark: str) -> testkit.Say { testkit.call("read", serde.obj([("path", serde.string(mark))])) }
+/// The agent of `by` reads a mark, and gets what stands behind it.
+priv fn Play.opens(mut p: Play, by: str, what: protocol.MarkKind) -> str { p.wants(by, agent.Errand { call: "r", opens: .Some(what.clone()) }).0 }
 
-@timeout(ms: 240000)
+/// The kind that the engine asks the server about, where a file of this name is to be read.
+priv fn mark_of(named: str) -> protocol.MarkKind { agent.filetools.opens(serde.obj([("path", serde.string(named))])) ?? agent.never("it is a file") }
+
 test "an agent reads what a mark stands for and only proposes a fold" {
-    provide { rt.Real } {
-        let s = script([]).when("Title: Pay", [
-            reads("$$MARK Too slow"), reads("$$MARK Shipping"), reads("[[chat:gone|Old]]"), reads("[[file:notes.md:2|notes.md:2]]"), reads("[[pr:shop/web#12|Cards]]")
-            testkit.call("progress", j("{'fold': {'text': 'Cards work.', 'label': 'Cards'}}")), testkit.call("progress", j("{'page': 'Cards work. {{compacted:made-up|x}}'}"))
-            says("Bye."), says("Bye."),
-        ])
-        let .Some(r) = rig(s) else { return }
-        let f = r.front()
-        r.w.write("work/notes.md", "one\ntwo\nthree\n")
-        let other = f.add("Shipping", "A van comes", "")
-        let id = f.add("Pay", "$NOTES\n\nSee [[chat:$other|Shipping]]", "")
-        let _ = f.folds(id, "It takes a day, and nobody wants that.", "Too slow")
-        f.changes(id, READY)
-        let _ = f.ok("intents.start", of_session(id))
-        let t = f.until_tree("something is suggested") { t => t.of(id) is .Some(i) && i.suggested is .Some(_) && i.stage == .NeedsYou }
-        let i = titled(t, "Pay")
-        assert i.text.starts_with("Cards work.") && i.suggested is .Some(s) && s.text.contains("|Cards}}")
-        let all = serde.encode(r.latest())
-        for heard in ["It takes a day, and nobody wants that.", "An intent of the user's", "A van comes", "That chat is gone", "two", "gh pr view 12 --repo shop/web", "Nothing is folded away as {{compacted:made-up}}", "stands for a longer text"] { check(all.contains(heard), "$heard: $all") }
-        f.changes(id, .Take)
-        assert f.fold(id, protocol.folds_in(f.page(id).text)[0]) == "Cards work."
-        // Whoever says what an agent may begin sees all of it.
-        assert (agent.text_of_file(agent.started_path(r.w.path("home"), id)) ?? "").contains("It takes a day")
-        r.end(f)
-    }
+    let p = Play.treed("{}")
+    let f = p.front()
+    let other = p.add(f, "Shipping", "A van comes", "")
+    p.tick()
+    let id = p.add(f, "Pay", "$NOTES\n\nSee [[chat:$other|Shipping]]", "")
+    let i = p.page(f, id)
+    let words = "It takes a day, and nobody wants that."
+    let from = i.text.find(words) catch { _ => 0 }
+    p.changes_intent(f, id, .Fold { from, to: from + words.len(), label: "Too slow", was: i.version })
+    let fold = protocol.folds_in(p.page(f, id).text)[0].clone()
+    p.changes_intent(f, id, .Ready { under: false })
+    let _ = p.ok(f, "intents.start", of_session(id))
+    p.is_ready(id)
+    // The page that its agent gets says what a mark is.
+    assert p.reads(id).contains("stands for a longer text")
+
+    assert p.opens(id, mark_of("compacted:$fold")) == words
+    let said = p.opens(id, mark_of("[[chat:$other|Shipping]]"))
+    assert said.contains("An intent of the user's") && said.contains("A van comes")
+    assert p.opens(id, mark_of("[[chat:gone|Old]]")) == "That chat is gone."
+    assert p.opens(id, mark_of("[[pr:shop/web#12|Cards]]")).contains("gh pr view 12 --repo shop/web")
+    let line = mark_of("[[file:notes.md:2|notes.md:2]]")
+    assert line is .Points(.File { path: "notes.md", line: 2 })
+
+    // The agent only proposes, and the user says.
+    p.tick()
+    let (_, ok) = p.progress(id, "{'fold': {'text': 'Cards work.', 'label': 'Cards'}}")
+    assert ok
+    p.tick()
+    let (said, ok) = p.writes_page(id, "Cards work. {{compacted:made-up|x}}")
+    assert !ok && said.starts_with("Nothing is folded away as {{compacted:made-up}}")
+    p.rests(id)
+    p.rests(id)
+    let i = p.page(f, id)
+    assert i.stage == .NeedsYou && i.text.starts_with("Cards work.") && i.suggested is .Some(s) && s.text.contains("|Cards}}")
+    p.changes_intent(f, id, .Take)
+    let kept = protocol.folds_in(p.page(f, id).text)[0].clone()
+    assert p.ok(f, "intents.fold", serde.obj([("session", serde.string(id)), ("id", serde.string(kept))])).text("text") == "Cards work."
+    // Whoever says what an agent may begin sees all of it.
+    let told = p.written(agent.started_path("/w/home", id))
+    assert told.contains(words)
+    p.end(f)
 }
 
-@timeout(ms: 240000)
+/// Comments on the page of the intent "pay", as the server holds them.
+priv fn on_the_page(mut n: server.Notes, c: protocol.NoteChange, to: str) -> str {
+    let d = rt.Files.new()
+    provide { rt.Still, rt.Holds(d.all) } { match try n.change(c, to) { .Ok(_) => "", .Err(e) => e.message.clone() } }
+}
+
+priv fn words(code: str, text: str) -> protocol.NoteChange { .Add { root: "", at: protocol.Spot { page: true }, code: code.clone(), text: text.clone() } }
+
 test "comments stay with their words and are answered in their threads" {
-    provide { rt.Real } {
-        let s = script([]).when("Comments on the changes", [says("[#1] It does, by the minute.\n[#2 done] It is out."), says("[#1 done] So it is."), says("Bye.")])
-            .when("I am reading an intent", [says("Because the bank has no other way.")])
-        let .Some(r) = rig(s) else { return }
-        let f = r.front()
-        let id = f.add("Pay", NOTES, "")
-        let _ = f.comments(id, "within a minute", "Is that so?")
-        let t = f.comments(id, "The bank", "Leave it out")
-        assert t.len() == 2 && t[0].at.line == 5 && t[0].before.ends_with("A mail comes ") && t[0].stands == .Unsent && t[1].at.line == 3
-        assert f.no("notes.change", serde.obj([("session", serde.string(id)), ("change", j("{'do': 'add', 'at': {'page': true}, 'code': 'No such words', 'text': 'x'}"))])).contains("aren't there any more")
+    let n = server.Notes { session: "pay", page: NOTES }
+    assert on_the_page(mut n, words("within a minute", "Is that so?"), "") == ""
+    assert on_the_page(mut n, words("The bank", "Leave it out"), "") == ""
+    let t = n.threads.clone()
+    assert t.len() == 2 && t[0].at.line == 5 && t[0].before.ends_with("A mail comes ") && t[0].stands == .Unsent && t[1].at.line == 3
+    assert on_the_page(mut n, words("No such words", "x"), "").contains("aren't there any more")
 
-        // They move with their words, and one whose words are gone says what they were.
-        f.changes(id, .Text { text: NOTES.replace("Cards work.", "Cards work within a minute.\n\nAll of them.").replace("The bank reads", "It reads") })
-        let t = f.threads(id, "list", "{}")
-        assert t[0].at.line == 7 && !t[0].gone && t[1].gone && t[1].code == "The bank"
+    // They move with their words, and one whose words are gone says what they were.
+    n.page = NOTES.replace("Cards work.", "Cards work within a minute.\n\nAll of them.").replace("The bank reads", "It reads")
+    let d = rt.Files.new()
+    provide { rt.Still, rt.Holds(d.all) } { let _ = n.follow() }
+    assert n.threads[0].at.line == 7 && !n.threads[0].gone && n.threads[1].gone && n.threads[1].code == "The bank"
 
-        // They go to its agent though its chat isn't open.
-        let _ = f.threads(id, "send", "{}")
-        let t = f.hears(id, { all => all.all({ t => t.stands is .Answered | .Resolved }) })
-        check(t[0].stands == .Answered && last_said(t[0]) == "It does, by the minute." && t[1].stands == .Resolved && last_said(t[1]) == "It is out.", "$t")
-        let told = serde.encode(r.latest())
-        check(told.contains("the page of the intent, which had these words") && told.contains("> within a minute"), told)
+    // They go to its agent though its chat isn't open.
+    assert server.wakes_for(n.threads, .None)
+    let told = ""
+    provide { rt.Still, rt.Holds(d.all) } {
+        match try n.send(.None) {
+            .Ok((message, ids)) => {
+                n.sent(ids)
+                let _ = n.minds(.User { text: message.clone() }, false)
+                let _ = n.minds(.Answer { text: "[#1] It does, by the minute.\n[#2 done] It is out." }, false)
+                let _ = n.minds(.Idle { aborted: false }, false)
+                told = message.clone()
+            }
+            .Err(e) => told = e.message.clone()
+        }
+    }
+    let t = n.threads.clone()
+    assert t[0].stands == .Answered && last_said(t[0]) == "It does, by the minute." && t[1].stands == .Resolved && last_said(t[1]) == "It is out."
+    assert told.contains("the page of the intent, which had these words") && told.contains("> within a minute")
 
-        // One is asked of a chat of its own, which has the page.
-        let _ = f.threads(id, "change", "{'change': {'do': 'add', 'at': {'page': true}, 'code': 'It takes a day', 'text': '@ask why?'}}")
-        let _ = f.hears(id, { all => all.len() == 3 && all[2].stands == .Answered })
-        assert serde.encode(r.latest()).contains("whose page is this")
+    // One is asked of a chat of its own, which has the page.
+    let to = ""
+    provide { rt.Still, rt.Holds(d.all) } { to = (try server.profile_for(Map.new(), "/w", "@ask why?")).ok() ?? "" }
+    assert to == "ask"
+    assert on_the_page(mut n, words("It takes a day", "@ask why?"), to) == ""
+    assert n.threads.len() == 3 && n.threads[2].with == "ask"
+    let own = protocol.Intent { title: "Pay", text: n.page.clone() }
+    let where_it_is = server.page_told(n.threads[2], own)
+    assert protocol.question_message(n.threads[2], .Some(where_it_is)).contains("whose page is this")
+    n.asked(3, "chat")
+    provide { rt.Still, rt.Holds(d.all) } { n.told(3, "ask", "Because the bank has no other way.") }
+    assert n.threads[2].stands == .Answered
 
-        let _ = f.threads(id, "change", "{'change': {'do': 'resolve', 'id': 1, 'on': true}}")
-        assert f.threads(id, "change", "{'change': {'do': 'resolve', 'id': 1, 'on': false}}")[0].stands == .Answered
-        // Nothing of it is a comment on a change.
-        assert f.ok("pull.all", serde.none()).under("pulls") == serde.list([])
-        r.end(f)
+    assert on_the_page(mut n, .Resolve { id: 1, on: true }, "") == ""
+    assert on_the_page(mut n, .Resolve { id: 1, on: false }, "") == ""
+    assert n.threads[0].stands == .Answered
+    // Nothing of it is a comment on a change.
+    assert n.threads.all({ x => x.pull == "" })
+
+    // Nor is a pull request made of one, on the server.
+    let p = Play.treed("{}")
+    let f = p.front()
+    let id = p.add(f, "Pay", NOTES, "")
+    let _ = p.ok(f, "notes.change", serde.obj([("session", serde.string(id)), ("change", j("{'do': 'add', 'at': {'page': true}, 'code': 'within a minute', 'text': 'Is that so?'}"))]))
+    assert p.threads(f, id).len() == 1
+    let _ = p.ok(f, "notes.send", of_session(id))
+    provide { rt.Still, rt.Holds(p.files.all), server.Records.Fresh } { assert server.prs.all(server.Shelf.new(), "/w/home", p.env).is_empty() }
+    p.end(f)
+}
+
+test "what pointers lead to is looked up" {
+    let d = rt.Files.new()
+    d.put("/w/work/a.txt", "one")
+    let all: Vec<agent.SessionInfo> = [agent.SessionInfo { id: "pay", title: "Pay" }]
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/w")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let found = server.behind(FOLDS_AT, env, all, "/w/work", ["chat:pay", "chat:no", "file:a.txt:3", "file:b.txt", "pr:local:shop#9", "https://a.dev"])
+        assert found.map({ b => b.gone }) == [false, true, false, true, true, false]
+        assert found[0].name == "Pay" && found[0].now == ""
+        // As a client reads the answer.
+        assert (serde.from_value<Vec<protocol.Behind>>(server.behind_reply(found.clone()).under("all")) ?? []) == found
     }
 }
 
-@timeout(ms: 120000)
-test "what pointers lead to is looked up" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([])) else { return }
-        let f = r.front()
-        r.w.write("work/a.txt", "one")
-        let id = f.add("Pay", "Cards", "")
-        let look = f.ok("pointers.look", serde.obj([("cwd", serde.string(r.w.path("work"))), ("keys", serde.texts(["chat:$id", "chat:no", "file:a.txt:3", "file:b.txt", "pr:local:shop#9", "https://a.dev"]))]))
-        let all = serde.from_value<Vec<protocol.Behind>>(look.under("all")) ?? []
-        assert all.map({ b => b.gone }) == [false, true, false, true, true, false]
-        assert all[0].name == "Pay" && all[0].now == ""
-        r.end(f)
-    }
+priv fn adds(id: str, code: str, text: str) -> std.json.Value { serde.obj([("session", serde.string(id)), ("change", j("{'do': 'add', 'at': {'page': true}, 'code': '$code', 'text': '$text'}"))]) }
+
+test "comments on a page wake its chat, and one with a name is answered by a chat of its own" {
+    let p = Play.treed("{}")
+    let f = p.front()
+    let id = p.add(f, "Pay", NOTES, "")
+    let _ = p.does(f, "notes.change", adds(id, "within a minute", "Is that so?"))
+    assert p.started.is_empty()
+
+    // They go to its agent though its chat isn't open.
+    let _ = p.does(f, "notes.send", of_session_id(id))
+    assert p.started.len() == 1 && p.started[0].0 == id
+    let asked = p.prompts_of(id)
+    assert asked.len() == 1
+    assert asked[0].contains("the page of the intent\n> within a minute")
+    p.works(id, asked[0])
+    p.answers(id, "[#1] It does, by the minute.")
+    let t = p.threads(f, id)
+    assert t.len() == 1 && t[0].stands == .Answered && last_said(t[0]) == "It does, by the minute."
+
+    // One is asked of a chat of its own, which has the page. The held disk keeps nothing of the
+    // folder that the intent was given.
+    p.files.folder(p.start_of(id).cwd)
+    let _ = p.does(f, "notes.change", adds(id, "It takes a day", "@ask why?"))
+    assert p.started.len() == 2
+    let chat = p.started[1].0.clone()
+    let put = p.prompts_of(chat)
+    assert put.len() == 1 && put[0].contains("whose page is this")
+    assert p.prompts_of(id).is_empty()
+    p.emit(chat, .Answer { text: "Because the bank has no other way." })
+    p.emit(chat, .Idle { aborted: false })
+    let t = p.threads(f, id)
+    assert t.len() == 2 && t[1].stands == .Answered && last_said(t[1]) == "Because the bank has no other way."
 }

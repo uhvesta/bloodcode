@@ -1,0 +1,315 @@
+/// More lines of the engine's own thread, as in `real_engine_tests.blood`: those that can be told apart
+/// on an engine that is on no runtime, by calling its methods, and a few that need whole sessions.
+namespace agent.real.engine
+
+/// An engine on no runtime, and what it tells.
+priv linear struct Idle {
+    e: agent.engine.Engine
+    told: rt.Mail<agent.Report>
+    me: str
+    home: str
+}
+
+priv fn idle_env(dir: str) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", dir.clone()), ("BLOODCODE_HOME", std.path.join(dir, "home")), ("COPILOT_HOME", std.path.join(dir, "copilot")), ("BLOODCODE_RUNTIME", "/none")] { env.insert(k.clone(), v.clone()) }
+    env
+}
+
+/// Runtimes of `common` stay, so the list of models is minded.
+priv fn Idle.new(dir: str, resume: str) -> Idle needs { rt.World } fails { std.sys.IoError } {
+    for name in ["home", "work"] { rt.make_dirs(std.path.join(dir, name), 0o755)? }
+    rt.write_into(std.path.join(dir, "home/config.json"), "{\"snapshots\":false}")?
+    let told: rt.Mail<agent.Report> = rt.Mail.new()
+    let b = agent.begun(agent.Start { env: idle_env(dir), cwd: std.path.join(dir, "work"), resume: resume.clone() }) catch { e => agent.never(e.why) }
+    let e = agent.engine.Engine.new(b, agent.Common.staying(rt.SECOND), rt.Mail.new<agent.engine.Said>(), told.sink())
+    let me = e.core.session.clone()
+    Idle { e, told: move told, me, home: std.path.join(dir, "home") }
+}
+
+/// A new one, where nothing can go wrong any more.
+priv fn idle(dir: str) -> Idle needs { rt.World } { Idle.new(dir, "") catch { _ => agent.never("no folders") } }
+
+priv fn Idle.close(move i: Idle) {
+    let Idle { e, told, me: _, home: _ } = move i
+    e.common.models.end()
+    agent.engine.Engine.give_up(move e)
+    for _ in rt.Mail.close(move told) {}
+}
+
+/// What it told and wants of other sessions since this was asked last.
+priv fn Idle.heard(mut i: Idle) -> (Vec<protocol.Event>, Vec<agent.Want>) {
+    let (events, wants): (Vec<protocol.Event>, Vec<agent.Want>) = ([], [])
+    while move i.told.ready() is .Some(r) {
+        match r {
+            .Happened { h, .. } => events.push(h.event.clone())
+            .Wants { want, .. } => wants.push(want.clone())
+            _ => {}
+        }
+    }
+    (events, wants)
+}
+
+/// Gives it a sub-agent that the call `call` started, and that is at work.
+priv fn Idle.sub(mut i: Idle, call: str) -> str needs { rt.World } {
+    let fx = agent.Fx {}
+    let spec = agent.AgentSpec { call: call.clone(), task: "look", title: "look" }
+    let core = match move agent.engine.core_of_sub("sub-$call", i.e.core, i.e.core, 1, i.e.c, i.e.kit, mut spec, mut fx) { .Ok(c) => move c, .Err(why) => agent.never(why) }
+    let who = core.session.clone()
+    i.e.subs.push(agent.engine.Sub { core, parent: i.me.clone(), depth: 1, spec, from: 0, created: 0, used: 0 })
+    who
+}
+
+priv fn rule(verdict: protocol.Verdict, what: str) -> protocol.Rule { protocol.Rule { verdict, rule: what.clone(), keep: .Session } }
+
+priv fn ended(events: Vec<protocol.Event>, call: str) -> bool { events.any({ v => v is .ToolEnd { id, .. } && id == call }) }
+
+priv fn write_job(dir: str, call: str) -> agent.JobSpec needs { rt.World } {
+    let args = serde.obj([("path", serde.string(call)), ("content", serde.string("x"))])
+    let file = agent.filetools.FileCall.parse("write", args, dir, dir) catch { e => agent.never(e.text) }
+    agent.JobSpec { call: call.clone(), work: .File(file), command: "", timeout: 0, runner: .Model, background: false }
+}
+
+test "an engine on no runtime takes what it had, and carries out what a core and other sessions ask for" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = rt.canonical(t.path())?
+        let work = std.path.join(dir, "work")
+        let home = std.path.join(dir, "home")
+
+        // A copy of a chat of Copilot CLI hears that it is one.
+        rt.make_dirs(work, 0o755)?
+        agent.save_session(home, agent.SessionInfo { id: "copied", cwd: work.clone(), origin: agent.Origin { from: "cli-1", how: agent.FROM_CLI } })?
+        let i = Idle.new(dir, "copied")?
+        assert i.e.core.owed().notices.contains(agent.elsewhere.TOLD)
+        Idle.close(move i)
+
+        // As it begins, it knows the pictures of what was said and of what waits, and writes down what it
+        // is to hear.
+        let i = idle(dir)
+        for name in ["said.png", "waits.png"] { std.sys.Fs.write(std.path.join(work, name), agent.picture.tests.png_of(3, 2)) ?? () }
+        i.e.owed.said = ["look at @said.png"]
+        i.e.owed.waits = ["and at @waits.png"]
+        i.e.core.hears = "from before"
+        i.e.begin()
+        assert i.e.core.pictures("@said.png").len() == 1 && i.e.core.pictures("@waits.png").len() == 1
+        assert agent.load_session(home, i.me) is .Some(kept) && kept.hears == "from before"
+        Idle.close(move i)
+
+        let i = idle(dir)
+        let me = i.me.clone()
+        // A check that was stopped meanwhile is not made.
+        i.e.checks.push(agent.engine.Check { job: 99, who: me.clone(), done: agent.JobDone {}, at: 0 })
+        i.e.check(1)
+        rt.Crew.end(move std.mem.replace(mut i.e.crew, rt.Crew.new()))
+        let late: u64 = 0
+        while move i.e.mail.ready() is .Some(m) {
+            agent.engine.Said.drop(move m)
+            late += 1
+        }
+        assert late == 0
+
+        // Another change lets go of the one before it, which waits to be looked at, and one that more
+        // come behind is answered at once.
+        i.e.file_at_work = true
+        i.e.start_job(me, write_job(work, "one"))
+        i.e.checks.push(agent.engine.Check { job: i.e.count, who: me.clone(), done: agent.JobDone { text: "wrote one", ok: true }, at: 0 })
+        let _ = i.heard()
+        i.e.start_job(me, write_job(work, "two"))
+        assert ended(i.heard().0, "one")
+        let second = i.e.count
+        i.e.start_job(me, write_job(work, "three"))
+        let _ = i.heard()
+        i.e.changed(second, me, .Some(agent.problems.Change { path: std.path.join(work, "two"), before: .None }), agent.JobDone { text: "wrote two", ok: true })
+        assert ended(i.heard().0, "two") && i.e.checks.is_empty()
+
+        // How far the agent is with its intent, and what it wants to read, go to whoever has the sessions.
+        i.e.apply(me, agent.Fx { progress: [("far", serde.obj([("note", serde.string("half"))]))] })
+        assert i.heard().1.any({ w => w is .Errand(x) && x.call == "far" && x.progress is .Some(_) })
+        i.e.core.opts.sessions = true
+        i.e.apply(me, agent.Fx { opens: [("page", .Fold("t1"))] })
+        assert i.heard().1.any({ w => w is .Errand(x) && x.call == "page" && x.opens == .Some(.Fold("t1")) })
+
+        // What another session had it hear is written down.
+        i.e.core.title = "Mine"
+        i.e.core.hears = "first"
+        i.e.word(.Heard { text: "they said" })
+        assert agent.load_session(home, me) is .Some(kept) && kept.hears == "first they said"
+        i.e.core.hears = ""
+
+        // A list of models is not waited for for ever.
+        i.e.want_sizes = [(me.clone(), 0)]
+        i.e.go_on_without_sizes(1)
+        assert i.e.want_sizes.is_empty()
+
+        // Somebody wants to go on with a session that it doesn't have.
+        i.e.release("elsewhere")
+        assert i.heard().1.any({ w => w == agent.Want.Gone { session: "elsewhere" } })
+
+        // The models came for a call that is over by now, and they can't be listed for another.
+        i.e.models_came(me, agent.AgentSpec { call: "gone", task: "look", model: "one" }, .Ok("{\"models\":[{\"id\":\"one\",\"name\":\"One\"}]}"))
+        assert i.e.subs.is_empty()
+        i.e.core.open_calls.push("asked")
+        let _ = i.heard()
+        i.e.models_came(me, agent.AgentSpec { call: "asked", task: "look", model: "one" }, .Err("no net"))
+        assert i.heard().0.any({ v => v is .ToolEnd { id, ok, output, .. } && id == "asked" && !ok && output.contains("The models can't be listed: no net.") })
+
+        // A message gets the id that the runtime gave it in the record of its turn, which may be cut off.
+        i.e.files.turns.turns.push(agent.turns.Turn { before: agent.snapshot.Snap { tree: "t1" } })
+        i.e.core.points.push(protocol.Point { id: "m1", text: "go" })
+        i.e.name_turn()
+        assert agent.turns.Turns.load(home, me).0.turns.any({ turn => turn.event == "m1" })
+
+        // Once there is room again, a full disk is said again.
+        i.e.no_room()
+        let _ = i.heard()
+        i.e.begin_turn()
+        i.e.no_room()
+        assert i.heard().0.any({ v => v is .Error { text, .. } && text.contains("is full") })
+
+        // For somebody who looks on, the copies leave what was seen before a command alone.
+        i.e.writes.set(true)
+        assert i.e.around().looks
+
+        // Where the runtime couldn't write down what is said, it is not asked, and the answer says why.
+        rt.write_into(std.path.join(dir, "blocked"), "") ?? ()
+        i.e.env.insert("COPILOT_HOME", std.path.join(dir, "blocked"))
+        i.e.rests.unproven.insert(me.clone())
+        i.e.put_to_runtime(me, agent.Outgoing { method: "session.send", params: serde.none(), ask: .Quota })
+        let _ = i.heard()
+        while move i.e.mail.ready() is .Some(m) { i.e.take(move m) }
+        assert i.heard().0.any({ v => v is .Error { text, .. } && text.contains("Failed to persist session events") })
+
+        // The list of models is minded as something is sent, and as one that is known is shown.
+        i.e.call(me, agent.Outgoing { method: "session.send", params: serde.none(), ask: .Other })
+        assert !i.e.common.models.is_due(i.e.on)
+        i.e.on.env.insert("GH_HOST", "another")
+        agent.models.write(home, agent.models.key_of(i.e.on), .Some(agent.models.Known { key: agent.models.key_of(i.e.on), who: "ann", at: agent.now_ms() / 1000, list: "{\"models\":[]}" }))
+        i.e.list_models(me, .Twice)
+        assert !i.e.common.models.is_due(i.e.on)
+        // It is another account's, so it goes.
+        assert i.e.common.models.known(i.e.on) is .Some(_)
+        i.e.is_account("bob")
+        assert i.e.common.models.known(i.e.on) is .None
+
+        // What sub-agents may do follows what is let happen here, by other sessions too.
+        i.e.core.ready = true
+        i.e.core.permissions = .All
+        let sub = i.sub("c1")
+        assert agent.load_session(home, sub) is .None
+        i.e.word(.Bounds(agent.Bounds { permissions: .Ask }))
+        assert i.e.subs[0].core.permissions == .Ask
+        // Its record is written as that changes.
+        assert agent.load_session(home, sub) is .Some(kept) && kept.permissions == .Some(.Ask)
+        i.e.word(.Above([rule(.Deny, "bash(rm:*)")]))
+        assert i.e.subs[0].core.rules.list().any({ r => r.rule == "bash(rm:*)" })
+
+        // Files aren't taken back while it works.
+        let _ = i.heard()
+        i.e.travel(.Rewind { at: "m1", talk: true, files: false, mine: false })
+        assert i.heard().0.any({ v => v is .Note { text } && text.contains("An agent still works") })
+
+        // The rules of a program that is used no more go from it too.
+        let _ = try i.e.subs[0].core.rules.add_from(.Allow, "bash(ls:*)", .User, agent.CLAUDE)
+        assert i.e.subs[0].core.rules.list().any({ r => r.rule == "bash(ls:*)" })
+        i.e.kit.used = [.Claude]
+        i.e.goes_by_settings(i.e.c.clone())
+        assert !i.e.subs[0].core.rules.list().any({ r => r.rule == "bash(ls:*)" })
+
+        // The model that a profile asks for is taken with it.
+        i.e.subs = []
+        rt.make_dirs(std.path.join(home, "profiles"), 0o755) ?? ()
+        rt.write_into(std.path.join(home, "profiles/lead.md"), "---\nmodel: other\ntools: [agent]\n---\nYou only plan.") ?? ()
+        i.e.change_profile("lead")
+        assert i.e.rests.calls.any({ c => serde.encode(c.1.params).contains("\"modelId\":\"other\"") })
+
+        // One that it still has as it ends stays a session.
+        let last = i.sub("c9")
+        assert agent.load_session(home, last) is .None
+        i.e.wind_up()
+        assert agent.load_session(home, last) is .Some(_)
+        Idle.close(move i)
+    }
+}
+
+/// What the stand-in noted of one kind of call.
+priv fn noted(dir: str, what: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(dir, "copilot/$what")) ?? "" }
+
+/// What a test of an engine that is on the stand-in goes through.
+priv fn lost_as_it_opens(dir: str) needs { rt.World } {
+    let start = start_in(dir) catch { _ => agent.never("no folders") }
+    let told: rt.Mail<agent.Report> = rt.Mail.new()
+    let b = agent.begun(start) catch { e => agent.never(e.why) }
+    let e = agent.engine.Engine.new(b, agent.Common.new(), rt.Mail.new<agent.engine.Said>(), told.sink())
+    let i = Idle { e, told: move told, me: "", home: "" }
+    i.me = i.e.core.session.clone()
+    assert i.e.first_place()
+    i.e.common.kill()
+    for _ in 0..500 {
+        if i.e.runtime is .Some(l) && l.is_over() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    // The runtime ends while it opens the session: before it answers, or before it can be asked.
+    let setup = i.e.setup_of(i.e.core)
+    i.e.openings.push(agent.engine.Opening { who: i.me.clone(), setup, resume: false, nr: 5, id: 7, session: .Some(copilot.nowhere()) })
+    i.e.answered(5, 7, .Err(copilot.Error { message: "shut" }))
+    assert i.heard().0.any({ v => v is .Error { text, .. } && text.contains("can't be opened") })
+    i.e.sessions.push(agent.engine.Open { who: i.me.clone(), session: copilot.nowhere() })
+    i.e.open(i.me.clone(), true)
+    let _ = i.heard()
+    while move i.e.mail.ready() is .Some(m) { i.e.take(move m) }
+    assert i.heard().0.any({ v => v is .Error { text, .. } && text.contains("can't be opened") })
+    Idle.close(move i)
+}
+
+test "what is sent, told and let go of is what the runtime and the commands get" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = rt.canonical(t.path())?
+        let start = start_in(dir)?
+        let home = std.path.join(dir, "home")
+        let config = serde.parse(agent.text_of_file(std.path.join(home, "config.json")) ?? "")?
+        serde.put_key(mut config, "mcp_servers", serde.obj([("asking", serde.obj([("command", serde.string("/usr/bin/true")), ("args", serde.list([serde.string("asks-the-user")]))]))]))
+        rt.write_into(std.path.join(home, "config.json"), serde.encode(config))?
+        rt.make_dirs(std.path.join(home, "skills/ship"), 0o755)?
+        rt.write_into(std.path.join(home, "skills/ship/SKILL.md"), "---\nname: ship\ndescription: Does it.\n---\nBody.\n")?
+        let common = agent.Common.staying(0)
+        let s = Chat.open(start.clone(), common)
+        let id = s.a.id.clone()
+
+        // A skill that a message names goes with it.
+        s.say("Go by /ship.")
+        s.idle()
+        assert noted(dir, "send").contains("ship/SKILL.md")
+        // A command of the model's is told whose it is.
+        s.say(r#"do [[["bash",{"command":"env > told"}]]]"#)
+        s.idle()
+        assert file(start.cwd, "told").contains("${agent.review_base.SESSION}=$id\n")
+        // One that failed before it said anything is let go of at once, and forgotten.
+        s.say(r#"do [[["agent",{"task":"fail at once","title":"broken"}]]]"#)
+        s.idle()
+        let child = ""
+        for h in s.seen { if h.event is .Child { child: c, .. } { child = c.clone() } }
+        assert child != ""
+        // A question of a server that nobody answered is called off as the turn ends.
+        s.say(r#"do [[["mcp",{"server":"asking","tool":"ask","args":{}}]]]"#)
+        s.idle()
+        for _ in 0..500 { if noted(dir, "handlePendingElicitation") != "" { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert noted(dir, "handlePendingElicitation").contains("\"cancel\"")
+        // What the runtime brings by itself is known to the sessions after this one.
+        assert !agent.served.runtimes_own(home).is_known()
+        s.say("bring your own server")
+        s.idle()
+        for _ in 0..500 { if agent.served.runtimes_own(home).is_known() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert agent.served.runtimes_own(home).is_known()
+        s.over()
+        let (_, wants) = s.close()
+        assert wants.any({ w => w is .Gone { session } && session == child })
+        assert noted(dir, "detach").contains(child) && agent.load_session(home, child) is .None
+        agent.Common.end(move common)
+
+        lost_as_it_opens(dir)
+    }
+}

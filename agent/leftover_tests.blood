@@ -1,85 +1,68 @@
 namespace agent.leftover.tests
 
-priv fn begin(what: str) -> i32 needs { rt.World } fails { std.sys.IoError } {
-    let fd = rt.open_mode("/dev/null", .Append, 0o600)?
-    let pid = try rt.launch(["sh", "-c", what.clone()], "", ["PATH=/usr/bin:/bin"], .None, fd.borrow().raw_fd())
-    std.sys.Fs.close_quiet(move fd)
-    pid?
+/// Where the clock of [[agent.tests.Later]] stands, in milliseconds.
+priv const NOW: u64 = 1_000_000_000_000
+
+/// The processes 100, 201 and 202 began ten seconds ago, and there is no other. This is how `ps` and
+/// Linux each tell it.
+layer Ten.Says: rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        match p.args[p.args.len() - 1] {
+            "100" | "201" | "202" => rt.Ran { ok: true, out: "S    00:10\n", err: "" }
+            _ => rt.Ran { ok: false, out: "", err: "" }
+        }
+    }
 }
 
-priv fn wait(pid: i32) -> std.sys.Exit needs { rt.World } {
-    while true {
-        if rt.Groups.ended(pid) is .Some(e) { return e }
-        std.sys.Clock.sleep(std.time.millis(1))
-    }
-    .Unknown
+priv fn processes(mut d: rt.Files) {
+    d.put("/proc/uptime", "1000.00 900.00\n")
+    for pid in ["100", "201", "202"] { d.put("/proc/$pid/stat", "$pid (sleep) S 1 $pid $pid 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99000 0\n") }
 }
 
 test "what a killed server left running is ended and nothing else" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let (left, other, done) = (begin("exec sleep 60")?, begin("exec sleep 60")?, begin("exec sleep 60")?)
-        agent.at_work(t.path(), left)
-        agent.end_leftovers(t.path())
-        // Its owner is there.
-        assert rt.Groups.ended(left) is .None
-        // Its owner ended, though nobody asked how.
-        let owner = begin("exit 0")?
-        while agent.leftover.age(owner) is .Some(_) { std.sys.Clock.sleep(std.time.millis(1)) }
-        rt.write_into(t.join("running/$left")?, "$owner ${agent.now_ms()}")?
-        agent.at_work(t.path(), done)
-        agent.not_at_work(t.path(), done)
+    let d = rt.Files.new()
+    processes(mut d)
+    for (name, note) in [
+        ("200", "100 ${NOW - 5000}"),
+        // Its owner ended.
+        ("201", "300 ${NOW - 10_000}"),
         // One with the number of a command from long ago.
-        rt.write_into(t.join("running/$other")?, "2147483647 1000")?
-        rt.write_into(t.join("running/x")?, "")?
-        agent.end_leftovers(t.path())
-        assert wait(left) == .Signal(9)
-        let _ = wait(owner)
-        for c in [other, done] {
-            assert rt.Groups.ended(c) is .None
-            rt.Groups.kill(c)
-            let _ = wait(c)
+        ("202", "2147483647 1000"),
+        // Another process has the number of its owner by now.
+        ("203", "100 1000"), ("x", ""),
+    ] { d.put("/w/running/$name", note) }
+    provide { rt.Still, rt.Holds(d.all) } {
+        provide { Ten.Says, agent.tests.Later } {
+            let want: Vec<(str, Option<i32>)> = [("/w/running/201", .Some(201)), ("/w/running/202", .None), ("/w/running/203", .None), ("/w/running/x", .None)]
+            assert agent.leftover.leftovers("/w") == want
         }
-        assert std.sys.Fs.list(t.join("running")?)?.len() == 0
     }
 }
 
 test "a copy goes once its process is gone" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let env: Map<str, str> = Map.new()
-        env.insert("COPILOT_HOME", t.path())
-        let kept = agent.elsewhere.kept_in(env)
-        for (id, name) in [("gone", "bloodcode's copy 2147483647 1000"), ("mine", agent.name_of_copy()), ("named", "bloodcode's copy of 2"), ("other", "first 1 (fork)")] {
-            rt.make_dirs(std.path.join(kept, id), 0o777)?
-            rt.write_into(std.path.join(kept, "$id/workspace.yaml"), "id: $id\nname: $name\nuser_named: true\n")?
-        }
-        rt.make_dirs(std.path.join(kept, "empty"), 0o777)?
-        agent.delete_copies(env, std.path.join(t.path(), "home"))
-        let left: Vec<str> = std.sys.Fs.list(kept)?.map { e => e.name.clone() }
-        left.sort()
-        assert left == ["empty", "mine", "named", "other"]
+    let d = rt.Files.new()
+    processes(mut d)
+    for (id, name) in [("gone", "bloodcode's copy 2147483647 1000"), ("mine", "bloodcode's copy 100 ${NOW - 5000}"), ("named", "bloodcode's copy of 2"), ("other", "first 1 (fork)")] {
+        d.put("/w/kept/$id/workspace.yaml", "id: $id\nname: $name\nuser_named: true\n")
+    }
+    d.folder("/w/kept/empty")
+    provide { rt.Still, rt.Holds(d.all) } {
+        provide { Ten.Says, agent.tests.Later } { assert agent.leftover.dead_copies("/w/kept") == ["/w/kept/gone"] }
     }
 }
 
-test "the temporary folder of a killed server goes and no other" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let long_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 3600 * 1_000_000_000 }
-        for (name, old) in [("bloodcode-rt-used", true), ("bloodcode-rt-left", true), ("bloodcode-rt-new", false), ("bloodcode-output", true)] {
-            std.sys.Fs.create_dir_mode(t.join(name)?, 0o755)?
-            if old { std.sys.Fs.set_times(t.join(name)?, .Omit, .At { value: long_ago })? }
-        }
-        let used = std.sys.Fs.open(t.join("bloodcode-rt-used")?, .Read)?
-        defer std.sys.Fs.close_quiet(move used)
-        std.sys.Fs.lock(used, .ExclusiveNonBlocking)?
-        agent.sweep_temp(t.path())
-        let names: Vec<str> = std.sys.Fs.list(t.path())?.map { e => e.name.clone() }
-        names.sort()
-        assert names == ["bloodcode-output", "bloodcode-rt-new", "bloodcode-rt-used"]
+test "a command at work is noted under its number with who runs it" {
+    assert agent.leftover.noting("/w", 200, "100 5") == ("/w/running", "/w/running/200", "100 5")
+}
+
+test "only an old temporary folder of a server may go" {
+    let d = rt.Files.new()
+    for (name, age) in [("bloodcode-rt-used", 3600u64), ("bloodcode-rt-left", 3600), ("bloodcode-rt-new", 0), ("bloodcode-output", 3600)] {
+        d.folder("/w/tmp/$name")
+        d.written("/w/tmp/$name", NOW / 1000 - age)
+    }
+    provide { rt.Holds(d.all) } {
+        assert agent.settled_temps("/w/tmp", (NOW * 1_000_000).to_i64()) == ["/w/tmp/bloodcode-rt-left", "/w/tmp/bloodcode-rt-used"]
     }
 }
 
@@ -88,4 +71,53 @@ test "the age of a process is read" {
         assert agent.leftover.age_of(told) == .Some(secs * 1000)
     }
     assert agent.leftover.age_of("") is .None && agent.leftover.age_of("Z 00:05") is .None
+}
+
+test "a command is noted with who runs it, and a copy has that in its name" {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        provide { Ten.Says, agent.tests.Later } {
+            assert agent.leftover.note_of("/w", 812) == "/w/running/812"
+            assert agent.leftover.me() == "1 $NOW"
+            assert agent.leftover.read_note(agent.leftover.me()) == ("1", .Some(NOW))
+            assert agent.name_of_copy() == "bloodcode's copy 1 $NOW"
+        }
+    }
+}
+
+test "the next server looks for the sessions of one that was killed also where the runtimes keep them" {
+    let d = rt.Files.new()
+    processes(mut d)
+    let apart = agent.kept_apart(agent.apart_from("/w/home"))
+    d.put("/w/home/cache/servers/session-state/gone/workspace.yaml", "id: gone\nname: bloodcode's copy 2147483647 1000\nuser_named: true\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        provide { Ten.Says, agent.tests.Later } { assert agent.leftover.dead_copies(apart) == ["/w/home/cache/servers/session-state/gone"] }
+    }
+}
+
+/// The programs among those with these `/proc/PID/stat` texts whose parent is `parent`, each with its
+/// number and its name.
+pub fn children_of(stats: Vec<str>, parent: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for stat in stats {
+        // The name of the program stands in parentheses and may hold any, and its parent is the second
+        // thing after that.
+        let .Some((name, rest)) = text.rsplit_once(stat, ") ") else { continue }
+        let words = text.words(rest.to_owned())
+        if words.len() > 1 && words[1] == parent { out.push("$name)") }
+    }
+    out
+}
+
+/// In the layout that Linux gives, see proc(5).
+test "the programs that one started are told by what Linux says of each" {
+    let stats: Vec<str> = [
+        "4123 (bloodcode) S 900 4123 900 34816 4123 4194304 2210 0 0 0 5 1 0 0 20 0 9 0 99000 0 0\n"
+        "4140 (copilot-runtime) S 4123 4123 900 34816 4123 4194304 80 0 0 0 0 0 0 0 20 0 1 0 99010 0 0\n"
+        "4151 (a) b (c)) Z 4123 4123 900 0 -1 4227084 0 0 0 0 0 0 0 0 20 0 1 0 99020 0 0\n"
+        "4160 (sleep) S 4140 4123 900 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 99030 0 0\n"
+        ""
+    ]
+    assert children_of(stats, "4123") == ["4140 (copilot-runtime)", "4151 (a) b (c))"]
+    assert children_of(stats, "4140") == ["4160 (sleep)"]
+    assert children_of(stats, "1") == []
 }

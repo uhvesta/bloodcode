@@ -1,0 +1,744 @@
+/// What the user waits for and what the program takes, with the real program, server and terminal. In
+/// place of the Copilot runtime stands `cli/played_runtime.py`, which plays the sessions. Each has a
+/// limit, which is kept with room to spare on a slow machine; `$SLOWER` says how many times as long
+/// one may take that is busy. `$BLOODCODE_TEST_NUMBERS` names a file for the numbers. What is counted
+/// in steps, allocations or bytes is held by tests that are kept, beside what they count.
+namespace cli.real.speed
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+
+/// A world whose runtime is the stand-in.
+priv fn played() -> testkit.World needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let runtime = rt.canonical("cli/played_runtime.py") ?? testkit.stop("no stand-in for the runtime")
+    testkit.World.with_runtime(testkit.Script.new([]), runtime)?
+}
+
+priv fn middle(all: Vec<u64>) -> u64 {
+    let all = all.clone()
+    all.sort_unstable()
+    all[all.len() / 2]
+}
+
+priv fn since(from: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() - from }
+
+/// How long until the letters show, each by itself.
+priv fn keys(mut t: cli.pty.Window, n: u64) -> Vec<u64> needs { rt.World } {
+    let all: Vec<u64> = []
+    let typed = ""
+    for i in 0..n {
+        let c = "abcdefghijklmnopqrstuvwxyz"[i % 26..i % 26 + 1].clone()
+        typed.push(c)
+        let from = std.sys.Clock.now()
+        t.press(c)
+        t.until("the letter", { s => s.contains(typed) })
+        all.push(since(from))
+        // Longer than a line isn't needed.
+        if typed.len() == 40 {
+            t.press("\x03")
+            t.until("the empty box", { s => !s.contains(typed) })
+            typed = ""
+        }
+    }
+    all
+}
+
+/// The number of the server's process.
+priv fn server_of(w: testkit.World) -> i32 needs { rt.World } { client.server_pid(w.path("home")) ?? testkit.stop("no server") }
+
+/// What part of the time a process was at work, in thousandths.
+priv fn share(busy: u64, of: u64) -> u64 { if of == 0 { 0 } else { busy * 1000 / of } }
+
+// ── One window ─────────────────────────────────────────────────────────────────────────────
+
+/// Starting, typing, typing while a long answer is written, and doing nothing.
+priv fn one_window(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    w.set("details", serde.string("folded"))
+    // A Mac looks through a program when it first runs, which isn't counted, as building it isn't.
+    let _ = cli.kit.released(w, ["--version"])
+
+    // Starting, first without a server and then with one.
+    let first: Vec<u64> = []
+    let ready: Vec<u64> = []
+    for _ in 0..5 {
+        let from = std.sys.Clock.now()
+        let t = cli.pty.Window.open(w, [])
+        defer cli.pty.Window.close(move t)
+        t.sees("bloodcode 0.")
+        first.push(since(from))
+        t.sees("scripted")
+        ready.push(since(from))
+        t.press("\x04")
+        let _ = t.wait()
+    }
+    r.time("the first picture, without a server", first[0], 100)
+    r.time("the first picture", middle(first), 60)
+    r.time("until messages are taken", middle(ready), 1500)
+
+    let t = cli.pty.Window.open(w, [])
+    defer cli.pty.Window.close(move t)
+    t.sees("scripted")
+    let server = server_of(w)
+    let window = t.pid
+    let started = t.raw.len()
+    r.time("a key, until it shows", middle(keys(mut t, 60)), 16)
+
+    // A long answer is written while the user types.
+    t.press("\x03")
+    t.press("write a lot\r")
+    t.sees("Paragraph 3 ")
+    let from = std.sys.Clock.now()
+    let before = cli.gauge.busy(window)
+    let wrote = t.raw.len()
+    r.time("a key while an answer is written", middle(keys(mut t, 100)), 16)
+    t.press("\x03")
+    t.sees("Paragraph 699 ")
+    let took = since(from)
+    let works = share(cli.gauge.busy(window) - before, took)
+    let most = 20 * cli.gauge.slower()
+    r.note("the window's work while an answer is written", "${works / 10}%", "$most%", works <= most * 10)
+    let rate = (t.raw.len() - wrote) * 1_000_000 / 1024 / (took / 1000)
+    r.note("what goes to the terminal meanwhile", "$rate KB/s", "300 KB/s", rate <= 300)
+
+    // Nothing goes on.
+    while t.listen(400) {}
+    let (w0, s0, raw0) = (cli.gauge.busy(window), cli.gauge.busy(server), t.raw.len())
+    cli.kit.wait(3000)
+    let _ = t.listen(1)
+    for (name, was, now) in [("the idle window's work", w0, cli.gauge.busy(window)), ("the idle server's work", s0, cli.gauge.busy(server))] {
+        let idle = share(now - was, 3 * rt.SECOND)
+        r.note(name, "${cli.gauge.tenths(idle)}%", "1%", idle <= 10)
+    }
+    r.note("what an idle window writes", "${t.raw.len() - raw0} bytes", "0 bytes", t.raw.len() == raw0)
+    r.size("the window's memory", cli.gauge.memory(window), 50)
+    r.size("the server's memory", cli.gauge.memory(server), 50)
+
+    // Each picture reaches the terminal whole, and none begins with an empty window.
+    let raw = std.text.from_utf8_lossy(t.raw.view_of()[started..])
+    check(!raw.contains("\x1b[2J"), "the window was emptied")
+    let pictures = [p.clone() for p in raw.split("\x1b[?2026h")]
+    check(pictures.len() > 61, "${pictures.len()} pictures")
+    for i in 1..pictures.len() {
+        // What goes to the terminal itself, such as a notification, may come between two.
+        let p = pictures[i]
+        let fits = false
+        if (try p.find("\x1b[?2026l")) is .Ok(at) {
+            let after = p[at + 8..].clone()
+            fits = after == "" || after.starts_with("\x1b]")
+        }
+        check(fits, "picture $i: $p")
+    }
+    let _ = cli.kit.bloodcode(w, ["stop", "--force"])
+}
+
+/// A turn after another. What the window and the server take may not grow with each, and a second
+/// window is soon where the first one is.
+priv fn long_run(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let turns = cli.gauge.from_env("TURNS") ?? 200
+    let w = played()?
+    defer testkit.World.end(move w)
+    let t = cli.pty.Window.open(w, [])
+    defer cli.pty.Window.close(move t)
+    t.sees("scripted")
+    let server = server_of(w)
+    let window = t.pid
+    let half: (u64, u64) = (0, 0)
+    let from = std.sys.Clock.now()
+    for i in 0..turns {
+        t.press("go $i\r")
+        t.sees("Turn $i is")
+        if i == turns / 2 { half = (cli.gauge.memory(window), cli.gauge.memory(server)) }
+    }
+    cli.gauge.tell("$turns turns took ${cli.gauge.brief(since(from))}")
+    let (window_now, server_now) = (cli.gauge.memory(window), cli.gauge.memory(server))
+    r.size("the window, for 50 turns more", (if window_now > half.0 { window_now - half.0 } else { 0 }) * 100 / turns, 2)
+    r.size("the server, for 50 turns more", (if server_now > half.1 { server_now - half.1 } else { 0 }) * 100 / turns, 3)
+    r.size("the window after them", window_now, 50)
+    r.size("the server after them", server_now, 50)
+    let from = std.sys.Clock.now()
+    let second = cli.pty.Window.open(w, ["-c"])
+    defer cli.pty.Window.close(move second)
+    second.sees("Turn ${turns - 1} is")
+    r.time("a second window on it", since(from), 500)
+    let _ = cli.kit.bloodcode(w, ["stop", "--force"])
+}
+
+/// What the runtime keeps of so many turns. As with the real one, most of it is never shown.
+priv fn turns_of(n: u64) -> std.bytes.Bytes {
+    let hidden = "a word or two ".repeat(300)
+    let all = std.bytes.Bytes.new()
+    for i in 0..n {
+        let said = if i + 1 == n { "That was the last of them all." } else { "Done." }
+        for (kind, data) in [
+            ("user.message", "{\"content\":\"go\",\"delivery\":\"idle\",\"transformedContent\":\"$hidden go\"}"),
+            ("assistant.turn_start", "{}"),
+            ("assistant.message", "{\"content\":\"$said\",\"toolRequests\":[]}"),
+        ] {
+            all.push_str("{\"type\":\"$kind\",\"id\":\"${std.text.fmt_hex_u64(i, 8)}-$kind\",\"data\":$data}\n")
+        }
+    }
+    all
+}
+
+/// Opening a session of thousands of turns again, and what the server keeps of the megabytes that
+/// the runtime tells of it.
+priv fn long_session(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    let id = ""
+    {
+        let t = cli.pty.Window.open(w, [])
+        defer cli.pty.Window.close(move t)
+        t.sees("scripted")
+        t.press("go\r")
+        t.sees("The end of it.")
+        let c = cli.kit.connect(w.path("home"))
+        defer client.Client.end(move c)
+        id = (c.sessions("") catch { e => testkit.stop<protocol.SessionList>(e.text()) }).sessions[0].id.clone()
+        let _ = c.stop(true) catch { e => testkit.stop<bool>(e.text()) }
+        // At once, or the window starts another, which stays as long as somebody asks for it.
+        rt.Groups.kill(t.pid)
+    }
+    let from = std.sys.Clock.now()
+    while client.server_pid(w.path("home")) is .Some(_) {
+        check(since(from) < 9 * rt.SECOND, "the server stays")
+        cli.kit.wait(20)
+    }
+
+    let file = "copilot/session-state/$id/events.jsonl"
+    check(w.read(file).contains("The end of it."), "the stand-in keeps $file")
+    let all = turns_of(3000)
+    cli.gauge.tell("${all.len() >> 20} MB of events")
+    rt.write_into(w.path(file), all.view_of())?
+
+    let from = std.sys.Clock.now()
+    let t = cli.pty.Window.open(w, ["-c"])
+    defer cli.pty.Window.close(move t)
+    // Only what was put there ends with this.
+    t.sees("last of them all")
+    r.time("a session of 3,000 turns, until its end", since(from), 4000)
+    let server = server_of(w)
+    let from = std.sys.Clock.now()
+    // In Rust 35 MB. The threads here keep some of the room that all that was said went through.
+    let most: u64 = 75
+    while cli.gauge.memory(server) > most * 1024 && since(from) < 5 * rt.SECOND { cli.kit.wait(50) }
+    r.size("the server's memory then", cli.gauge.memory(server), most)
+    let _ = cli.kit.bloodcode(w, ["stop", "--force"])
+}
+
+/// Where names are defined in a checkout of 60,000 lines: the first time, again, and once a file has
+/// changed or the reader of names was killed.
+priv fn names_in_a_checkout(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    w.write("work/Cargo.toml", "[package]\nname = \"shop\"\n")
+    let lib = ""
+    for f in 0..100 {
+        lib.push("mod part$f;\n")
+        let text = "use crate::part0::add0;\n"
+        for i in 0..100 { text.push("/// Adds.\npub fn add$i(a: u32) -> u32 {\n    let b = a + $i;\n    add0(b)\n}\n\n") }
+        w.write("work/src/part$f.rs", text)
+    }
+    w.write("work/src/lib.rs", lib)
+    let of = w.path("work")
+    let file = "src/part7.rs"
+    let server = cli.kit.beside([cli.kit.program(), "serve"], w.path("work"), w.env())
+    defer cli.kit.finish(server)
+    let c = cli.kit.connect(w.path("home"))
+    defer client.Client.end(move c)
+    let names = serde.obj([("root", serde.string(of)), ("get", serde.string("names")), ("paths", serde.texts([file.clone()]))])
+    for (what, most) in [("names, first", 1500u64), ("names, again", 200u64)] {
+        let from = std.sys.Clock.now()
+        let v = c.call("code.names", names) catch { e => testkit.stop(e.text()) }
+        r.time(what, since(from), most)
+        let found = (v.get("files") ?? .Null).get(file) ?? .Null
+        check(found.is_array() && (found.at(0) ?? .Null).is_array(), serde.encode(v))
+        // `add0` on the first line, which is in the first part.
+        assert testkit.at(found, "${found.len() - 1}.4.0").as_u64() is .Some(_)
+        let place: Option<u64> = .None
+        for i in 0..found.len() { if testkit.num_at(found, "$i.0") == 1 { place = .Some(testkit.num_at(found, "$i.4.0")) } }
+        let at = testkit.at(v, "places.${place ?? testkit.stop("no name on the first line")}")
+        check(testkit.text_at(at, "0") == "src/part0.rs" && testkit.num_at(at, "1") == 3, serde.encode(at))
+    }
+    let uses = serde.obj([("root", serde.string(of)), ("get", serde.string("uses")), ("path", serde.string("src/part0.rs")), ("line", serde.num(3)), ("col", serde.num(7))])
+    let from = std.sys.Clock.now()
+    let v = c.call("code.names", uses) catch { e => testkit.stop(e.text()) }
+    r.time("10,100 uses", since(from), 1500)
+    check(testkit.num_at(v, "count") == 10_100, "${testkit.num_at(v, "count")} uses")
+    w.write("work/src/part0.rs", "\npub fn add0(a: u32) -> u32 {\n    a\n}\n")
+    let from = std.sys.Clock.now()
+    let v = c.call("code.names", names) catch { e => testkit.stop(e.text()) }
+    r.time("names, once a file is another", since(from), 1500)
+    let places = v.get("places") ?? .Null
+    let there: Vec<u64> = []
+    for i in 0..places.len() { if testkit.text_at(places, "$i.0") == "src/part0.rs" && testkit.text_at(places, "$i.4") == "add0" { there.push(testkit.num_at(places, "$i.1")) } }
+    check(there == [2], serde.encode(places))
+    // One that dies doesn't take the server along, and is started again.
+    let _ = cli.kit.run(w, ["pkill", "-9", "-P", "$server"])
+    cli.kit.wait(100)
+    let from = std.sys.Clock.now()
+    let again = c.call("code.names", names) catch { _ => c.call("code.names", names) catch { e => testkit.stop(e.text()) } }
+    r.time("names, after it was killed", since(from), 3000)
+    assert ((again.get("files") ?? .Null).get(file) ?? .Null).is_array()
+    let _ = c.stop(true) catch { e => testkit.stop<bool>(e.text()) }
+}
+
+/// What the windows take for themselves, each on a session of its own.
+priv fn many_windows(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    let n: u64 = 12
+    let all: Vec<cli.pty.Window> = Vec.new_linear<cli.pty.Window>()
+    for _ in 0..n {
+        let t = cli.pty.Window.open(w, [])
+        // On a Mac it stands still when nobody reads what it writes.
+        if std.os.target() is .MacOs { while t.listen(200) {} }
+        all.push_linear(move t)
+    }
+    let ready: Vec<cli.pty.Window> = Vec.new_linear<cli.pty.Window>()
+    Vec.drain_with(move all) { move t =>
+        t.sees("scripted")
+        t.press("hello\r")
+        t.sees("I heard.")
+        while t.listen(100) {}
+        ready.push_linear(move t)
+    }
+    let pids: Vec<i32> = []
+    let quiet: Vec<cli.pty.Window> = Vec.new_linear<cli.pty.Window>()
+    Vec.drain_with(move ready) { move t =>
+        while t.listen(100) {}
+        pids.push(t.pid)
+        quiet.push_linear(move t)
+    }
+    let had: u64 = 0
+    for p in pids { had += cli.gauge.busy(p) }
+    cli.kit.wait(3000)
+    let now: u64 = 0
+    for p in pids { now += cli.gauge.busy(p) }
+    // In thousandths.
+    let idle = (now - had) / 3_000_000 / n
+    r.note("an idle window's work", "${cli.gauge.tenths(idle)}%", "0.5%", idle <= 5)
+    let most: u64 = 0
+    for p in pids { most = std.num.max(most, cli.gauge.own(p)) }
+    r.size("a window's own memory", most, 8)
+    Vec.drain_with(move quiet) { move t => cli.pty.Window.close(move t) }
+    let _ = cli.kit.bloodcode(w, ["stop", "--force"])
+}
+
+@timeout(ms: 900000)
+test "a window and its server are quick and take little" {
+    provide { rt.Real } {
+        // It may have to be built, which isn't counted.
+        let _ = cli.kit.whole()
+        let _ = cli.kit.program()
+        let one = cli.gauge.alone()
+        defer cli.gauge.done(move one)
+        let r = cli.gauge.Report {}
+        one_window(mut r)?
+        long_run(mut r)?
+        long_session(mut r)?
+        names_in_a_checkout(mut r)?
+        many_windows(mut r)?
+        r.close()
+    }
+}
+
+// ── Many sessions ──────────────────────────────────────────────────────────────────────────
+
+/// How many there are.
+priv fn how_many() -> u64 needs { rt.Own } { cli.gauge.from_env("SESSIONS") ?? (if cli.gauge.slower() > 1 { 30 } else { 100 }) }
+
+struct Seen {
+    ready: u64 = 0
+    idle: u64 = 0
+    tools: u64 = 0
+    answers: Vec<str> = []
+    wrong: Vec<str> = []
+}
+
+priv fn Seen.done(s: Seen) -> bool {
+    if s.idle == 0 { return false }
+    for a in s.answers { if a.ends_with("It is done.") { return true } }
+    false
+}
+
+linear struct Many {
+    server: i32
+    fleet: client.Fleet<client.Heard>
+    mail: rt.Mail<client.Heard>
+    ids: Vec<str> = []
+    seen: Map<str, Seen> = Map.new()
+}
+
+priv fn Many.start(w: testkit.World, rests: str) -> Many needs { rt.World } {
+    // A Mac lets a program open no more files than this, unless that asks for more.
+    let env = w.env()
+    env.insert("BLOODCODE_RESTS_AFTER", rests.clone())
+    // As every front end starts it, see `Nest.start` of `client`. Each session has a thread here, and
+    // without these the C library of Linux keeps memory for each.
+    env.insert("MALLOC_ARENA_MAX", "2")
+    env.insert("MALLOC_TRIM_THRESHOLD_", "262144")
+    env.insert("BLOOD_RT_NOCACHE", "1")
+    let server = cli.kit.beside(["sh", "-c", "ulimit -Sn 256; exec \"$$0\" serve", cli.kit.program()], w.path("work"), env)
+    let first = cli.kit.connect(w.path("home"))
+    let mail: rt.Mail<client.Heard> = rt.Mail.new()
+    let fleet = client.Fleet.new<client.Heard>(w.path("home"), w.path("nowhere"), .None, "", mail.sink())
+    fleet.join("", .Socket(protocol.socket_path(w.path("home"))), .Some(move first), false)
+    while !fleet.is_up("") { cli.kit.wait(1) }
+    Many { server, fleet: move fleet, mail: move mail }
+}
+
+/// Stops the server, or kills it if it is still there.
+priv fn Many.end(move m: Many) needs { rt.World } {
+    let Many { server, fleet, mail, ids: _, seen: _ } = move m
+    let _ = try fleet.call("", "server.stop", serde.obj([("force", serde.flag(true))]), .Some(5 * rt.SECOND))
+    client.Fleet.end(move fleet)
+    let _ = rt.Mail.close(move mail)
+    cli.kit.finish(server)
+}
+
+/// Takes in the next that comes until then, and gives the session that it is about, or what was
+/// answered.
+priv fn Many.hear(mut m: Many, until: u64) -> Option<(str, Option<(u64, Result<std.json.Value, protocol.RpcError>)>)> needs { rt.World } {
+    match m.mail.next(.Some(until))? {
+        .Answer { id, result, .. } => {
+            if result is .Err(e) { testkit.stop<()>(e.text()) }
+            .Some(("", .Some((id, result.clone()))))
+        }
+        .Told { news: .Happened(id, h), .. } => {
+            if h.agent is .None {
+                let s = m.seen.remove(id) ?? Seen {}
+                match h.event {
+                    .Ready { .. } => s.ready += 1
+                    .Idle { .. } => s.idle += 1
+                    .ToolEnd { .. } => s.tools += 1
+                    .Answer { text } => s.answers.push(text.clone())
+                    .Error { text, .. } => s.wrong.push(text.clone())
+                    .Stopped => s.wrong.push("stopped")
+                    _ => {}
+                }
+                m.seen.insert(id.clone(), move s)
+            }
+            .Some((id.clone(), .None))
+        }
+        _ => .Some(("", .None))
+    }
+}
+
+/// Opens so many at once, and gives how long it took until the last one was ready.
+priv fn Many.open(mut m: Many, w: testkit.World, n: u64) -> u64 needs { rt.World } {
+    let from = std.sys.Clock.now()
+    let asked: Vec<u64> = []
+    for _ in 0..n { asked.push(m.fleet.ask("", "session.open", serde.to_value(protocol.OpenSession { cwd: w.path("work"), resume: "" }))) }
+    let ids: Vec<str> = []
+    for _ in 0..n { ids.push("") }
+    let left = n
+    while left > 0 {
+        let Some(got) = m.hear(std.sys.Clock.now() + (60 + left) * cli.gauge.slower() * rt.SECOND) else { return testkit.stop("$left were never opened") }
+        let (_, answer) = got
+        let .Some((id, result)) = answer else { continue }
+        for i in 0..asked.len() {
+            if asked[i] != id { continue }
+            let v = match result { .Ok(v) => v.clone(), .Err(e) => testkit.stop<std.json.Value>(e.text()) }
+            ids[i] = testkit.text_at(v, "session")
+            left -= 1
+        }
+    }
+    m.ids = ids
+    m.until("ready", { s => s.ready > 0 })
+    std.sys.Clock.now() - from
+}
+
+/// Waits until each session looks like this.
+priv fn Many.until(mut m: Many, what: str, fits: Seen -> bool) needs { rt.World } {
+    let until = std.sys.Clock.now() + (60_000 + 400 * m.ids.len()) * cli.gauge.slower() * rt.MILLI
+    // It is only looked again at the one that something happened in.
+    let missing: Set<str> = Set.new()
+    for id in m.ids { if !(if m.seen.get_view(id) is .Some(s) { fits(s) } else { fits(Seen {}) }) { missing.insert(id.clone()) } }
+    while !missing.is_empty() {
+        let .Some((id, _)) = m.hear(until) else {
+            let one = ""
+            for id in missing.items_view() { one = id.clone(); break }
+            let s = m.seen.remove(one) ?? Seen {}
+            return testkit.stop("${missing.len()} never were $what: ready ${s.ready}, idle ${s.idle}, tools ${s.tools}, ${s.answers.len()} answers, ${std.text.join(s.wrong, "; ")}")
+        }
+        if missing.contains(id) && m.seen.get_view(id) is .Some(s) && fits(s) { missing.remove(id) }
+    }
+}
+
+priv fn Many.say(mut m: Many, id: str, text: str) needs { rt.World } {
+    let s = m.seen.remove(id) ?? Seen {}
+    s.idle = 0
+    s.tools = 0
+    s.answers = []
+    m.seen.insert(id.clone(), move s)
+    let (name, params) = (protocol.Command.Prompt { text: text.clone(), queue: false }).to_params()
+    serde.put_key(mut params, "session", serde.string(id))
+    let _ = m.fleet.ask("", "session.$name", params)
+}
+
+priv fn Many.say_to_all(mut m: Many, text: u64 -> str) needs { rt.World } {
+    let ids = m.ids.clone()
+    for i in 0..ids.len() { m.say(ids[i], text(i)) }
+}
+
+/// Says this to all of them at once, and waits until each has answered and is still again.
+priv fn Many.turn(mut m: Many, text: u64 -> str) -> u64 needs { rt.World } {
+    let from = std.sys.Clock.now()
+    m.say_to_all({ i => text(i) })
+    m.until("done", { s => s.idle > 0 })
+    m.all_well(true)
+    std.sys.Clock.now() - from
+}
+
+priv fn Many.all_well(m: Many, answered: bool) needs { rt.World } {
+    for id in m.seen.keys() {
+        if m.seen.get_view(id) is .Some(s) {
+            check(s.wrong.is_empty(), "$id: ${std.text.join(s.wrong, "; ")}")
+            check(!answered || !s.answers.is_empty(), "$id said nothing")
+        }
+    }
+}
+
+/// The stand-ins that the server started. The system calls them after their language.
+priv fn Many.runtimes(m: Many) -> Vec<i32> needs { rt.World } {
+    let all = cli.gauge.below(m.server, "python")
+    all.append_move(cli.gauge.below(m.server, "Python"))
+    all
+}
+
+priv fn Many.rested(m: Many) needs { rt.World } {
+    let from = std.sys.Clock.now()
+    while !m.runtimes().is_empty() {
+        check(std.sys.Clock.now() < from + 20 * rt.SECOND, "they don't rest")
+        cli.kit.wait(50)
+    }
+}
+
+struct Took {
+    /// The most memory of the server at once, in kilobytes, and the most runtimes.
+    most: u64 = 0
+    runtimes: u64 = 0
+    /// How long processors were at the server's work.
+    busy: u64 = 0
+    over: bool = false
+}
+
+linear struct Watch { server: i32, took: std.sync.Shared<std.sync.Mutex<Took>> }
+
+priv fn look(move w: Watch) needs { rt.World } {
+    let Watch { server, took } = move w
+    let from = cli.gauge.busy(server)
+    while !(took.with_mutex { mut t => t.over }) {
+        let runtimes = cli.gauge.below(server, "python").len() + cli.gauge.below(server, "Python").len()
+        let memory = cli.gauge.own(server)
+        let now = cli.gauge.busy(server)
+        took.with_mutex { mut t =>
+            t.most = std.num.max(t.most, memory)
+            t.runtimes = std.num.max(t.runtimes, runtimes)
+            if now > from { t.busy = now - from }
+        }
+        cli.kit.wait(200)
+    }
+    std.sync.Shared.release_mutex_with(move took) { move _t => }
+}
+
+/// What the server takes while `work` is done, and how long that took.
+priv fn while_at(mut m: Many, work: (mut Many) -> u64) -> (u64, Took) needs { rt.World } {
+    let took = std.sync.Shared.new_mutex(Took {})
+    let crew = rt.Crew.new()
+    match std.sys.Thread.spawn(Watch { server: m.server, took: took.share() }, rt.named("watch"), { move w => look(move w) }) {
+        .Ok(t) => crew.keep(move t)
+        .Err(e) => { let Watch { server: _, took: t } = rt.arg_of(move e); std.sync.Shared.release_mutex_with(move t) { move _t => } }
+    }
+    let n = work(mut m)
+    took.with_mutex { mut t => t.over = true }
+    rt.Crew.end(move crew)
+    let all = took.with_mutex { mut t => Took { most: t.most, runtimes: t.runtimes, busy: t.busy } }
+    std.sync.Shared.release_mutex_with(move took) { move _t => }
+    (n, all)
+}
+
+/// Opening them, turns, resting and waking, sub-agents three deep, and all runtimes killed.
+priv fn many_sessions(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    let n = how_many()
+    let m = Many.start(w, "1")
+    let server = m.server
+
+    r.time("opening all of them at once", m.open(w, n) / n, 60)
+    r.time("a turn in each", m.turn({ i => "keep word$i in mind" }) / n, 60)
+    m.rested()
+    let had = cli.gauge.busy(server)
+    cli.kit.wait(3000)
+    // In thousandths.
+    let idle = (cli.gauge.busy(server) - had) / 3_000_000
+    r.note("the server's work while all rest", "${cli.gauge.tenths(idle)}%", "1%", idle <= 10)
+    r.size("its memory then", cli.gauge.own(server), 15 + n * 3 / 10)
+
+    let waits: Vec<u64> = []
+    let ids = m.ids.clone()
+    for i in 0..std.num.min(5, n) {
+        let from = std.sys.Clock.now()
+        m.say(ids[i], "are you there?")
+        m.ids = [ids[i].clone()]
+        m.until("awake", { s => !s.answers.is_empty() })
+        waits.push(std.sys.Clock.now() - from)
+    }
+    m.ids = ids.clone()
+    r.time("an answer from one that rested", middle(waits), 500)
+
+    let most = (n + 15) / 16 + 1
+    let (took, all) = while_at(mut m, { mut m => m.turn({ _ => "work" }) })
+    r.time("all at work, until the last is done", took, 4000 + n * 400)
+    r.size("the server's memory at most", all.most, 40 + n * 8)
+    r.time("processors' time for each", all.busy / n, 800)
+    r.note("runtimes at work", "${all.runtimes}", "$most", all.runtimes > 0 && all.runtimes <= most)
+
+    m.ids = ids[0..std.num.max(n / 5, 1)].to_vec()
+    let (took, all) = while_at(mut m, { mut m => m.turn({ _ => "go deep" }) })
+    r.time("a fifth with sub-agents three deep", took, 4000 + n * 200)
+    r.size("memory at most then", all.most, 40 + n * 8)
+    m.ids = ids.clone()
+    // All runtimes are killed in the middle, and all go on by themselves.
+    m.say_to_all({ _ => "work" })
+    m.until("at work", { s => s.tools > 0 })
+    let killed = m.runtimes()
+    check(!killed.is_empty(), "no runtime to kill")
+    cli.gauge.kill(killed)
+    let (_, all) = while_at(mut m, { mut m => m.until("done", { s => s.done() }); 0 })
+    r.size("memory at most after all runtimes were killed", all.most, 40 + n * 8)
+    r.note("runtimes then", "${all.runtimes}", "$most", all.runtimes <= most)
+    m.all_well(false)
+    Many.end(move m)
+}
+
+/// Sessions that do something, rest and are woken, again and again as over days: what they take may
+/// not grow with it.
+priv fn rounds(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    let rounds = cli.gauge.from_env("ROUNDS") ?? (if cli.gauge.slower() > 1 { 4 } else { 8 })
+    let m = Many.start(w, "0.2")
+    defer Many.end(move m)
+    let _ = m.open(w, 20)
+    let half: u64 = 0
+    for i in 0..rounds {
+        let _ = m.turn({ _ => "work" })
+        m.rested()
+        if i + 1 == rounds / 2 { half = cli.gauge.own(m.server) }
+    }
+    let now = cli.gauge.own(m.server)
+    // A Mac counts what was given back and is still held, so there the growth is only said.
+    let more = (if now > half { now - half } else { 0 }) * 2 / rounds
+    if std.os.linux() { r.size("the server, for 20 turns more", more, 2) } else { r.text.push("the server, for 20 turns more: ${more / 1024} MB, no limit on a Mac\n") }
+    // For the same reason: 62 to 65 MB there with the program as it was when this was 60 for both.
+    r.size("the server after them", now, if std.os.linux() { 60 } else { 80 })
+}
+
+/// An MCP server with one tool, which writes down that it was started.
+priv const SERVER: str = r#"echo $$ >> "$1"
+while read -r l; do
+    case $l in
+        *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"x","version":"1"}}' ;;
+        *'"tools/list"'*) r='{"tools":[{"name":"add","description":"Adds what it has.","inputSchema":{"type":"object","properties":{}}}]}' ;;
+        *'"tools/call"'*) r='{"content":[{"type":"text","text":"five"}]}' ;;
+        *'"id"'*) r='{}' ;;
+        *) continue ;;
+    esac
+    id=${l#*\"id\":}
+    echo "{\"jsonrpc\":\"2.0\",\"id\":${id%%[,\}]*},\"result\":$r}"
+done"#
+
+/// How often a server was started, and how many of it run.
+priv fn ran(w: testkit.World, name: str) -> (u64, u64) needs { rt.World } {
+    let started = [p.to_owned() for p in text.lines(w.read(name))]
+    let runs: u64 = 0
+    for pid in started {
+        let r = (rt.Program { args: ["ps", "-o", "stat=", "-p", pid.clone()] }).run() catch { e => testkit.stop("ps: ${rt.io_text(e)}") }
+        // Nobody may have asked how one ended whose parent was killed.
+        if r.out != "" && !r.out.starts_with("Z") { runs += 1 }
+    }
+    (started.len(), runs)
+}
+
+priv fn has_run(w: testkit.World, name: str, want: (u64, u64)) needs { rt.World } {
+    let is = ran(w, name)
+    check(is == want, "$name was started ${is.0} times and ${is.1} run, not ${want.0} and ${want.1}")
+}
+
+priv fn server_at(w: testkit.World, name: str) -> std.json.Value {
+    serde.obj([("command", serde.string("sh")), ("args", serde.texts([w.path("server"), w.path(name)]))])
+}
+
+/// None runs before it is used, however many sessions have it, and one that they share is there
+/// once. Nothing is left of them when what they run in is killed.
+priv fn tool_servers(mut r: cli.gauge.Report) needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let w = played()?
+    defer testkit.World.end(move w)
+    let n = how_many()
+    w.write("server", SERVER)
+    let one = server_at(w, "one")
+    serde.put_key(mut one, "runs", serde.string("shared"))
+    w.set("mcp_servers", serde.obj([("own", server_at(w, "own")), ("one", one)]))
+    let m = Many.start(w, "1")
+    let server = m.server
+    r.time("opening all with two tool servers", m.open(w, n) / n, 60)
+    let _ = m.turn { _ => "hello" }
+    m.rested()
+    // Each ran once to show what it has.
+    has_run(w, "own", (1, 0))
+    has_run(w, "one", (1, 0))
+    r.size("the server's memory with them", cli.gauge.own(server), 15 + n * 3 / 10)
+
+    r.time("a call to one that they share", m.turn({ _ => "use one" }) / n, 100)
+    has_run(w, "one", (2, 1))
+    let ids = m.ids.clone()
+    // One that is opened now has its tools one by one, as they are known.
+    let _ = m.open(w, 1)
+    let _ = m.turn { _ => "use one" }
+    has_run(w, "one", (2, 1))
+    m.ids = ids[0..std.num.min(5, n)].to_vec()
+    let few = m.ids.len()
+    let _ = m.turn { _ => "use own" }
+    let _ = m.turn { _ => "use own" }
+    has_run(w, "own", (few + 1, few))
+    m.ids = ids
+
+    cli.gauge.kill(m.runtimes())
+    let _ = m.turn { _ => "use one" }
+    has_run(w, "one", (3, 1))
+
+    // What a server that was killed left in a runtime's folder, which the next one takes away.
+    let gone = "home/cache/servers/session-state/gone"
+    w.write("$gone/workspace.yaml", "id: gone\nname: bloodcode's copy 2147483647 1000\nuser_named: true\n")
+    cli.gauge.kill([server])
+    Many.end(move m)
+    let from = std.sys.Clock.now()
+    while ran(w, "one").1 + ran(w, "own").1 > 0 {
+        check(std.sys.Clock.now() < from + 10 * cli.gauge.slower() * rt.SECOND, "some are left")
+        cli.kit.wait(50)
+    }
+    let m = Many.start(w, "1")
+    while rt.exists(w.path(gone)) {
+        check(std.sys.Clock.now() < from + 20 * cli.gauge.slower() * rt.SECOND, "it is left")
+        cli.kit.wait(50)
+    }
+    Many.end(move m)
+}
+
+@timeout(ms: 900000)
+test "many sessions are quick and take little" {
+    provide { rt.Real } {
+        let _ = cli.kit.program()
+        let one = cli.gauge.alone()
+        defer cli.gauge.done(move one)
+        let r = cli.gauge.Report {}
+        many_sessions(mut r)?
+        rounds(mut r)?
+        tool_servers(mut r)?
+        r.close()
+    }
+}

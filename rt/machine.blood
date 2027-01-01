@@ -20,6 +20,27 @@ pub shareable service Machine default Machine.Live {
     fn exec(program: str, args: Vec<str>, cwd: str, env: Map<str, str>) fails { std.sys.IoError };
 }
 
+/// The text that C wrote into `bytes`, up to the nul that ends it.
+fn until_nul(bytes: [u8]) -> str {
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(bytes[0..n])
+}
+
+/// The bytes that `statvfs` says its user may still write: `f_bavail` times `f_frsize`.
+fn room(v: DiskWords, linux: bool) -> u64 {
+    let left = if linux { v.words[4] } else { v.words[3] & 0xffff_ffff }
+    left.saturating_mul(v.words[1])
+}
+
+/// The limit of open files to ask for, where there are `now` and the system allows `most`: nothing
+/// where that is enough already.
+fn raised(now: u64, most: u64, wanted: u64) -> Option<u64> { if now >= wanted { .None } else { .Some(std.num.min(most, wanted)) } }
+
+fn nanos_of(t: Time) -> u64 { (t.seconds * rt.SECOND.to_i64() + t.rest).to_u64() }
+
+fn failed_at(code: i32, path: str) -> std.sys.IoError { std.sys.IoError { kind: .Other(code), path: path.clone() } }
+
 /// `struct statvfs`, whose fields aren't as wide on every system.
 @repr(C) @derive(Copy)
 pub struct DiskWords { pub words: [u64; 64] }
@@ -60,24 +81,23 @@ pub layer Machine.Live: Machine needs { MachineSys, std.sys.ProcSys, std.sys.Fs,
     fn worked() -> u64 {
         let t = Time { seconds: 0, rest: 0 }
         let _ = MachineSys.time(OF_THIS_THREAD, mut t)
-        (t.seconds * rt.SECOND.to_i64() + t.rest).to_u64()
+        nanos_of(t)
     }
 
     fn cores() -> u64 { std.num.max(std.os.cpu_count(), 1) }
 
     fn may_open(files: u64) {
         let l = OpenLimit { now: 0, most: 0 }
-        if MachineSys.limit(OPEN_FILES, mut l) != 0 || l.now >= files { return }
-        l.now = std.num.min(l.most, files)
+        if MachineSys.limit(OPEN_FILES, mut l) != 0 { return }
+        let .Some(now) = raised(l.now, l.most, files) else { return }
+        l.now = now
         let _ = MachineSys.set_limit(OPEN_FILES, mut l)
     }
 
     fn name() -> str {
         let r#buf: [u8; 256] = [0; 256]
         if MachineSys.host_name(mut r#buf) != 0 { return "" }
-        let n: u64 = 0
-        while n < 256 && r#buf[n] != 0 { n += 1 }
-        std.text.from_utf8_lossy(r#buf[0..n])
+        until_nul(r#buf)
     }
 
     fn free(dir: str) -> Option<u64> {
@@ -86,9 +106,7 @@ pub layer Machine.Live: Machine needs { MachineSys, std.sys.ProcSys, std.sys.Fs,
             let .Ok(at) = try std.ffi.CStr.from_str(dir) else { return .None }
             if MachineSys.disk(at, mut v) != 0 { return .None }
         }
-        // `f_bavail` and `f_frsize`.
-        let left = if std.os.linux() { v.words[4] } else { v.words[3] & 0xffff_ffff }
-        .Some(left.saturating_mul(v.words[1]))
+        .Some(room(v, std.os.linux()))
     }
 
     fn takes(dir: str) -> bool {
@@ -104,10 +122,8 @@ pub layer Machine.Live: Machine needs { MachineSys, std.sys.ProcSys, std.sys.Fs,
             let rc: Result<i32, std.os.Errno> = provide { std.mem.Arena } {
                 if (try std.ffi.CStr.from_str(cwd)) is .Ok(at) { try MachineSys.chdir(at) } else { .Err(std.os.Errno { code: std.os.EINVAL }) }
             }
-            if rc is .Err(e) { fail std.sys.IoError { kind: .Other(e.code), path: cwd.clone() } }
+            if rc is .Err(e) { fail failed_at(e.code, cwd) }
         }
-        let envp: Vec<str> = []
-        env.for_each { k, v => envp.push("$k=$v") }
-        let _ = std.sys.ProcSys.execve(bin, args, envp) catch { e => fail std.sys.IoError { kind: .Other(e.code), path: bin.clone() } }
+        let _ = std.sys.ProcSys.execve(bin, args, rt.env_list(env)) catch { e => fail failed_at(e.code, bin) }
     }
 }

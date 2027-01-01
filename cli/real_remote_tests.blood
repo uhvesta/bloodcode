@@ -1,0 +1,374 @@
+/// A window on a session of another machine, with the real programs on both sides and a script that
+/// stands in for `ssh`: the other machine is a folder, with its own home and bloodcode folder, and
+/// what is to run there runs here with those. No runtime is needed: `testkit/account.blood` stands in
+/// for it, and no turn is asked for. What is said to `ssh`, and why it ends, is in
+/// `client/far_tests.blood`; a wire that is cut in `server/far_tests.blood`.
+namespace cli.real.remote
+
+priv fn check(ok: bool, why: str) needs { std.sys.Fs } { testkit.check(ok, why) }
+
+/// `$0 ... -- HOST LINE`. A machine that has a file `asks` wants the passphrase `open sesame` first,
+/// and one that has a file `down` isn't reached.
+priv const SSH: str = r#"#!/bin/sh
+here=${0%/*}
+quiet=
+for a; do [ "$a" = BatchMode=yes ] && quiet=1; done
+while [ "$1" != "--" ]; do shift; done
+m=$here/$2
+[ -d "$m" ] || { echo "ssh: Could not resolve hostname $2: Name or service not known" >&2; exit 255; }
+[ -e "$m/down" ] && { echo "ssh: connect to host $2 port 22: Connection refused" >&2; exit 255; }
+if [ -e "$m/asks" ]; then
+  said=
+  [ -z "$quiet" ] && [ -n "$SSH_ASKPASS" ] && said=$("$SSH_ASKPASS" "Enter passphrase for key '/k': ")
+  [ "$said" = "open sesame" ] || { echo "$2: Permission denied (publickey)." >&2; exit 255; }
+fi
+# As signing in does, it starts with variables of its own.
+cd "$m" && exec env -i HOME="$m" BLOODCODE_HOME="$m/home" SHELL=/bin/sh PATH=/usr/bin:/bin sh -c "$3"
+"#
+
+/// The user's own machine, and the others beside it.
+priv struct Near { at: str }
+
+priv fn write(path: str, body: str) needs { rt.World } fails { std.sys.IoError } { rt.write_into(path, std.bytes.of_str(body))? }
+
+priv fn Near.new(at: str) -> Near needs { rt.World } fails { std.sys.IoError } {
+    write("$at/ssh", SSH)?
+    rt.set_mode("$at/ssh", 0o755)?
+    rt.make_dirs("$at/home", 0o700)?
+    rt.make_dirs("$at/work", 0o700)?
+    let n = Near { at: at.clone() }
+    n.machine("box")?
+    n
+}
+
+/// Another machine, with a folder `work` and nothing installed.
+priv fn Near.machine(n: Near, name: str) needs { rt.World } fails { std.sys.IoError } {
+    rt.make_dirs("${n.at}/$name/home", 0o700)?
+    rt.make_dirs("${n.at}/$name/work", 0o700)?
+    rt.make_dirs("${n.at}/$name/.local/bin", 0o755)?
+}
+
+/// Installs the program there.
+priv fn Near.installs(n: Near, name: str) needs { rt.World } fails { std.sys.IoError } {
+    std.sys.Fs.symlink(cli.kit.whole(), "${n.at}/$name/.local/bin/bloodcode")?
+}
+
+/// A runtime there, which is signed in.
+priv fn Near.sets_up(n: Near, name: str) needs { rt.World } fails { std.sys.IoError } {
+    let m = "${n.at}/$name"
+    testkit.write_account("$m/runtime")
+    write("$m/signed-in", "")?
+    write("$m/home/config.json", "{\"runtime\": \"$m/runtime\", \"snapshots\": false}")?
+}
+
+/// What programs have on the user's own machine.
+priv fn Near.env(n: Near) -> Map<str, str> needs { rt.World } {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/usr/bin:/bin")
+    env.insert("HOME", n.at.clone())
+    env.insert("BLOODCODE_HOME", "${n.at}/home")
+    env.insert("BLOODCODE_SSH", "${n.at}/ssh")
+    env
+}
+
+priv fn Near.open(n: Near, args: Vec<str>) -> cli.pty.Window needs { rt.World } { cli.pty.Window.of(args, "${n.at}/work", n.env()) }
+
+/// Stops what runs there and here.
+priv fn Near.end(n: Near) needs { rt.World } {
+    for name in ["box", "slow"] {
+        let env = n.env()
+        env.insert("HOME", "${n.at}/$name")
+        env.insert("BLOODCODE_HOME", "${n.at}/$name/home")
+        let _ = cli.kit.run_in([cli.kit.whole(), "stop", "--force"], n.at, env)
+    }
+    let _ = cli.kit.run_in([cli.kit.whole(), "stop", "--force"], n.at, n.env())
+}
+
+/// It says this and fails.
+priv fn shows(n: Near, args: Vec<str>, part: str) needs { rt.World } {
+    let t = n.open(args)
+    defer cli.pty.Window.close(move t)
+    t.sees(part)
+    check(t.wait() != 0, part)
+}
+
+priv fn answer(n: Near, part: str, key: str) -> cli.pty.Window needs { rt.World } {
+    let t = n.open(["--host", "box"])
+    t.sees(part)
+    t.press(key)
+    move t
+}
+
+priv fn text_at(at: str) -> str needs { std.sys.Fs } { agent.text_of_file(at) ?? "" }
+
+priv fn setting(path: str, key: str) -> str needs { std.sys.Fs } { (serde.parse(text_at(path)) catch { _ => .Null }).text(key).to_owned() }
+
+@timeout(ms: 600000)
+test "why there is no connection, what is installed there, and a session on another machine" {
+    provide { rt.Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer dir.close_quiet()
+        let n = Near.new(dir.path().clone())?
+        defer Near.end(n)
+        let at = n.at.clone()
+        n.installs("box")?
+        n.sets_up("box")?
+        shows(n, ["--host=-x"], "names no machine")
+        shows(n, ["--host", "box", "-p", "hi"], "ssh box 'cd FOLDER")
+        shows(n, ["--host", "box", "fix it"], "neither a folder nor a command")
+        shows(n, ["--host", "nowhere"], "no machine called nowhere")
+        write("$at/box/down", "")?
+        shows(n, ["--host", "box"], "box can't be reached")
+        std.sys.Fs.remove("$at/box/down")?
+        std.sys.Fs.remove("$at/box/.local/bin/bloodcode")?
+        std.sys.Fs.remove("$at/box/home/config.json")?
+        {
+            let t = answer(n, "bloodcode isn't on box", "n\r")
+            defer cli.pty.Window.close(move t)
+            assert t.wait() != 0
+        }
+        assert !rt.exists("$at/box/.local/bin/bloodcode")
+        {
+            // This machine's own is copied there.
+            let t = answer(n, "Copy this one", "\r")
+            defer cli.pty.Window.close(move t)
+            t.sees("The Copilot runtime isn't on box yet")
+            assert cli.kit.run_in(["cmp", "$at/box/.local/bin/bloodcode", cli.kit.whole()], at, n.env()).code == 0
+        }
+        {
+            let t = answer(n, "The Copilot runtime isn't on box yet", "n\r")
+            defer cli.pty.Window.close(move t)
+            t.sees("bloodcode setup")
+            assert t.wait() != 0
+        }
+        n.sets_up("box")?
+        write("$at/box/home/config.json", "{\"model\": 3}")?
+        shows(n, ["--host", "box"], "On box:")
+        n.sets_up("box")?
+
+        // The settings of the window are of this machine.
+        write("$at/home/config.json", "{\"details\": \"all\", \"model\": \"of-this-machine\"}")?
+        let t = n.open(["--host", "box:work"])
+        defer cli.pty.Window.close(move t)
+        t.sees("box:")
+        t.sees("on box")
+        check(t.text().contains("box:~/work"), t.text())
+        // A picture of this machine goes along.
+        write("$at/work/shot.png", "not a picture, but named as one")?
+        t.press("what is this? @$at/work/shot.png\r")
+        let received = "$at/box/home/received"
+        for _ in 0..200 { if !(std.sys.Fs.list(received) ?? []).is_empty() { break }; let _ = t.listen(50) }
+        let kept = std.sys.Fs.list(received)?
+        assert kept.len() == 1
+        assert text_at("$received/${kept[0].name}") == "not a picture, but named as one"
+        // The conversation is written here, and not there.
+        t.press("/export talk.md\r")
+        // The folder's name is long, and the line may be broken anywhere.
+        t.until("where it was written", { s => s.contains("Wrote the conversation to") && s.contains("machine.") })
+        let talk = text_at("$at/work/talk.md")
+        check(talk.contains("what is this?"), talk)
+        assert !rt.exists("$at/box/work/talk.md")
+        // What new sessions begin with there is a setting of that machine, and says so.
+        t.press("/settings permissions never\r")
+        t.sees("on box")
+        for _ in 0..200 { if setting("$at/box/home/config.json", "permissions") == "never" { break }; let _ = t.listen(50) }
+        assert setting("$at/box/home/config.json", "permissions") == "never"
+        let here = text_at("$at/home/config.json")
+        check(!here.contains("permissions"), here)
+
+        // It gets another bloodcode, and is there again after it.
+        let program = "$at/box/.local/bin/bloodcode"
+        std.sys.Fs.rename(program, "$at/box/aside")?
+        let env = n.env()
+        env.insert("HOME", "$at/box")
+        env.insert("BLOODCODE_HOME", "$at/box/home")
+        assert cli.kit.run_in([cli.kit.whole(), "stop"], at, env).code == 0
+        t.sees("bloodcode isn't on box")
+        std.sys.Fs.rename("$at/box/aside", program)?
+        t.until("it is there again", { s => !s.contains("bloodcode isn't on box") && !s.contains("Connecting") })
+        t.press("\x15\x04")
+        assert t.wait() == 0
+
+        let plain = n.env()
+        plain.insert("TERM", "dumb")
+        let list = cli.kit.run_in([cli.kit.whole(), "--host", "box", "-c"], "$at/work", plain)
+        check(list.err.contains("needs a terminal"), list.err)
+        // Without a folder it is that of the latest session.
+        let t = n.open(["--host", "box", "-c"])
+        defer cli.pty.Window.close(move t)
+        t.sees("what is this?")
+        t.sees("on box")
+    }
+}
+
+/// Waits until a machine that was added is connected.
+priv fn up(mut t: cli.pty.Window, name: str) needs { rt.World } {
+    let from = std.sys.Clock.now()
+    while true {
+        t.press("/machine\r")
+        t.sees("Machines")
+        let there = false
+        for l in t.text().split("\n") { if l.contains(name) && l.contains("connected") { there = true } }
+        t.press("\x1b")
+        t.until("the list gone", { s => !s.contains("among") && !s.contains("Machines") })
+        if there { return }
+        check(std.sys.Clock.now() < from + 20 * rt.SECOND, t.text())
+        cli.kit.wait(200)
+    }
+}
+
+/// One window on this machine and two others: one that lets the user in at once, and one whose key has
+/// a passphrase.
+@timeout(ms: 600000)
+test "several machines in one window, one of which asks for a passphrase" {
+    provide { rt.Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer dir.close_quiet()
+        let n = Near.new(dir.path().clone())?
+        defer Near.end(n)
+        let at = n.at.clone()
+        n.machine("slow")?
+        for name in ["box", "slow"] { n.installs(name)?; n.sets_up(name)? }
+        write("$at/slow/asks", "")?
+        testkit.write_account("$at/runtime")
+        write("$at/signed-in", "")?
+        write("$at/home/config.json", "{\"runtime\": \"$at/runtime\", \"snapshots\": false}")?
+        let t = n.open(["-i", "hello"])
+        defer cli.pty.Window.close(move t)
+        t.sees("? keys")
+        t.sees("hello")
+        cli.kit.wait(1500)
+        t.press("/machine box\r")
+        up(mut t, "box")
+        t.press("/machine slow\r")
+        t.sees("ssh asks, for slow")
+        t.sees("Enter passphrase for key")
+        t.press("open sesame")
+        t.sees("> •••••••••••")
+        t.press("\r")
+        t.until("the way", { s => !s.contains("ssh asks") })
+        up(mut t, "slow")
+        assert !t.said().contains("sesame")
+        let list = text_at("$at/home/config.json")
+        check(list.contains("\"box\"") && list.contains("\"slow\""), list)
+        for name in ["box", "slow"] {
+            t.press("/machine $name\r")
+            t.sees("New chat there")
+            t.press("\r")
+            t.sees("on $name")
+        }
+        t.press("\x04")
+        assert t.wait() == 0
+    }
+}
+
+/// A server that has no terminal, as one that `ssh` started, must not get one from the user's own
+/// shells.
+@timeout(ms: 300000)
+test "a terminal there leaves the server alone" {
+    provide { rt.Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer dir.close_quiet()
+        let at = dir.path().clone()
+        let env = rt.Own.env()
+        env.insert("HOME", at.clone())
+        env.insert("BLOODCODE_HOME", "$at/home")
+        // In a session of its own, as `setsid` starts it.
+        let server = cli.kit.beside(["perl", "-MPOSIX", "-e", "POSIX::setsid(); exec @ARGV", cli.kit.whole(), "serve"], at, env, "$at/server.log")
+        defer cli.kit.finish(server)
+        let c = cli.kit.connect("$at/home")
+        defer client.Client.end(move c)
+        let shell = c.call("shell.open", serde.obj([("session", serde.string("s")), ("cwd", serde.string(at)), ("cols", serde.num(80)), ("rows", serde.num(20))])) catch { e => testkit.stop(e.text()) }
+        let _ = c.call("shell.close", serde.obj([("shell", shell.get("id") ?? .Null)])) catch { e => testkit.stop<std.json.Value>(e.text()) }
+        cli.kit.wait(500)
+        assert (try c.info()).is_ok()
+    }
+}
+
+/// The desktop app has the program beside it, where no PATH leads, and says to run it.
+@timeout(ms: 300000)
+test "a terminal finds the program that serves it" {
+    provide { rt.Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer dir.close_quiet()
+        let at = dir.path().clone()
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", at.clone())
+        env.insert("BLOODCODE_HOME", "$at/home")
+        env.insert("PATH", "/usr/bin:/bin")
+        env.insert("SHELL", "/bin/sh")
+        let server = cli.kit.beside([cli.kit.whole(), "serve"], at, env, "$at/server.log")
+        defer cli.kit.finish(server)
+        let c = cli.kit.connect("$at/home")
+        defer client.Client.end(move c)
+        let shell = c.call("shell.open", serde.obj([("session", serde.string("s")), ("cwd", serde.string(at)), ("cols", serde.num(200)), ("rows", serde.num(20))])) catch { e => testkit.stop(e.text()) }
+        // bloodcode --version > said; echo over >> said
+        let line = "Ymxvb2Rjb2RlIC0tdmVyc2lvbiA+IHNhaWQ7IGVjaG8gb3ZlciA+PiBzYWlkCg=="
+        let _ = c.call("shell.write", serde.obj([("shell", shell.get("id") ?? .Null), ("data", serde.string(line))])) catch { e => testkit.stop<std.json.Value>(e.text()) }
+        let from = std.sys.Clock.now()
+        while !text_at("$at/said").contains("over") {
+            check(std.sys.Clock.now() < from + 20 * rt.SECOND, "it says nothing")
+            cli.kit.wait(20)
+        }
+        check(text_at("$at/said").starts_with("bloodcode "), text_at("$at/said"))
+    }
+}
+
+/// A port that the user forwards by hand, as with `ssh -L`, over a wire that is slow.
+@timeout(ms: 600000)
+test "through a port of ones own, and a picture over a slow wire" {
+    provide { rt.Real } {
+        let w = testkit.account_world()
+        defer testkit.World.end(move w)
+        w.write("signed-in", "")
+        let port = cli.kit.free_port()
+        let server = cli.kit.beside([cli.kit.whole(), "serve", "--port", "$port"], w.path("work"), w.env(), w.path("server.log"))
+        defer cli.kit.finish(server)
+        let near = std.r#test.TempDir.new_in("/tmp", "t")?
+        defer near.close_quiet()
+        let weather = cli.weather.Weather.new(port)
+        defer cli.weather.Weather.end(move weather)
+        let from = std.sys.Clock.now()
+        while w.read("home/token") == "" {
+            check(std.sys.Clock.now() < from + 10 * rt.SECOND, "no token")
+            cli.kit.wait(20)
+        }
+        for (token, part) in [("", "BLOODCODE_TOKEN"), ("wrong", "The token is wrong.")] {
+            let t = by_port(weather.port, w.path("work"), near.path(), token)
+            defer cli.pty.Window.close(move t)
+            t.sees(part)
+        }
+        let t = by_port(weather.port, w.path("work"), near.path(), w.read("home/token"))
+        defer cli.pty.Window.close(move t)
+        t.sees("on localhost:${weather.port}")
+        // The list of sessions, which can be a megabyte, isn't waited for where a folder is named.
+        for _ in 0..200 { if weather.went().contains("\"method\":\"session.open\"") { break }; let _ = t.listen(50) }
+        let went = weather.went()
+        check(went.contains("\"method\":\"session.open\"") && !went.contains("\"method\":\"session.list\""), went)
+        weather.speed(30_000)
+        // Noise, so that it doesn't get smaller on the way.
+        let n: u64 = 1
+        let picture = std.bytes.Bytes.new()
+        picture.push_bytes(b"\x89PNG\r\n\x1a\n")
+        for _ in 0..200_000 {
+            n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1)
+            picture.push_byte((n >> 33 & 0xff).to_u8())
+        }
+        rt.write_into("${near.path()}/shot.png", picture.view_of())?
+        t.press("what is this? @${near.path()}/shot.png\r")
+        // It is longer on its way than a wire may be silent, but it moves.
+        let received = w.path("home/received")
+        for _ in 0..600 { if !(std.sys.Fs.list(received) ?? []).is_empty() { break }; let _ = t.listen(100) }
+        let kept = std.sys.Fs.list(received)?
+        assert kept.len() == 1
+        assert cli.kit.run(w, ["cmp", "$received/${kept[0].name}", "${near.path()}/shot.png"]).code == 0
+        assert !t.text().contains("Connecting")
+    }
+}
+
+priv fn by_port(port: u16, work: str, near: str, token: str) -> cli.pty.Window needs { rt.World } {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", near.clone())
+    env.insert("BLOODCODE_TOKEN", token.clone())
+    cli.pty.Window.of(["--connect", "$port", "-C", work.clone(), "-i", "hello there"], near, env)
+}

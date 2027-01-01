@@ -1,48 +1,94 @@
 namespace rt.program.tests
 
-test "a program reads and writes at the same time" {
-    provide { rt.Real } {
-        let much = "0123456789abcdef\n".repeat(100_000)
-        let r = rt.Program { args: ["cat"], input: much.clone() }.run()?
-        assert r.ok && r.out == much
-        // One that doesn't read what it gets is none that failed.
-        assert rt.Program { args: ["true"], input: much }.run()?.ok
-        let r = rt.Program { args: ["sh", "-c", "echo out; echo err >&2; exit 3"] }.run()?
-        assert r == rt.Ran { ok: false, out: "out\n", err: "err\n" }
-        assert (try rt.Program { args: ["no-such-program"] }.run()).is_err()
-        assert (try rt.Program { args: ["true"], dir: "/no/such/folder" }.run()).is_err()
+test "a file is removed as a file and a folder as a folder" {
+    let d = rt.Files.new()
+    d.put("/w/p/a", "x")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert (try rt.remove_file("/w/p")) is .Err(e) && e.kind is .IsDir
+        assert (try rt.remove_dir("/w/p/a")) is .Err(e) && e.kind is .NotDir
+        assert (try rt.remove_file("/w/p/a")).is_ok() && (try rt.remove_dir("/w/p")).is_ok()
     }
 }
 
-test "a program has the folder, the files and the environment that it is given" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let dir = rt.canonical(t.path())?
-        let (a, b) = (std.path.join(dir, "a"), std.path.join(dir, "b"))
-        rt.write_into(a, "some\n\0bytes")?
-        assert rt.Program { args: ["cat"], input_from: a.clone(), out_to: b.clone() }.run()?.out == ""
-        assert std.sys.Fs.read_text(b)? == "some\n\0bytes"
-        let env = rt.Own.env()
-        assert env.contains("PATH")
-        env = Map.new()
-        env.insert("X", "a=b c")
-        let r = rt.Program { args: ["/bin/sh", "-c", "pwd; echo $$X; env | wc -l"], dir: dir.clone(), env: .Some(env) }.run()?
-        assert r.out.starts_with("$dir\na=b c\n")
-        rt.set_mode(a, 0o700)?
-        rt.copy_into(a, b)?
-        assert rt.stat(b)?.mode & 0o777 == 0o700
-        assert (try rt.remove_file(dir)).is_err() && (try rt.remove_dir(dir)).is_err() && (try rt.remove_dir(a)).is_err()
-        rt.remove_file(a)?
-        assert !rt.exists(a)
+layer Git.Says: rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        match p.args[p.args.len() - 1] {
+            "HEAD" => rt.Ran { ok: true, out: "5414a7a\n", err: "" }
+            _ => rt.Ran { ok: false, out: "", err: "fatal: no\n" }
+        }
     }
 }
 
-test "one that takes too long is stopped" {
-    provide { rt.Real } {
-        let from = std.sys.Clock.now()
-        assert (try rt.Program { args: ["sleep", "20"], limit: 100_000_000 }.run()) is .Err(e) && e.kind is .TimedOut
-        assert std.sys.Clock.now() - from < 5_000_000_000
-        assert rt.Program { args: ["echo", "a"], limit: 5_000_000_000 }.run()?.out == "a\n"
+test "a test says what came of a program" {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        provide { Git.Says } {
+            assert rt.Program { args: ["git", "rev-parse", "HEAD"] }.run()?.out == "5414a7a\n"
+            assert !rt.Program { args: ["git", "rev-parse", "x"] }.run()?.ok
+        }
+        assert (try rt.Program { args: ["git"] }.run()) is .Err(e) && e.kind is .NotFound
+    }
+}
+
+test "a program does well where it ends with 0" {
+    assert rt.ran_as(.Code(3), "out\n", "err\n") == rt.Ran { ok: false, out: "out\n", err: "err\n" }
+    assert rt.ran_as(.Code(0), "a\n", "") == rt.Ran { ok: true, out: "a\n", err: "" }
+    assert !rt.ran_as(.Signal(9), "", "").ok && !rt.ran_as(.Unknown, "", "").ok
+}
+
+test "a program is started with the folder, the files, the environment and the time that it is given" {
+    let (cmd, how) = rt.started_as(rt.Program { args: ["cat", "-u"] })
+    assert cmd.program == "cat" && cmd.args == ["-u"] && cmd.cwd == "" && cmd.env is .None && cmd.timeout_ns == 0
+    assert how.stdin is .Null && how.stdout is .Capture && how.stderr is .Capture && !how.own_group && how.reset_sigpipe
+    assert rt.started_as(rt.Program { args: ["cat"], input: "x" }).1.stdin is .Pipe
+    let env: Map<str, str> = Map.new()
+    env.insert("X", "a=b c")
+    let (cmd, how) = rt.started_as(rt.Program { args: ["cat"], dir: "/w", env: .Some(env), input_from: "/w/a", out_to: "/w/b", limit: 5 })
+    assert cmd.cwd == "/w" && cmd.env == .Some(["X=a=b c"]) && cmd.timeout_ns == 5
+    assert how.stdin is .Pipe && how.stdout is .File { path, .. } && path == "/w/b"
+}
+
+test "the variables of a process are read from its lines, and the first of a name counts" {
+    let env = rt.env_of(["PATH=/usr/bin:/bin", "X=a=b c", "X=2", "=no name", "none", "E="])
+    assert rt.env_list(env).len() == 3
+    assert (env.get("PATH") ?? "", env.get("X") ?? "", env.get("E") ?? "?") == ("/usr/bin:/bin", "a=b c", "")
+}
+
+layer Own.With: rt.Own {
+    fn env() -> Map<str, str> {
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", "/w")
+        env
+    }
+}
+
+test "a variable that is set for a program stands beside those that it has" {
+    provide { rt.Still } { provide { Own.With } {
+        let p = rt.Program { args: ["git"] }
+        p.set("A", "1")
+        p.set("B", "2")
+        let env = p.env ?? Map.new()
+        assert (env.get("HOME") ?? "", env.get("A") ?? "", env.get("B") ?? "") == ("/w", "1", "2")
+        let own: Map<str, str> = Map.new()
+        let p = rt.Program { args: ["git"], env: .Some(own) }
+        p.set("A", "1")
+        assert rt.env_list(p.env ?? Map.new()) == ["A=1"]
+    } }
+}
+
+priv fn copy_of(from: str, to: str) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    rt.copy_mode(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+test "a copy takes the permissions of its file, and none is made of a file onto itself" {
+    let d = rt.Files.new()
+    d.put("/w/a", "some\n")
+    d.mode("/w/a", 0o700)
+    d.put("/w/b", "")
+    d.link("a", "/w/l")
+    provide { rt.Still, rt.Holds(d.all) } {
+        assert copy_of("/w/a", "/w/b")? == .Some(0o700)
+        assert copy_of("/w/a", "/w/new")? == .Some(0o700)
+        assert copy_of("/w/a", "/w/a")? is .None && copy_of("/w/l", "/w/a")? is .None
+        assert (try copy_of("/w", "/w/b")) is .Err(e) && e.kind is .Invalid
     }
 }

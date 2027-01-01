@@ -99,8 +99,9 @@ pub linear struct Client {
 
 /// How long one that leaves may take to say the last things.
 const LAST_WORDS: u64 = 4 * rt.SECOND
-/// How long a server may take to start, and the pause between looks.
+/// How long a server may take to start, and how soon one that isn't there is started again.
 const START: u64 = 8 * rt.SECOND
+const AGAIN: u64 = 500 * rt.MILLI
 /// How long one that runs may take to say who it is.
 pub const WHO: u64 = 10 * rt.SECOND
 
@@ -157,30 +158,37 @@ fn join_with(place: Place, move own: Option<Own>, asks: Asks, log: str, again: b
     match try place.wire(line, mut ear, asks, { => halts() }) {
         .Ok(p) => {
             let (wire, made) = move p
-            if !made.runtime {
+            if (try place.has_runtime(made)) is .Err(why) {
                 Wire.close(move wire, mut ear)
                 Ear.close(move ear)
                 if move own is .Some(o) { Own.release(move o) }
-                fail .NoRuntime(place.name())
+                fail why
             }
             begin(move ear, move wire, .Some((place.clone(), line)), .Some(Far { name: place.name(), made }), move own) catch { e => fail .Spawn(rt.io_told(e)) }
         }
         .Err(l) => {
             Ear.close(move ear)
             if move own is .Some(o) { Own.release(move o) }
-            let why: NoServer = match l {
-                .Refused(why) => NoServer.Far(why)
-                .Cut(why) => .Away(why)
-                .NoName(why) => .NoName(why)
-                .Door(why) => .Door(why)
-                .Changed(why) => .Changed(why)
-                .Version { older, why } => .Version { older, why }
-                .NoProgram => NoServer.NoProgram(place.name())
-            }
-            fail why
+            fail place.without(l)
         }
     }
 }
+
+/// Why there is no server at a place, as the user is told.
+fn Place.without(p: Place, move l: Lost) -> NoServer {
+    match move l {
+        .Refused(why) => NoServer.Far(why)
+        .Cut(why) => .Away(why)
+        .NoName(why) => .NoName(why)
+        .Door(why) => .Door(why)
+        .Changed(why) => .Changed(why)
+        .Version { older, why } => .Version { older, why }
+        .NoProgram => NoServer.NoProgram(p.name())
+    }
+}
+
+/// A server without the runtime serves nobody.
+fn Place.has_runtime(p: Place, made: protocol.link.Made) fails { NoServer } { if !made.runtime { fail .NoRuntime(p.name()) } }
 
 /// The process that listens for this bloodcode folder, for when it says nothing itself.
 pub fn server_pid(home: str) -> Option<i32> needs { rt.World } {
@@ -208,24 +216,53 @@ fn same_as(server: protocol.ServerInfo, program: str, version: str) -> bool need
 /// make way, which it does unless a session is at work there. `log` takes what the server says.
 pub fn reach(home: str, program: str, log: str) -> Client needs { rt.World } fails { NoServer } { reach_as(home, program, log, false) { => false }? }
 
+/// What a client does with a server that is there.
+@derive(Eq, Show)
+enum Meets {
+    /// Goes on with it, and says this line.
+    Takes(Option<str>)
+    /// Another has taken the place of the one that a window had.
+    Replaced
+    /// It is asked to make way.
+    MustStop
+}
+
+fn meets(info: protocol.ServerInfo, again: bool, same: bool) -> Meets {
+    if info.protocol == protocol.PROTOCOL && (again || same) { return .Takes(other_version(info.version, true)) }
+    if again && info.version != "" { .Replaced } else { .MustStop }
+}
+
+/// Why one that won't make way stops the client.
+fn stayed(info: protocol.ServerInfo) -> NoServer {
+    if info.version == "" || info.version == protocol.VERSION { .BusyBuild } else { .Busy(info.version.clone()) }
+}
+
+/// What is known of a server by what it says to `server.info`. An older one says nothing of itself.
+fn info_of(known: Result<protocol.ServerInfo, protocol.RpcError>) -> protocol.ServerInfo fails { NoServer } {
+    match known { .Ok(i) => i.clone(), .Err(e) => if e.message == LATE { fail .Deaf } else { protocol.ServerInfo {} } }
+}
+
+/// What is said of the server that takes the place of one that was asked to stop, if it did.
+fn after_stop(info: protocol.ServerInfo, made_way: bool) -> Option<str> fails { NoServer } {
+    if !made_way { fail stayed(info) }
+    other_version(info.version, false)
+}
+
 /// A window that had a server before (`again`) doesn't put its own in the place of one that
 /// another window has started since: two windows of different builds would do so in turns.
 fn reach_as(home: str, program: str, log: str, again: bool, halts: || -> bool) -> Client needs { rt.World } fails { NoServer } {
     let says: Option<str> = .None
     if (try connect(home)) is .Ok(client) {
         let known = try client.way.call_for<protocol.ServerInfo>("server.info", serde.none(), .Some(WHO))
-        if known is .Err(e) && e.message == LATE { Client.end(move client); fail .Deaf }
-        let info = match known { .Ok(i) => i, .Err(_) => protocol.ServerInfo {} }
-        let fits = info.protocol == protocol.PROTOCOL
-        if fits && (again || is_same(info, program)) {
-            client.says = other_version(info.version, true)
-            return move client
+        let info = match try info_of(known) { .Ok(i) => i, .Err(e) => { Client.end(move client); fail e } }
+        match meets(info, again, !again && is_same(info, program)) {
+            .Takes(line) => { client.says = line; return move client }
+            .Replaced => { Client.end(move client); fail .Replaced }
+            .MustStop => {}
         }
-        if again && info.version != "" { Client.end(move client); fail .Replaced }
         let made_way = client.stop(false) ?? true
         Client.end(move client)
-        if !made_way { if info.version == "" || info.version == protocol.VERSION { fail .BusyBuild }; fail .Busy(info.version.clone()) }
-        says = other_version(info.version, false)
+        says = after_stop(info, made_way)?
     }
     let nest = Nest { program: program.clone(), log: log.clone(), child: .None }
     match try nest.wait(home, again, says, { => halts() }) {
@@ -258,20 +295,20 @@ priv fn Nest.start(mut n: Nest) needs { rt.World } fails { std.sys.IoError } {
     if std.mem.replace(mut n.child, .Some(move new)) is .Some(old) { let_run(move old) }
 }
 
-priv fn let_run(move c: std.sys.IoChild) needs { std.sys.Process } {
+priv fn let_run(move c: std.sys.IoChild) needs { std.sys.Process, rt.Programs } {
     match std.sys.IoChild.detach(move c) {
         .Ok(_) => {}
         .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child) }
     }
 }
 
-priv fn Nest.leave(move n: Nest) needs { std.sys.Process } {
+priv fn Nest.leave(move n: Nest) needs { std.sys.Process, rt.Programs } {
     let Nest { child, program: _, log: _, said: _ } = move n
     if move child is .Some(c) { let_run(move c) }
 }
 
 /// How it ended, if it did. That is told once.
-priv fn Nest.ended(mut n: Nest) -> Option<std.sys.Exit> needs { std.sys.Process } {
+priv fn Nest.ended(mut n: Nest) -> Option<std.sys.Exit> needs { std.sys.Process, rt.Programs } {
     let .Some(c) = std.mem.replace(mut n.child, .None) else { return .None }
     let e = (try c.try_wait()).ok() ?? .None
     if e is .Some { let_run(move c) } else { put_back(mut n.child, move c) }
@@ -279,22 +316,42 @@ priv fn Nest.ended(mut n: Nest) -> Option<std.sys.Exit> needs { std.sys.Process 
 }
 
 /// Puts a program where there is none.
-fn put_back(mut into: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process } {
+fn put_back(mut into: Option<std.sys.IoChild>, move c: std.sys.IoChild) needs { std.sys.Process, rt.Programs } {
     if std.mem.replace(mut into, .Some(move c)) is .Some(x) { let_run(move x) }
 }
 
 /// The last line that a server wrote into its log after it began, without its own name before it.
-priv fn Nest.last_words(n: Nest) -> Option<str> needs { std.sys.Fs } {
-    if n.log == "" { return .None }
-    let .Ok(fd) = try std.sys.Fs.open(n.log, .Read) else { return .None }
+priv fn Nest.last_words(n: Nest) -> Option<str> needs { std.sys.Fs } { words_since(n.log, n.said) }
+
+/// The same of a log that was `before` bytes long when it began.
+fn words_since(log: str, before: u64) -> Option<str> needs { std.sys.Fs } {
+    if log == "" { return .None }
+    let .Ok(fd) = try std.sys.Fs.open(log, .Read) else { return .None }
     defer std.sys.Fs.close_quiet(move fd)
     let some = std.bytes.Bytes.new()
-    let _ = std.sys.Fs.read_at(fd, n.said, 4096, mut some) catch { _ => return .None }
-    let whole = std.text.from_utf8_lossy(some.view_of())
+    let _ = std.sys.Fs.read_at(fd, before, 4096, mut some) catch { _ => return .None }
+    last_line(std.text.from_utf8_lossy(some.view_of()))
+}
+
+fn last_line(said: str) -> Option<str> {
     let last: Option<str> = .None
-    for l in text.lines(whole) { if !text.is_blank(l) { last = .Some(text.trim(l).to_owned()) } }
+    for l in text.lines(said) { if !text.is_blank(l) { last = .Some(text.trim(l).to_owned()) } }
     let last = last?
     .Some((text.strip_prefix(last, "bloodcode: ") ?? last).to_owned())
+}
+
+/// Why a server that ended this way, with these last words, couldn't start, or nothing where it may
+/// do so the next time. One that ends because another still runs is only too early.
+fn why_ended(end: std.sys.Exit, words: Option<str>) -> Option<str> {
+    let words = words?
+    if end is .Code { code: 0 } || words.contains("running already") { .None } else { .Some(words.clone()) }
+}
+
+/// A server that ends for the same reason a second time is given up. `why` is the reason of the last.
+fn twice(mut why: str, end: std.sys.Exit, words: Option<str>) fails { NoServer } {
+    let words = why_ended(end, words) ?? return
+    if why == words { fail .Refused(why.clone()) }
+    why = words.clone()
 }
 
 /// Starts it and waits until it can be talked to.
@@ -306,7 +363,7 @@ priv fn Nest.wait(mut n: Nest, home: str, again: bool, says: Option<str>, halts:
         if halts() { fail .Silent }
         // An old server may still be on its way out, holding the lock, so start again now and then.
         let now = std.sync.wait_clock_ns()
-        if started is .None || now - (started ?? 0) > 500 * rt.MILLI {
+        if started is .None || now - (started ?? 0) > AGAIN {
             n.start() catch { e => fail .Spawn(rt.io_told(e)) }
             started = .Some(now)
         }
@@ -325,13 +382,7 @@ priv fn Nest.wait(mut n: Nest, home: str, again: bool, says: Option<str>, halts:
                 .Err(_) => Client.end(move client)
             }
         }
-        if n.ended() is .Some(end) {
-            // One that ends because another still runs is only too early.
-            if n.last_words() is .Some(words) && !(end is .Code { code: 0 }) && !words.contains("running already") {
-                if why == words { fail .Refused(why) }
-                why = words
-            }
-        }
+        if n.ended() is .Some(end) { twice(mut why, end, n.last_words())? }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     fail .Silent
@@ -526,7 +577,7 @@ fn read_file(path: str) -> Option<str> needs { std.sys.Fs } { try { .Some(std.sy
 fn up_of(path: str) -> str { std.path.parent(path) ?? "" }
 
 /// Tells a front end something, if it is still there.
-fn say<M: ?Discard + std.Portable + Hears>(to: std.sync.Sink<M>, move h: Heard) {
+fn say<M: ?Discard + std.Portable + std.Storable + Hears>(to: std.sync.Sink<M>, move h: Heard) {
     match to.send(Hears.hears(move h)) {
         .Ok(_) => {}
         .Err(e) => match move e { .Full { item } => Hears.unheard(move item), .Closed { item } => Hears.unheard(move item) }

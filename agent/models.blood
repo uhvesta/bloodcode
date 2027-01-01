@@ -74,6 +74,30 @@ struct One {
 
 fn One.is_older(o: One, than: u64, now: u64) -> bool { if o.known is .Some(k) { apart(now, k.at) > than } else { true } }
 
+/// Whether it is time to ask for it at `now`, which counts as asking then.
+fn One.due(mut o: One, now: u64) -> bool {
+    let due = apart(now, o.tried) >= AGAIN && (!o.had || o.is_older(OLD, now))
+    if due { o.tried = now }
+    due
+}
+
+/// A runtime says that it works for `who`, or for nobody. Says whether the list was another's and went.
+fn One.is_for(mut o: One, who: str) -> bool {
+    let .Some(k) = o.known.clone() else { return false }
+    if k.who == "" && who != "" { o.known = .Some(Known { who: who.clone(), ..k }) }
+    else if k.who != who {
+        o = One {}
+        return true
+    }
+    false
+}
+
+/// What the file has of an account.
+fn One.read(key: str, home: str) -> One needs { std.sys.Fs } {
+    for k in read(home) { if k.key == key { return One { known: .Some(k.clone()) } } }
+    One {}
+}
+
 priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 
 /// A list that is being asked for.
@@ -185,7 +209,15 @@ pub fn last_answer(home: str) -> Option<std.json.Value> needs { std.sys.Fs } {
 }
 
 fn write(home: str, key: str, known: Option<Known>) needs { rt.Disk } {
-    let all = read(home)
+    let s = kept_with(read(home), key, known)
+    // Without it they are asked for again.
+    let _ = try rt.make_dirs(std.path.join(home, "cache"), 0o777)
+    let _ = try agent.write_whole(file(home), s)
+}
+
+/// What the file holds once `known` is what there is of the account `key`, beside `all`.
+fn kept_with(had: Vec<Known>, key: str, known: Option<Known>) -> str {
+    let all = had.clone()
     all.retain { k => k.key != key }
     if known is .Some(k) { all.insert(0, k.clone()) ?? () }
     all.truncate(MOST)
@@ -197,18 +229,19 @@ fn write(home: str, key: str, known: Option<Known>) needs { rt.Disk } {
         s.push("}")
     }
     s.push("]}")
-    // Without it they are asked for again.
-    let _ = try rt.make_dirs(std.path.join(home, "cache"), 0o777)
-    let _ = try agent.write_whole(file(home), s)
+    s
 }
 
 /// A number for what the runtime of such a session signs in with. Nothing of that can be had from it.
 /// The Rust app has the same one, and with it the same file.
-fn key_of(n: agent.Needs) -> str needs { std.sys.Fs } {
+fn key_of(n: agent.Needs) -> str needs { std.sys.Fs } { key_at(n, agent.gh_changed(n.env, n.signs_in)) }
+
+/// The same, where `changed` is when the file of the sign-in was written.
+fn key_at(n: agent.Needs, changed: Option<i64>) -> str {
     let all = ""
     for name in SAYS_WHO { all.push("${n.env.lookup(name) ?? ""}\n") }
     all.push("${n.signs_in} ")
-    all.push(if agent.gh_changed(n.env, n.signs_in) is .Some(ns) {
+    all.push(if changed is .Some(ns) {
         let nanos = ((ns % 1_000_000_000) + 1_000_000_000) % 1_000_000_000
         "Some(SystemTime { tv_sec: ${(ns - nanos) / 1_000_000_000}, tv_nsec: $nanos })"
     } else { "None" })
@@ -222,8 +255,7 @@ fn seconds() -> u64 needs { std.sys.Clock } { agent.now_ms() / 1000 }
 /// Takes out what there is of an account, which is read first where nobody looked for it yet.
 fn All.take(mut a: All, key: str, home: str) -> One needs { std.sys.Fs } {
     if a.of.remove(key) is .Some(one) { return one }
-    for k in read(home) { if k.key == key { return One { known: .Some(k.clone()) } } }
-    One {}
+    One.read(key, home)
 }
 
 /// What is known by now, as text for [[answer_of]].
@@ -254,8 +286,7 @@ pub fn Models.is_due(m: Models, n: agent.Needs) -> bool needs { rt.Disk, std.sys
     let (key, now) = (key_of(n), seconds())
     m.all.with_mutex { mut a =>
         let one = a.take(key, n.home)
-        let due = apart(now, one.tried) >= AGAIN && (!one.had || one.is_older(OLD, now))
-        if due { one.tried = now }
+        let due = one.due(now)
         a.of.insert(key.clone(), one)
         due
     }
@@ -266,13 +297,7 @@ pub fn Models.is_of(m: Models, n: agent.Needs, who: str) needs { rt.Disk } {
     let key = key_of(n)
     m.all.with_mutex { mut a =>
         let one = a.take(key, n.home)
-        if one.known.clone() is .Some(k) {
-            if k.who == "" && who != "" { one.known = .Some(Known { who: who.clone(), ..k }) }
-            else if k.who != who {
-                one = One {}
-                write(n.home, key, .None)
-            }
-        }
+        if one.is_for(who) { write(n.home, key, .None) }
         a.of.insert(key.clone(), one)
     }
 }
@@ -295,14 +320,17 @@ priv fn Models.asks(m: Models, n: agent.Needs, move asker: Option<Asker>) needs 
     let go = ch.sink()
     // Nothing if somebody is at it already.
     let nr = m.all.with_mutex { mut a =>
-        if a.over { return 0 }
-        for i in 0..a.asking.len_linear() {
-            if a.asking[i].key != key || a.asking[i].done { continue }
-            if move std.mem.replace(mut asker, .None) is .Some(one) {
-                a.asking[i].askers.push_linear(move one)
-                a.asking[i].go.close()
+        let at_work: Vec<(str, bool)> = [(a.asking[i].key.clone(), a.asking[i].done) for i in 0..a.asking.len_linear()]
+        match joins(a.over, at_work, key) {
+            .Over => return 0
+            .Join(i) => {
+                if move std.mem.replace(mut asker, .None) is .Some(one) {
+                    a.asking[i].askers.push_linear(move one)
+                    a.asking[i].go.close()
+                }
+                return 0
             }
-            return 0
+            .New => {}
         }
         let askers = Vec.new_linear<Asker>()
         if move std.mem.replace(mut asker, .None) is .Some(one) { askers.push_linear(move one) }
@@ -324,6 +352,23 @@ priv fn Models.asks(m: Models, n: agent.Needs, move asker: Option<Asker>) needs 
         }
         .Err(e) => run(rt.arg_of(move e))
     }
+}
+
+/// What becomes of one more who wants a list.
+@derive(Eq, Show)
+enum Joins {
+    /// None is asked for any more.
+    Over
+    /// The list is being asked for already, as the one with this place.
+    Join(u64)
+    New
+}
+
+/// `at_work` has the account of each list that is being asked for, and whether its answer is there.
+fn joins(over: bool, at_work: Vec<(str, bool)>, key: str) -> Joins {
+    if over { return .Over }
+    for i in 0..at_work.len() { if at_work[i].0 == key && !at_work[i].1 { return .Join(i) } }
+    .New
 }
 
 priv fn All.at(a: All, nr: u64) -> Option<u64> {
@@ -386,10 +431,16 @@ priv fn told(all: std.sync.Shared<std.sync.Mutex<All>>, nr: u64, list: Result<st
 priv fn fetch(client: copilot.Client<copilot.Heard>, until: u64) -> (str, str) needs { std.sys.Clock } fails { agent.Why } {
     let list = client.call("models.list", serde.none(), .Some(until.saturating_sub(std.sys.Clock.now()))) catch { e => fail agent.said(no_list(e)) }
     let who = try client.call("auth.getStatus", serde.none(), .Some(until.saturating_sub(std.sys.Clock.now())))
+    taken(list, who)?
+}
+
+/// Whose list it is and the list, of what the runtime answered to both. Without knowing whose it is it
+/// still counts, unless the runtime didn't answer at all.
+fn taken(list: std.json.Value, who: Result<std.json.Value, copilot.Error>) -> (str, str) fails { agent.Why } {
     if who is .Err(e) && e.code == copilot.TIMED_OUT { fail agent.said(no_list(e)) }
     let there = if list.get_view("models") is .Some(m) { m.is_array() } else { false }
     if !there { fail agent.said("The runtime gave no list") }
     (if who is .Ok(s) { agent.account_of(s) } else { "" }, serde.encode(list))
 }
 
-priv fn no_list(e: copilot.Error) -> str { if e.code == copilot.TIMED_OUT { "GitHub doesn't answer" } else { agent.plain(e) } }
+fn no_list(e: copilot.Error) -> str { if e.code == copilot.TIMED_OUT { "GitHub doesn't answer" } else { agent.plain(e) } }

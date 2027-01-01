@@ -1,83 +1,93 @@
 namespace agent.engine
 
-test "external native backends: parse_model, merge_models_json, ExternalStore handoff, and ExtCtrl" {
-    provide { rt.Real } {
-        // 1. parse_model distinguishes native subscription backends from plain Copilot IDs
-        assert agent.engine.ext.parse_model("claude:sonnet") == .Some((.Claude, "sonnet"))
-        assert agent.engine.ext.parse_model("codex:gpt-5.4") == .Some((.Codex, "gpt-5.4"))
-        assert agent.engine.ext.parse_model("agy:gemini-3-pro") == .Some((.Agy, "gemini-3-pro"))
-        assert agent.engine.ext.parse_model("opencode:default") == .Some((.OpenCode, ""))
-        assert agent.engine.ext.parse_model("claude") == .Some((.Claude, ""))
-        assert agent.engine.ext.parse_model("gemini-helium") is .None
-        assert !agent.engine.ext.is_external("gpt-5.4")
+test "external native backends: parse_model and what each is started with" {
+    // 1. parse_model distinguishes native subscription backends from plain Copilot IDs
+    assert agent.engine.ext.parse_model("claude:sonnet") == .Some((.Claude, "sonnet"))
+    assert agent.engine.ext.parse_model("codex:gpt-5.4") == .Some((.Codex, "gpt-5.4"))
+    assert agent.engine.ext.parse_model("agy:gemini-3-pro") == .Some((.Agy, "gemini-3-pro"))
+    assert agent.engine.ext.parse_model("opencode:default") == .Some((.OpenCode, ""))
+    assert agent.engine.ext.parse_model("claude") == .Some((.Claude, ""))
+    assert agent.engine.ext.parse_model("gemini-helium") is .None
+    assert !agent.engine.ext.is_external("gpt-5.4")
 
-        // 2. ExternalStore round-trip persistence & cross-backend conversation handoff
-        let dir = std.r#test.TempDir.new()?
-        defer dir.close_quiet()
-        let home = dir.path()
-        let st = agent.engine.ext.ExternalStore.load(home, "sess-1")
-        st.set_native_id(.Claude, "cl-sid-1")
-        st.set_native_id(.Codex, "cx-tid-2")
-        st.record_turn("claude", "Fix auth mutex", "Patched auth.blood lock.")
-        st.save(home, "sess-1")
-        let loaded = agent.engine.ext.ExternalStore.load(home, "sess-1")
+    // 2. Full system prompt replacement (`--system-prompt` for Claude, `baseInstructions` for Codex)
+    let cl_req = agent.engine.ext.TurnRequest { backend: .Claude, model: "sonnet", system_prompt: "You are Bloodcode.", system_extra: "<handoff/>" }
+    let cl_args = agent.engine.ext.build_claude_args(cl_req)
+    assert cl_args.contains("--system-prompt") && !cl_args.contains("--append-system-prompt")
+    // Claude defaults to Auto Mode (`--permission-mode auto`) and maps .All/.Edits/.Never/.Plan
+    assert cl_args.contains("--permission-mode") && cl_args.contains("auto")
+    let cl_all = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .All })
+    assert cl_all.contains("bypassPermissions")
+    let cl_edits = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .Edits })
+    assert cl_edits.contains("acceptEdits")
+    let cl_never = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .Never })
+    assert cl_never.contains("dontAsk")
+    let cl_plan = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .All, mode: .Plan })
+    assert cl_plan.contains("plan")
+
+    // Codex permission/sandbox/approvalsReviewer mapping
+    let cx_req = agent.engine.ext.TurnRequest { backend: .Codex, model: "gpt-5.4", system_prompt: "You are Bloodcode.", system_extra: "<handoff/>" }
+    let cx_params = agent.engine.ext.build_codex_thread_params(cx_req)
+    assert cx_params.text("baseInstructions") == "You are Bloodcode." && cx_params.text("developerInstructions") == "<handoff/>"
+    assert cx_params.text("approvalPolicy") == "on-request" && cx_params.text("sandbox") == "workspace-write"
+    let cx_plan = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, mode: .Plan })
+    assert cx_plan.text("approvalPolicy") == "on-request" && cx_plan.text("sandbox") == "read-only"
+    let cx_all = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .All })
+    assert cx_all.text("approvalPolicy") == "never" && cx_all.text("sandbox") == "danger-full-access"
+    let cx_edits = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .Edits })
+    assert cx_edits.text("approvalPolicy") == "never" && cx_edits.text("sandbox") == "workspace-write"
+    let cx_never = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .Never })
+    assert cx_never.text("approvalPolicy") == "never" && cx_never.text("sandbox") == "read-only"
+    let cx_auto = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .Auto })
+    assert cx_auto.text("approvalPolicy") == "on-request" && cx_auto.text("sandbox") == "workspace-write" && cx_auto.text("approvalsReviewer") == "auto_review"
+
+    // 3. AGY ACP args skip permissions unless in .Plan or .Never
+    let agy_def = agent.engine.ext.build_acp_args(agent.engine.ext.TurnRequest { backend: .Agy })
+    assert agy_def.contains("--dangerously-skip-permissions")
+    let agy_plan = agent.engine.ext.build_acp_args(agent.engine.ext.TurnRequest { backend: .Agy, mode: .Plan })
+    assert !agy_plan.contains("--dangerously-skip-permissions")
+    let agy_never = agent.engine.ext.build_acp_args(agent.engine.ext.TurnRequest { backend: .Agy, permissions: .Never })
+    assert !agy_never.contains("--dangerously-skip-permissions")
+}
+
+test "a conversation is handed from one backend to another, and models are listed" {
+    // 1. What is saved is read again, and handed to another backend
+    let st = agent.engine.ext.ExternalStore {}
+    st.set_native_id(.Claude, "cl-sid-1")
+    st.set_native_id(.Codex, "cx-tid-2")
+    st.record_turn("claude", "Fix auth mutex", "Patched auth.blood lock.")
+    let .Some((path, text)) = st.saved("/w", "sess-1") else { assert false; return }
+    assert path == std.path.join(agent.session_dir("/w", "sess-1"), "external.json")
+    // One without a name has nothing to be written.
+    assert st.saved("/w", "") is .None
+    let d = rt.Files.new()
+    d.put(path, text)
+    d.put("/w/bin/codex", "#!/bin/sh\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let loaded = agent.engine.ext.ExternalStore.load("/w", "sess-1")
         assert loaded.native_id(.Claude) == "cl-sid-1" && loaded.native_id(.Codex) == "cx-tid-2"
         assert loaded.handoff_for("claude") == ""
         let handoff = loaded.handoff_for("codex")
         assert handoff.contains("<conversation_handoff") && handoff.contains("Fix auth mutex") && handoff.contains("Patched auth.blood")
 
-        // 3. ExtCtrl permission & question delivery + abort
-        let ctrl = agent.engine.ext.ExtCtrl.new()
-        defer agent.engine.ext.ExtCtrl.release(move ctrl)
-        assert !ctrl.is_aborted()
-        assert !ctrl.answer_permission("p1", .Once, "")
+        // 2. The models of the programs that are installed
         let merged = agent.engine.ext.merge_models_json("{\"models\":[{\"id\":\"m1\",\"name\":\"M1\"}]}", "")
         assert merged.contains("\"m1\"")
-
-        // 4. Full system prompt replacement (`--system-prompt` for Claude, `baseInstructions` for Codex)
-        let cl_req = agent.engine.ext.TurnRequest { backend: .Claude, model: "sonnet", system_prompt: "You are Bloodcode.", system_extra: "<handoff/>" }
-        let cl_args = agent.engine.ext.build_claude_args(cl_req)
-        assert cl_args.contains("--system-prompt") && !cl_args.contains("--append-system-prompt")
-        // Claude defaults to Auto Mode (`--permission-mode auto`) and maps .All/.Edits/.Never/.Plan
-        assert cl_args.contains("--permission-mode") && cl_args.contains("auto")
-        let cl_all = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .All })
-        assert cl_all.contains("bypassPermissions")
-        let cl_edits = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .Edits })
-        assert cl_edits.contains("acceptEdits")
-        let cl_never = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .Never })
-        assert cl_never.contains("dontAsk")
-        let cl_plan = agent.engine.ext.build_claude_args(agent.engine.ext.TurnRequest { backend: .Claude, permissions: .All, mode: .Plan })
-        assert cl_plan.contains("plan")
-
-        // Codex permission/sandbox/approvalsReviewer mapping
-        let cx_req = agent.engine.ext.TurnRequest { backend: .Codex, model: "gpt-5.4", system_prompt: "You are Bloodcode.", system_extra: "<handoff/>" }
-        let cx_params = agent.engine.ext.build_codex_thread_params(cx_req)
-        assert cx_params.text("baseInstructions") == "You are Bloodcode." && cx_params.text("developerInstructions") == "<handoff/>"
-        assert cx_params.text("approvalPolicy") == "on-request" && cx_params.text("sandbox") == "workspace-write"
-        let cx_plan = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, mode: .Plan })
-        assert cx_plan.text("approvalPolicy") == "on-request" && cx_plan.text("sandbox") == "read-only"
-        let cx_all = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .All })
-        assert cx_all.text("approvalPolicy") == "never" && cx_all.text("sandbox") == "danger-full-access"
-        let cx_edits = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .Edits })
-        assert cx_edits.text("approvalPolicy") == "never" && cx_edits.text("sandbox") == "workspace-write"
-        let cx_never = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .Never })
-        assert cx_never.text("approvalPolicy") == "never" && cx_never.text("sandbox") == "read-only"
-        let cx_auto = agent.engine.ext.build_codex_thread_params(agent.engine.ext.TurnRequest { backend: .Codex, permissions: .Auto })
-        assert cx_auto.text("approvalPolicy") == "on-request" && cx_auto.text("sandbox") == "workspace-write" && cx_auto.text("approvalsReviewer") == "auto_review"
-
-        // 5. AGY ACP args skip permissions unless in .Plan or .Never
-        let agy_def = agent.engine.ext.build_acp_args(agent.engine.ext.TurnRequest { backend: .Agy })
-        assert agy_def.contains("--dangerously-skip-permissions")
-        let agy_plan = agent.engine.ext.build_acp_args(agent.engine.ext.TurnRequest { backend: .Agy, mode: .Plan })
-        assert !agy_plan.contains("--dangerously-skip-permissions")
-        let agy_never = agent.engine.ext.build_acp_args(agent.engine.ext.TurnRequest { backend: .Agy, permissions: .Never })
-        assert !agy_never.contains("--dangerously-skip-permissions")
-
-        // 6. codex:default appears before codex:gpt-5.4 when codex is installed
-        let bin_dir = std.path.join(home, "bin")
-        let _ = try rt.make_dirs(bin_dir, 0o755)
-        let _ = try agent.write_whole(std.path.join(bin_dir, "codex"), "#!/bin/sh\n")
-        let codex_models = agent.engine.ext.installed_models_json(bin_dir)
+        // codex:default appears before codex:gpt-5.4 when codex is installed
+        let codex_models = agent.engine.ext.installed_models_json("/w/bin")
         assert !codex_models.is_empty() && codex_models[0].text("id") == "codex:default"
     }
+}
+
+test "an answer is taken only for what is asked" {
+    let st = agent.engine.ext.ExtCtrlState {}
+    assert !st.aborted && st.pid == 0
+    assert !st.answers_permission("p1", .Once, "") && !st.answers_question("q1", "yes")
+    assert st.perm_reply is .None && st.q_reply is .None
+    st.perm_id = "p1"
+    st.q_id = "q1"
+    assert !st.answers_permission("p2", .Once, "") && !st.answers_question("q2", "no")
+    assert st.answers_permission("p1", .Once, "go") && st.answers_question("", "yes")
+    assert st.perm_reply is .Some((.Once, said)) && said == "go"
+    assert st.q_reply == .Some("yes")
 }

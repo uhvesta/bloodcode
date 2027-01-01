@@ -145,6 +145,612 @@ priv fn Files.task(f: Files, w: FileWork) -> Option<agent.turns.Task> {
     }
 }
 
+// The steps on the files. Each changes [[Files]] and says in `out` what is to be done, which the engine
+// does with [[Engine.carry]] and a test looks at. They read the disk and never write it.
+
+/// What the steps want done, in this order.
+@derive(Show)
+pub enum FileAct {
+    /// This work on the copies, whose outcome comes back with the same number.
+    Copy { work: u64, task: agent.turns.Task }
+    Disk(agent.ToDisk)
+    Tell(protocol.Event)
+    /// Of the session `who`, which may be one that works for another here.
+    Show { who: str, event: protocol.Event }
+    /// Of the runtime, for the main session.
+    Ask(agent.Outgoing)
+    NoRoom
+    /// The record of the session is written.
+    Save
+    /// The session `to` goes on in the place of this one.
+    GoesOver { to: str }
+    /// The list of Copilot CLI has this session no longer.
+    KeepOut
+}
+
+/// What the steps know of the engine, beside the core and the files.
+pub struct Around {
+    pub env: Map<str, str> = Map.new()
+    pub origin: agent.Origin = agent.Origin {}
+    /// The named agent.
+    pub agent: str = ""
+    /// When the session was made.
+    pub created: u64 = 0
+    /// Whether somebody looks on at what commands change.
+    pub looks: bool = false
+    /// The time that deadlines are counted in.
+    pub now: u64 = 0
+}
+
+fn note(mut out: Vec<FileAct>, whole: str) { out.push(.Tell(.Note { text: whole.clone() })) }
+fn error(mut out: Vec<FileAct>, whole: str) { out.push(.Tell(.Error { text: whole.clone(), way: .None })) }
+fn write(mut out: Vec<FileAct>, move all: Vec<agent.ToDisk>) { for c in all { out.push(.Disk(c.clone())) } }
+fn save_turns(f: Files, core: agent.Core, mut out: Vec<FileAct>) { write(mut out, f.turns.saving(core.opts.home, core.session)) }
+
+fn Files.begins(mut f: Files, core: agent.Core, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    if f.off != "" { return }
+    f.begin_copy(core, .Warm, now, mut out)
+    // A turn that was cut off has no copy of its files yet.
+    let n = f.turns.turns.len()
+    if n > 0 && f.turns.turns[n - 1].before.tree != "" && f.turns.turns[n - 1].after.tree == "" {
+        f.turns.turns[n - 1].loose = true
+        f.begin_copy(core, .After { turn: n - 1 }, now, mut out)
+    }
+}
+
+/// A turn begins: its files are copied while the model starts to think.
+fn Files.turn_begins(mut f: Files, core: agent.Core, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    f.planned = .None
+    f.turns.back = .None
+    f.points = core.points.len()
+    f.turns.turns.push(agent.turns.Turn {})
+    if f.off == "" {
+        let turn = f.turns.turns.len() - 1
+        f.begin_copy(core, .Before { turn }, now, mut out)
+        f.late.push((.Before { turn }, now + FILES_PATIENCE))
+    }
+}
+
+fn Files.turn_ends(mut f: Files, core: agent.Core, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    f.name_turn(core, mut out)
+    let n = f.turns.turns.len()
+    if n == 0 { return }
+    if f.off == "" { f.begin_copy(core, .After { turn: n - 1 }, now, mut out) } else { save_turns(f, core, mut out) }
+}
+
+/// Gives the turn the id of the message that began it, once the runtime has told.
+fn Files.name_turn(mut f: Files, core: agent.Core, mut out: Vec<FileAct>) {
+    if f.points >= core.points.len() { return }
+    let id = core.points[f.points].id.clone()
+    let n = f.turns.turns.len()
+    if n == 0 || f.turns.turns[n - 1].event != "" || f.turns.turns[n - 1].after.tree != "" { return }
+    f.turns.turns[n - 1].event = id
+    if f.turns.turns[n - 1].before.tree != "" { save_turns(f, core, mut out) }
+}
+
+/// Has the files looked at right before a command.
+fn Files.look_before(mut f: Files, core: agent.Core, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    // One that waits for its turn is as good for this command too.
+    if !f.queue.contains(FileWork.Look) { f.late.push((.Look, now + LOOK_PATIENCE)) }
+    f.look_at(core, .Look, now, mut out)
+}
+
+/// The same, unless it waits to be done already or can't be.
+fn Files.look_at(mut f: Files, core: agent.Core, move w: FileWork, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    if f.off == "" && !f.queue.contains(w) { f.begin_copy(core, w, now, mut out) }
+}
+
+/// Whether the command `spec` of the model's waits until the files are copied. Before one that may
+/// change files they are looked at, so that what it changes is what is different right after it.
+/// `only_looks` says that it changes none.
+fn Files.gates(mut f: Files, core: agent.Core, spec: agent.JobSpec, only_looks: bool, now: u64, mut out: Vec<FileAct>) -> bool needs { rt.World } {
+    let changes = spec.runner is .Model && !only_looks
+    if changes && !spec.background && !(spec.work is .File(_)) && f.looks() { f.look_before(core, now, mut out) }
+    changes && f.holds()
+}
+
+/// The files as they are right before a command that begins now, if what it changes can be told
+/// from them: it may change some, and no other runs beside it (`mixed`).
+fn Files.before_of(f: Files, runner: agent.Runner, changes: bool, mixed: bool) -> str { if changes && !mixed && runner is .Model { f.look.clone() } else { "" } }
+
+/// The command of the call `call` is over: what it changed since `before` is looked at.
+fn Files.command_over(mut f: Files, core: agent.Core, who: str, call: str, before: str, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    if before != "" { f.look_at(core, .Ran { who: who.clone(), call: call.clone(), since: before.clone() }, now, mut out) }
+}
+
+/// Whether this changes no file, and comes after nothing that does and still waits. `waits` says
+/// whether something of its session waits for the copy.
+fn only_looks(spec: agent.JobSpec, ground: Option<agent.Ground>, waits: bool) -> bool needs { rt.Disk } {
+    if waits { return false }
+    match spec.work {
+        .Shell => !spec.background && ground is .Some(g) && g.only_looks(spec.command)
+        .File(f) => !f.writes()
+        .Custom { .. } => false
+    }
+}
+
+/// Takes the command of the call `id` out of those that wait for the copy. It never begins.
+fn stops_waiting(mut held: Vec<(str, agent.JobSpec)>, id: str) -> Vec<(str, agent.JobSpec)> {
+    let (gone, stay): (Vec<(str, agent.JobSpec)>, Vec<(str, agent.JobSpec)>) = ([], [])
+    for h in move std.mem.replace(mut held, []) { if h.1.call == id { gone.push(h) } else { stay.push(h) } }
+    held = stay
+    gone
+}
+
+priv fn Files.begin_copy(mut f: Files, core: agent.Core, move w: FileWork, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    f.queue.push(w)
+    f.next_copy(core, now, mut out)
+}
+
+/// Starts the next piece of work on copies, if none runs. They are done one after the other.
+priv fn Files.next_copy(mut f: Files, core: agent.Core, now: u64, mut out: Vec<FileAct>) needs { rt.World } {
+    while f.now is .None && !f.in_flight && !f.queue.is_empty() {
+        let w = f.queue.remove(0) catch { _ => return }
+        if w is .After { turn } && f.turns.turns[turn].before.tree == "" { continue }
+        let task: Option<agent.turns.Task> = if f.off == "" { f.task(w) } else { .None }
+        let .Some(task) = task else {
+            let why = if f.off != "" { f.off.clone() } else if f.missed == "" { "there are no copies of the files from then" } else { "the files from then couldn't be copied: ${f.missed}" }
+            f.not_copied(core, w, why, mut out)
+            continue
+        }
+        f.now = .Some(w)
+        f.in_flight = true
+        f.work += 1
+        f.began = now
+        out.push(.Copy { work: f.work, task })
+    }
+}
+
+/// Copying the files takes too long for commands to wait. Says whether what waited is to begin.
+fn Files.too_late(mut f: Files, core: agent.Core, now: u64, mut out: Vec<FileAct>) -> bool needs { rt.World } {
+    if f.late.is_empty() { return false }
+    let (work, _) = f.late.remove(0) catch { _ => return false }
+    if !f.waits_for(work) { return false }
+    if work is .Look {
+        // The commands go without, and so do those after them until a copy is quick again.
+        f.slow = true
+        f.queue.retain { w => !(w is .Look) }
+        if f.now is .Some(.Look) { f.now = .None }
+        f.next_copy(core, now, mut out)
+    } else { f.no_copies(core.opts.home, "copying the files takes too long", true, mut out) }
+    true
+}
+
+/// The work number `work` is done. Says whether what waited for it may begin.
+fn Files.copied(mut f: Files, mut core: agent.Core, at: Around, work: u64, move r: Result<agent.turns.Outcome, agent.snapshot.SnapError>, mut out: Vec<FileAct>) -> bool needs { rt.World } {
+    if f.work != work { return false }
+    f.in_flight = false
+    let .Some(w) = std.mem.replace(mut f.now, .None) else {
+        f.next_copy(core, at.now, mut out)
+        return true
+    }
+    if w is .Before { .. } | .After { .. } | .Look { f.slow = at.now - f.began > QUICK }
+    match move r {
+        .Ok(o) => f.use_copy(mut core, at, w, o, mut out)
+        .Err(err) => {
+            if err is .Full { out.push(.NoRoom) }
+            match w {
+                // Another turn may have better luck.
+                .Warm | .Before { .. } => if err is .Full { f.missed = err.text() } else { f.no_copies(core.opts.home, err.text(), err is .TooMuch { .. }, mut out) }
+                _ => {
+                    if w is .After { .. } { f.missed = err.text() }
+                    f.not_copied(core, w, err.text(), mut out)
+                }
+            }
+        }
+    }
+    f.next_copy(core, at.now, mut out)
+    true
+}
+
+priv fn Files.use_copy(mut f: Files, mut core: agent.Core, at: Around, move w: FileWork, move o: agent.turns.Outcome, mut out: Vec<FileAct>) needs { rt.World } {
+    match move o {
+        .Took { now, files, diff } => {
+            if !at.looks || f.seen == "" || w is .Warm | .Before { .. } | .Seen { .. } { f.seen = now.tree.clone() }
+            match w {
+                .Look => f.look = now.tree
+                .Warm => out.push(.Disk(.Remove(agent.snapshot.off_mark(core.opts.home, f.root))))
+                .Seen { who } => if !files.is_empty() { out.push(.Show { who, event: .Wrote { root: f.root.clone(), files, diff } }) }
+                .Before { turn } => {
+                    f.turns.turns[turn].before = now
+                    // Kept at once, for a turn that is cut off.
+                    save_turns(f, core, mut out)
+                }
+                .After { turn } => {
+                    let name = f.turns.name(turn)
+                    f.turns.turns[turn].after = now
+                    f.turns.turns[turn].files = files.clone()
+                    core.known_files.insert(name.clone(), files.clone())
+                    // While a session is read back, its turns show their files in their place.
+                    if core.ready && !files.is_empty() { out.push(.Tell(.Changed { turn: name, files })) }
+                    save_turns(f, core, mut out)
+                }
+                _ => {}
+            }
+        }
+        .Compared { now, files, diff } => {
+            if !at.looks || f.seen == "" { f.seen = now.tree }
+            if w is .Ran { who, call, .. } && !files.is_empty() {
+                let what = agent.altered(call, f.root, files, diff)
+                if who == core.session { core.keep_altered(what) }
+                out.push(.Show { who, event: .Altered { what: Box.new(what) } })
+            }
+        }
+        .Planned { now, files, left } => if w is .Plan { at: to } {
+            f.planned = .Some(Planned { at: to.clone(), to: f.turns.target(to), seen: now.tree, files: files.clone() })
+            out.push(.Tell(.Plan { at: to.clone(), files, left, why: "" }))
+        }
+        .Diffed(t) => if w is .Diff { turn, since } { out.push(.Tell(.Diff { turn: turn.clone(), since, text: t })) }
+        .Lacks(lost) => f.tell_places(core, lost, "", mut out)
+        .Restored { files, count, failed } => if w is .Restore { at: back, talk, .. } {
+            f.planned = .None
+            note(mut out, "$count file${if count == 1 { " was" } else { "s were" }} put back.")
+            if !failed.is_empty() { error(mut out, "These can't be put back: ${std.text.join(failed, ", ")}") }
+            if talk { return f.go_back(mut core, at, back, .Some(files), mut out) }
+            // In this session it is a step like a turn, which can be taken back too.
+            f.turns.turns.push(agent.turns.Turn { before: files.before.clone(), after: files.after.clone() })
+            f.turns.back = if back != agent.turns.BACK { .Some(agent.turns.Back { files: .Some(files) }) } else { .None }
+            save_turns(f, core, mut out)
+        }
+    }
+}
+
+priv fn Files.not_copied(mut f: Files, core: agent.Core, w: FileWork, why: str, mut out: Vec<FileAct>) needs { rt.World } {
+    match w {
+        .Warm | .Before { .. } | .After { .. } | .Seen { .. } | .Look | .Ran { .. } => {}
+        .Plan { at } => {
+            f.planned = .None
+            // Where nothing was done to the files since then, nothing is missing.
+            let same = f.turns.steps_since(at) is .Some(s) && s.is_empty()
+            let why = if same { "" } else if f.off == "" && f.turns.left_at(at) is .Some(_) && f.turns.steps_since(at) is .None { NOT_KEPT } else { why.clone() }
+            out.push(.Tell(.Plan { at: at.clone(), files: [], left: [], why }))
+        }
+        .Places => f.tell_places(core, [], why, mut out)
+        .Diff { turn, since } => out.push(.Tell(.Diff { turn: turn.clone(), since, text: "The changes can't be shown: $why." }))
+        .Restore { .. } => {
+            f.planned = .None
+            error(mut out, "The files are as they were: $why.")
+        }
+    }
+}
+
+/// From now on without copies, and if it `lasts` also in later sessions of this project.
+priv fn Files.no_copies(mut f: Files, home: str, why: str, lasts: bool, mut out: Vec<FileAct>) needs { rt.World } {
+    f.queue.retain { w => !(w is .Before { .. } | .Look) }
+    if f.now is .Some(w) && w is .Before { .. } { f.now = .None }
+    if f.off != "" { return }
+    f.off = why.clone()
+    if !lasts { return }
+    let mark = agent.snapshot.off_mark(home, f.root)
+    let known = rt.exists(mark)
+    out.push(.Disk(.InPlace { path: mark, text: "$why\n" }))
+    if !known { note(mut out, "/undo and /rewind can't put files back in this project: $why. Files that Git ignores don't count.") }
+}
+
+/// Starts what waited for the copy of the conversation or the files, now that no command does.
+fn Files.settled(mut f: Files, mut core: agent.Core, at: Around, mut out: Vec<FileAct>) needs { rt.World } {
+    // It is of no use to a command that begins later.
+    f.look = ""
+    if f.unsettled() { return }
+    if std.mem.replace(mut f.branch, .None) is .Some(b) { f.ask_for_copy(mut core, b.0, b.1, mut out) }
+    if std.mem.replace(mut f.goes, .None) is .Some((to, files)) { f.go_over(mut core, at, to, files, mut out) }
+}
+
+/// Why the files of a conversation can't be brought back that was left before this was kept.
+priv const NOT_KEPT: str = "nobody wrote down what happened to them since then"
+/// How much of a message a list needs, in letters.
+priv const MOST_TOLD: u64 = 4000
+
+/// Makes sure that all that rewinds left are in the list, also from before there was one, and none
+/// that is gone.
+priv fn Files.know_left(mut f: Files, core: agent.Core, env: Map<str, str>, mut out: Vec<FileAct>) needs { rt.World } {
+    let home = core.opts.home.clone()
+    let was = f.turns.left.clone()
+    let left = was.clone()
+    left.retain { l => agent.load_session(home, l.session) is .Some(_) }
+    for k in agent.kin_of(home, core.session) {
+        let id = k.info.id.clone()
+        let i = left.find_index { l => l.session == id }
+        // It is as it was when it was left.
+        if i is .Some(i) && left[i].at > 0 && k.info.used <= left[i].at { continue }
+        let theirs = agent.turns.Turns.load(home, id).0
+        let ids: Vec<str> = []
+        for t in theirs.turns { if t.event != "" { ids.push(t.event.clone()) } }
+        let own = true
+        if k.info.origin.rewound() is .Some(from) {
+            own = theirs.has_own()
+            if own && theirs.began == 0 {
+                // One from before that was kept.
+                let above = agent.turns.Turns.load(home, from).0
+                own = above.turns.is_empty() || above.lacks(ids) > 0
+            }
+        }
+        let events = std.path.join(std.path.join(agent.elsewhere.kept_in(env), id), "events.jsonl")
+        let l = agent.turns.Left {
+            session: id, at: k.at, count: if own { std.num.max(f.turns.lacks(ids), 1) } else { 0 }
+            text: if own { text.first_chars(agent.elsewhere.last_words(events), MOST_TOLD).to_owned() } else { "" }
+        }
+        // Whoever left it wrote down what was done to the files since, unless it went on by itself.
+        if i is .Some(i) { left[i] = agent.turns.Left { step: left[i].step, bare: left[i].bare || left[i].at > 0, ..l } } else { left.push(agent.turns.Left { bare: true, ..l }) }
+    }
+    left.sort_by { a, b => a.at.cmp(b.at) }
+    if left == was { return }
+    f.turns.left = left
+    save_turns(f, core, mut out)
+}
+
+/// Tells which conversations were left. The copies of files in `lost` are gone, and `why` says why
+/// there are none at all, if so.
+priv fn Files.tell_places(f: Files, core: agent.Core, lost: Vec<str>, why: str, mut out: Vec<FileAct>) needs { rt.World } {
+    let now = agent.now_ms()
+    let list: Vec<protocol.Place> = []
+    for l in f.turns.left {
+        // All that was said there is in another one.
+        if l.count == 0 { continue }
+        list.push(protocol.Place { session: l.session.clone(), text: core.picked_up(l.text), ago: now.saturating_sub(l.at), messages: l.count, why: f.lacks_there(l.session, lost, why) })
+    }
+    out.push(.Tell(.Places { list }))
+}
+
+/// Why the files of the conversation `session`, which was left, can't be brought back, or nothing.
+priv fn Files.lacks_there(f: Files, session: str, lost: Vec<str>, why: str) -> str {
+    let .Some(s) = f.turns.steps_since(session) else { return NOT_KEPT }
+    if s.is_empty() { "" } else if why != "" { why.clone() }
+    else if s.any({ x => lost.contains(x.before.tree) || lost.contains(x.after.tree) }) { "the copies from then are gone" } else { "" }
+}
+
+/// What there is to say of this conversation once it is left. `lacks` says how many of these
+/// messages the other one hasn't.
+priv fn Files.as_left(f: Files, core: agent.Core, origin: agent.Origin, lacks: Vec<str> -> u64) -> agent.turns.Left needs { rt.World } {
+    let all = core.all_points()
+    let own = !all.is_empty() && (origin.rewound() is .None || f.turns.has_own())
+    agent.turns.Left {
+        session: core.session.clone(), at: agent.now_ms(), bare: !own
+        text: if own { text.first_chars(all[all.len() - 1].text, MOST_TOLD).to_owned() } else { "" }
+        count: if own { std.num.max(lacks([p.id.clone() for p in all]), 1) } else { 0 }
+    }
+}
+
+/// Leaves this session for one that ends before the message `to`, or for the one that was left at
+/// the last rewind, or for another one that was left. `files` is what was done to the files on the way.
+priv fn Files.go_back(mut f: Files, mut core: agent.Core, at: Around, to: str, move files: Option<agent.snapshot.TurnFiles>, mut out: Vec<FileAct>) needs { rt.World } {
+    if to != agent.turns.BACK && f.turns.left_at(to) is .None {
+        f.done = files
+        return f.ask_for_copy(mut core, to, true, mut out)
+    }
+    let there = if to != agent.turns.BACK { to.clone() } else if f.turns.back is .Some(b) { b.session.clone() } else { "" }
+    if there == "" { return }
+    f.go_over(mut core, at, there, files, mut out)
+}
+
+/// Has the conversation `to`, which was left, go on in place of this one.
+priv fn Files.go_over(mut f: Files, mut core: agent.Core, at: Around, to: str, move files: Option<agent.snapshot.TurnFiles>, mut out: Vec<FileAct>) needs { rt.World } {
+    if f.unsettled() {
+        f.goes = .Some((to.clone(), files))
+        return
+    }
+    let home = core.opts.home.clone()
+    // Both were one until then, and what this one used since then stays used.
+    write(mut out, core.ledger.saving(home, to))
+    // Unless somebody went on there all the same.
+    let then = if f.turns.left_at(to) is .Some(i) && !f.turns.left[i].bare { f.turns.left[i].at } else { 0 }
+    if agent.load_session(home, to) is .Some(was) && (was.origin.undone || was.used <= std.num.max(then, at.created)) { hand_over(core, to, mut out) }
+    out.push(.Save)
+    out.push(.GoesOver { to: to.clone() })
+    let theirs = agent.turns.Turns.load(home, to).0
+    let me = f.as_left(core, at.origin, { ids => theirs.lacks(ids) })
+    let (left, steps) = f.turns.leave(me, to, files)
+    theirs.left = left
+    theirs.steps = steps
+    theirs.came = theirs.turns.len()
+    write(mut out, theirs.saving(home, to))
+    // The CLI's list has the one that goes on, once something is said there.
+    out.push(.KeepOut)
+    out.push(.Tell(.Moved { to: to.clone(), how: agent.turns.BACK, text: me.text.clone() }))
+}
+
+/// Asks the runtime for a copy of the conversation up to the message `upto`, or all of it.
+priv fn Files.ask_for_copy(mut f: Files, mut core: agent.Core, upto: str, rewind: bool, mut out: Vec<FileAct>) needs { rt.World } {
+    if f.unsettled() {
+        f.branch = .Some((upto.clone(), rewind))
+        return
+    }
+    let title = if rewind { core.title.clone() } else { free_title(core.title, agent.list_sessions(core.opts.home).map { s => s.title.clone() }) }
+    let fx = agent.Fx {}
+    core.branch(upto, title, rewind, mut fx)
+    for c in move fx.calls { out.push(.Ask(c)) }
+}
+
+/// The file at `from` as it is to be at `to`, with who may read it. Nothing where there is none.
+priv fn copy_of_file(from: str, to: str, mut out: Vec<FileAct>) needs { rt.World } {
+    let .Ok(st) = try rt.stat(from) else { return }
+    if !(st.kind is .File) { return }
+    let .Ok(bytes) = try std.sys.Fs.read(from) else { return }
+    out.push(.Disk(.Copy { path: to.clone(), bytes, mode: st.mode.to_u32() & 0o777 }))
+}
+
+/// Copies the files of a folder, but for the one with that name.
+priv fn copy_all(from: str, to: str, but: str, mut out: Vec<FileAct>) needs { rt.World } {
+    for f in std.sys.Fs.list(from) ?? [] {
+        if f.name == but { continue }
+        out.push(.Disk(.Folders { path: to.clone(), mode: 0o777 }))
+        copy_of_file(std.path.join(from, f.name), std.path.join(to, f.name), mut out)
+    }
+}
+
+/// What its owner keeps about the session, its reviews and the comments on them are those of the
+/// one that goes on in its place.
+fn hand_over(core: agent.Core, to: str, mut out: Vec<FileAct>) needs { rt.World } {
+    let home = core.opts.home.clone()
+    let about = protocol.About { unread: 0, turns: 0, ..agent.load_about(home, core.session) }
+    if !about.is_empty() && (try agent.saving_about(home, to, about)) is .Ok(all) { write(mut out, all) }
+    let (from, into) = (agent.session_dir(home, core.session), agent.session_dir(home, to))
+    copy_of_file(std.path.join(from, "notes.json"), std.path.join(into, "notes.json"), mut out)
+    copy_all(std.path.join(from, "reviews"), std.path.join(into, "reviews"), "", mut out)
+}
+
+/// The instructions for this session hold for a copy of it as well.
+priv fn instruct_too(core: agent.Core, to: str, mut out: Vec<FileAct>) needs { rt.World } {
+    let home = core.opts.home.clone()
+    let prompt = agent.load_about(home, core.session).prompt
+    if !prompt.is_none() && (try agent.saving_about(home, to, protocol.About { prompt, ..agent.load_about(home, to) })) is .Ok(all) { write(mut out, all) }
+}
+
+/// What is written down of the copy `b` of a session that goes by `core`.
+fn info_of_copy(core: agent.Core, origin: agent.Origin, named: str, b: agent.Branched, now: u64) -> agent.SessionInfo needs { rt.Disk } {
+    let at = ""
+    if b.at != "" { for p in core.all_points() { if p.id == b.at { at = text.first_line(p.text, 60); break } } }
+    let using = core.own_model()
+    agent.SessionInfo {
+        id: b.id.clone(), cwd: core.ground.cwd.clone(), about: core.ground.about.clone() ?? "", title: b.title.clone(), model: using.model.clone(), effort: using.effort.clone(),
+        mode: core.mode, permissions: .Some(core.permissions), rules: core.own_rules(), goal: "", used: now, created: now,
+        named: !b.rewind || core.named, hears: "", came: core.came.clone(), agent: named.clone(), profile: core.profile_name(),
+        origin: origin.copied(core.session, b.rewind, at), owed: agent.Owed { notices: if b.at == "" { core.parts_owed() } else { [] } }
+        // A turn that runs goes on there, and isn't one to be tried again here.
+        unfinished: .Some(b.at == "" && !core.busy && core.is_unfinished())
+    }
+}
+
+/// What the copy `b` of a session that goes by `core` has used. What the turns took that are taken
+/// back was used all the same. A fork begins at zero.
+fn ledger_of_copy(core: agent.Core, b: agent.Branched) -> agent.Ledger { if b.rewind { core.ledger.clone() } else { agent.Ledger {} } }
+
+/// Takes out of `events` what tells that a copy is there. Whoever hears of it may open it at once, so
+/// it is told only once the copy is written down.
+fn told_with_copy(mut events: Vec<protocol.Event>) -> Vec<protocol.Event> {
+    let (moved, rest): (Vec<protocol.Event>, Vec<protocol.Event>) = ([], [])
+    for v in move std.mem.take(mut events) { if v is .Moved { .. } { moved.push(move v) } else { rest.push(move v) } }
+    events = rest
+    moved
+}
+
+/// The copy is made: it gets what bloodcode knows of the conversation, and then `heard` is told of it,
+/// as whoever hears of it may open it at once.
+fn Files.branched(mut f: Files, core: agent.Core, at: Around, b: agent.Branched, move heard: Vec<protocol.Event>, mut out: Vec<FileAct>) needs { rt.World } {
+    let home = core.opts.home.clone()
+    let info = info_of_copy(core, at.origin, at.agent, b, agent.now_ms())
+    if (try agent.saving_session(home, info)) is .Ok(all) { write(mut out, all) }
+    // What is put aside goes along: the copy may outlive this one.
+    let (from, to) = (agent.session_dir(home, core.session), agent.session_dir(home, b.id))
+    // What this one still has to put in place is no beginning for the other.
+    copy_all(std.path.join(from, "pills"), std.path.join(to, "pills"), agent.pills.START, mut out)
+    copy_all(std.path.join(from, "pastes"), std.path.join(to, "pastes"), "", mut out)
+    copy_all(std.path.join(from, "folds"), std.path.join(to, "folds"), "", mut out)
+    copy_of_file(std.path.join(from, "altered.json"), std.path.join(to, "altered.json"), mut out)
+    copy_of_file(std.path.join(from, "intent.json"), std.path.join(to, "intent.json"), mut out)
+    if b.rewind { hand_over(core, b.id, mut out) } else { instruct_too(core, b.id, mut out) }
+    // Without what came after the message that it goes back to.
+    let until: u64 = 0
+    if b.at != "" { for p in core.all_points() { if p.id == b.at { until = p.at } } }
+    if b.at == "" || until > 0 { write(mut out, agent.steps.copying(home, core.session, b.id, until)) }
+    if b.start is .Some(start) {
+        out.push(.Disk(.Folders { path: std.path.join(to, "pills"), mode: 0o777 }))
+        out.push(.Disk(.Whole { path: std.path.join(std.path.join(to, "pills"), agent.pills.START), text: serde.encode(serde.list(start.clone())) }))
+    }
+    write(mut out, ledger_of_copy(core, b).saving(home, b.id))
+    let turns = f.turns.until(b.at)
+    let own: Vec<agent.OwnCall> = []
+    for o in core.own { if b.at == "" || o.after == "" || turns.any({ t => t.event == o.after }) { own.push(o.clone()) } }
+    if !own.is_empty() { write(mut out, agent.saving_own(home, b.id, own)) }
+    let new = agent.turns.Turns { turns, came: turns.len(), began: turns.len() }
+    if b.rewind {
+        let done = std.mem.replace(mut f.done, .None)
+        let me = f.as_left(core, at.origin, { ids => ids.len() - (ids.find_index({ i => i == b.at }) ?? ids.len()) })
+        let (left, steps) = f.turns.leave(me, b.id, done)
+        new.left = left
+        new.steps = steps
+        new.back = .Some(agent.turns.Back { session: core.session.clone(), files: done })
+    }
+    write(mut out, new.saving(home, b.id))
+    for v in move heard { out.push(.Tell(v)) }
+}
+
+/// The commands that look at or change where the session stands. `handed_works` says that an agent
+/// still works on something that was handed off here.
+fn Files.travel(mut f: Files, mut core: agent.Core, at: Around, move c: protocol.Command, handed_works: bool, mut out: Vec<FileAct>) needs { rt.World } {
+    if c is .Points {
+        let list = core.all_points()
+        let now = agent.now_ms()
+        for p in mut list { if p.at > 0 { p.ago = .Some(now.saturating_sub(p.at)) } }
+        for i in 0..list.len() { list[i].files = if f.turns.find(list[i].id) is .Some(k) { f.turns.turns[k].files.clone() } else { [] } }
+        return out.push(.Tell(.Points { list, back: f.turns.back_kind(), why: if f.off != "" { f.off.clone() } else { f.missed.clone() } }))
+    }
+    if c is .Places {
+        f.know_left(core, at.env, mut out)
+        return f.begin_copy(core, .Places, at.now, mut out)
+    }
+    if c is .Diff { turn, since } { return f.begin_copy(core, .Diff { turn: turn.clone(), since }, at.now, mut out) }
+    // A copy takes nothing away from the one that it is made of, which goes on.
+    let copies = c is .Fork { .. }
+    if copies && core.compacting { return note(mut out, "The conversation is being summarized. Try again in a moment.") }
+    if !copies && core.busy { return note(mut out, "The model is working. Stop it first, with Esc.") }
+    if !copies && handed_works { return note(mut out, "An agent still works on something that was handed off here. Stop it first, or wait until it is done.") }
+    if !core.ready { return note(mut out, "The chat isn't open yet. Try again in a moment.") }
+    let known = match c {
+        .Fork { at: to } => to == "" || core.has_point(to)
+        .Plan { at: to } | .Rewind { at: to, .. } => to == agent.turns.BACK && f.turns.back is .Some(_) || f.turns.left_at(to) is .Some(_) || core.has_point(to)
+        _ => true
+    }
+    if !known { return error(mut out, "There is no such message to go back to.") }
+    match move c {
+        .Fork { at: to } => f.ask_for_copy(mut core, to, false, mut out)
+        .Plan { at: to } => f.begin_copy(core, .Plan { at: to }, at.now, mut out)
+        .Rewind { at: to, talk, files, mine } => {
+            if !files {
+                if talk { f.go_back(mut core, at, to, .None, mut out) }
+                return
+            }
+            let p: Option<Planned> = if f.planned is .Some(p) && p.at == to { .Some(p.clone()) } else { .None }
+            let .Some(p) = p else { return error(mut out, "Look first at what would change in the files.") }
+            let paths: Vec<str> = []
+            for x in p.files { if mine || !x.mine { paths.push(x.path.clone()) } }
+            if !paths.is_empty() { f.begin_copy(core, .Restore { at: to, talk, to: p.to.clone(), seen: p.seen.clone(), paths }, at.now, mut out) }
+            else if talk { f.go_back(mut core, at, to, .None, mut out) }
+            else { note(mut out, "There is nothing to put back.") }
+        }
+        _ => {}
+    }
+}
+
+// ── The engine's side ──────────────────────────────────────────────────────────────────────
+
+priv linear struct CopyJob { takers: agent.turns.Takers, home: str, root: str, task: agent.turns.Task, work: u64, to: std.sync.Sink<Said> }
+
+priv fn run_copy(move j: CopyJob) needs { rt.World } {
+    let CopyJob { takers, home, root, task, work, to } = move j
+    let result = try agent.turns.work(takers, home, root, task)
+    agent.turns.Takers.close(move takers)
+    tell(move to, .Copied { work, result: move result })
+}
+
+fn Engine.around(e: Engine) -> Around needs { rt.World } {
+    Around { env: e.env.clone(), origin: e.origin.clone(), agent: e.agent.clone(), created: e.created, looks: e.looks(), now: std.sys.Clock.now() }
+}
+
+/// Does what a step on the files wants done.
+fn Engine.carry(mut e: Engine, move acts: Vec<FileAct>) needs { rt.World } {
+    for a in move acts {
+        match move a {
+            .Copy { work, task } => {
+                let j = CopyJob { takers: e.common.takers.share(), home: e.c.home.clone(), root: e.files.root.clone(), task, work, to: e.mail.sink() }
+                match std.sys.Thread.spawn(move j, rt.named("files"), { move j => run_copy(move j) }) {
+                    .Ok(t) => e.crew.keep(move t)
+                    .Err(err) => run_copy(rt.arg_of(move err))
+                }
+            }
+            // What can't be written is only missing later.
+            .Disk(change) => agent.carry_out(change) ?? ()
+            .Tell(v) => e.tell(move v)
+            .Show { who, event } => e.show(who, move event)
+            .Ask(c) => e.call(e.core.session.clone(), move c)
+            .NoRoom => e.no_room()
+            .Save => e.save()
+            .GoesOver { to } => agent.goes_over(e.core.opts.home, e.core.session, to)
+            .KeepOut => agent.keep_out(e.env, e.core.session)
+        }
+    }
+}
+
 /// Waits for work on the copies that shouldn't be left half done: the copy after the last turn, for
 /// a while, and a rewind of files until it is through. Commands that come meanwhile are put aside.
 fn Engine.finish_files(mut e: Engine) needs { rt.World } {
@@ -168,94 +774,34 @@ fn Engine.finish_files(mut e: Engine) needs { rt.World } {
 fn Engine.save_turns(e: Engine) needs { rt.World } { e.files.turns.save(e.core.opts.home, e.core.session) }
 
 fn Engine.begin_files(mut e: Engine) needs { rt.World } {
-    if e.files.off != "" { return }
-    e.begin_copy(.Warm)
-    // A turn that was cut off has no copy of its files yet.
-    let n = e.files.turns.turns.len()
-    if n > 0 && e.files.turns.turns[n - 1].before.tree != "" && e.files.turns.turns[n - 1].after.tree == "" {
-        e.files.turns.turns[n - 1].loose = true
-        e.begin_copy(.After { turn: n - 1 })
-    }
+    let out: Vec<FileAct> = []
+    e.files.begins(e.core, std.sys.Clock.now(), mut out)
+    e.carry(move out)
 }
 
-/// Begins a turn: its files are copied while the model starts to think.
 fn Engine.begin_turn(mut e: Engine) needs { rt.World } {
     e.full = e.full && agent.is_full(e.c.home)
-    e.files.planned = .None
-    e.files.turns.back = .None
-    e.files.points = e.core.points.len()
-    e.files.turns.turns.push(agent.turns.Turn {})
-    if e.files.off == "" {
-        let turn = e.files.turns.turns.len() - 1
-        e.begin_copy(.Before { turn })
-        e.files.late.push((.Before { turn }, std.sys.Clock.now() + FILES_PATIENCE))
-    }
+    let out: Vec<FileAct> = []
+    e.files.turn_begins(e.core, std.sys.Clock.now(), mut out)
+    e.carry(move out)
 }
 
 fn Engine.end_turn(mut e: Engine) needs { rt.World } {
-    e.name_turn()
-    let n = e.files.turns.turns.len()
-    if n == 0 { return }
-    if e.files.off == "" { e.begin_copy(.After { turn: n - 1 }) } else { e.save_turns() }
+    let out: Vec<FileAct> = []
+    e.files.turn_ends(e.core, std.sys.Clock.now(), mut out)
+    e.carry(move out)
 }
 
-/// Gives the turn the id of the message that began it, once the runtime has told.
 fn Engine.name_turn(mut e: Engine) needs { rt.World } {
-    if e.files.points >= e.core.points.len() { return }
-    let id = e.core.points[e.files.points].id.clone()
-    let n = e.files.turns.turns.len()
-    if n == 0 || e.files.turns.turns[n - 1].event != "" || e.files.turns.turns[n - 1].after.tree != "" { return }
-    e.files.turns.turns[n - 1].event = id
-    if e.files.turns.turns[n - 1].before.tree != "" { e.save_turns() }
+    let out: Vec<FileAct> = []
+    e.files.name_turn(e.core, mut out)
+    e.carry(move out)
 }
 
-/// Has the files looked at right before a command.
-fn Engine.look_before(mut e: Engine) needs { rt.World } {
-    // One that waits for its turn is as good for this command too.
-    if !e.files.queue.contains(FileWork.Look) { e.files.late.push((.Look, std.sys.Clock.now() + LOOK_PATIENCE)) }
-    e.look_at(.Look)
-}
-
-/// The same, unless it waits to be done already or can't be.
 fn Engine.look_at(mut e: Engine, move w: FileWork) needs { rt.World } {
-    if e.files.off == "" && !e.files.queue.contains(w) { e.begin_copy(w) }
-}
-
-priv fn Engine.begin_copy(mut e: Engine, move w: FileWork) needs { rt.World } {
-    e.files.queue.push(w)
-    e.next_copy()
-}
-
-priv linear struct CopyJob { takers: agent.turns.Takers, home: str, root: str, task: agent.turns.Task, work: u64, to: std.sync.Sink<Said> }
-
-priv fn run_copy(move j: CopyJob) needs { rt.World } {
-    let CopyJob { takers, home, root, task, work, to } = move j
-    let result = try agent.turns.work(takers, home, root, task)
-    agent.turns.Takers.close(move takers)
-    tell(move to, .Copied { work, result: move result })
-}
-
-/// Starts the next piece of work on copies, if none runs. They are done one after the other.
-priv fn Engine.next_copy(mut e: Engine) needs { rt.World } {
-    while e.files.now is .None && !e.files.in_flight && !e.files.queue.is_empty() {
-        let w = e.files.queue.remove(0) catch { _ => return }
-        if w is .After { turn } && e.files.turns.turns[turn].before.tree == "" { continue }
-        let task: Option<agent.turns.Task> = if e.files.off == "" { e.files.task(w) } else { .None }
-        let .Some(task) = task else {
-            let why = if e.files.off != "" { e.files.off.clone() } else if e.files.missed == "" { "there are no copies of the files from then" } else { "the files from then couldn't be copied: ${e.files.missed}" }
-            e.not_copied(w, why)
-            continue
-        }
-        e.files.now = .Some(w)
-        e.files.in_flight = true
-        e.files.work += 1
-        e.files.began = std.sys.Clock.now()
-        let j = CopyJob { takers: e.common.takers.share(), home: e.c.home.clone(), root: e.files.root.clone(), task, work: e.files.work, to: e.mail.sink() }
-        match std.sys.Thread.spawn(move j, rt.named("files"), { move j => run_copy(move j) }) {
-            .Ok(t) => e.crew.keep(move t)
-            .Err(err) => run_copy(rt.arg_of(move err))
-        }
-    }
+    let out: Vec<FileAct> = []
+    e.files.look_at(e.core, move w, std.sys.Clock.now(), mut out)
+    e.carry(move out)
 }
 
 /// Starts what waited for the copy.
@@ -263,388 +809,40 @@ fn Engine.let_go(mut e: Engine) needs { rt.World } {
     if e.files.holds() { return }
     let held = std.mem.replace(mut e.held, [])
     for (who, spec) in move held { e.start_job(who, spec) }
-    // It is of no use to a command that begins later.
-    e.files.look = ""
-    if e.files.unsettled() { return }
-    if std.mem.replace(mut e.files.branch, .None) is .Some(b) { e.branch(b.0, b.1) }
-    if std.mem.replace(mut e.files.goes, .None) is .Some((to, files)) { e.go_over(to, files) }
+    let out: Vec<FileAct> = []
+    let at = e.around()
+    e.files.settled(mut e.core, at, mut out)
+    e.carry(move out)
 }
 
-/// Copying the files takes too long for commands to wait.
 fn Engine.too_late(mut e: Engine) needs { rt.World } {
-    if e.files.late.is_empty() { return }
-    let (work, _) = e.files.late.remove(0) catch { _ => return }
-    if !e.files.waits_for(work) { return }
-    if work is .Look {
-        // The commands go without, and so do those after them until a copy is quick again.
-        e.files.slow = true
-        e.files.queue.retain { w => !(w is .Look) }
-        if e.files.now is .Some(.Look) { e.files.now = .None }
-        e.next_copy()
-        e.let_go()
-    } else {
-        e.no_copies("copying the files takes too long", true)
-        e.let_go()
-    }
+    let out: Vec<FileAct> = []
+    let goes = e.files.too_late(e.core, std.sys.Clock.now(), mut out)
+    e.carry(move out)
+    if goes { e.let_go() }
 }
 
 fn Engine.copied(mut e: Engine, work: u64, move r: Result<agent.turns.Outcome, agent.snapshot.SnapError>) needs { rt.World } {
-    if e.files.work != work { return }
-    e.files.in_flight = false
-    let .Some(w) = std.mem.replace(mut e.files.now, .None) else {
-        e.next_copy()
-        e.let_go()
-        return
-    }
-    if w is .Before { .. } | .After { .. } | .Look { e.files.slow = std.sys.Clock.now() - e.files.began > QUICK }
-    match move r {
-        .Ok(o) => e.use_copy(w, o)
-        .Err(err) => {
-            if err is .Full { e.no_room() }
-            match w {
-                // Another turn may have better luck.
-                .Warm | .Before { .. } => if err is .Full { e.files.missed = err.text() } else { e.no_copies(err.text(), err is .TooMuch { .. }) }
-                _ => {
-                    if w is .After { .. } { e.files.missed = err.text() }
-                    e.not_copied(w, err.text())
-                }
-            }
-        }
-    }
-    e.next_copy()
-    e.let_go()
+    let out: Vec<FileAct> = []
+    let at = e.around()
+    let goes = e.files.copied(mut e.core, at, work, move r, mut out)
+    e.carry(move out)
+    if goes { e.let_go() }
 }
 
-priv fn Engine.use_copy(mut e: Engine, move w: FileWork, move o: agent.turns.Outcome) needs { rt.World } {
-    match move o {
-        .Took { now, files, diff } => {
-            if !e.looks() || e.files.seen == "" || w is .Warm | .Before { .. } | .Seen { .. } { e.files.seen = now.tree.clone() }
-            match w {
-                .Look => e.files.look = now.tree
-                .Warm => { let _ = try rt.remove_file(agent.snapshot.off_mark(e.c.home, e.files.root)) }
-                .Seen { who } => if !files.is_empty() { e.show(who, .Wrote { root: e.files.root.clone(), files, diff }) }
-                .Before { turn } => {
-                    e.files.turns.turns[turn].before = now
-                    // Kept at once, for a turn that is cut off.
-                    e.save_turns()
-                }
-                .After { turn } => {
-                    let name = e.files.turns.name(turn)
-                    e.files.turns.turns[turn].after = now
-                    e.files.turns.turns[turn].files = files.clone()
-                    e.core.known_files.insert(name.clone(), files.clone())
-                    // While a session is read back, its turns show their files in their place.
-                    if e.core.ready && !files.is_empty() { e.tell(.Changed { turn: name, files }) }
-                    e.save_turns()
-                }
-                _ => {}
-            }
-        }
-        .Compared { now, files, diff } => {
-            if !e.looks() || e.files.seen == "" { e.files.seen = now.tree }
-            if w is .Ran { who, call, .. } && !files.is_empty() {
-                let what = agent.altered(call, e.files.root, files, diff)
-                if who == e.core.session { e.core.keep_altered(what) }
-                e.show(who, .Altered { what: Box.new(what) })
-            }
-        }
-        .Planned { now, files, left } => if w is .Plan { at } {
-            e.files.planned = .Some(Planned { at: at.clone(), to: e.files.turns.target(at), seen: now.tree, files: files.clone() })
-            e.tell(.Plan { at: at.clone(), files, left, why: "" })
-        }
-        .Diffed(t) => if w is .Diff { turn, since } { e.tell(.Diff { turn: turn.clone(), since, text: t }) }
-        .Lacks(lost) => e.tell_places(lost, "")
-        .Restored { files, count, failed } => if w is .Restore { at, talk, .. } {
-            e.files.planned = .None
-            e.note("$count file${if count == 1 { " was" } else { "s were" }} put back.")
-            if !failed.is_empty() { e.error("These can't be put back: ${std.text.join(failed, ", ")}") }
-            if talk { return e.go_back(at, .Some(files)) }
-            // In this session it is a step like a turn, which can be taken back too.
-            e.files.turns.turns.push(agent.turns.Turn { before: files.before.clone(), after: files.after.clone() })
-            e.files.turns.back = if at != agent.turns.BACK { .Some(agent.turns.Back { files: .Some(files) }) } else { .None }
-            e.save_turns()
-        }
-    }
+fn Engine.branched(mut e: Engine, move b: agent.Branched, move heard: Vec<protocol.Event>) needs { rt.World } {
+    let out: Vec<FileAct> = []
+    let at = e.around()
+    e.files.branched(e.core, at, b, move heard, mut out)
+    e.carry(move out)
 }
 
-priv fn Engine.not_copied(mut e: Engine, w: FileWork, why: str) needs { rt.World } {
-    match w {
-        .Warm | .Before { .. } | .After { .. } | .Seen { .. } | .Look | .Ran { .. } => {}
-        .Plan { at } => {
-            e.files.planned = .None
-            // Where nothing was done to the files since then, nothing is missing.
-            let same = e.files.turns.steps_since(at) is .Some(s) && s.is_empty()
-            let why = if same { "" } else if e.files.off == "" && e.files.turns.left_at(at) is .Some(_) && e.files.turns.steps_since(at) is .None { NOT_KEPT } else { why.clone() }
-            e.tell(.Plan { at: at.clone(), files: [], left: [], why })
-        }
-        .Places => e.tell_places([], why)
-        .Diff { turn, since } => e.tell(.Diff { turn: turn.clone(), since, text: "The changes can't be shown: $why." })
-        .Restore { .. } => {
-            e.files.planned = .None
-            e.error("The files are as they were: $why.")
-        }
-    }
-}
-
-/// From now on without copies, and if it `lasts` also in later sessions of this project.
-priv fn Engine.no_copies(mut e: Engine, why: str, lasts: bool) needs { rt.World } {
-    e.files.queue.retain { w => !(w is .Before { .. } | .Look) }
-    if e.files.now is .Some(w) && w is .Before { .. } { e.files.now = .None }
-    if e.files.off != "" { return }
-    e.files.off = why.clone()
-    if !lasts { return }
-    let mark = agent.snapshot.off_mark(e.c.home, e.files.root)
-    let known = rt.exists(mark)
-    let _ = try rt.write_into(mark, "$why\n")
-    if !known { e.note("/undo and /rewind can't put files back in this project: $why. Files that Git ignores don't count.") }
-}
-
-/// Why the files of a conversation can't be brought back that was left before this was kept.
-priv const NOT_KEPT: str = "nobody wrote down what happened to them since then"
-/// How much of a message a list needs, in letters.
-priv const MOST_TOLD: u64 = 4000
-
-/// Makes sure that all that rewinds left are in the list, also from before there was one, and none
-/// that is gone.
-priv fn Engine.know_left(mut e: Engine) needs { rt.World } {
-    let home = e.core.opts.home.clone()
-    let was = e.files.turns.left.clone()
-    let left = was.clone()
-    left.retain { l => agent.load_session(home, l.session) is .Some(_) }
-    for k in agent.kin_of(home, e.core.session) {
-        let id = k.info.id.clone()
-        let i = left.find_index { l => l.session == id }
-        // It is as it was when it was left.
-        if i is .Some(i) && left[i].at > 0 && k.info.used <= left[i].at { continue }
-        let theirs = agent.turns.Turns.load(home, id).0
-        let ids: Vec<str> = []
-        for t in theirs.turns { if t.event != "" { ids.push(t.event.clone()) } }
-        let own = true
-        if k.info.origin.rewound() is .Some(from) {
-            own = theirs.has_own()
-            if own && theirs.began == 0 {
-                // One from before that was kept.
-                let above = agent.turns.Turns.load(home, from).0
-                own = above.turns.is_empty() || above.lacks(ids) > 0
-            }
-        }
-        let events = std.path.join(std.path.join(agent.elsewhere.kept_in(e.env), id), "events.jsonl")
-        let l = agent.turns.Left {
-            session: id, at: k.at, count: if own { std.num.max(e.files.turns.lacks(ids), 1) } else { 0 }
-            text: if own { text.first_chars(agent.elsewhere.last_words(events), MOST_TOLD).to_owned() } else { "" }
-        }
-        // Whoever left it wrote down what was done to the files since, unless it went on by itself.
-        if i is .Some(i) { left[i] = agent.turns.Left { step: left[i].step, bare: left[i].bare || left[i].at > 0, ..l } } else { left.push(agent.turns.Left { bare: true, ..l }) }
-    }
-    left.sort_by { a, b => a.at.cmp(b.at) }
-    if left == was { return }
-    e.files.turns.left = left
-    e.save_turns()
-}
-
-/// Tells which conversations were left. The copies of files in `lost` are gone, and `why` says why
-/// there are none at all, if so.
-priv fn Engine.tell_places(mut e: Engine, lost: Vec<str>, why: str) needs { rt.World } {
-    let now = agent.now_ms()
-    let list: Vec<protocol.Place> = []
-    for l in e.files.turns.left {
-        // All that was said there is in another one.
-        if l.count == 0 { continue }
-        let steps = e.files.turns.steps_since(l.session)
-        let lacks = if steps is .Some(s) {
-            if s.is_empty() { "" } else if why != "" { why.clone() }
-            else if s.any({ f => lost.contains(f.before.tree) || lost.contains(f.after.tree) }) { "the copies from then are gone" } else { "" }
-        } else { NOT_KEPT }
-        list.push(protocol.Place { session: l.session.clone(), text: e.core.picked_up(l.text), ago: now.saturating_sub(l.at), messages: l.count, why: lacks })
-    }
-    e.tell(.Places { list })
-}
-
-/// What there is to say of this conversation once it is left. `lacks` says how many of these
-/// messages the other one hasn't.
-priv fn Engine.as_left(e: Engine, lacks: Vec<str> -> u64) -> agent.turns.Left needs { rt.World } {
-    let all = e.core.all_points()
-    let own = !all.is_empty() && (e.origin.rewound() is .None || e.files.turns.has_own())
-    agent.turns.Left {
-        session: e.core.session.clone(), at: agent.now_ms(), bare: !own
-        text: if own { text.first_chars(all[all.len() - 1].text, MOST_TOLD).to_owned() } else { "" }
-        count: if own { std.num.max(lacks([p.id.clone() for p in all]), 1) } else { 0 }
-    }
-}
-
-/// Leaves this session for one that ends before the message `at`, or for the one that was left at
-/// the last rewind, or for another one that was left. `files` is what was done to the files on the way.
-priv fn Engine.go_back(mut e: Engine, at: str, move files: Option<agent.snapshot.TurnFiles>) needs { rt.World } {
-    if at != agent.turns.BACK && e.files.turns.left_at(at) is .None {
-        e.files.done = files
-        return e.branch(at, true)
-    }
-    let to = if at != agent.turns.BACK { at.clone() } else if e.files.turns.back is .Some(b) { b.session.clone() } else { "" }
-    if to == "" { return }
-    e.go_over(to, files)
-}
-
-/// Has the conversation `to`, which was left, go on in place of this one.
-priv fn Engine.go_over(mut e: Engine, to: str, move files: Option<agent.snapshot.TurnFiles>) needs { rt.World } {
-    if e.files.unsettled() {
-        e.files.goes = .Some((to.clone(), files))
-        return
-    }
-    let home = e.core.opts.home.clone()
-    // Both were one until then, and what this one used since then stays used.
-    e.core.ledger.save(home, to)
-    // Unless somebody went on there all the same.
-    let then = if e.files.turns.left_at(to) is .Some(i) && !e.files.turns.left[i].bare { e.files.turns.left[i].at } else { 0 }
-    if agent.load_session(home, to) is .Some(was) && (was.origin.undone || was.used <= std.num.max(then, e.created)) { e.hand_over(to) }
-    e.save()
-    agent.goes_over(home, e.core.session, to)
-    let theirs = agent.turns.Turns.load(home, to).0
-    let me = e.as_left({ ids => theirs.lacks(ids) })
-    let (left, steps) = e.files.turns.leave(me, to, files)
-    theirs.left = left
-    theirs.steps = steps
-    theirs.came = theirs.turns.len()
-    theirs.save(home, to)
-    // The CLI's list has the one that goes on, once something is said there.
-    agent.keep_out(e.env, e.core.session)
-    e.tell(.Moved { to: to.clone(), how: agent.turns.BACK, text: me.text.clone() })
-}
-
-/// Asks the runtime for a copy of the conversation up to the message `at`, or all of it.
-priv fn Engine.branch(mut e: Engine, at: str, rewind: bool) needs { rt.World } {
-    if e.files.unsettled() {
-        e.files.branch = .Some((at.clone(), rewind))
-        return
-    }
-    let title = if rewind { e.core.title.clone() } else { free_title(e.core.title, agent.list_sessions(e.core.opts.home).map { s => s.title.clone() }) }
-    let fx = agent.Fx {}
-    e.core.branch(at, title, rewind, mut fx)
-    let main = e.core.session.clone()
-    for c in move fx.calls { e.call(main, c) }
-}
-
-/// What its owner keeps about the session, its reviews and the comments on them are those of the
-/// one that goes on in its place.
-priv fn Engine.hand_over(e: Engine, to: str) needs { rt.World } {
-    let home = e.core.opts.home.clone()
-    let about = protocol.About { unread: 0, turns: 0, ..agent.load_about(home, e.core.session) }
-    if !about.is_empty() { let _ = try agent.save_about(home, to, about) }
-    let (from, into) = (agent.session_dir(home, e.core.session), agent.session_dir(home, to))
-    let _ = try rt.copy_into(std.path.join(from, "notes.json"), std.path.join(into, "notes.json"))
-    copy_all(std.path.join(from, "reviews"), std.path.join(into, "reviews"), "")
-}
-
-/// Copies the files of a folder, but for the one with that name.
-priv fn copy_all(from: str, to: str, but: str) needs { rt.World } {
-    for f in std.sys.Fs.list(from) ?? [] {
-        if f.name == but { continue }
-        let _ = try rt.make_dirs(to, 0o777)
-        let _ = try rt.copy_into(std.path.join(from, f.name), std.path.join(to, f.name))
-    }
-}
-
-/// The instructions for this session hold for a copy of it as well.
-priv fn Engine.instruct_too(e: Engine, to: str) needs { rt.World } {
-    let home = e.core.opts.home.clone()
-    let prompt = agent.load_about(home, e.core.session).prompt
-    if !prompt.is_none() { let _ = try agent.save_about(home, to, protocol.About { prompt, ..agent.load_about(home, to) }) }
-}
-
-/// The copy is made: it gets what bloodcode knows of the conversation.
-fn Engine.branched(mut e: Engine, move b: agent.Branched) needs { rt.World } {
-    let home = e.core.opts.home.clone()
-    let at = ""
-    if b.at != "" { for p in e.core.all_points() { if p.id == b.at { at = text.first_line(p.text, 60); break } } }
-    let using = e.core.own_model()
-    let now = agent.now_ms()
-    let info = agent.SessionInfo {
-        id: b.id.clone(), cwd: e.core.ground.cwd.clone(), about: e.core.ground.about.clone() ?? "", title: b.title.clone(), model: using.model.clone(), effort: using.effort.clone(),
-        mode: e.core.mode, permissions: .Some(e.core.permissions), rules: e.core.own_rules(), goal: "", used: now, created: now,
-        named: !b.rewind || e.core.named, hears: "", came: e.core.came.clone(), agent: e.agent.clone(), profile: e.core.profile_name(),
-        origin: e.origin.copied(e.core.session, b.rewind, at), owed: agent.Owed { notices: if b.at == "" { e.core.parts_owed() } else { [] } }
-        // A turn that runs goes on there, and isn't one to be tried again here.
-        unfinished: .Some(b.at == "" && !e.core.busy && e.core.is_unfinished())
-    }
-    let _ = try agent.save_session(home, info)
-    // What is put aside goes along: the copy may outlive this one.
-    let (from, to) = (agent.session_dir(home, e.core.session), agent.session_dir(home, b.id))
-    // What this one still has to put in place is no beginning for the other.
-    copy_all(std.path.join(from, "pills"), std.path.join(to, "pills"), agent.pills.START)
-    copy_all(std.path.join(from, "pastes"), std.path.join(to, "pastes"), "")
-    copy_all(std.path.join(from, "folds"), std.path.join(to, "folds"), "")
-    let _ = try rt.copy_into(std.path.join(from, "altered.json"), std.path.join(to, "altered.json"))
-    let _ = try rt.copy_into(std.path.join(from, "intent.json"), std.path.join(to, "intent.json"))
-    if b.rewind { e.hand_over(b.id) } else { e.instruct_too(b.id) }
-    // Without what came after the message that it goes back to.
-    let until: u64 = 0
-    if b.at != "" { for p in e.core.all_points() { if p.id == b.at { until = p.at } } }
-    if b.at == "" || until > 0 { agent.steps.copy(home, e.core.session, b.id, until) }
-    if b.start is .Some(start) {
-        let _ = try rt.make_dirs(std.path.join(to, "pills"), 0o777)
-        let _ = try agent.write_whole(std.path.join(std.path.join(to, "pills"), agent.pills.START), serde.encode(serde.list(start.clone())))
-    }
-    // What the turns took that are taken back was used all the same. A fork begins at zero.
-    if b.rewind { e.core.ledger.save(home, b.id) } else { (agent.Ledger {}).save(home, b.id) }
-    let turns = e.files.turns.until(b.at)
-    let own: Vec<agent.OwnCall> = []
-    for o in e.core.own { if b.at == "" || o.after == "" || turns.any({ t => t.event == o.after }) { own.push(o.clone()) } }
-    if !own.is_empty() { agent.save_own(home, b.id, own) }
-    let new = agent.turns.Turns { turns, came: turns.len(), began: turns.len() }
-    if b.rewind {
-        let done = std.mem.replace(mut e.files.done, .None)
-        let me = e.as_left({ ids => ids.len() - (ids.find_index({ i => i == b.at }) ?? ids.len()) })
-        let (left, steps) = e.files.turns.leave(me, b.id, done)
-        new.left = left
-        new.steps = steps
-        new.back = .Some(agent.turns.Back { session: e.core.session.clone(), files: done })
-    }
-    new.save(home, b.id)
-}
-
-/// The commands that look at or change where the session stands.
 fn Engine.travel(mut e: Engine, move c: protocol.Command) needs { rt.World } {
-    if c is .Points {
-        let list = e.core.all_points()
-        let now = agent.now_ms()
-        for p in mut list { if p.at > 0 { p.ago = .Some(now.saturating_sub(p.at)) } }
-        for i in 0..list.len() { list[i].files = if e.files.turns.find(list[i].id) is .Some(at) { e.files.turns.turns[at].files.clone() } else { [] } }
-        return e.tell(.Points { list, back: e.files.turns.back_kind(), why: if e.files.off != "" { e.files.off.clone() } else { e.files.missed.clone() } })
-    }
-    if c is .Places {
-        e.know_left()
-        return e.begin_copy(.Places)
-    }
-    if c is .Diff { turn, since } { return e.begin_copy(.Diff { turn: turn.clone(), since }) }
-    // A copy takes nothing away from the one that it is made of, which goes on.
-    let copies = c is .Fork { .. }
-    if copies && e.core.compacting { return e.note("The conversation is being summarized. Try again in a moment.") }
-    if !copies && e.core.busy { return e.note("The model is working. Stop it first, with Esc.") }
-    if !copies && e.subs.any({ s => s.works() }) { return e.note("An agent still works on something that was handed off here. Stop it first, or wait until it is done.") }
-    if !e.core.ready { return e.note("The chat isn't open yet. Try again in a moment.") }
-    let known = match c {
-        .Fork { at } => at == "" || e.core.has_point(at)
-        .Plan { at } | .Rewind { at, .. } => at == agent.turns.BACK && e.files.turns.back is .Some(_) || e.files.turns.left_at(at) is .Some(_) || e.core.has_point(at)
-        _ => true
-    }
-    if !known { return e.error("There is no such message to go back to.") }
-    match move c {
-        .Fork { at } => e.branch(at, false)
-        .Plan { at } => e.begin_copy(.Plan { at })
-        .Rewind { at, talk, files, mine } => {
-            if !files {
-                if talk { e.go_back(at, .None) }
-                return
-            }
-            let p: Option<Planned> = if e.files.planned is .Some(p) && p.at == at { .Some(p.clone()) } else { .None }
-            let .Some(p) = p else { return e.error("Look first at what would change in the files.") }
-            let paths: Vec<str> = []
-            for f in p.files { if mine || !f.mine { paths.push(f.path.clone()) } }
-            if !paths.is_empty() { e.begin_copy(.Restore { at, talk, to: p.to.clone(), seen: p.seen.clone(), paths }) }
-            else if talk { e.go_back(at, .None) }
-            else { e.note("There is nothing to put back.") }
-        }
-        _ => {}
-    }
+    let out: Vec<FileAct> = []
+    let at = e.around()
+    let works = e.subs.any({ s => s.works() })
+    e.files.travel(mut e.core, at, move c, works, mut out)
+    e.carry(move out)
 }
 
 /// `TITLE (fork)`, with a number when there is one already.

@@ -1,0 +1,456 @@
+/// Reads the command line and does what it asks for, but for what [[cli]] alone can do: see [[Next]].
+namespace commands
+
+/// Why the program ends without having done its job. The text is for the user.
+@derive(Eq, Show)
+pub struct Stop { pub code: u8, pub why: str }
+
+/// What the user asked for makes no sense.
+pub fn misused(why: str) -> Stop { Stop { code: 2, why: why.clone() } }
+
+/// Something went wrong.
+pub fn fell(why: str) -> Stop { Stop { code: 1, why: why.clone() } }
+
+/// What a command may use: what any thread may, and what only the first has.
+pub bundle Front = { rt.World, std.os.Libc, std.sys.Env, std.sys.Stdio, std.sys.Signals, std.sys.Unix }
+
+/// What every command starts from.
+pub struct Here {
+    pub env: Map<str, str>
+    pub config: agent.Config
+    pub cwd: str
+}
+
+/// A line that a command prints: on standard output, or beside it on standard error.
+@derive(Eq, Show)
+pub enum Said { Out(str), Err(str) }
+
+/// What a command changes of what is set.
+@derive(Eq, Show)
+pub enum Change {
+    /// A setting as its user typed it.
+    Typed { key: str, typed: str }
+    /// A setting that is made this.
+    Saved { key: str, value: std.json.Value }
+    Server { name: str, on: bool }
+    Plugin { name: str, on: bool }
+    Skill { name: str, on: bool }
+    /// A plugin that is fetched from `source` and added.
+    Add { source: str }
+    /// Those that are fetched again, and each is told of as it is done.
+    Update { names: Vec<str> }
+    Remove { name: str }
+    /// The setup of another program is used, as far as it was `seen`, or no more.
+    Take { tool: str, seen: str }
+    Drop { tool: str }
+}
+
+/// What a command comes to: what it changes, and then what it prints.
+@derive(Eq, Show)
+pub struct Done {
+    pub said: Vec<Said> = []
+    pub changes: Vec<Change> = []
+    /// Why it ends all the same, once that is printed.
+    pub then: Option<Stop> = .None
+}
+
+pub fn Done.put(mut d: Done, line: str) { d.said.push(.Out(line.clone())) }
+
+pub fn Done.say(mut d: Done, words: str) { d.said.push(.Err(words.clone())) }
+
+/// A command that only says this.
+pub fn told(words: str) -> Done { Done { said: [.Err(words.clone())] } }
+
+pub fn Here.carry(h: Here, d: Done) needs { rt.World, std.sys.Stdio } fails { Stop } {
+    for change in d.changes {
+        let c = change.clone()
+        let done = try {
+            match c {
+                .Typed { key, typed } => agent.set_setting(h.config, key, typed) catch { e => fail fell(e.text()) }
+                .Saved { key, value } => h.config.save_key(key, value) catch { e => fail fell(e.text()) }
+                .Server { name, on } => agent.switch_server(h.config, name, on) catch { e => fail fell(e.text()) }
+                .Plugin { name, on } => agent.switch_plugin(h.config, name, on) catch { e => fail fell(e.text()) }
+                .Skill { name, on } => agent.switch_skill(h.config, name, on) catch { e => fail fell(e.text()) }
+                .Add { source } => print(commands.plugin.added(h, agent.add_plugin(h.config.home, source) catch { e => fail fell(e.text()) }).said)
+                .Update { names } => commands.plugin.update_all(h, names)?
+                .Remove { name } => agent.remove_plugin(h.config.home, name) catch { e => fail fell(e.text()) }
+                .Take { tool, seen } => { if agent.theirs.tool_of(tool) is .Some(t) { agent.theirs.take_use(h.config, t, .Some(seen)) catch { e => fail fell(e.text()) } } }
+                .Drop { tool } => { if agent.theirs.tool_of(tool) is .Some(t) { agent.theirs.drop_use(h.config, t) catch { e => fail fell(e.text()) } } }
+            }
+        }
+        if done is .Err(stop) { fail stop }
+    }
+    print(d.said)
+    if d.then is .Some(stop) { fail stop.clone() }
+}
+
+pub fn print(all: Vec<Said>) needs { std.sys.Stdio, std.sys.Process, rt.Programs } {
+    for s in all { match s { .Out(line) => put(line), .Err(words) => say(words) } }
+}
+
+/// Goes to standard error, so that what a command prints stays alone on standard output.
+pub fn say(words: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("${fit(words, 2)}\n") }
+
+/// The text as it may go to standard output or error: a terminal would act on what a model or a
+/// project puts in it, and a file or a pipe gets it as it is.
+pub fn fit(words: str, to: i32) -> str needs { std.sys.Stdio } { fit_for(words, std.sys.Stdio.is_tty(to)) }
+
+pub fn fit_for(words: str, terminal: bool) -> str { if terminal { view.clean(words) } else { words[0..].clone() } }
+
+/// A line on standard output.
+pub fn put(line: str) needs { std.sys.Stdio, std.sys.Process, rt.Programs } { put_out("$line\n") }
+
+/// Whoever reads this may have seen enough and be gone, as `head` is, which is no reason to fail.
+pub fn put_out(words: str) needs { std.sys.Stdio, std.sys.Process, rt.Programs } {
+    match try std.sys.Stdio.write_out(words) {
+        .Ok(_) => {}
+        .Err(e) => {
+            let .Some(why) = unwritten(e) else { return }
+            say(why)
+            std.sys.Process.exit(1)
+        }
+    }
+}
+
+/// What is said where standard output can't be written, or `.None` where that is no failure.
+pub fn unwritten(e: std.sys.IoError) -> Option<str> {
+    if e.kind is .BrokenPipe { return .None }
+    .Some("bloodcode: The output can't be written: ${rt.io_text(e)}.")
+}
+
+/// Whether a standard stream takes colors.
+priv fn has_colors(fd: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    if (std.sys.Env.var("NO_COLOR") ?? "") != "" { return false }
+    if std.sys.Env.var("CLICOLOR_FORCE") is .Some(v) && v != "0" { return true }
+    let wants = std.sys.Env.var("CLICOLOR")
+    if wants is .Some(v) && v == "0" { return false }
+    if !std.sys.Stdio.is_tty(fd) { return false }
+    let term = std.sys.Env.var("TERM")
+    term is .Some(t) && t != "dumb" || wants is .Some(_) || std.sys.Env.var("CI") is .Some(_)
+}
+
+/// How wide the help may be.
+priv fn width() -> u64 needs { std.os.Libc, std.sys.Env } {
+    for fd in [1i32, 0i32, 2i32] {
+        if (try std.os.term_winsize(fd)) is .Ok(s) && s.cols > 0 && s.rows > 0 { return s.cols.to_u64() }
+    }
+    if std.sys.Env.var("COLUMNS") is .Some(c) { (try std.num.parse_u64(c)).ok() ?? 100 } else { 100 }
+}
+
+/// What is left to do: nothing but to end with this number, or what takes a part of the program that
+/// this package is without. [[cli.main]] and [[cli.headless.main]] carry it out.
+pub enum Next {
+    Over(u8)
+    /// To answer what is asked about the names in code.
+    Names
+    /// To look at everything a session needs.
+    Doctor { env: Map<str, str>, cwd: str }
+    /// To open the window in the terminal, on a session here or on another machine.
+    Here { h: Here, t: commands.args.Task }
+    Far { env: Map<str, str>, t: commands.args.Task }
+}
+
+/// Does all that the command line asks for and this package can do.
+pub fn start() -> Next needs { Front } {
+    rt.fill_ends()
+    // Whoever writes to a pipe that nobody reads hears of it, and isn't ended.
+    std.sys.Process.ignore_sigpipe()
+    begin()
+}
+
+/// The number to end with, once it is said why.
+pub fn ended(r: Result<u8, Stop>) -> u8 needs { std.sys.Stdio } {
+    match r {
+        .Ok(code) => code
+        .Err(stop) => {
+            complain(stop.why)
+            stop.code
+        }
+    }
+}
+
+priv fn begin() -> Next needs { Front } {
+    let words = std.os.args()
+    if std.sys.Env.var(client.ASKS) is .Some(at) {
+        // `ssh` started this to ask something, for a window that has no terminal to give.
+        let words = if words.is_empty() { "" } else { words[0].clone() }
+        return match client.pass_on(at, words) {
+            .Some(answer) => { put(answer.says); .Over(0) }
+            .None => .Over(1)
+        }
+    }
+    let c = commands.args.Cli.parse(words, width()) catch { over => {
+        let fd = if over.wrong { 2i32 } else { 1i32 }
+        let shown = if has_colors(fd) { over.text.clone() } else { commands.clap.plain(over.text) }
+        if over.wrong { let _ = try std.sys.Stdio.write_err_bytes(shown) } else { let _ = try std.sys.Stdio.write_out(shown) }
+        return .Over(if over.wrong { 2 } else { 0 })
+    } }
+    run(c) catch { stop => .Over(ended(.Err(stop))) }
+}
+
+/// Says why the program ends.
+pub fn complain(why: str) needs { std.sys.Stdio } {
+    say("bloodcode: $why${if why.ends_with(".") || why.ends_with("?") || why.ends_with("\n") { "" } else { "." }}")
+}
+
+/// All that comes on standard input, as text.
+pub fn read_in() -> str needs { std.sys.Stdio } fails { Stop } {
+    let all = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch { e => fail fell(rt.io_text(e)) }
+    all.to_str() catch { _ => fail fell("stream did not contain valid UTF-8") }
+}
+
+priv fn run(c: commands.args.Cli) -> Next needs { Front } fails { Stop } {
+    let env = rt.Own.env()
+    let t = c.task
+    if c.verb is .Some(.Bridge) { return .Over(commands.bridge.run(env)) }
+    // It has nothing else to do than to read code.
+    if c.verb is .Some(.Names) { return .Names }
+    if t.host is .Some(_) || t.connect is .Some(_) { return .Far { env, t: t.clone() } }
+    let cwd = folder_of(t)?
+    // These have to work with settings that don't.
+    match c.verb {
+        .Some(.Doctor) => return .Doctor { env, cwd }
+        .Some(.Intents { lay: true, .. }) => {
+            let .Some(to) = env.lookup(agent.sending.SENDS) else { fail misused("This is for the agent of a chat. Start /lay-out in one to lay out a goal as chats with intents") }
+            put(commands.intents.lay(to, read_in()?)?)
+            return .Over(0)
+        }
+        .Some(.Pr(.Create { title, body, base, draft, to, by })) if env.contains(agent.sending.SENDS) => {
+            if by != "" { fail misused("--by is for an agent outside Bloodcode; this chat already has its own") }
+            put(create_pull(env, cwd, title, body, base, draft, to)?)
+            return .Over(0)
+        }
+        // These run for an agent without a question, so they can't be more than a look.
+        .Some(.Sessions { change: .Some(.Find { .. }), .. }) | .Some(.Sessions { change: .Some(.Read { .. }), .. }) => look_only(t)?
+        .Some(.Completions { shell }) => {
+            put(text.trim_end(commands.complete.script(shell, commands.args.command(true))).to_owned())
+            return .Over(0)
+        }
+        _ => {}
+    }
+    if agent.neighbour.take_over(env) is .Some(l) { say(l) }
+    let config = agent.Config.load(env) catch { e => fail fell(e.text()) }
+    if t.trust { config.trust_project(cwd) catch { e => fail fell(e.text()) } }
+    let h = Here { env, config, cwd }
+    if c.verb is .None && t.worktree is .Some(branch) {
+        let w = worktree_of(h, branch)?
+        print(in_worktree(h, w, branch).said)
+        h.cwd = w.at.clone()
+    }
+    let .Some(verb) = c.verb else {
+        if t.conductor != "" {
+            commands.conductor.run(h, ["config", t.conductor.clone()], false)?
+        }
+        return if t.print is .Some(_) { .Over(commands.print.run(h, t)?) } else { .Here { h: h.clone(), t: t.clone() } }
+    }
+    // This one talks to the server, on a thread of its own.
+    if verb is .Stop {
+        h.carry(commands.server.stop(h)?)?
+        return .Over(0)
+    }
+    // And this one looks with several threads at once.
+    if verb is .Sessions { change, .. } && change is .Some(.Find { what, most }) {
+        let found = look(h, most).find(std.text.join(what, " ")) catch { e => fail misused(e.text) }
+        h.carry(framed(h, found))?
+        return .Over(0)
+    }
+    if done_of(h, verb, agent.now_ms())? is .Some(done) {
+        h.carry(done)?
+        return .Over(0)
+    }
+    match verb {
+        .Serve { leave, port } => commands.server.serve(h, leave, port)?
+        .Login => return .Over(commands.setup.login(h)?)
+        .Setup => commands.setup.install(h)?
+        .Sessions { change, .. } => match change {
+            .Some(.Remove { id, older }) => remove_sessions(h, id, older)?
+            _ => {}
+        }
+        .UseConfig { name, how, yes } => {
+            let used = commands.plugin.use_config(h, name, how, yes, std.sys.Stdio.is_tty(0))?
+            h.carry(used.done)?
+            if used.ask is .Some(a) { h.carry(commands.plugin.answered(a, commands.setup.ask(a.question)))? }
+        }
+        .Intents { json, .. } => commands.intents.print(h, json)?
+        .Models => return .Over(commands.show.models(h)?)
+        .Pr(d) => commands.pulls.run(h, d)?
+        .Storage(d) => commands.storage.run(h, d)?
+        .Conductor { args, json } => {
+            if !args.is_empty() && args[0] == "tui" {
+                let open_t = t.clone()
+                open_t.message = .Some("/conductor")
+                return .Here { h: h.clone(), t: open_t }
+            }
+            commands.conductor.run(h, args, json)?
+        }
+        // These are done above.
+        .Stop | .Mcp { .. } | .Skills { .. } | .Plugin { .. } | .Config { .. } | .Prompt { .. } | .Profiles { .. } | .Doctor | .Bridge | .Names | .Completions { .. } => {}
+    }
+    .Over(0)
+}
+
+/// What a command comes to that only reads and changes what is on the disk, or `.None` for one that
+/// does more than that.
+pub fn done_of(h: Here, verb: commands.args.Verb, now: u64) -> Option<Done> needs { rt.World } fails { Stop } {
+    .Some(match verb {
+        .Sessions { change, all } => match change {
+            .None => commands.show.sessions(h, all, now)
+            .Some(.Archive { session }) => archive_sessions(h, session)?
+            .Some(.Read { session, words, all, most }) => framed(h, look(h, most).read(session, std.text.join(words, " "), all) catch { e => fail misused(e.text) })
+            .Some(.Find { .. }) | .Some(.Remove { .. }) => return .None
+        }
+        .Mcp { change } => match change {
+            .None | .Some(.List) => commands.show.mcp(h)
+            .Some(.Import) => commands.plugin.import_servers(h)?
+            .Some(.Add { name, env, header, command }) => commands.plugin.add_server(h, name, env, header, command)?
+            .Some(.Remove { name }) => commands.plugin.remove_server(h, name)?
+            .Some(.On { name }) => commands.plugin.turn_server(h, name, true)?
+            .Some(.Off { name }) => commands.plugin.turn_server(h, name, false)?
+        }
+        .Skills { change } => commands.plugin.change(h, change, true)?
+        .Plugin { change } => commands.plugin.change(h, change, false)?
+        .Config { key, value } => commands.show.config(h, key, std.text.join(value, " "))?
+        .Prompt { profile } => commands.show.prompt(h, profile)?
+        .Profiles { name } => commands.show.profiles(h, name)?
+        _ => return .None
+    })
+}
+
+/// A look into other sessions changes nothing, so it can't come with what does.
+pub fn look_only(t: commands.args.Task) fails { Stop } {
+    if t.trust { fail misused("--trust doesn't go with this") }
+}
+
+/// The folder that the work is in.
+pub fn folder_of(t: commands.args.Task) -> str needs { std.sys.Fs } fails { Stop } {
+    let dir = t.dir ?? "."
+    let real = (try rt.canonical(dir)).ok()
+    if real is .Some(d) && rt.is_dir(d) { return d.clone() }
+    let odd = (try rt.canonical(dir)) is .Err(e) && e.kind is .Invalid && rt.is_dir(dir)
+    fail misused(if odd { "The name of the folder $dir isn't text in UTF-8, so nothing can be done there" } else { t.no_folder() })
+}
+
+/// The worktree of this branch for a task, made where there is none.
+pub fn worktree_of(h: Here, branch: str) -> agent.Worktree needs { rt.World } fails { Stop } {
+    agent.open_worktree(h.cwd, branch) catch { e => fail fell(e.text()) }
+}
+
+/// What is said of the worktree that a task works in.
+pub fn in_worktree(h: Here, w: agent.Worktree, branch: str) -> Done {
+    let at = h.short(w.at)
+    let d = Done {}
+    d.say("${if w.known { "Back in" } else { "Made" }} the worktree $at on the branch $branch.")
+    d.say("Once it is no longer needed: git worktree remove $at")
+    d
+}
+
+/// Leaves the change here for the user of the session whose agent runs this.
+priv fn create_pull(env: Map<str, str>, cwd: str, title: str, body: Option<str>, base: str, draft: bool, to: str) -> str needs { Front } fails { Stop } {
+    let .Some(sends) = env.lookup(agent.sending.SENDS) else { fail misused("This is for the agent of a chat. Start /send-review in one to have its change sent to you") }
+    let body: Option<str> = if body is .Some(b) && b == "-" { .Some(read_in()?) } else { body.clone() }
+    let into = if to != "" { to.clone() } else { env.lookup(agent.sending.NEW_PRS) ?? "" }
+    agent.send_review(sends, cwd, title, body, base, draft, into) catch { e => fail misused(e.text) }
+}
+
+/// The session that `-c` or `-r` means, or empty for a new one, and the folder to work in. `-r`
+/// finds those of other folders too, and goes on there.
+pub fn pick_session(h: Here, t: commands.args.Task) -> (str, str) needs { rt.World } fails { Stop } {
+    let home = h.config.home
+    let all = agent.list_sessions(home)
+    if t.named() is .Some(start) {
+        let known: Vec<str> = all.map { s => s.id.clone() }
+        if !known.any({ id => id.starts_with(start) }) {
+            // Copilot CLI may have it, and then this goes on in a copy.
+            let theirs = agent.list_foreign(h.env, home, all)
+            let of: Vec<str> = []
+            for f in theirs { if f.id.starts_with(start) { of.push(f.id.clone()) } }
+            if !of.is_empty() {
+                let id = one_of(of, start)?
+                let copy = agent.copy_foreign(h.env, home, id) catch { e => fail fell(e.text()) }
+                for f in theirs { if f.id == id { return (copy, f.cwd.clone()) } }
+                return (copy, h.cwd.clone())
+            }
+        }
+        let id = one_of(known, start)?
+        // Nobody knows where one with a damaged record was.
+        for s in all { if s.id == id && s.cwd != "" { return (id, s.cwd.clone()) } }
+        return (id, h.cwd.clone())
+    }
+    if !t.go_on { return ("", h.cwd.clone()) }
+    for s in all {
+        // One that was moved to another machine goes on there.
+        if s.cwd == h.cwd && !agent.is_agents_own(home, s) && agent.load_about(home, s.id).went is .None { return (s.id.clone(), h.cwd.clone()) }
+    }
+    let more = ""
+    for s in all { if s.damaged is .Some(_) { more = ". The record of one chat can't be read, and it may be this folder's: bloodcode -r ${s.id} opens it"; break } }
+    fail misused("There is no chat to continue in ${h.cwd}$more")
+}
+
+/// The one id that begins with `start`.
+pub fn one_of(ids: Vec<str>, start: str) -> str fails { Stop } {
+    let found: Vec<str> = []
+    for id in ids { if id.starts_with(start) { found.push(id.clone()) } }
+    if found.is_empty() { fail misused("No chat starts with $start; see bloodcode sessions --all") }
+    if found.len() > 1 { fail misused("Several chats start with $start") }
+    found[0].clone()
+}
+
+/// A look into other sessions. An agent isn't shown its own.
+priv fn look(h: Here, most: Option<u64>) -> agent.Look needs { std.sys.Fs } {
+    let home = h.config.home
+    let own: Vec<str> = if h.env.lookup(agent.LOOKS_FOR) is .Some(id) { agent.working_for(home, id) } else { [] }
+    agent.Look { env: h.env.clone(), home: home.clone(), own, most }
+}
+
+/// What such a look finds, as it is printed. An agent is told whose words these are.
+pub fn framed(h: Here, found: str) -> Done { Done { said: [.Out(if h.env.contains(agent.LOOKS_FOR) { "${agent.FROM_PAST} $found" } else { found.clone() })] } }
+
+/// Has sessions put away for the agent whose command this is.
+priv fn archive_sessions(h: Here, which: Vec<str>) -> Done needs { rt.World } fails { Stop } {
+    let .Some(to) = h.env.lookup(agent.sending.SENDS) else { fail misused("This is for the agent of a chat. You put one away with /archive") }
+    let d = Done {}
+    for s in which { d.say(agent.ask_away(h.config.home, to, s) catch { e => fail misused(e.text) }) }
+    d
+}
+
+priv const DAY: u64 = 86_400_000
+
+/// The chats that `sessions remove` means at `now`, and what is said where there are none.
+pub fn removal(h: Here, starts: Vec<str>, older: Option<u64>, now: u64) -> (Vec<str>, Done) needs { rt.Disk } fails { Stop } {
+    let all = agent.list_sessions(h.config.home)
+    let ids: Vec<str> = []
+    if older is .Some(days) {
+        let since = now.saturating_sub(days.saturating_mul(DAY))
+        for s in all { if s.used < since { ids.push(s.id.clone()) } }
+    } else {
+        let known: Vec<str> = all.map { s => s.id.clone() }
+        for start in starts { ids.push(one_of(known, start)?) }
+    }
+    (ids, if ids.is_empty() { told("There are no such chats.") } else { Done {} })
+}
+
+/// Of these, with all that they handed off, those that can go as none of them is `open`.
+pub fn closed_of(h: Here, ids: Vec<str>, open: Vec<str>) -> (Vec<str>, Done) needs { std.sys.Fs } {
+    let rest: Vec<str> = []
+    let d = Done {}
+    for id in agent.with_handed(h.config.home, ids) { if open.contains(id) { d.say("$id is open, so it stays.") } else { rest.push(id.clone()) } }
+    (rest, d)
+}
+
+/// What is said once these were deleted, but for those in `left`.
+pub fn deleted(asked: u64, left: Vec<(str, str)>) -> Done {
+    let d = Done {}
+    for (id, why) in left { d.say("$id can't be deleted: $why.") }
+    d.say("Deleted ${text.plural(asked - left.len(), "chat")}.")
+    d
+}
+
+priv fn remove_sessions(h: Here, starts: Vec<str>, older: Option<u64>) needs { Front } fails { Stop } {
+    let (ids, none) = removal(h, starts, older, agent.now_ms())?
+    print(none.said)
+    if ids.is_empty() { return }
+    let (rest, stay) = closed_of(h, ids, commands.server.open_sessions(h))
+    print(stay.said)
+    let left = agent.delete_sessions(h.config, h.env, rest) catch { e => fail fell(e.why) }
+    print(deleted(rest.len(), left).said)
+}

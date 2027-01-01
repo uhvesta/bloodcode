@@ -15,6 +15,8 @@ priv const APP_STARTS: u64 = 15 * rt.SECOND
 priv const APP_AGAIN: u64 = 5 * rt.SECOND
 /// Nothing that is asked for is longer.
 priv const APP_LONGEST: u64 = 16 << 10
+/// Only its user may ask anything of the app.
+const APP_SOCKET_MODE: u32 = 0o600
 
 /// The session that the app is to show.
 @derive(serde.Json, Eq, Show, Default)
@@ -66,13 +68,27 @@ priv fn first_line(fd: std.os.Fd, mut slot: std.sync.IoSlot, stop: Option<std.sy
 fn ask_app(home: str, s: ShowIt) -> Option<str> needs { rt.World } {
     let fd = (try rt.Sockets.connect(desktop_socket(home))).ok()?
     defer std.sys.Net.close_quiet(move fd)
-    if (try std.sys.Net.send(fd, "${serde.encode(AskedOf { show: s.clone() })}\n")) is .Err(_) { return .None }
+    if (try std.sys.Net.send(fd, ask_line(s))) is .Err(_) { return .None }
     let slot = std.sync.IoSlot.new()
     let stopped = false
     let line = first_line(fd, mut slot, .None, mut stopped)
     let _ = try std.sync.IoSlot.close(move slot)
-    let says: Shows = serde.decode(line?) catch { _ => return .None }
+    app_in(line?)
+}
+
+fn ask_line(s: ShowIt) -> str { "${serde.encode(AskedOf { show: s.clone() })}\n" }
+
+/// Where the app that answers this line is, if it says that it shows what was asked for.
+fn app_in(line: str) -> Option<str> {
+    let says: Shows = serde.decode(line) catch { _ => return .None }
     if says.ok { .Some(says.app) } else { .None }
+}
+
+/// What the app at `app` makes of a line: the session to show, and what it answers.
+fn answered(line: str, app: str) -> (Option<ShowIt>, str) {
+    let show = asked_for(line)
+    let says = Shows { ok: show is .Some(_), app: app.clone() }
+    (show, "${serde.encode(says)}\n")
 }
 
 /// Whether a variable is set to something.
@@ -174,7 +190,7 @@ pub linear struct Listening { bell: std.sync.InboxSignal, thread: std.sys.Thread
 
 priv linear struct Listener<M> { home: str, to: std.sync.Sink<M>, slot: std.sync.IoSlot, stop: std.sync.WaitSource }
 
-priv fn Listener.release<M: ?Discard + std.Portable + Hears>(move l: Listener<M>) needs { rt.World } {
+priv fn Listener.release<M: ?Discard + std.Portable + std.Storable + Hears>(move l: Listener<M>) needs { rt.World } {
     let Listener { home: _, to, slot, stop: _ } = move l
     let _ = try std.sync.IoSlot.close(move slot)
     std.sync.Sink.release(move to)
@@ -182,7 +198,7 @@ priv fn Listener.release<M: ?Discard + std.Portable + Hears>(move l: Listener<M>
 
 /// Listens for the sessions that other windows want to have shown, which come to `to` as
 /// [[Heard.Show]]. Of several apps on one folder the first one does, and the next once that is gone.
-pub fn listen<M: ?Discard + std.Portable + Hears>(home: str, to: std.sync.Sink<M>) -> Option<Listening> needs { rt.World } {
+pub fn listen<M: ?Discard + std.Portable + std.Storable + Hears>(home: str, to: std.sync.Sink<M>) -> Option<Listening> needs { rt.World } {
     let slot = std.sync.IoSlot.new()
     let stop = slot.inbox()
     let ring = slot.inbox_signal(stop)
@@ -208,7 +224,7 @@ pub fn Listening.end(move l: Listening) {
     std.sync.InboxSignal.release(move bell)
 }
 
-priv fn listens<M: ?Discard + std.Portable + Hears>(move l: Listener<M>) needs { rt.World } {
+priv fn listens<M: ?Discard + std.Portable + std.Storable + Hears>(move l: Listener<M>) needs { rt.World } {
     let at = desktop_socket(l.home)
     let lock = std.path.join(l.home, "desktop.lock")
     loop {
@@ -233,7 +249,7 @@ priv fn listens<M: ?Discard + std.Portable + Hears>(move l: Listener<M>) needs {
         }
         // It is left there by one that is gone.
         let _ = try std.sys.Fs.remove(at)
-        let bound = try rt.Sockets.listen(at, 0o600)
+        let bound = try rt.Sockets.listen(at, APP_SOCKET_MODE)
         let _ = try std.sys.Fs.remove(lock)
         let .Ok(all) = move bound else { break }
         let _ = try std.sys.Net.set_nonblocking(all, true)
@@ -246,7 +262,7 @@ priv fn listens<M: ?Discard + std.Portable + Hears>(move l: Listener<M>) needs {
 }
 
 /// Answers one after the other until it is told to stop.
-priv fn serves<M: ?Discard + std.Portable + Hears>(mut l: Listener<M>, all: std.os.Fd) needs { rt.World } {
+priv fn serves<M: ?Discard + std.Portable + std.Storable + Hears>(mut l: Listener<M>, all: std.os.Fd) needs { rt.World } {
     let .Ok(comes) = try l.slot.io(all.borrow(), std.sys.Interest.of(.Readable)) else { return }
     let stopped = false
     while !stopped {
@@ -258,11 +274,15 @@ priv fn serves<M: ?Discard + std.Portable + Hears>(mut l: Listener<M>, all: std.
     let _ = try l.slot.remove(comes)
 }
 
-priv fn answers<M: ?Discard + std.Portable + Hears>(mut l: Listener<M>, move fd: std.os.Fd, mut stopped: bool) needs { rt.World } {
+/// The session that a line asks to see, which is all that a line can ask for.
+fn asked_for(line: str) -> Option<ShowIt> {
+    match try serde.decode<AskedOf>(line) { .Ok(a) => if a.show.session == "" { .None } else { .Some(a.show) }, .Err(_) => .None }
+}
+
+priv fn answers<M: ?Discard + std.Portable + std.Storable + Hears>(mut l: Listener<M>, move fd: std.os.Fd, mut stopped: bool) needs { rt.World } {
     defer std.sys.Net.close_quiet(move fd)
     let line = first_line(fd, mut l.slot, .Some(l.stop), mut stopped) ?? return
-    let show: Option<ShowIt> = match try serde.decode<AskedOf>(line) { .Ok(a) => if a.show.session == "" { .None } else { .Some(a.show) }, .Err(_) => .None }
-    let says = Shows { ok: show is .Some(_), app: bundle() }
+    let (show, says) = answered(line, bundle())
     if show is .Some(s) { say<M>(l.to, .Show(s)) }
-    let _ = try std.sys.Net.send(fd, "${serde.encode(says)}\n")
+    let _ = try std.sys.Net.send(fd, says)
 }

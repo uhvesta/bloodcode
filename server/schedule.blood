@@ -1,0 +1,669 @@
+/// What is decided about the intents when something happens: which one is begun, how it stands after
+/// a turn, what stops it and what the user hears of it. It goes by what is kept of them and by what is
+/// handed in, and says what is to be done in the sessions.
+namespace server
+
+/// What is to be done in a session.
+@derive(Eq, Show)
+enum Act {
+    /// Its agent is stopped.
+    Halt { id: str }
+    /// It is told this in the name of its user.
+    Say { id: str, words: str }
+    /// Its agent is to come to an end.
+    WrapUp { id: str }
+    /// Its agent said that it is done, with these words.
+    Done { id: str, words: str }
+}
+
+/// What the engine of an open session is at.
+struct Seat {
+    working: bool = false
+    has_tasks: bool = false
+    /// Its agent can say how far it is with an intent.
+    reports: bool = true
+}
+
+/// What holds around one intent when something happens.
+struct Around {
+    /// Its session, where that is open.
+    at: Option<Seat> = .None
+    /// A question that waits in it, or in one that it handed something off to.
+    asked: Option<protocol.Why> = .None
+    /// The server is ending.
+    stopping: bool = false
+    /// The AI credits that the settings allow, or 0 for no limit.
+    most_credits: u64 = 0
+    now: u64 = 0
+}
+
+/// With what an agent is started for an intent: the harness, the model and whether the model is
+/// asked for, by the intent or in the settings.
+fn how_to_start(harness: str, model: str, d: AgentDefaults) -> (str, str, bool) {
+    let (chosen_harness, chosen_model) = resolve_session_model(harness, model, d)
+    (chosen_harness, chosen_model, harness != "" || model != "" || d.explicit)
+}
+
+/// Who a request says that it comes from.
+fn hand_of(named: str) -> protocol.Hand {
+    match text.lower(text.trim(named).to_owned()) {
+        "agent" => .Agent
+        "system" | "bloodcode" => .Bloodcode
+        _ => .You
+    }
+}
+
+/// Why whoever isn't the user can't have this changed.
+fn may_not(t: protocol.Intents, by: protocol.Hand, id: str, c: protocol.IntentChange) -> Option<str> {
+    if by is .You { return .None }
+    if c is .Ready { .. } | .SignOff { .. } | .Agree { return .Some("Only the user (or the Chief of Staff on their word) may move a ticket to Ready or Done.") }
+    let actor: protocol.TicketActor = if by is .Agent { .Agent } else { .System }
+    let to = requested_state(c)?
+    let cur = t.of(id)?
+    if protocol.can_transition(cur.ticket_state(), to, actor) { return .None }
+    .Some("${actor.label()} cannot move a ticket from ${cur.ticket_state().label()} to ${to.label()}.")
+}
+
+/// Why an agent can't have its ticket in the state that it names.
+fn state_refused(i: protocol.Intent, named: str) -> Option<str> {
+    if named == "" { return .None }
+    let to = parse_ticket_state(named)?
+    if to is .Ready | .Done { return .Some("Agents cannot move a ticket to ${if to is .Ready { "Ready" } else { "Done" }}. Only the user (or the Chief of Staff on their word) may do that.") }
+    if protocol.can_transition(i.ticket_state(), to, .Agent) { return .None }
+    .Some("Agent cannot move a ticket from ${i.ticket_state().label()} to ${to.label()}.")
+}
+
+/// The title that one gets from a new text of its page, and whether the tree has it from here: else
+/// the session is renamed and the tree hears of that.
+fn called_by(had: str, text: str) -> Option<(str, bool)> {
+    let (head, page) = protocol.titled(text)
+    if head != "" { return .Some((head.clone(), false)) }
+    // Else it is called by the first thing that its agent is told, as all of them are.
+    let title = protocol.short_title(page)
+    if had == "" && title != "" { .Some((title.clone(), true)) } else { .None }
+}
+
+/// What the inbox is told when a session asks something.
+fn asked_by(e: protocol.Event, now: u64) -> Option<protocol.Why> {
+    match e {
+        .Permission { ask } => {
+            let v = ask.view()
+            .Some(protocol.Why { kind: .Permission, text: v.detail.clone(), id: v.id.clone(), at: now, note: v.why.clone(), context: v.tool == protocol.OWN_CONTEXT, there: v.start is .Some(_) })
+        }
+        .Question { id, text: words, choices, fields, .. } => {
+            let (said, of): (str, Vec<protocol.Choice>) = if fields.is_empty() { (words.clone(), choices.clone()) }
+            else if fields.len() == 1 && fields[0].kind != .Several { (words.clone(), fields[0].choices.clone()) }
+            else {
+                // It is answered part by part where the session shows.
+                let parts: Vec<str> = []
+                if fields.len() > 1 { for f in fields { parts.push(without_end("- ${f.title}: ${f.about}")) } }
+                (text.trim("$words\n\n${std.text.join(parts, "\n")}").to_owned(), [])
+            }
+            .Some(protocol.Why { kind: .Question, text: said, id: id.clone(), choices: of, at: now })
+        }
+        _ => .None
+    }
+}
+
+priv fn without_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && (s.byte(n - 1) == ':' || s.byte(n - 1) == ' ') { n -= 1 }
+    s[0..n].clone()
+}
+
+/// What an agent came to that worked by itself, by what its session reports.
+fn came_to(e: protocol.Event) -> Option<(protocol.WhyKind, str)> {
+    match e {
+        .Landed { how, why } => .Some((if how == "done" { .SaysDone } else if how == "failed" { .Failed } else { .Stopped }, why.clone()))
+        .Goal { state, text, .. } if state is .Met => .Some((.SaysDone, text.clone()))
+        .Goal { state, why, .. } if state is .Impossible => .Some((.Stopped, why.clone()))
+        _ => .None
+    }
+}
+
+/// The entries of the inbox for the questions that wait in open sessions, but for those that
+/// somebody has before their eyes. `chat` names the session that a question shows in.
+fn questions_of(waits: [Wait], seen: str -> bool, chat: (str -> str)) -> Vec<protocol.Waiting> {
+    let inbox: Vec<protocol.Waiting> = []
+    for w in waits {
+        if seen(w.session) { continue }
+        inbox.push(protocol.Waiting { title: text.first_line(w.why.text, 200), why: w.why.clone(), session: w.session.clone(), chat: chat(w.session) })
+    }
+    inbox
+}
+
+/// Changes what stands in the tree for a session. What can't be written shows as it is all the same.
+fn server.Keeper.edit(mut k: server.Keeper, session: str, change: (mut protocol.Intent) -> ()) needs { rt.World } {
+    let _ = try k.change<()>({ mut t =>
+        if t.find(session) is .Some(i) { change(mut t.intents[i]) }
+        .Ok(())
+    })
+}
+
+/// The one to be begun now and what its agent is told, if agents are to take one at all.
+fn server.Keeper.next_up(mut k: server.Keeper, defaults: || -> AgentDefaults) -> Option<(str, str)> {
+    if k.at_rest || k.all().working() >= k.all().at_once { return .None }
+    let d = defaults()
+    let id: Option<str> = if d.explicit_enabled && d.enabled.is_empty() { .None }
+        else if k.all().next_for(d.enabled) is .Some(i) { .Some(i.id.clone()) }
+        else { .None }
+    let .Some(id) = id else { k.at_rest = true; return .None }
+    let says: str = if k.all().holds_others(id) { ABOVE } else { BEGIN }
+    .Some((id, says))
+}
+
+/// Notes that an agent is at one from now on.
+fn server.Keeper.begins(mut k: server.Keeper, id: str, harness: str, model: str, folder: str, now: u64) needs { rt.World } {
+    let _ = k.nudged.remove(id)
+    let _ = k.said.remove(id)
+    let _ = k.wrong.remove(id)
+    let _ = k.only_asked.remove(id)
+    let _ = k.spent.remove(id)
+    let _ = try k.change<()>({ mut t =>
+        let .Some(at) = t.find(id) else { return .Ok(()) }
+        let from = t.intents[at].ticket_state()
+        if t.intents[at].state_set && from is .Ready | .Reopened && protocol.can_transition(from, .InProgress, .System) {
+            if (try t.transition(id, .InProgress, .System, "started with $harness", now)) is .Err(e) { return .Err(e) }
+        } else {
+            t.intents[at].stage = .Working
+            t.intents[at].why = .None
+        }
+        t.intents[at].harness = harness.clone()
+        t.intents[at].model = model.clone()
+        t.intents[at].machine = "local"
+        t.intents[at].started_run_at = now
+        if t.intents[at].checkout == "" && folder != "" { t.intents[at].checkout = folder.clone() }
+        .Ok(())
+    })
+}
+
+/// It goes no further without its user.
+fn server.Keeper.stands_still(mut k: server.Keeper, id: str, kind: protocol.WhyKind, words: str, now: u64) needs { rt.World } {
+    let target: Option<protocol.TicketState> = match kind {
+        .SaysDone | .AllDone | .Review => .Some(.InReview)
+        .Question | .Permission => .Some(.Blocked)
+        .Stopped | .Failed => .Some(.AgentStopped)
+        .SignOff => .None
+    }
+    let _ = try k.change<()>({ mut t =>
+        let .Some(at) = t.find(id) else { return .Ok(()) }
+        if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
+            t.intents[at].ran_ms = t.intents[at].ran_ms.saturating_add(now - t.intents[at].started_run_at)
+        }
+        t.intents[at].started_run_at = 0
+        let from = t.intents[at].ticket_state()
+        if target is .Some(to) && t.intents[at].state_set && from != to && protocol.can_transition(from, to, .System) {
+            if (try t.transition(id, to, .System, words, now)) is .Err(e) { return .Err(e) }
+            t.intents[at].why = .Some(protocol.Why { kind, text: words.clone(), at: now })
+        } else {
+            t.intents[at].stage = .NeedsYou
+            t.intents[at].why = .Some(protocol.Why { kind, text: words.clone(), at: now })
+            if target is .Some(to) && t.intents[at].state_set {
+                t.intents[at].state = to
+                t.intents[at].log_event(now, "Bloodcode", "state", "moved it to ${to.label()}: $words")
+                let num = t.intents[at].number
+                let title = t.intents[at].title.clone()
+                t.push_update(now, id.clone(), num, title, to, words)
+            }
+        }
+        .Ok(())
+    })
+}
+
+/// Stops one whose time or money is used up, and says whether it did. Its agent is still to be halted.
+fn server.Keeper.over_caps(mut k: server.Keeper, id: str, defaults: || -> AgentDefaults, now: u64) -> bool needs { rt.World } {
+    let .Some(found) = k.all().of(id) else { return false }
+    let i = found.to_owned()
+    if !i.at_work() { return false }
+    let .Some(why) = cap_reason(i, defaults(), now) else { return false }
+    k.stands_still(id, .Stopped, why, now)
+    true
+}
+
+/// Nothing more is begun, for this reason.
+fn server.Keeper.pauses(mut k: server.Keeper, why: str) needs { rt.World } {
+    let _ = try k.change<()>({ mut t =>
+        if t.run || !t.held { t.paused = why.clone() }
+        t.run = false
+        t.held = true
+        .Ok(())
+    })
+}
+
+/// Its agent failed at something.
+priv fn server.Keeper.went_wrong(mut k: server.Keeper, id: str, words: str, way: protocol.Way, now: u64) needs { rt.World } {
+    k.stands_still(id, .Failed, words, now)
+    let again = std.mem.replace(mut k.failing, way is .Retry)
+    if stops_all(way, again) { k.pauses(words) }
+}
+
+/// The user stops one that an agent is at. Its agent is still to be halted.
+fn server.Keeper.stops(mut k: server.Keeper, id: str, now: u64) needs { rt.World } {
+    k.stands_still(id, .Stopped, BY_HAND, now)
+    k.edit(id) { mut i => i.check = "" }
+    k.later.retain { l => l.0 != id }
+}
+
+/// Has the agents take what is next, or pauses them all. Gives those that are to be halted.
+fn server.Keeper.runs(mut k: server.Keeper, on: Option<bool>, at_once: Option<u64>, now: u64) -> Vec<str> needs { rt.World } fails { protocol.No } {
+    if on == .Some(true) { k.count_anew() }
+    let to_pause: Vec<str> = if on == .Some(false) { at_work(k.all()) } else { [] }
+    k.change<()>({ mut t =>
+        t.at_once = std.num.max(at_once ?? t.at_once, 1)
+        if on == .Some(true) {
+            // What stood still for a reason that is gone by now is tried again.
+            // Only Ready and Reopened tickets are picked by the queue (never Todo).
+            for i in mut t.intents {
+                if i.stage is .Open && i.why is .Some(w) && w.text == PAUSED_BY_USER {
+                    i.why = .None
+                }
+                if i.stage is .NeedsYou && i.why is .Some(w) && (w.kind is .Failed || w.text == BY_HAND || w.text == SPENT || w.text == PAUSED_BY_USER) {
+                    i.stage = .Open
+                    i.why = .None
+                    if i.state_set && (i.state is .Blocked | .AgentStopped) { i.state = .Ready }
+                }
+            }
+        }
+        if on == .Some(false) {
+            // Pause all: stop starting new work and halt working tickets gracefully at their current
+            // step while keeping their checkout intact so Resume all picks them back up.
+            for id in to_pause {
+                let .Some(at) = t.find(id) else { continue }
+                if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
+                    t.intents[at].ran_ms = t.intents[at].ran_ms.saturating_add(now - t.intents[at].started_run_at)
+                }
+                t.intents[at].started_run_at = 0
+                let from = t.intents[at].ticket_state()
+                if t.intents[at].state_set && protocol.can_transition(from, .Ready, .System) {
+                    if (try t.transition(id, .Ready, .System, PAUSED_BY_USER, now)) is .Err(e) { return .Err(e) }
+                } else {
+                    t.intents[at].stage = .Open
+                    t.intents[at].log_event(now, "Bloodcode", "paused", PAUSED_BY_USER)
+                }
+                t.intents[at].why = .Some(protocol.Why { kind: .Stopped, text: PAUSED_BY_USER.clone(), at: now })
+            }
+        }
+        if on is .Some(on) {
+            t.run = on
+            t.paused = if on { "" } else { PAUSED_BY_USER.clone() }
+            t.held = !on
+        }
+        .Ok(())
+    })?
+    to_pause
+}
+
+/// Puts the draft that an agent proposed into the tree: a part of its own intent, or something to
+/// do later, which a second model may have said something new about.
+fn server.Keeper.proposes(mut k: server.Keeper, by: str, id: str, n: protocol.NewIntent, part: bool, why: str, now: u64) needs { rt.World } fails { protocol.No } {
+    k.change<()>({ mut t => try t.propose(by, id, n.clone(), part, now) })?
+    if k.all().get(id) is .Some(i) && !i.plain && i.number == 0 { k.ensure_number(id) }
+    let _ = try k.change<()>({ mut t =>
+        if t.find(id) is .Some(at) {
+            if why != "" && t.intents[at].why is .Some(w) { t.intents[at].why = .Some(protocol.Why { text: why.clone(), ..w.clone() }) }
+            let num = t.intents[at].number
+            t.push_update(now, id.clone(), num, n.title.clone(), .Draft, if part { "proposed sub-ticket as Draft" } else { "proposed ticket as Draft" })
+        }
+        .Ok(())
+    })
+}
+
+/// Takes in what happened in the session of an intent, or in one that it handed something off to.
+fn server.Keeper.minds(mut k: server.Keeper, id: str, it: protocol.Happened, around: Around, defaults: || -> AgentDefaults) -> Vec<Act> needs { rt.World } {
+    let main = it.agent is .None
+    let now = around.now
+    let .Some(found) = k.all().of(id) else { return [] }
+    let i = found.to_owned()
+    let was_at_work = i.at_work()
+    match it.event {
+        .Busy if main => {
+            let _ = k.wrong.remove(id)
+            let _ = k.spent.remove(id)
+            // Its user wrote to it by hand. If the agent only answers, it stands as it did.
+            if !i.draft && !i.is_over() && !was_at_work {
+                let _ = k.nudged.insert(id.clone())
+                if i.why is .Some(w) && w.kind is .SaysDone { k.said.insert(id.clone(), w.text.clone()) }
+                else if i.stage is .Open && i.steps.is_empty() { let _ = k.only_asked.insert(id.clone()) }
+                k.set(id, .Working, .None)
+            }
+        }
+        .Answer { text } if main => {
+            k.failing = false
+            let _ = k.wrong.remove(id)
+            k.last.insert(id.clone(), text.clone())
+        }
+        .Error { text, way } if main => {
+            // Without a turn there is no end of one to wait for.
+            if was_at_work && !(around.at is .Some(s) && s.working) { k.went_wrong(id, text, way, now) } else { k.wrong.insert(id.clone(), (text.clone(), way)) }
+        }
+        .Usage { millicredits, .. } if main => {
+            let prev = k.counted.lookup(id) ?? millicredits
+            let delta = millicredits.saturating_sub(prev)
+            let used = k.count(id, millicredits)
+            if delta > 0 { k.edit(id) { mut i => i.spent_millicredits = i.spent_millicredits.saturating_add(delta) } }
+            if was_at_work && k.over_caps(id, defaults, now) { return [.Halt { id: id.clone() }] }
+            let most = around.most_credits.saturating_mul(1000)
+            if most > 0 && used >= most && was_at_work && !k.all().held {
+                // What agents may use since their user had them run is used up. Those at work come
+                // to an end.
+                k.pauses(ALL_SPENT)
+                return [Act.WrapUp { id: one.clone() } for one in at_work(k.all())]
+            }
+        }
+        .ToolEnd if main && was_at_work => {
+            if k.over_caps(id, defaults, now) { return [.Halt { id: id.clone() }] }
+        }
+        .Landed { how, .. } if main && how == "credits" => { let _ = k.spent.insert(id.clone()) }
+        // Another agent is at it now.
+        .Idle { .. } | .Stopped if main && i.check != "" => {}
+        .Idle { aborted } if main && was_at_work => {
+            if !aborted && k.over_caps(id, defaults, now) { return [.Halt { id: id.clone() }] }
+            return k.turn_over(id, aborted, around)
+        }
+        .Stopped if main && was_at_work && !around.stopping => {
+            let later = k.later.any { l => l.0 == id }
+            let wrong = k.wrong.remove(id)
+            if later { return [] }
+            if wrong is .Some((text, way)) { k.went_wrong(id, text, way, now) } else { k.stands_still(id, .Stopped, BY_HAND, now) }
+        }
+        _ => {
+            if !was_at_work { return [] }
+            let why = around.asked.clone()
+            if why is .None && !server.keeper.asks(i.why) { return [] }
+            let stage: protocol.Stage = if why is .Some(_) { .NeedsYou } else { .Working }
+            if i.stage != stage || i.why != why { k.set(id, stage, why) }
+        }
+    }
+    []
+}
+
+/// The turn of an item's agent ended.
+priv fn server.Keeper.turn_over(mut k: server.Keeper, id: str, aborted: bool, around: Around) -> Vec<Act> needs { rt.World } {
+    let now = around.now
+    let only_asked = k.only_asked.remove(id)
+    if k.said.remove(id) is .Some(words) { return [.Done { id: id.clone(), words }] }
+    if k.wrong.remove(id) is .Some((words, way)) { k.went_wrong(id, words, way, now); return [] }
+    if k.spent.remove(id) { k.stands_still(id, .Stopped, SPENT, now); return [] }
+    if aborted { k.stands_still(id, .Stopped, BY_HAND, now); return [] }
+    // It hears when a command in the background ends, and goes on.
+    if around.at is .Some(s) && s.has_tasks { k.set(id, .Working, .None); return [] }
+    let waits_child = k.all().family(id).any({ f => f != id && (if k.all().of(f) is .Some(c) { !c.draft && !c.is_over() } else { false }) })
+    if waits_child {
+        // It goes on once what it laid out under itself is done.
+        k.edit(id) { mut i => i.stage = .Open; i.why = .None; if i.state_set { i.state = .Ready } }
+        if !k.off && k.broken() is .None { let _ = try k.change<()>({ mut t => t.settle(now); .Ok(()) }) }
+        return []
+    }
+    let reports = if around.at is .Some(s) { s.reports } else { true }
+    if reports && k.nudged.insert(id.clone()) {
+        k.set(id, .Working, .None)
+        return [.Say { id: id.clone(), words: NUDGE.clone() }]
+    }
+    let last = k.last.remove(id) ?? ""
+    // Its turn is still to come.
+    if only_asked && k.all().of(id) is .Some(i) && i.steps.is_empty() { k.set(id, .Open, .None); return [] }
+    k.stands_still(id, if reports { .Stopped } else { .SaysDone }, last, now)
+    []
+}
+
+/// One thing that the agent of an intent does with what it says of its progress.
+@derive(Eq, Show)
+enum Doing {
+    Steps { steps: Vec<protocol.Step> }
+    Write { page: str }
+    Fold { fold: ToFold }
+    Comment { say: ToSay }
+    Attach { link: str }
+    Later { later: Later }
+    Part { part: Later }
+    Show
+    Pull { link: str }
+    Done { words: str }
+}
+
+/// All that it does with that, in this order.
+fn doings(s: Says) -> Vec<Doing> {
+    let out: Vec<Doing> = []
+    if s.steps is .Some(steps) { out.push(.Steps { steps: steps.clone() }) }
+    if !text.is_blank(s.page) { out.push(.Write { page: s.page.clone() }) }
+    if s.fold is .Some(f) { out.push(.Fold { fold: f.clone() }) }
+    if s.comment is .Some(c) { out.push(.Comment { say: c.clone() }) }
+    if !text.is_blank(s.link) { out.push(.Attach { link: s.link.clone() }) }
+    if s.later is .Some(l) { out.push(.Later { later: l.clone() }) }
+    if s.part is .Some(p) { out.push(.Part { part: p.clone() }) }
+    if !s.show.is_empty() || s.before != "" || s.now != "" || !s.look.is_empty() || s.how != "" { out.push(.Show) }
+    if !text.is_blank(s.link) && protocol.pull_of(s.link) is .Some(_) { out.push(.Pull { link: s.link.clone() }) }
+    if !text.is_blank(s.done) { out.push(.Done { words: s.done.clone() }) }
+    out
+}
+
+/// Keeps the steps of one, and tells of a step that is done since.
+fn server.Keeper.takes_steps(mut k: server.Keeper, session: str, steps: Vec<protocol.Step>, now: u64) needs { rt.World } fails { protocol.No } {
+    k.change<()>({ mut t =>
+        if t.find(session) is .Some(at) {
+            let more = steps.count({ st => st.state is .Done }) > t.intents[at].steps.count({ st => st.state is .Done })
+            t.intents[at].steps = steps.clone()
+            if more {
+                let latest = ""
+                for st in steps { if st.state is .Done { latest = st.text.clone() } }
+                let title = t.intents[at].title.clone()
+                let num = t.intents[at].number
+                let detail = if latest != "" { "completed step: $latest" } else { "completed a step" }
+                t.intents[at].log_event(now, "Agent", "step", detail.clone())
+                t.push_update(now, session.clone(), num, title, t.intents[at].ticket_state(), detail)
+            }
+        }
+        .Ok(())
+    })?
+}
+
+/// Keeps what the agent shows of it.
+fn server.Keeper.shows(mut k: server.Keeper, session: str, s: Says, now: u64) needs { rt.World } fails { protocol.No } {
+    k.change<()>({ mut t =>
+        for one in s.show { (try t.show(session, one.shown(.Agent, now)))? }
+        if t.find(session) is .Some(at) {
+            if s.before != "" || s.now != "" { t.intents[at].noticed = .Some(protocol.Noticed { before: s.before.clone(), now: s.now.clone() }) }
+            if !s.look.is_empty() { t.intents[at].look = s.look.clone() }
+            if s.how != "" { t.intents[at].how = s.how.clone() }
+        }
+        .Ok(())
+    })?
+}
+
+fn server.Keeper.pull_attached(mut k: server.Keeper, session: str, link: str, now: u64) needs { rt.World } {
+    let _ = try k.change<()>({ mut t =>
+        if t.find(session) is .Some(at) {
+            let title = t.intents[at].title.clone()
+            let num = t.intents[at].number
+            t.intents[at].log_event(now, "Agent", "pr", "attached $link")
+            t.push_update(now, session.clone(), num, title, t.intents[at].ticket_state(), "attached pull request $link")
+        }
+        .Ok(())
+    })
+}
+
+/// The agent says that it is done: `i` is its intent as it was before this call, and `checked`
+/// whether another agent tries it. Gives why that isn't taken, or keeps the words until its turn ends.
+fn server.Keeper.said_done(mut k: server.Keeper, i: protocol.Intent, s: Says, words: str, checked: bool) -> Option<str> {
+    if i.signed && k.all().holds_open(i.id) { return .Some("What stands under it isn't done yet. End your turn: you hear when it is.") }
+    let how = text.is_blank(if s.how != "" { s.how.clone() } else { i.how.clone() })
+    let bare = i.shown.is_empty() && i.noticed is .None && s.show.is_empty() && s.before == "" && s.now == ""
+    // It is asked once what it shows, and again where another agent tries it and can't.
+    if i.signed && (bare || how && checked) && (k.told.insert(i.id.clone()) || how && checked) { return .Some(SHOWS.clone()) }
+    k.said.insert(i.id.clone(), text.trim(words).to_owned())
+    .None
+}
+
+/// Notes that its user sent one back.
+fn server.Keeper.sent_back(mut k: server.Keeper, id: str, words: str, actor: protocol.TicketActor, now: u64) needs { rt.World } {
+    let detail = if text.is_blank(words) { "sent back to In progress" } else { "sent back to In progress: ${text.trim(words)}" }
+    let _ = try k.change<()>({ mut t =>
+        if t.find(id) is .Some(at) {
+            t.intents[at].log_event(now, actor.label(), "state", detail.clone())
+            let num = t.intents[at].number
+            let title = t.intents[at].title.clone()
+            t.push_update(now, id.clone(), num, title, .InProgress, detail)
+        }
+        .Ok(())
+    })
+}
+
+/// The copies that go with something that is no longer shown.
+fn unshown_files(t: protocol.Intents, id: str, c: protocol.IntentChange) -> Vec<str> {
+    let gone: Vec<str> = []
+    if c is .Unshow { id: shown } && t.of(id) is .Some(i) { for s in i.shown { if s.id == shown && s.kind is .File { gone.push(s.target.clone()) } } }
+    gone
+}
+
+/// How things stand once a change is made.
+struct Changed {
+    /// Those that agents were at before it, and are since.
+    before: Vec<str> = []
+    after: Vec<str> = []
+    was_stopped: bool = false
+    draft: bool = false
+    holds_others: bool = false
+    gone: Vec<str> = []
+}
+
+/// What is still to be done after a change of an intent.
+@derive(Eq, Show)
+enum Follow {
+    Halt { id: str }
+    Through
+    DropChecks
+    AsksAnew
+    SendBack { words: str }
+    Land
+    WriteHome { session: str }
+    TakesOut { undo: bool }
+    LeftAsItIs
+    Remove { file: str }
+    Changed
+    TakeUp { says: str }
+}
+
+fn follows(by: protocol.Hand, id: str, c: protocol.IntentChange, now: Changed) -> Vec<Follow> {
+    let out: Vec<Follow> = [Follow.Halt { id: s.clone() } for s in now.before if !now.after.contains(s)]
+    if c is .Agree { out.push(.Through) }
+    out.push(.DropChecks)
+    if by is .Agent && c is .Text { .. } && now.draft { out.push(.AsksAnew) }
+    if c is .SendBack { text: words } { out.push(.SendBack { words: "$SENT_BACK\n\n${text.trim(words)}" }) }
+    if c is .Land { out.push(.Land) }
+    if c is .Chat { session, .. } { out.push(.WriteHome { session: session.clone() }) }
+    if c is .Out { undo } { out.push(.TakesOut { undo }) }
+    if c is .Leave { out.push(.LeftAsItIs) }
+    for file in now.gone { out.push(.Remove { file: file.clone() }) }
+    if c is .Text && now.after.contains(id) { out.push(.Changed) }
+    if c is .NotYet { text: words } && !now.holds_others { out.push(.TakeUp { says: if text.is_blank(words) { NOT_YET.clone() } else { text.trim(words).to_owned() } }) }
+    if now.was_stopped && c is .State { to: .InProgress, .. } && !now.holds_others { out.push(.TakeUp { says: RESUMED.clone() }) }
+    out
+}
+
+const RESUMED: str = "The user resumed this ticket. Continue in this checkout from where work stopped."
+
+/// What laying out comes to, before the new ones have their sessions: those go by `new-N` here.
+struct Plan {
+    t: protocol.Intents
+    lot: protocol.Lot
+    /// The sessions to be written: each with its title and the one that it stands under.
+    new: Vec<(str, str, str)> = []
+    /// Those that are called something else.
+    renames: Vec<(str, str)> = []
+    /// The intent of the session that laid it out is different.
+    goal: bool = false
+}
+
+/// Decides what is made of what the agent of `by` laid out, which `named` says its user has titled.
+/// `theirs` says whether the user has made the instructions of a session their own.
+fn planned(move t: protocol.Intents, by: str, list: Vec<protocol.Laid>, named: bool, theirs: str -> bool, now: u64) -> Plan fails { protocol.No } {
+    if t.get(by) is .None { fail protocol.No { why: "This session isn't kept, so nothing can stand under it." } }
+    // Their ids are given first, so that a refusal leaves nothing behind.
+    let n: u64 = 0
+    let lot = t.lay(by, pages_of(list), { => n += 1; "new-$n" }, now)?
+    for (id, _, _) in lot.prompts {
+        if theirs(id) {
+            let title = if t.get(id) is .Some(i) { i.title.clone() } else { "" }
+            fail protocol.No { why: "Nothing was laid out. The user has changed the instructions of \"$title\" and they are theirs now. Leave them out, and say what you would change there." }
+        }
+    }
+    let plan = Plan { t: move t, lot }
+    for new in plan.lot.added {
+        let i: protocol.Intent = if plan.t.get(new) is .Some(i) { i.to_owned() } else { protocol.Intent {} }
+        plan.new.push((new.clone(), i.title.clone(), i.parent.clone()))
+    }
+    for c in mut plan.lot.changed {
+        if c.1.id == by && named {
+            // The user gave it its title.
+            c.1.title = c.0.title.clone()
+            if plan.t.find(by) is .Some(own) { plan.t.intents[own].title = c.0.title.clone() }
+        } else if c.0.title != c.1.title { plan.renames.push((c.1.id.clone(), c.1.title.clone())) }
+        if c.1.id == by && c.0.text != c.1.text { plan.goal = true }
+    }
+    plan
+}
+
+/// The new ones have their sessions now, which are `added`.
+fn Plan.given(mut p: Plan, ids: Map<str, str>, added: Vec<str>) {
+    for i in mut p.t.intents {
+        if ids.lookup(i.id) is .Some(id) { i.id = id }
+        if ids.lookup(i.parent) is .Some(id) { i.parent = id }
+    }
+    for one in mut p.lot.prompts { if ids.lookup(one.0) is .Some(id) { one.0 = id } }
+    p.lot.added = added.clone()
+}
+
+/// What the agent hears that laid something out. `not` says what couldn't be done of it.
+fn laid_words(t: protocol.Intents, by: str, goal: bool, not: str) -> str {
+    let under = t.words_under(by)
+    let told = if goal { "The goal of this session is written down. " } else { "" }
+    told.push(if under == "" { "Nothing stands under it yet." } else { "What stands under this session now:\n\n$under" })
+    told.push(not)
+    told
+}
+
+/// Of those that were added, the ones that stay when they are taken back: one that is open, or that
+/// something else stands under. `holds` says how many sessions stand under each.
+fn still_used(t: protocol.Intents, added: Vec<str>, live: str -> bool, holds: Map<str, u64>) -> Vec<str> {
+    [id.clone() for id in added if live(id) || (holds.lookup(id) ?? 0) > t.under(id).count({ i => !i.plain })]
+}
+
+/// The instructions to be given back once a lot is taken back, the last given first. One that stays
+/// keeps what it was given, and so does one whose user changed it since. `back` are those that are as
+/// they were, and `has` says what a session has now.
+fn prompts_back(lot: protocol.Lot, back: Vec<str>, has: str -> protocol.OwnPrompt) -> Vec<(str, protocol.OwnPrompt)> {
+    let out: Vec<(str, protocol.OwnPrompt)> = []
+    let at = lot.prompts.len()
+    while at > 0 {
+        at -= 1
+        let (id, was, now) = lot.prompts[at].clone()
+        if lot.added.contains(id) || lot.changed.any({ c => c.0.id == id }) && !back.contains(id) { continue }
+        if has(id) == now { out.push((id, was)) }
+    }
+    out
+}
+
+/// What is said of taking something back.
+fn took_back(drafts: u64, stay: u64) -> str {
+    let said = "Took back ${text.plural(drafts, "draft")}"
+    if stay > 0 { said.push(". $stay ${if stay == 1 { "stays" } else { "stay" }}, since you had to do with ${if stay == 1 { "it" } else { "them" }}") }
+    said.push(".")
+    said
+}
+
+/// What someone has before their eyes once they look at a session, or no more: `looks` is what that
+/// was, and empty for nothing. Nothing where it is no different.
+fn looking(looks: str, session: str, on: bool) -> Option<str> {
+    if on { return if looks != session { .Some(session.clone()) } else { .None } }
+    if looks == session { .Some("") } else { .None }
+}
+
+/// The session of one is called something else. One that was only laid out is no more so.
+fn server.Keeper.takes_title(mut k: server.Keeper, session: str, title: str) needs { rt.World } {
+    if k.all().get(session) is .Some(i) && i.title != title {
+        k.edit(session) { mut i =>
+            i.title = title.clone()
+            i.laid = false
+        }
+    }
+}

@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 kinds=${1:-this}
-url=https://github.com/uhvesta/ycode.git
+url=$(grep -oE '"[a-z]+://[^"]*/ycode(\.git)?"' package.lock | sort -u | tr -d '"')
 rev=$(grep -A2 "\"$url\"" package.lock | sed -n 's/.*commit: "\([0-9a-f]*\)".*/\1/p' | sort -u)
 [ "$(wc -w <<< "$rev")" -eq 1 ] || { echo "package.lock doesn't name one commit of ycode." >&2; exit 1; }
 out=$PWD/build/grammars also=$PWD/build/grammars-arm64

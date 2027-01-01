@@ -3,13 +3,13 @@
 namespace server.old
 
 @derive(serde.Json)
-priv struct Old {
+struct Old {
     todo: Todo = Todo {}
     folders: std.BTreeMap<str, str> = std.BTreeMap.new()
 }
 
 @derive(serde.Json)
-priv struct Todo {
+struct Todo {
     items: Vec<Item> = []
     run: bool = false
     at_once: u64 = 0
@@ -17,7 +17,7 @@ priv struct Todo {
 }
 
 @derive(serde.Json)
-priv struct Item {
+struct Item {
     id: u64 = 0
     title: str = ""
     outcome: str = ""
@@ -37,14 +37,14 @@ priv struct Item {
 }
 
 @derive(serde.Json)
-priv struct Proposal {
+struct Proposal {
     title: str = ""
     outcome: str = ""
     items: Vec<Proposed> = []
 }
 
 @derive(serde.Json)
-priv struct Proposed {
+struct Proposed {
     title: str = ""
     outcome: str = ""
     under: Option<u64> = .None
@@ -63,9 +63,9 @@ priv fn later(e: std.sys.IoError) -> Wrong { .Now(rt.io_text(e)) }
 
 fn path(home: str) -> str { std.path.join(home, "todo.json") }
 
-/// Puts the old file away once the new one is written. An earlier version may have been used in
+/// What puts the old file away once the new one is written. An earlier version may have been used in
 /// between, so there may be one already.
-fn put_away(home: str) needs { rt.World } { if (try server.keeper.move_to_free(path(home), "old")).is_ok() { let _ = try rt.remove_file(taken(home)) } }
+fn put_away(home: str) -> Vec<agent.ToDisk> needs { rt.World } { [.Rename { from: path(home), to: server.keeper.free_name(path(home), "old") }, .Remove(taken(home))] }
 
 /// Which sessions the items get, as it is written down while they are taken over.
 @derive(serde.Json) @serde.Json(required: true)
@@ -80,8 +80,36 @@ fn taken(home: str) -> str { std.path.join(home, "todo.json.taken") }
 /// What there was in the todo tree, as intents. It fails if its file can't be read, or a session for
 /// one can't be written. What was done until then is done again the next time.
 fn taken_over(home: str) -> server.keeper.Kept needs { rt.World } fails { Wrong } {
+    let .Some(read) = read_old(home, { _ => agent.new_id() })? else { return server.keeper.Kept {} }
+    let (first, new) = sessions_of(home, read) catch { e => fail later(e) }
+    try {
+        agent.carry_out(first)?
+        for (id, changes) in new {
+            try { for change in changes { agent.carry_out(change)? } } catch { e => {
+                for (id, _) in new { let _ = try agent.drop_session(home, id) }
+                fail e
+            } }
+        }
+        for i in read.todo.items { for change in take_in(home, read, i)? { agent.carry_out(change)? } }
+        for i in read.todo.items { for change in told_about(home, read, i)? { agent.carry_out(change)? } }
+    } catch { e => fail later(e) }
+    kept_of(read)
+}
+
+/// The todo tree as it was read, and the session that each of its items gets.
+struct Reading {
+    of: u64
+    todo: Todo
+    folders: std.BTreeMap<str, str>
+    /// The planning chats of each item.
+    plans: Map<str, Vec<str>>
+    ids: std.BTreeMap<str, str>
+}
+
+/// Nothing where there is no todo tree. `named` gives the id of a session that is new, by the number of its item.
+fn read_old(home: str, named: u64 -> str) -> Option<Reading> needs { rt.World } fails { Wrong } {
     let bytes = std.sys.Fs.read(path(home)) catch { e => {
-        if e.kind is .NotFound { return server.keeper.Kept {} }
+        if e.kind is .NotFound { return .None }
         fail later(e)
     } }
     let old = serde.decode<Old>(std.text.from_utf8_lossy(bytes)) catch { e => fail Wrong.Damaged(serde.text(e)) }
@@ -96,31 +124,55 @@ fn taken_over(home: str) -> server.keeper.Kept needs { rt.World } fails { Wrong 
         all.push(s.id.clone())
         plans.insert("$n", all)
     }
-    let ids = sessions_of(home, of, t.items, old.folders, plans) catch { e => fail later(e) }
+    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if agent.text_of_file(taken(home)) is .Some(text) { if (try serde.decode<Taken>(text)) is .Ok(before) && before.of == of { ids = before.ids.clone() } }
     for i in t.items {
         let key = "${i.id}"
-        take_in(home, i, old.folders.get_cloned(key), ids.get_cloned(key) ?? "", plans.remove(key) ?? []) catch { e => fail later(e) }
+        if ids.contains(key) { continue }
+        let works = agent.load_session(home, i.session) is .Some(_)
+        let its = session_for(i, works, plans.lookup(key) ?? []) ?? named(i.id)
+        ids.insert(key, its)
     }
-    let all: Vec<protocol.Intent> = []
-    for i in t.items {
-        let id = ids.get_cloned("${i.id}") ?? ""
-        let parent = if i.parent == 0 { from_chat(home, i.chat) } else { ids.get_cloned("${i.parent}") ?? "" }
-        let about = agent.read_about(home, id) catch { e => fail later(e) }
-        about.parent = if parent == "" { "-" } else { parent }
-        // It said what it is about when it was attached.
-        for l in i.links { let _ = try about.apply(.Attach { target: l.target.clone() }, agent.now_ms(), { _ => "" }) }
-        if i.stage == "dropped" { let _ = try about.apply(.Stand { standing: .Archived }, agent.now_ms(), { _ => "" }) }
-        agent.save_about(home, id, about) catch { e => fail later(e) }
-        all.push(protocol.Intent {
-            id, text: i.outcome.clone(), draft: i.draft, stage: if i.stage == "done" { .Done } else if i.stage == "needs_you" { .NeedsYou } else { .Open },
-            why: i.why.clone(), steps: i.steps.clone(), from: ids.get_cloned("${i.from}") ?? "", made: i.made, ended: i.ended,
-        })
+    .Some(Reading { of, todo: t, folders: old.folders, plans, ids })
+}
+
+/// What writes down which session each item gets, which comes first, and what then makes each session
+/// that isn't there yet.
+fn sessions_of(home: str, read: Reading) -> (agent.ToDisk, Vec<(str, Vec<agent.ToDisk>)>) needs { rt.World } fails { std.sys.IoError } {
+    let new: Vec<(str, Vec<agent.ToDisk>)> = []
+    for i in read.todo.items {
+        let id = read.ids.get_cloned("${i.id}") ?? ""
+        if agent.load_session(home, id) is .Some(_) { continue }
+        new.push((id.clone(), agent.session_written(home, id, i.title, read.folders.get_cloned("${i.id}") ?? "", server.HEARS)?))
     }
-    server.keeper.Kept { all: protocol.Intents { intents: all, run: t.run, at_once: t.at_once, paused: t.paused.clone() } }
+    (.Whole { path: taken(home), text: serde.encode(Taken { of: read.of, ids: read.ids.clone() }) }, new)
+}
+
+/// What there was in the todo tree, once the sessions say it.
+fn kept_of(read: Reading) -> server.keeper.Kept {
+    let t = read.todo.clone()
+    server.keeper.Kept { all: protocol.Intents { intents: [intent_of(i, read.ids) for i in t.items], run: t.run, at_once: t.at_once, paused: t.paused.clone() } }
+}
+
+/// Says in what is kept about the session of an item what the item had beside its words. `parent` is
+/// the session that it stands under, or empty.
+fn tell_about(mut about: protocol.About, i: Item, parent: str, now: u64) {
+    about.parent = if parent == "" { "-" } else { parent.clone() }
+    // It said what it is about when it was attached.
+    for l in i.links { let _ = try about.apply(.Attach { target: l.target.clone() }, now, { _ => "" }) }
+    if i.stage == "dropped" { let _ = try about.apply(.Stand { standing: .Archived }, now, { _ => "" }) }
+}
+
+/// An item as the intent of its session. `ids` has the session of each item by its number.
+fn intent_of(i: Item, ids: std.BTreeMap<str, str>) -> protocol.Intent {
+    protocol.Intent {
+        id: ids.get_cloned("${i.id}") ?? "", text: i.outcome.clone(), draft: i.draft, stage: if i.stage == "done" { .Done } else if i.stage == "needs_you" { .NeedsYou } else { .Open },
+        why: i.why.clone(), steps: i.steps.clone(), from: ids.get_cloned("${i.from}") ?? "", made: i.made, ended: i.ended,
+    }
 }
 
 /// What a planning chat proposed and nobody took yet becomes drafts, as anything else is.
-priv fn with_proposals(mut t: Todo) needs { std.sys.Clock } {
+fn with_proposals(mut t: Todo) needs { std.sys.Clock } {
     let last: u64 = 0
     for i in t.items { last = std.num.max(last, i.id) }
     let new: Vec<Item> = []
@@ -139,46 +191,42 @@ priv fn with_proposals(mut t: Todo) needs { std.sys.Clock } {
     t.items.append_move(new)
 }
 
-/// The session of each item: the one that works on it, or else its planning chat, or a new one. Which
-/// that is stands written before any is made, so that no item gets two if this is cut off.
-priv fn sessions_of(home: str, of: u64, items: Vec<Item>, folders: std.BTreeMap<str, str>, plans: Map<str, Vec<str>>) -> std.BTreeMap<str, str> needs { rt.World } fails { std.sys.IoError } {
-    let ids: std.BTreeMap<str, str> = std.BTreeMap.new()
-    if agent.text_of_file(taken(home)) is .Some(t) { if (try serde.decode<Taken>(t)) is .Ok(t) && t.of == of { ids = t.ids.clone() } }
-    for i in items {
-        let key = "${i.id}"
-        if ids.contains(key) { continue }
-        let plan = plans.lookup(key) ?? []
-        ids.insert(key, if agent.load_session(home, i.session) is .Some(_) { i.session.clone() } else if !plan.is_empty() { plan[0].clone() } else { agent.new_id() })
-    }
-    agent.write_whole(taken(home), serde.encode(Taken { of, ids: ids.clone() }))?
-    let new: Vec<(str, u64)> = []
-    for at in 0..items.len() {
-        let id = ids.get_cloned("${items[at].id}") ?? ""
-        if agent.load_session(home, id) is .None { new.push((id, at)) }
-    }
-    for (id, at) in new {
-        agent.write_session_as(home, id, items[at].title, folders.get_cloned("${items[at].id}") ?? "", server.HEARS) catch { e => {
-            for (id, _) in new { let _ = try agent.drop_session(home, id) }
-            fail e
-        } }
-    }
-    ids
+/// The session that an item gets of those that there are: the one that works on it, if that is there,
+/// or else the first of its planning chats.
+fn session_for(i: Item, works: bool, plans: Vec<str>) -> Option<str> {
+    if works { return .Some(i.session.clone()) }
+    if plans.is_empty() { .None } else { .Some(plans[0].clone()) }
 }
 
-/// Makes `id` the session of an item. The chats that it was planned in stand beside that.
-priv fn take_in(home: str, i: Item, folder: Option<str>, id: str, plans: Vec<str>) needs { rt.World } fails { std.sys.IoError } {
-    let planned = plans.contains(id)
-    agent.edit_session(home, id, { mut s =>
-        s.origin = agent.Origin {}
-        // A planning chat was in the folder of the session that the item came from, and work is
-        // done in one of its own, which is made if there is none yet.
-        if planned { s.cwd = (folder ?? "").clone() }
-        if i.title != "" {
-            s.title = i.title.clone()
-            s.named = true
-        }
-    })?
-    for p in plans { if p != id { agent.put_beside(home, p, id)? } }
+/// Changes the record of the session of an item to say what the item was.
+fn as_item(mut s: agent.SessionInfo, title: str, folder: Option<str>, planned: bool) {
+    s.origin = agent.Origin {}
+    // A planning chat was in the folder of the session that the item came from, and work is
+    // done in one of its own, which is made if there is none yet.
+    if planned { s.cwd = (folder ?? "").clone() }
+    if title != "" {
+        s.title = title.clone()
+        s.named = true
+    }
+}
+
+/// What makes a session that of its item. The chats that it was planned in stand beside that.
+fn take_in(home: str, read: Reading, i: Item) -> Vec<agent.ToDisk> needs { rt.World } fails { std.sys.IoError } {
+    let key = "${i.id}"
+    let id = read.ids.get_cloned(key) ?? ""
+    let plans = read.plans.lookup(key) ?? []
+    let changes = agent.session_edited(home, id, { mut s => as_item(mut s, i.title, read.folders.get_cloned(key), plans.contains(id)) })?
+    for p in plans { if p != id { changes.append_move(agent.beside_put(home, p, id)?) } }
+    changes
+}
+
+/// What writes down beside the session of an item what the item had beside its words.
+fn told_about(home: str, read: Reading, i: Item) -> Vec<agent.ToDisk> needs { rt.World } fails { std.sys.IoError } {
+    let id = read.ids.get_cloned("${i.id}") ?? ""
+    let parent = if i.parent == 0 { from_chat(home, i.chat) } else { read.ids.get_cloned("${i.parent}") ?? "" }
+    let about = agent.read_about(home, id)?
+    tell_about(mut about, i, parent, agent.now_ms())
+    agent.saving_about(home, id, about)?
 }
 
 /// The session that an item came from, if that is still there.

@@ -1,0 +1,107 @@
+/// A chat beside a session as its agent has it: what it hears of that session, and what it may do.
+namespace agent.sides
+
+priv const ASIDE: str = "This is a chat beside"
+
+/// The saved chat `aside` beside the session `main`, of which this was said, and with `more` of the
+/// same session kept.
+fn disk(said: str, more: Vec<(str, str)>) -> [u8; 65536] {
+    let d = agent.stage.files([("permissions", serde.string("ask"))])
+    let main = agent.session_dir(agent.stage.HOME, "main")
+    let aside = agent.session_dir(agent.stage.HOME, "aside")
+    d.put(std.path.join(main, "session.json"), serde.encode(agent.SessionInfo { id: "main", title: "count, please", cwd: agent.stage.WORK }))
+    d.put(std.path.join(aside, "session.json"), serde.encode(agent.SessionInfo { id: "aside", cwd: agent.stage.WORK, origin: agent.Origin { from: "main", how: "side" } }))
+    d.put(std.path.join(aside, "said.md"), said.clone())
+    for (name, what) in more { d.put(std.path.join(main, name), what.clone()) }
+    d.all
+}
+
+fn open(script: agent.mock.Script) -> agent.stage.Stage needs { rt.World } { agent.stage.open_with(script, agent.Start { resume: "aside", ..agent.stage.begin() }) }
+
+/// All that the model got in its last request.
+fn got(st: agent.stage.Stage) -> str { serde.encode(st.model.asked[st.model.asked.len() - 1]) }
+
+fn times(all: str, part: str) -> u64 { all.split(part).len() - 1 }
+
+test "a chat beside a session reads the end of it, and can look up the rest without a question" {
+    let said = "## You\n\ncount, please\n\n${std.text.join([("$i".clone()) for i in 1..6000], "\n")}\nCounted to 6000.\n"
+    let path = std.path.join(agent.session_dir(agent.stage.HOME, "aside"), "said.md")
+    let look = "grep -c 2999 $path"
+    provide { rt.Still, rt.Holds(disk(said, [])) } {
+        let st = open(agent.mock.Script.new([agent.mock.says("It counted."), agent.mock.bash(look), agent.mock.says("Looked.")]))
+        st.prints(look, "1\n")
+        st.turn("what did it do?")
+        let first = st.model.last("user")
+        assert first.contains(ASIDE) && first.contains("Counted to 6000.") && first.contains(path)
+        assert !first.contains("2999") && first.len() < 4500 && first.len() < said.len()
+        st.turn("was 2999 there?")
+        assert !st.saw { e => e is .Permission { .. } }
+        assert st.done == [look.clone()] && st.model.last("tool").contains("1")
+    }
+}
+
+test "a chat beside a session is told once where it is, and hears how much was said since" {
+    let left = provide { rt.Still, rt.Holds(disk("one\n", [])) } {
+        let st = open(agent.mock.Script.new([agent.mock.says("It counted."), agent.mock.says("Again.")]))
+        st.turn("what did it do?")
+        st.close()
+    }
+    let d = left.files([("permissions", serde.string("ask"))])
+    d.put(std.path.join(agent.session_dir(agent.stage.HOME, "aside"), "said.md"), "one\ntwo\nthree\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = left.open()
+        st.turn("and now?")
+        let all = got(st)
+        assert times(all, ASIDE) == 1 && all.contains(" lines now.") && all.contains("what did it do?")
+    }
+}
+
+test "what is forbidden in the session doesnt run in a chat beside it, and asks no less than it" {
+    let deny = protocol.Rule { verdict: .Deny, rule: "bash(touch:*)", keep: .Session }
+    provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+        for forbidden in [true, false] {
+            let rules: Vec<protocol.Rule> = []
+            if forbidden { rules.push(deny.clone()) }
+            let bounds = agent.Bounds { permissions: .All, rules }
+            let script = agent.mock.Script.new([agent.mock.bash("touch made"), agent.mock.says("Tried.")])
+            let st = agent.stage.open_with(script, agent.Start { maker: "main", side: "side", bounds: .Some(bounds), ..agent.stage.begin() })
+            st.turn("make it")
+            assert st.done.len() == (if forbidden { 0 } else { 1 })
+            // They stay that session's.
+            let left = st.close()
+            let d = left.files([])
+            provide { rt.Still, rt.Holds(d.all) } {
+                assert agent.load_session(agent.stage.HOME, left.id) is .Some(kept) && kept.rules.is_empty()
+            }
+        }
+        let most = agent.Bounds { permissions: .Ask }
+        let st = agent.stage.open_with(agent.mock.Script.new([]), agent.Start { maker: "main", side: "side", bounds: .Some(most), ..agent.stage.begin() })
+        assert st.core.permissions == .Ask
+    }
+}
+
+test "the chat that works out an intent goes on from what its user made of it by hand" {
+    let intent = serde.encode(serde.obj([("draft", serde.string("What: bills for MY shops\nDone when: they print"))]))
+    let d = agent.stage.files([])
+    d.put(std.path.join(agent.session_dir(agent.stage.HOME, "main"), "intent.json"), intent)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open_with(agent.mock.Script.new([agent.mock.says("Fine.")]), agent.Start { maker: "main", side: "intent", ..agent.stage.begin() })
+        st.turn("I changed it")
+        let all = st.model.last("user")
+        assert all.contains("bills for MY shops") && all.contains("by the user's hand")
+    }
+}
+
+test "the draft stays when the model fails in the chat that works out an intent" {
+    provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+        let said = "Is this it?\n\n```intent\nWhat: bills for shops\nDone when: they print\n```"
+        let st = agent.stage.open_with(agent.mock.Script.new([agent.mock.says(said), agent.mock.Say.fails_with(400, "no such thing")]), agent.Start { maker: "main", side: "intent", ..agent.stage.begin() })
+        st.turn("bills, I think")
+        st.turn("and?")
+        assert st.errors().len() == 1
+        // Nothing takes the draft back: it went to the session once, and nothing after it.
+        let drafts: Vec<str> = []
+        for h in st.seen { if h.event is .Intent { draft, .. } { drafts.push(draft.clone()) } }
+        assert drafts == ["What: bills for shops\nDone when: they print"]
+    }
+}

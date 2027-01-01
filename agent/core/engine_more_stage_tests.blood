@@ -1,0 +1,421 @@
+/// Limits, summaries and questions on the side, with a scripted model and the runtime played by
+/// [[agent.mock.Mock]].
+namespace agent.engine_more.stage
+
+priv fn disk(settings: Vec<(str, std.json.Value)>) -> [u8; 65536] { agent.stage.files(settings).all }
+
+/// How the runtime asks for a summary, and what it gets.
+priv fn summarizing(rest: Vec<agent.mock.Say>) -> agent.mock.Script {
+    agent.mock.Script.new(rest).when("KEEP-THIS", [agent.mock.says("<summary>They counted a lot. KEPT</summary>")])
+}
+
+/// What `seq 1 n` writes.
+priv fn counted(n: u64) -> str {
+    let out = ""
+    for i in 1..n + 1 { out.push("$i\n") }
+    out
+}
+
+priv fn keep_count() -> (str, std.json.Value) { ("compact_keep", serde.string("KEEP-THIS: the count")) }
+
+priv fn at_10k() -> (str, std.json.Value) { ("compact_at", serde.string("10k")) }
+
+/// The same home with no project folder in it.
+priv fn without_work(more: Vec<(str, str)>) -> rt.Files {
+    let d = rt.Files.new()
+    let provider = serde.obj([("type", serde.string("openai")), ("base_url", serde.string("http://127.0.0.1:1/v1")), ("wire_api", serde.string("completions")), ("api_key_env", serde.string("SCRIPTED_KEY"))])
+    d.put("${agent.stage.HOME}/config.json", serde.encode(serde.obj([("model", serde.string("scripted")), ("runtime", serde.string("/w/runtime")), ("provider", provider), ("permissions", serde.string("all"))])))
+    d.program("/w/runtime", "")
+    for (at, what) in more { d.put(at, what) }
+    d
+}
+
+priv fn compactions(st: agent.stage.Stage) -> u64 { st.count { e => e is .Pill { place, .. } && place is .Some(_) } }
+
+priv fn last_messages(st: agent.stage.Stage) -> str { serde.encode(st.model.asked[st.model.asked.len() - 1].under("messages")) }
+
+test "a limit of ones own summarizes before the next message" {
+    provide { rt.Still, rt.Holds(disk([at_10k(), keep_count()])) } {
+        let st = agent.stage.open(summarizing([agent.mock.bash("seq 1 6000"), agent.mock.says("Counted."), agent.mock.says("Next."), agent.mock.says("Third.")]))
+        st.prints("seq 1 6000", counted(6000))
+        st.turn("count")
+        assert compactions(st) == 0
+        st.turn("and now?")
+        assert compactions(st) == 1
+        let last = st.last_asked()
+        assert last.contains("KEPT") && last.contains("and now?") && !last.contains("2999")
+        // Not again while there is room.
+        st.turn("and then?")
+        assert compactions(st) == 1
+    }
+}
+
+test "a session that is resumed past its limit is summarized first" {
+    let left = provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(summarizing([agent.mock.bash("seq 1 6000"), agent.mock.says("Counted."), agent.mock.says("Back.")]))
+        st.prints("seq 1 6000", counted(6000))
+        st.turn("count")
+        assert compactions(st) == 0
+        st.close()
+    }
+    provide { rt.Still, rt.Holds(left.files([("compact_rules", serde.texts([">100k: 10k"])), keep_count()]).all) } {
+        let st = left.open()
+        st.turn("go on")
+        assert compactions(st) == 1
+        let last = st.last_asked()
+        assert last.contains("KEPT") && last.contains("go on") && !last.contains("2999")
+    }
+}
+
+test "a smaller model brings its own limit" {
+    provide { rt.Still, rt.Holds(disk([("compact_rules", serde.texts(["small*: 10k", "scripted: 90%"])), keep_count()])) } {
+        let st = agent.stage.open(summarizing([agent.mock.bash("seq 1 6000"), agent.mock.says("Counted."), agent.mock.says("Small."), agent.mock.says("Large again.")]))
+        st.prints("seq 1 6000", counted(6000))
+        st.turn("count")
+        st.turn("more")
+        assert compactions(st) == 0
+        st.tell(.Model { id: "small-one", effort: "" })
+        let _ = st.until { e => e is .ModelChanged { .. } }
+        st.turn("with this one")
+        assert compactions(st) == 1
+        st.tell(.Model { id: "scripted", effort: "" })
+        let _ = st.until { e => e is .ModelChanged { .. } }
+        let e = st.until { e => e is .Usage { .. } }
+        assert e is .Usage { compact_at, .. } && compact_at == 115_200
+        st.turn("and back")
+        assert compactions(st) == 1
+    }
+}
+
+test "a long turn is summarized on the way" {
+    provide { rt.Still, rt.Holds(disk([at_10k(), keep_count()])) } {
+        let st = agent.stage.open(summarizing([agent.mock.bash("seq 1 6000"), agent.mock.bash("echo after"), agent.mock.says("Done.")]))
+        st.prints("seq 1 6000", counted(6000))
+        st.prints("echo after", "after\n")
+        st.turn("count")
+        assert compactions(st) == 1
+        let last = st.last_asked()
+        assert last.contains("KEPT") && !last.contains("2999")
+        assert st.told().contains("after\\nexit 0")
+    }
+}
+
+test "a question on the side leaves no trace" {
+    provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Hello."), agent.mock.says("Because."), agent.mock.says("Bye.")]))
+        st.turn("hello")
+        st.tell(.Btw { text: "why though?" })
+        assert st.until({ e => e is .Aside { .. } }) == protocol.Event.Aside { question: "why though?", answer: "Because." }
+        st.turn("bye")
+        assert !st.last_asked().contains("why though?")
+    }
+}
+
+test "what fills the context" {
+    let d = agent.stage.files([])
+    d.put("${agent.stage.HOME}/AGENTS.md", "Be kind.")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Hello.")]))
+        st.tell(.Intent { to: .Pin, text: "A program that greets." })
+        st.turn("hello")
+        st.tell(.Context)
+        let e = st.until { e => e is .Context { .. } }
+        let .Context { parts, loaded, limit, compact_at, .. } = e else { assert false; return }
+        assert limit == 128_000 && compact_at == 102_400
+        assert std.text.join(parts.map({ p => p.name.clone() }), "|") == "system prompt|tools|conversation"
+        assert std.text.join(loaded.map({ p => p.name.clone() }), "|") == "the prompt of profile \"full\"|folder and system|2 skills|~/home/AGENTS.md|the tool bash|the tool read|the tool edit|the tool write|the tool agent|the tool ask|the pinned intent"
+    }
+}
+
+test "a part is put aside where it stood" {
+    let script = agent.mock.Script.new([agent.mock.says("One."), agent.mock.bash("seq 1 3000"), agent.mock.says("Counted."), agent.mock.says("Three."), agent.mock.says("Four.")])
+        .when("Summarize only the part", [agent.mock.says("It counted.")]).when("Summarize this conversation", [agent.mock.says("All of it.")])
+    provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(script)
+        st.prints("seq 1 3000", counted(3000))
+        for t in ["first", "second", "third"] { st.turn(t) }
+        st.tell(.Compact { focus: "", with: "", label: "", from: "", to: "", show: true })
+        assert st.until({ e => e is .Draft { .. } }) == protocol.Event.Draft { text: "All of it." }
+        let list = st.points()
+        st.tell(.Compact { focus: "the numbers", with: "", label: "", from: list[1].id.clone(), to: list[2].id.clone(), show: false })
+        let e = st.until { e => e is .Pill { .. } }
+        let .Pill { label, place, .. } = e else { assert false; return }
+        assert place is .Some(p) && p.0 == 1 && p.1 == 1
+        assert label == "second"
+        st.turn("fourth")
+        let last = last_messages(st)
+        let (first, counted, third) = (last.find("first") ?? 0, last.find("It counted.") ?? 0, last.find("third") ?? 0)
+        assert first > 0 && first < counted && counted < third
+        assert !last.contains("2999")
+    }
+}
+
+/// The list of sessions goes by when something was done in them, and looking is nothing.
+test "a session that is only looked at isnt used" {
+    let first: u64 = 1_800_000_000_000
+    let left = provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+        provide { agent.stage.Wall.At(first) } {
+            let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("One."), agent.mock.says("Two.")]))
+            st.turn("count")
+            st.close()
+        }
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let was = (agent.load_session(agent.stage.HOME, left.id) ?? agent.SessionInfo {}).used
+        assert was == first
+        provide { agent.stage.Wall.At(first + 60_000) } {
+            let again = left.open()
+            let looked = again.close()
+            assert written(looked).used == was
+            let st = left.open()
+            st.turn("go on")
+            assert written(st.close()).used > was
+        }
+    }
+}
+
+/// What is written down of a session that was closed.
+priv fn written(left: agent.stage.Left) -> agent.SessionInfo {
+    for (name, what) in left.files { if name == "session.json" { return serde.from_value(serde.parse(what) catch { _ => serde.none() }) ?? agent.SessionInfo {} } }
+    agent.SessionInfo {}
+}
+
+priv fn kept(mut d: rt.Files, id: str, from: str, how: str) {
+    d.put("${agent.session_dir(agent.stage.HOME, id)}/session.json", serde.encode(agent.SessionInfo { id: id.clone(), cwd: agent.stage.WORK, origin: agent.Origin { from: from.clone(), how: how.clone() } }))
+}
+
+test "a deleted session is gone, with what stands beside it, and one that there isnt is told of" {
+    let d = agent.stage.files([])
+    kept(mut d, "main", "", "")
+    kept(mut d, "aside", "main", "intent")
+    kept(mut d, "child", "main", agent.HANDED)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let home = agent.stage.HOME
+        let all = agent.deleted_with(home, ["main", "nope"])
+        assert all == ["main", "nope", "aside"]
+        assert agent.deleted_here(home, "main", .Some(.Ok(()))) == ""
+        assert agent.deleted_here(home, "nope", .None) != ""
+        // One that the runtime doesn't know any more is as good as deleted, and any other stays.
+        assert agent.deleted_here(home, "aside", .Some(.Err("Session Not Found"))) == ""
+        assert agent.deleted_here(home, "child", .Some(.Err("it is busy"))) == "it is busy"
+    }
+}
+
+test "a session follows a named agent" {
+    let pirate = "---\nname: pirate\ndescription: d\nmodel: other-1\n---\nTalk like a pirate."
+    let d = agent.stage.files([])
+    d.put("${agent.stage.HOME}/agents/pirate.md", pirate)
+    let left = provide { rt.Still, rt.Holds(d.all) } {
+        let why = match try agent.begun_on(agent.Start { agent: "ninja", ..agent.stage.begin() }, "here") { .Ok(_) => "it starts", .Err(e) => e.why }
+        assert why == "There is no agent ninja here. There are: pirate."
+        let st = agent.stage.open_with(agent.mock.Script.new([agent.mock.says("Aye."), agent.mock.says("Still.")]), agent.Start { agent: "pirate", ..agent.stage.begin() })
+        st.turn("hello")
+        st.close()
+    }
+    let again = left.files([])
+    again.put("${agent.stage.HOME}/agents/pirate.md", pirate)
+    provide { rt.Still, rt.Holds(again.all) } {
+        let st = left.open()
+        st.turn("and now?")
+        assert st.model.asked.len() == 2
+        for asked in st.model.asked {
+            assert asked.text("model") == "other-1"
+            assert serde.items_of(asked.under("messages"))[0].text("content").ends_with("Talk like a pirate.")
+        }
+    }
+}
+
+/// A red square, 8 by 8, the same as in testkit.
+const DOT: [u8; 75] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8, 8, 2, 0, 0, 0, 75, 109, 41, 220, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248,
+    207, 192, 128, 21, 97, 23, 29, 180, 18, 0, 40, 255, 63, 193, 110, 236, 223, 97, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+]
+
+priv fn pictures(asked: std.json.Value) -> u64 { serde.encode(asked).split("data:image/png;base64,iVBOR").len() - 1 }
+
+test "a picture goes along, and a damaged one is told of" {
+    let whole = agent.stage.files([])
+    whole.put_bytes("${agent.stage.WORK}/dot.png", DOT)
+    let damaged = agent.stage.files([])
+    damaged.put_bytes("${agent.stage.WORK}/dot.png", DOT[0..50])
+    let st = provide { rt.Still, rt.Holds(whole.all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("a dot")]))
+        st.turn("what is in @dot.png and @gone.png?")
+        assert st.told().contains("gone.png, so only its name was sent")
+        assert pictures(st.model.asked[0]) == 1
+        move st
+    }
+    // By the next message it is damaged.
+    provide { rt.Still, rt.Holds(damaged.all) } {
+        st.turn("and in @dot.png now?")
+        assert st.told().contains("dot.png is damaged")
+        assert pictures(st.model.asked[1]) == 1
+    }
+}
+
+test "the model looks at a picture by naming it" {
+    let d = agent.stage.files([])
+    d.put_bytes("${agent.stage.WORK}/dot.png", DOT)
+    provide { rt.Still, rt.Holds(d.all) } {
+        let command = "echo a shot; echo image:dot.png; echo image:gone.png"
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash(command), agent.mock.says("a dot")]))
+        st.prints(command, "a shot\nimage:dot.png\nimage:gone.png\n")
+        st.turn("look at it")
+        assert pictures(st.model.asked[1]) == 1
+    }
+}
+
+test "a session is forked while it works" {
+    let half = "echo half; sleep 3; echo whole"
+    let (left, st) = provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Noted."), agent.mock.bash(half), agent.mock.says("All done."), agent.mock.says("I am the copy.")]))
+        st.runs(half, agent.stage.Ran { out: "half\nwhole\n", ms: 3000 })
+        st.turn("the word is plum")
+        st.say("go")
+        let _ = st.until { e => e is .ToolOutput { .. } }
+        st.tell(.Fork { at: "" })
+        let (to, _) = st.moved()
+        let left = st.copy_named(to)
+        st.idle()
+        let told = st.told()
+        assert told.contains("whole") && told.contains("All done.")
+        (left, move st)
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let copy = left.open()
+        let before = left.model.asked.len()
+        copy.rest()
+        assert !copy.told().contains("wasn't finished")
+        // The copy asks for nothing.
+        assert st.model.asked.len() == 3 && copy.model.asked.len() == before
+        copy.turn("which word?")
+        let asked = copy.last_asked()
+        assert asked.contains("plum") && asked.contains("which word?")
+        assert !asked.contains("All done.")
+    }
+}
+
+test "a folder that is gone is told of before the model is asked" {
+    let there = disk([])
+    let st = provide { rt.Still, rt.Holds(there) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("One."), agent.mock.says("Two.")]))
+        st.turn("first")
+        move st
+    }
+    provide { rt.Still, rt.Holds(without_work([]).all) } {
+        st.say("second")
+        let _ = st.until { e => e is .Error { text: t, .. } && t.contains("work is gone") }
+        st.tell(.Retry)
+        let _ = st.until { e => e is .Error { text: t, .. } && t.contains("work is gone") }
+        assert st.model.asked.len() == 1
+    }
+    provide { rt.Still, rt.Holds(there) } {
+        st.tell(.Retry)
+        st.answer("Two.")
+        assert st.model.last("user").contains("second")
+    }
+}
+
+/// One that can't be entered reads as one that is gone, as for root on a real disk.
+test "what was said is there where the folder cant be entered" {
+    let left = provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("One."), agent.mock.says("Two.")]))
+        st.turn("first")
+        st.close()
+    }
+    let closed = without_work([("${agent.stage.HOME}/sessions/${left.id}/$name", what.clone()) for (name, what) in left.files])
+    let st = provide { rt.Still, rt.Holds(closed.all) } {
+        let st = left.open()
+        st.rest()
+        assert st.saw { e => e == protocol.Event.Answer { text: "One." } }
+        assert st.saw { e => e is .Note { text: t } && t.contains("What was said is here") }
+        st.say("second")
+        let _ = st.until { e => e is .Error { text: t, .. } && t.contains("nothing was sent") }
+        assert st.model.asked.len() == 1
+        move st
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        st.tell(.Retry)
+        st.answer("Two.")
+    }
+}
+
+/// The part that was read stands there once, before the note, and before what came next.
+priv fn shows_the_part(st: agent.stage.Stage) {
+    let at: Vec<u64> = []
+    for i in 0..st.seen.len() { if st.seen[i].event is .Answer { text: t } && t.starts_with("The first part of it.") { at.push(i) } }
+    assert at.len() == 1
+    assert st.seen[at[0] + 1].event is .Note { text: t } && t == "Stopped."
+    for i in 0..at[0] { if st.seen[i].event is .User { text: t } { assert t != "go on" } }
+}
+
+test "the part of an answer that was stopped is kept" {
+    let long = agent.mock.says("The first part of it. </answer> And then the rest, which nobody ever reads.")
+    let (left, copy) = provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(agent.mock.Script.new([long, agent.mock.says("Fine."), agent.mock.says("Copied.")]))
+        st.say("tell me")
+        let read = ""
+        while !read.contains("And") {
+            let e = st.until { e => e is .Delta { .. } }
+            if e is .Delta { text: t } { read.push(t) }
+        }
+        st.tell(.Abort)
+        let _ = st.until { e => e is .Idle { .. } }
+        st.tell(.Fork { at: "" })
+        let (to, _) = st.moved()
+        let copy = st.copy_named(to)
+        (st.close(), copy)
+    }
+    let left = provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        st.rest()
+        shows_the_part(st)
+        st.turn("go on")
+        let said = st.model.last("user")
+        assert said.contains("go on") && said.contains("stopped your last answer")
+        assert said.split("The first part of it.").len() == 2
+        assert !said.contains("nobody ever reads")
+        st.close()
+    }
+    provide { rt.Still, rt.Holds(left.files([]).all) } {
+        let st = left.open()
+        st.rest()
+        shows_the_part(st)
+    }
+    provide { rt.Still, rt.Holds(copy.files([]).all) } {
+        let st = copy.open()
+        st.rest()
+        shows_the_part(st)
+        st.turn("and you?")
+        assert st.model.last("user").contains("The first part of it.")
+    }
+}
+
+/// The runtime refuses a name with quotes, and most titles are what was said first.
+test "a session with quotes in its title is copied like any other" {
+    provide { rt.Still, rt.Holds(disk([])) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("a"), agent.mock.says("b")]))
+        st.turn("Why does \"npm\ttest\" fail?")
+        st.turn("two")
+        let at = st.points()[1].id.clone()
+        for c in [protocol.Command.Fork { at: "" }, .Rewind { at, talk: true, files: false, mine: false }] {
+            st.tell(c)
+            let e = st.until { e => e is .Moved { .. } || e is .Error { .. } }
+            assert e is .Moved { .. }
+        }
+    }
+}
+
+/// A runtime that may sign in runs `gh` before it answers, and one that may not runs none ("taped:
+/// with a provider of the users own the runtime looks for no github sign in").
+test "with a provider of the users own nobody looks for a github sign in" {
+    for (more, looks) in [([("permissions", serde.string("all"))], false), ([("provider", .Null)], true)] {
+        let d = agent.stage.files(more.to_vec())
+        provide { rt.Still, rt.Holds(d.all) } {
+            let b = match try agent.begun_on(agent.stage.begin(), "here") { .Ok(b) => move b, .Err(e) => { assert e.why == ""; return } }
+            assert b.on.signs_in == looks
+            let (args, _) = agent.started_with(b.on.env, .None, b.on.signs_in)
+            assert args.contains("--no-auto-login") != looks
+        }
+    }
+}

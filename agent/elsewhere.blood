@@ -293,68 +293,106 @@ pub fn agent.is_foreign(env: Map<str, str>, home: str, id: str) -> bool needs { 
     is_name(id) && agent.load_session(home, id) is .None && read(kept_in(env), id, agent.neighbour.folder(env, home) ?? "") is .Some(_)
 }
 
-/// Copies a session of Copilot CLI, and gives the id under which bloodcode has it from then on.
-pub fn agent.copy_foreign(env: Map<str, str>, home: str, id: str) -> str needs { rt.Disk, std.sys.Clock, std.sys.Random } fails { agent.CantCopy } {
+/// The chat `id` and the folder that it has, if it can be gone on with.
+fn copyable(env: Map<str, str>, home: str, id: str) -> (agent.Foreign, Option<str>) needs { std.sys.Fs } fails { agent.CantCopy } {
     if !is_name(id) { fail .None(id.clone()) }
     let all = kept_in(env)
-    let neighbour = agent.neighbour.folder(env, home) ?? ""
-    let of = read(all, id, neighbour) ?? fail .None(id.clone())
+    let of = read(all, id, agent.neighbour.folder(env, home) ?? "") ?? fail .None(id.clone())
     let (from, _) = files_of(all, id) ?? fail .None(id.clone())
     let (first, _) = beginning(of.file, false) ?? fail .Broken
     if first.under("data").num("version") > FORMAT { fail .Newer(id.clone()) }
+    (of, from)
+}
+
+/// Copies a session of Copilot CLI, and gives the id under which bloodcode has it from then on.
+pub fn agent.copy_foreign(env: Map<str, str>, home: str, id: str) -> str needs { rt.Disk, std.sys.Clock, std.sys.Random } fails { agent.CantCopy } {
+    agent.copy_foreign_record(env, home, id)?.id
+}
+
+/// The same, and gives the whole record that was written of the copy.
+pub fn agent.copy_foreign_record(env: Map<str, str>, home: str, id: str) -> agent.SessionInfo needs { rt.Disk, std.sys.Clock, std.sys.Random } fails { agent.CantCopy } {
+    let (of, from) = copyable(env, home, id)?
+    let all = kept_in(env)
+    let neighbour = agent.neighbour.folder(env, home) ?? ""
     let new = agent.new_id()
     let to = std.path.join(all, new)
     let copied = try copy_all(home, neighbour, of, from, to, new)
-    if copied is .Err(why) {
-        // It was made here a moment ago.
-        let _ = try std.sys.Fs.remove_tree(to)
-        fail why
+    match copied {
+        .Ok(kept) => kept
+        .Err(why) => {
+            // It was made here a moment ago.
+            let _ = try std.sys.Fs.remove_tree(to)
+            fail why
+        }
     }
-    new
 }
 
-priv fn copy_all(home: str, neighbour: str, of: agent.Foreign, from: Option<str>, to: str, new: str) needs { rt.Disk, std.sys.Clock } fails { agent.CantCopy } {
+priv fn copy_all(home: str, neighbour: str, of: agent.Foreign, from: Option<str>, to: str, new: str) -> agent.SessionInfo needs { rt.Disk, std.sys.Clock } fails { agent.CantCopy } {
     try {
         if from is .Some(from) { copy_dir(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))? } else { std.sys.Fs.create_dir_mode(to, 0o700)? }
         let (model, effort) = copy_events(of.file, to, of.id, new)?
         put_record(from, to, of, new)?
-        let now = agent.now_ms()
-        if of.by == agent.neighbour.BY && agent.neighbour.session(neighbour, of.id) is .Some(s) {
-            agent.save_session(home, agent.neighbour.go_on(s, new, now))?
-            let prompt = agent.load_about(neighbour, of.id).prompt
-            if !prompt.is_none() { agent.save_about(home, new, protocol.About { prompt })? }
-            return
-        }
-        agent.save_session(home, agent.SessionInfo {
-            id: new.clone(), cwd: of.cwd.clone(), title: of.title.clone(), model, effort, used: now, created: now
-            origin: agent.Origin { from: of.id.clone(), how: agent.FROM_CLI }
-        })?
+        let (kept, about) = kept_as(neighbour, of, new, model, effort, agent.now_ms())
+        agent.save_session(home, kept)?
+        if about is .Some(a) { agent.save_about(home, new, a)? }
+        kept
     } catch {
         std.sys.IoError { kind, path } => fail agent.CantCopy.Io(rt.io_told(std.sys.io(kind, path)))
         serde.Bad { why } => fail agent.CantCopy.Io(why)
     }
 }
 
+/// The record that bloodcode keeps of the copy `new`, and what else it keeps of it.
+fn kept_as(neighbour: str, of: agent.Foreign, new: str, model: str, effort: str, now: u64) -> (agent.SessionInfo, Option<protocol.About>) needs { std.sys.Fs } {
+    if of.by == agent.neighbour.BY && agent.neighbour.session(neighbour, of.id) is .Some(s) {
+        let prompt = agent.load_about(neighbour, of.id).prompt
+        return (agent.neighbour.go_on(s, new, now), if prompt.is_none() { .None } else { .Some(protocol.About { prompt }) })
+    }
+    (agent.SessionInfo {
+        id: new.clone(), cwd: of.cwd.clone(), title: of.title.clone(), model: model.clone(), effort: effort.clone(), used: now, created: now
+        origin: agent.Origin { from: of.id.clone(), how: agent.FROM_CLI }
+    }, .None)
+}
+
 /// What stays behind: the locks belong to whoever has the first one open, and what is still to be
 /// counted for GitHub counts once.
 priv const LEFT: [str; 5] = ["events.jsonl", "workspace.yaml", ".lock", ".hold", "-survival-pending.json"]
 
-/// Copies what goes with the conversation, but no links, which could lead anywhere.
-priv fn copy_dir(from: std.path.OsPath, to: std.path.OsPath) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.create_dir_mode_os(to, 0o700)?
-    let all = rt.list_os(from)?
-    for e in all.entries { copy_one(from.join_str(e.name), to.join_str(e.name), e.kind, e.name)? }
-    for raw in all.invalid {
-        let at = from.join(raw)
-        if (try std.sys.Fs.stat_os(at)) is .Ok(st) { copy_one(at, to.join(raw), st.kind, std.text.from_utf8_lossy(raw))? }
+/// One step of copying a folder.
+enum Step {
+    /// A folder that is made, for its user alone.
+    Folder(std.path.OsPath)
+    File { from: std.path.OsPath, to: std.path.OsPath }
+}
+
+/// Copies what goes with the conversation.
+priv fn copy_dir(from: std.path.OsPath, to: std.path.OsPath) needs { rt.Owner, std.sys.Fs } fails { std.sys.IoError } {
+    let steps: Vec<Step> = []
+    steps_of(from, to, mut steps)?
+    for step in steps {
+        match step {
+            .Folder(at) => std.sys.Fs.create_dir_mode_os(at, 0o700)?
+            // It may have been taken away meanwhile.
+            .File { from, to } => rt.copy_into_os(from, to) catch { e => if !(e.kind is .NotFound) { fail e } }
+        }
     }
 }
 
-priv fn copy_one(at: std.path.OsPath, there: std.path.OsPath, kind: std.sys.FileKind, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if kind is .Dir { copy_dir(at, there)?; return }
+/// How the folder is copied: all that is in it, but no links, which could lead anywhere.
+fn steps_of(from: std.path.OsPath, to: std.path.OsPath, mut out: Vec<Step>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.push(.Folder(to.clone()))
+    let all = rt.list_os(from)?
+    for e in all.entries { step_of(from.join_str(e.name), to.join_str(e.name), e.kind, e.name, mut out)? }
+    for raw in all.invalid {
+        let at = from.join(raw)
+        if (try std.sys.Fs.stat_os(at)) is .Ok(st) { step_of(at, to.join(raw), st.kind, std.text.from_utf8_lossy(raw), mut out)? }
+    }
+}
+
+priv fn step_of(at: std.path.OsPath, there: std.path.OsPath, kind: std.sys.FileKind, name: str, mut out: Vec<Step>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind is .Dir { steps_of(at, there, mut out)?; return }
     if !(kind is .File) || LEFT.any({ n => name.ends_with(n) }) { return }
-    // It may have been taken away meanwhile.
-    rt.copy_into_os(at, there) catch { e => if !(e.kind is .NotFound) { fail e } }
+    out.push(.File { from: at.clone(), to: there.clone() })
 }
 
 /// Copies the conversation up to its last whole line, under its new id. Gives the model and the
@@ -364,44 +402,57 @@ priv fn copy_events(from: str, to: str, id: str, new: str) -> (str, str) needs {
     defer read.close()
     let out = rt.open_mode(std.path.join(to, "events.jsonl"), .CreateNew, 0o600)?
     defer std.sys.Fs.close_quiet(move out)
-    let line = std.bytes.Bytes.new()
     let ready = std.bytes.Bytes.new()
-    let first = true
-    let (model, effort, long) = ("", "", false)
+    let held = HeldWith {}
+    loop {
+        let more = held.piece(mut read, mut ready, id, new)?
+        std.sys.Fs.write_all(out, ready)?
+        ready.clear()
+        if !more { break }
+    }
+    (if held.long { "${held.model}${protocol.LONG}" } else { held.model.clone() }, held.effort.clone())
+}
+
+/// Takes in lines until there is a piece of the copy in `ready`, and says whether there may be more.
+fn HeldWith.piece(mut held: HeldWith, mut read: rt.Lines, mut ready: std.bytes.Bytes, id: str, new: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, serde.Bad } {
+    let line = std.bytes.Bytes.new()
     // A last line without an end is being written.
     while read.next(mut line)? && line.byte(line.len() - 1) == '\n' {
-        if first || begins(line, "session.model_change") || begins(line, "session.resume") {
-            let v: std.json.Value = .Null
-            match try event_of(line) {
-                .Ok(x) => v = x
-                // The runtime passes over a damaged line too.
-                .Err(e) => if first { fail e }
-            }
-            let d = v.under("data")
-            let new_model = "${d.text("newModel")}${d.text("selectedModel")}"
-            if new_model != "" {
-                if model != new_model || d.text("reasoningEffort") != "" { effort = d.text("reasoningEffort").to_owned() }
-                model = new_model
-                long = d.text("contextTier") == "long_context"
-            }
-            if first && d.text("sessionId") == id {
-                serde.put_key(mut d, "sessionId", serde.string(new))
-                serde.put_key(mut d, HIDDEN.clone(), serde.string(OURS))
-                serde.put_key(mut v, "data", d)
-                line.clear()
-                line.push_bytes(v.encode())
-                line.push_byte('\n')
-            }
-        }
-        first = false
+        held.line(mut line, !held.begun, id, new)?
+        held.begun = true
         ready.push_bytes(line)
-        if ready.len() >= PIECE {
-            std.sys.Fs.write_all(out, ready)?
-            ready.clear()
-        }
+        if ready.len() >= PIECE { return true }
     }
-    std.sys.Fs.write_all(out, ready)?
-    (if long { "$model${protocol.LONG}" } else { model }, effort)
+    false
+}
+
+/// What a conversation was held with, as far as its lines say.
+struct HeldWith { model: str = "", effort: str = "", long: bool = false, begun: bool = false }
+
+/// Takes in a line of it, which gets the new id if it is the one that names the old.
+fn HeldWith.line(mut held: HeldWith, mut line: std.bytes.Bytes, first: bool, id: str, new: str) fails { serde.Bad } {
+    if !first && !begins(line, "session.model_change") && !begins(line, "session.resume") { return }
+    let v: std.json.Value = .Null
+    match try event_of(line) {
+        .Ok(x) => v = x
+        // The runtime passes over a damaged line too.
+        .Err(e) => if first { fail e }
+    }
+    let d = v.under("data")
+    let new_model = "${d.text("newModel")}${d.text("selectedModel")}"
+    if new_model != "" {
+        if held.model != new_model || d.text("reasoningEffort") != "" { held.effort = d.text("reasoningEffort").to_owned() }
+        held.model = new_model
+        held.long = d.text("contextTier") == "long_context"
+    }
+    if first && d.text("sessionId") == id {
+        serde.put_key(mut d, "sessionId", serde.string(new))
+        serde.put_key(mut d, HIDDEN.clone(), serde.string(OURS))
+        serde.put_key(mut v, "data", d)
+        line.clear()
+        line.push_bytes(v.encode())
+        line.push_byte('\n')
+    }
 }
 
 priv fn begins(line: std.bytes.Bytes, kind: str) -> bool { std.bytes.starts_with(line, "{\"type\":\"$kind\"") }
@@ -413,6 +464,11 @@ priv fn event_of(line: std.bytes.Bytes) -> std.json.Value fails { serde.Bad } {
 
 priv fn put_record(from: Option<str>, to: str, of: agent.Foreign, new: str) needs { rt.Disk } fails { std.sys.IoError } {
     let had: Option<str> = if from is .Some(f) { agent.text_of_file(std.path.join(f, "workspace.yaml")) } else { .None }
+    agent.write_whole(std.path.join(to, "workspace.yaml"), record_for(had, of, new))?
+}
+
+/// The record of the copy `new`, by the one that `of` had.
+fn record_for(had: Option<str>, of: agent.Foreign, new: str) -> str {
     // One that has none, or a damaged one, gets what is known.
     let all = if had is .Some(t) && Record.read(t) is .Some(_) { t } else { "id: ${of.id}\ncwd: ${serde.string(of.cwd).encode()}\n" }
     let out = ""
@@ -426,5 +482,5 @@ priv fn put_record(from: Option<str>, to: str, of: agent.Foreign, new: str) need
     out.push("client_name: $OURS\n")
     // Without a name the runtime calls it after what is said in it next.
     if !text.lines(out).any({ l => l.starts_with("name:") }) && of.title != "" { out.push("name: ${serde.string(of.title).encode()}\n") }
-    agent.write_whole(std.path.join(to, "workspace.yaml"), out)?
+    out
 }

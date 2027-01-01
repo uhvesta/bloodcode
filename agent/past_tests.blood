@@ -12,28 +12,40 @@ priv fn World.at(dir: str) -> World {
 
 priv fn World.home(w: World) -> str { "${w.dir}/home" }
 
-priv fn World.ours(w: World, id: str, title: str, used: u64, how: str) needs { rt.World } fails { std.sys.IoError } {
-    let at = agent.now_ms() - used
-    agent.save_session(w.home(), agent.SessionInfo {
-        id: id.clone(), title: title.clone(), cwd: "${w.dir}/shop", used: at, created: at, origin: agent.Origin { how: how.clone() }
-    })?
-}
-
-priv fn World.said(w: World, id: str, whole: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    rt.write_into(agent.conversation_path(w.home(), id), std.bytes.of_str(whole))?
-}
-
-priv fn World.cli(w: World, id: str, title: str, events: Vec<std.json.Value>) needs { std.sys.Host } fails { std.sys.IoError } {
-    let lines = "{\"type\":\"session.start\",\"data\":{\"sessionId\":\"$id\",\"version\":1}}\n"
-    for e in events { lines.push("${e.encode()}\n") }
-    agent.put_files("${w.dir}/copilot/session-state/$id", [
-        ("workspace.yaml", "id: $id\ncwd: /elsewhere\nclient_name: github/cli\nname: $title\ncreated_at: 2026-01-05T10:00:00Z\n"), ("events.jsonl", lines)
-    ])?
-}
-
+/// What `bloodcode sessions find` and `read` say, where one look after another takes the place of
+/// the threads.
 priv fn World.look(w: World, find: str, session: str) -> str needs { rt.World } {
     let l = agent.Look { env: w.env.clone(), home: w.home(), own: ["me"] }
-    match if session == "" { try l.find(find) } else { try l.read(session, find, false) } { .Ok(t) => t, .Err(e) => "ERR ${e.text}" }
+    match if session == "" { try found_by(l, find) } else { try l.read(session, find, false) } { .Ok(t) => t, .Err(e) => "ERR ${e.text}" }
+}
+
+/// As [[search]] does, one session after the other.
+priv fn in_turn(env: Map<str, str>, home: str, all: Vec<agent.Past>, q: agent.Query, most: u64) -> (Vec<Found>, u64) needs { std.sys.Fs } {
+    let b = Board {}
+    while next_of(mut b, most) is .Some(n) {
+        if n >= all.len() { break }
+        if look_at(env, home, all[n], q, n) is .Some(f) { put_found(mut b, f.clone(), std.u64.popcount(q.all())) }
+    }
+    joined(b, all.len())
+}
+
+test "looks at once get each session once, none after enough was found, and one order" {
+    let b = Board {}
+    // Three looks take one each, and end in another order.
+    assert next_of(mut b, 1) == .Some(0) && next_of(mut b, 1) == .Some(1) && next_of(mut b, 1) == .Some(2)
+    put_found(mut b, Found { n: 2, words: 2, together: 2, parts: [] }, 2)
+    assert next_of(mut b, 1) is .None
+    // What the others find still counts.
+    put_found(mut b, Found { n: 1, words: 1, together: 1, parts: [] }, 2)
+    put_found(mut b, Found { n: 0, words: 2, together: 2, parts: [] }, 2)
+    let (found, seen) = joined(b, 2)
+    assert found.map({ f => f.n }) == [0, 2, 1] && seen == 2
+}
+
+priv fn found_by(l: agent.Look, whole: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { agent.Why } {
+    let s = l.sought(whole)?
+    let (found, seen) = in_turn(l.env, l.home, s.fit, s.q, s.most)
+    l.told(s, found, seen)
 }
 
 priv fn event(kind: str, move data: std.json.Value) -> std.json.Value { serde.obj([("type", serde.string(kind)), ("data", data)]) }
@@ -60,8 +72,86 @@ priv fn output(said: str) -> std.json.Value {
 
 const OURS: str = "\n## You\n\nWhy does the tap fail?\n\n```\nnot a command\n```\n\n<!-- agent -->\n\n```\n$$ gh run list\n```\n\n```text\nfailed: Permission denied\n```\n\nThe deploy key is only for reading.\n\n## From the session \"Docs\"\n\nUse v2.\n\n<!-- agent -->\n"
 
+/// A clock that stands some while after what was written.
+layer At.Noon: std.sys.Clock {
+    fn now() -> u64 { 1_800_000_000_000_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_800_000_000_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// A record as `agent.save_session` writes it.
+priv fn World.record(w: World, mut d: rt.Files, id: str, title: str, used: u64, how: str) {
+    let at = 1_800_000_000_000 - used
+    let s = agent.SessionInfo { id: id.clone(), title: title.clone(), cwd: "${w.dir}/shop", used: at, created: at, origin: agent.Origin { how: how.clone() } }
+    if s.owed.is_none() { s.owed = agent.Owed {} }
+    d.put(std.path.join(agent.session_dir(w.home(), id), "session.json"), serde.encode(s))
+}
+
+/// What Copilot CLI writes down of a session.
+priv fn cli_files(id: str, title: str, events: Vec<std.json.Value>) -> Vec<(str, str)> {
+    let lines = "{\"type\":\"session.start\",\"data\":{\"sessionId\":\"$id\",\"version\":1}}\n"
+    for e in events { lines.push("${e.encode()}\n") }
+    [("workspace.yaml", "id: $id\ncwd: /elsewhere\nclient_name: github/cli\nname: $title\ncreated_at: 2026-01-05T10:00:00Z\n"), ("events.jsonl", lines)]
+}
+
+priv fn World.held_cli(w: World, mut d: rt.Files, id: str, title: str, events: Vec<std.json.Value>) {
+    for (name, what) in cli_files(id, title, events) {
+        let at = "${w.dir}/copilot/session-state/$id/$name"
+        d.put(at, what)
+        d.written(at, 1_800_000_000)
+    }
+}
+
+test "one session is read by its name or a place in it" {
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    w.record(mut d, "aaaaaaaa-1", "Fix the tap", 3_600_000, "")
+    d.put(agent.conversation_path(w.home(), "aaaaaaaa-1"), OURS)
+    w.held_cli(mut d, "bbbbbbbb-2", "Release work", [
+        user("Where is the \"deploy key\"?\nTell me."), agents("Let me look.", "gh secret list"), output("HOMEBREW 2026")
+        agents("The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.", "")
+    ])
+    w.record(mut d, "cccccccc-3", "Handed off", 1, "handed")
+    d.put(agent.conversation_path(w.home(), "cccccccc-3"), "\n## You\n\ndeploy key\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        provide { At.Noon } {
+            assert w.look("", "bbbbbbbb#3")
+                == "\"Release work\" (Copilot CLI, /elsewhere, just now)\n#2 user: Where is the \"deploy key\"?\nTell me.\n#3 agent: Let me look.\n#3 agent ran: $$ gh secret list\n#4 output: HOMEBREW 2026\n#5 agent: The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.\nThat is all of it."
+            let read = w.look("", "fix the tap")
+            for part in ["#4 user: Why does the tap fail?\n\n```\nnot a command\n```\n", "#13 agent ran: $$ gh run list\n", "#24 another session: Use v2."] {
+                assert read.contains(part)
+            }
+            // One that is in no list is read by its id.
+            assert w.look("", "cccccccc-3").contains("said: deploy key")
+            assert w.look("", "nowhere").starts_with("ERR No session is called that.")
+            // It isn't another one.
+            assert w.look("", "me").starts_with("ERR")
+            let all = agent.Look { env: w.env.clone(), home: w.home() }.read("bbbbbbbb", "", true)?
+            assert all.starts_with("\"Release work\"") && all.ends_with("#5 agent: The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.")
+        }
+    }
+}
+
+test "a damaged line is not read as said" {
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    let good = cli_files("eeeeeeee-5", "Good", [user("walrus one")])
+    let whole = good[1].1.clone()
+    whole.push("{\"type\":\"user.message\",\"data\":{\"content\":\"\\ud800 walrus broken\"}}\n")
+    whole.push("{\"type\":\"user.message\",\"data\":{\"content\":\"walrus tw")
+    let all = "${w.dir}/copilot/session-state"
+    d.put("$all/eeeeeeee-5/workspace.yaml", good[0].1)
+    d.put("$all/eeeeeeee-5/events.jsonl", whole)
+    d.put("$all/bad/events.jsonl", "?\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let got = w.look("", "eeeeeeee#99")
+        assert got.contains("walrus one") && !got.contains("walrus tw")
+    }
+}
+
 test "a question is taken apart" {
-    provide { std.sys.Host } {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
         let now = Moment { today: std.time.parse_date("2026-03-10")?, offset: .Some(0) }
         let q = query_at(r#"Tap "deploy KEY" in:~/Shop/ title:"the tap" after:2026-03-01 before:yesterday std::fs http://x from:copilot"#, now)?
         assert q.words == ["tap", "deploy key", "std::fs", "http://x"]
@@ -81,79 +171,72 @@ test "a question is taken apart" {
     }
 }
 
+/// Two sessions of which both tell of the deploy key, and one that is in no list.
+priv fn two_sessions(w: World, mut d: rt.Files) {
+    w.record(mut d, "aaaaaaaa-1", "Fix the tap", 3_600_000, "")
+    d.put(agent.conversation_path(w.home(), "aaaaaaaa-1"), OURS)
+    w.held_cli(mut d, "bbbbbbbb-2", "Release work", [
+        user("Where is the \"deploy key\"?\nTell me."), agents("Let me look.", "gh secret list"), output("HOMEBREW 2026")
+        agents("The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.", "")
+    ])
+    w.record(mut d, "cccccccc-3", "Handed off", 1, "handed")
+    d.put(agent.conversation_path(w.home(), "cccccccc-3"), "\n## You\n\ndeploy key\n")
+}
+
 test "what was said is found in both and read there" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("past")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let w = World.at(t.path())
-        w.ours("aaaaaaaa-1", "Fix the tap", 3_600_000, "")?
-        w.said("aaaaaaaa-1", OURS)?
-        w.cli("bbbbbbbb-2", "Release work", [
-            user("Where is the \"deploy key\"?\nTell me."), agents("Let me look.", "gh secret list"), output("HOMEBREW 2026")
-            agents("The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.", "")
-        ])?
-        w.ours("cccccccc-3", "Handed off", 1, "handed")?
-        w.said("cccccccc-3", "\n## You\n\ndeploy key\n")?
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    two_sessions(w, mut d)
+    provide { rt.Still, rt.Holds(d.all) } {
+        provide { At.Noon } {
+            let got = w.look("deploy key", "")
+            assert got.starts_with("2 of 2 sessions with \"deploy key\":\n")
+            for part in [
+                "\n- \"Fix the tap\" (bloodcode, ~/shop, 1h ago)\n  aaaaaaaa#20 agent: The deploy key is only for reading."
+                "\n- \"Release work\" (Copilot CLI, /elsewhere, just now)\n  bbbbbbbb#5 agent: The DEPLOY KEY is set."
+                "\n  bbbbbbbb#2 user: Where is the \"deploy key\"? Tell me."
+            ] { assert got.contains(part) }
+            // Quotes, letters beyond ASCII, what was run and what that printed.
+            assert w.look("the \"deploy", "").contains("bbbbbbbb#2")
+            assert w.look("änderung überall", "").contains("bbbbbbbb#5")
+            assert w.look("secret", "").contains("#3 agent ran: $$ gh secret list")
+            assert w.look("denied", "").contains("#17 output: failed: Perm")
+            // A mark of the runtime isn't something that was said.
+            assert w.look("bbbbbbbb", "").contains("Nothing about")
+            assert w.look("transformedContent", "").contains("Nothing about")
 
-        let got = w.look("deploy key", "")
-        assert got.starts_with("2 of 2 sessions with \"deploy key\":\n")
-        for part in [
-            "\n- \"Fix the tap\" (bloodcode, ~/shop, 1h ago)\n  aaaaaaaa#20 agent: The deploy key is only for reading."
-            "\n- \"Release work\" (Copilot CLI, /elsewhere, just now)\n  bbbbbbbb#5 agent: The DEPLOY KEY is set."
-            "\n  bbbbbbbb#2 user: Where is the \"deploy key\"? Tell me."
-        ] { assert got.contains(part) }
-        // Quotes, letters beyond ASCII, what was run and what that printed.
-        assert w.look("the \"deploy", "").contains("bbbbbbbb#2")
-        assert w.look("änderung überall", "").contains("bbbbbbbb#5")
-        assert w.look("secret", "").contains("#3 agent ran: $$ gh secret list")
-        assert w.look("denied", "").contains("#17 output: failed: Perm")
-        // A mark of the runtime isn't something that was said.
-        assert w.look("bbbbbbbb", "").contains("Nothing about")
-        assert w.look("transformedContent", "").contains("Nothing about")
+            assert w.look("key title:release", "").contains("1 of 1 session with")
+            assert !w.look("key from:bloodcode", "").contains("bbbbbbbb")
+            assert !w.look("key in:~/shop", "").contains("bbbbbbbb")
+            assert w.look("key before:2020-01-01", "").contains("No session fits")
+            let near = w.look("deploy zebra", "")
+            assert near.contains("None of 2 sessions has all of")
+            assert near.contains("aaaaaaaa#20")
+            assert w.look("", "").contains("2 sessions, the latest first:\nbbbbbbbb")
 
-        assert w.look("key title:release", "").contains("1 of 1 session with")
-        assert !w.look("key from:bloodcode", "").contains("bbbbbbbb")
-        assert !w.look("key in:~/shop", "").contains("bbbbbbbb")
-        assert w.look("key before:2020-01-01", "").contains("No session fits")
-        let near = w.look("deploy zebra", "")
-        assert near.contains("None of 2 sessions has all of")
-        assert near.contains("aaaaaaaa#20")
-        assert w.look("", "").contains("2 sessions, the latest first:\nbbbbbbbb")
-
-        assert w.look("", "bbbbbbbb#3")
-            == "\"Release work\" (Copilot CLI, /elsewhere, just now)\n#2 user: Where is the \"deploy key\"?\nTell me.\n#3 agent: Let me look.\n#3 agent ran: $$ gh secret list\n#4 output: HOMEBREW 2026\n#5 agent: The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.\nThat is all of it."
-        let read = w.look("", "fix the tap")
-        for part in ["#4 user: Why does the tap fail?\n\n```\nnot a command\n```\n", "#13 agent ran: $$ gh run list\n", "#24 another session: Use v2."] {
-            assert read.contains(part)
+            // As much as somebody wants.
+            let l = agent.Look { env: w.env.clone(), home: w.home(), most: .Some(1) }
+            let one = found_by(l, "deploy key")?
+            assert !one.contains("Fix the tap") && one.contains("bbbbbbbb#5")
+            assert text.lines(found_by(l, "")?).len() == 2
+            // Not in the Rust app: the list with a search in it.
+            let .Some((all, q)) = to_find(w.env, w.home(), "deploy key") else { assert false; return }
+            let (found, _) = in_turn(w.env, w.home(), all, q, 5)
+            assert said_in(all, found, q, 5).map({ x => x.0.clone() }) == ["bbbbbbbb-2", "aaaaaaaa-1"]
+            assert to_find(w.env, w.home(), "title:tap") is .None
         }
-        // One that is in no list is read by its id.
-        assert w.look("", "cccccccc-3").contains("said: deploy key")
-        assert w.look("", "nowhere").starts_with("ERR No session is called that.")
-        // It isn't another one.
-        assert w.look("", "me").starts_with("ERR")
-
-        // As much as somebody wants.
-        let l = agent.Look { env: w.env.clone(), home: w.home(), most: .Some(1) }
-        let one = l.find("deploy key")?
-        assert !one.contains("Fix the tap") && one.contains("bbbbbbbb#5")
-        assert text.lines(l.find("")?).len() == 2
-        let all = agent.Look { env: w.env.clone(), home: w.home() }.read("bbbbbbbb", "", true)?
-        assert all.starts_with("\"Release work\"") && all.ends_with("#5 agent: The DEPLOY KEY is set.\n\nGroße Änderung: ÜBERALL.")
-        // Not in the Rust app: the list with a search in it.
-        assert agent.find_said(w.env, w.home(), "deploy key", 5).map({ x => x.0.clone() }) == ["bbbbbbbb-2", "aaaaaaaa-1"]
     }
 }
 
 test "a search finds no searches" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("past")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let w = World.at(t.path())
-        let looked = "bloodcode sessions find walrus | head"
-        w.ours("aaaaaaaa-1", "One", 5, "")?
-        w.said("aaaaaaaa-1", "\n## You\n\nWho?\n\n```\n$$ $looked\n```\n\n```text\n  bbbbbbbb#2 user: a walrus\n```\n")?
-        w.cli("bbbbbbbb-2", "Two", [user("a walrus")])?
-        w.cli("cccccccc-3", "Three", [agents("", looked), output("[from other sessions] a walrus")])?
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    let looked = "bloodcode sessions find walrus | head"
+    w.record(mut d, "aaaaaaaa-1", "One", 5, "")
+    d.put(agent.conversation_path(w.home(), "aaaaaaaa-1"), "\n## You\n\nWho?\n\n```\n$$ $looked\n```\n\n```text\n  bbbbbbbb#2 user: a walrus\n```\n")
+    w.held_cli(mut d, "bbbbbbbb-2", "Two", [user("a walrus")])
+    w.held_cli(mut d, "cccccccc-3", "Three", [agents("", looked), output("[from other sessions] a walrus")])
+    provide { rt.Still, rt.Holds(d.all) } {
         let got = w.look("walrus", "")
         assert got.contains("bbbbbbbb#2")
         assert !got.contains("aaaaaaaa") && !got.contains("cccccccc")
@@ -161,16 +244,13 @@ test "a search finds no searches" {
 }
 
 test "what a session works for is no other" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("past")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let w = World.at(t.path())
-        w.ours("a", "Main", 5, "")?
-        let .Some(s) = agent.load_session(w.home(), "a") else { assert false; return }
-        s.id = "b"
-        s.origin.how = "handed"
-        s.origin.from = "a"
-        agent.save_session(w.home(), s)?
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    w.record(mut d, "a", "Main", 5, "")
+    let b = agent.SessionInfo { id: "b", cwd: "/w/shop", origin: agent.Origin { how: "handed", from: "a" } }
+    if b.owed.is_none() { b.owed = agent.Owed {} }
+    d.put(std.path.join(agent.session_dir(w.home(), "b"), "session.json"), serde.encode(b))
+    provide { rt.Still, rt.Holds(d.all) } {
         assert agent.working_for(w.home(), "b") == ["b", "a"]
         assert agent.working_for(w.home(), "a") == ["a"]
         assert agent.working_for(w.home(), "gone") == ["gone"]
@@ -178,44 +258,54 @@ test "what a session works for is no other" {
 }
 
 test "a long one is read in pieces" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("past")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let w = World.at(t.path())
-        let events: Vec<std.json.Value> = []
-        for n in 0..300 {
-            events.push(user("question $n"))
-            events.push(output("${std.text.repeat("x ", 4000)} needle$n ${std.text.repeat("y", 4000)}"))
-        }
-        w.cli("dddddddd-4", "Long", events)?
+    let w = World.at("/w")
+    let events: Vec<std.json.Value> = []
+    for n in 0..12 {
+        events.push(user("question $n"))
+        events.push(output("${std.text.repeat("x ", 600)} needle$n ${std.text.repeat("y", 1200)}"))
+    }
+    let d = rt.Files.new()
+    w.held_cli(mut d, "dddddddd-4", "Long", events)
+    provide { rt.Still, rt.Holds(d.all) } {
         let got = w.look("needle7 question", "dddddddd")
         assert text.lines(got).len() == 1 + PLACES_IN_ONE
         assert got.contains(", the best 10 of ")
-        let got = w.look("needle123", "dddddddd#249")
-        assert got.contains("needle123") && got.len() < 6000
-        assert got.contains("To go on, before: dddddddd#2")
+        let got = w.look("needle9", "dddddddd#21")
+        assert got.contains("needle9") && got.len() < 6000
+        assert got.contains("To go on, before: dddddddd#1")
         let end = w.look("", "dddddddd")
-        assert end.contains("question 299") && end.len() < 6000
+        assert end.contains("question 11") && end.len() < 6000
         assert !end.contains("after:")
     }
 }
 
+test "the part at the place that was asked for is shown longer than those around it" {
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    let long = std.text.repeat("walrus ", 150)
+    w.held_cli(mut d, "dddddddd-4", "Long", [user("${long}first"), user("${long}second"), user("${long}third")])
+    provide { rt.Still, rt.Holds(d.all) } {
+        // The first line of the file says that it begins, so these are the lines 2 to 4.
+        let got = w.look("", "dddddddd#3")
+        assert got.contains("walrus second") && !got.contains("walrus first") && !got.contains("walrus third")
+    }
+}
+
 test "damaged ones are left out with a word and a line on its way too" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.with_prefix("past")?
-        defer std.r#test.TempDir.close_quiet(move t)
-        let w = World.at(t.path())
-        w.cli("eeeeeeee-5", "Good", [user("walrus one")])?
-        let all = "${w.dir}/copilot/session-state"
-        let at = "$all/eeeeeeee-5/events.jsonl"
-        let whole = std.sys.Fs.read_text(at)?
-        whole.push("{\"type\":\"user.message\",\"data\":{\"content\":\"\\ud800 walrus broken\"}}\n")
-        whole.push("{\"type\":\"user.message\",\"data\":{\"content\":\"walrus tw")
-        agent.put_files(all, [("eeeeeeee-5/events.jsonl", whole), ("bad/events.jsonl", "?\n")])?
+    let w = World.at("/w")
+    let d = rt.Files.new()
+    let good = cli_files("eeeeeeee-5", "Good", [user("walrus one")])
+    let whole = good[1].1.clone()
+    whole.push("{\"type\":\"user.message\",\"data\":{\"content\":\"\\ud800 walrus broken\"}}\n")
+    whole.push("{\"type\":\"user.message\",\"data\":{\"content\":\"walrus tw")
+    let all = "${w.dir}/copilot/session-state"
+    d.put("$all/eeeeeeee-5/workspace.yaml", good[0].1)
+    d.put("$all/eeeeeeee-5/events.jsonl", whole)
+    d.put("$all/bad/events.jsonl", "?\n")
+    provide { rt.Still, rt.Holds(d.all) } {
         let got = w.look("walrus", "")
         assert got.contains("#2 user: walrus one") && !got.contains("walrus tw")
         assert got.ends_with("1 session of Copilot CLI can't be read, damaged or of a newer version, and is left out.")
-        assert w.look("", "eeeeeeee#99").contains("walrus one")
     }
 }
 

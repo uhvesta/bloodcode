@@ -1,0 +1,649 @@
+/// What is decided about the intents, on what is kept of them and on what their sessions report.
+namespace server.tests.schedule
+
+priv const NOW: u64 = 1_000
+priv const HOUR: u64 = 3_600_000
+
+/// Nothing is kept yet. What is written from here on is forgotten.
+priv fn none_kept() -> server.Keeper needs { rt.World } { server.Keeper.load("/w/home", Map.new()) }
+
+priv fn disk() -> rt.Files {
+    let d = rt.Files.new()
+    d.folder("/w/home")
+    d
+}
+
+/// One that an agent may take. It is its own session, named as it is titled.
+priv fn server.Keeper.ready(mut k: server.Keeper, id: str, parent: str) needs { rt.World } fails { protocol.No } {
+    k.change({ mut t => try t.add(id, protocol.NewIntent { title: id.clone(), text: "$id works", parent: parent.clone() }, NOW) })?
+    k.change({ mut t => try t.change(id, .Ready { under: false }, NOW) })?
+}
+
+/// Has agents take what is next, and says which and what each is told.
+priv fn server.Keeper.takes(mut k: server.Keeper) -> Vec<(str, str)> needs { rt.World } {
+    let all: Vec<(str, str)> = []
+    while k.next_up({ => server.AgentDefaults {} }) is .Some((id, says)) {
+        k.begins(id, "claude", "claude:sonnet", "/w/$id", NOW)
+        all.push((id, says))
+    }
+    all
+}
+
+/// Something that the session of `id` itself reports, which is open.
+priv fn server.Keeper.hears(mut k: server.Keeper, id: str, e: protocol.Event) -> Vec<server.Act> needs { rt.World } {
+    k.hears_with(id, e, server.Around { at: .Some(server.Seat {}), now: NOW })
+}
+
+priv fn server.Keeper.hears_with(mut k: server.Keeper, id: str, e: protocol.Event, around: server.Around) -> Vec<server.Act> needs { rt.World } {
+    k.minds(id, protocol.Happened.of(e.clone()), around, { => server.AgentDefaults {} })
+}
+
+priv fn over() -> protocol.Event { .Idle { aborted: false } }
+priv fn used(millicredits: u64) -> protocol.Event { .Usage { context: 0, limit: 0, compact_at: 0, input: 0, output: 0, cached: 0, millicredits, requests: 1, untold: 0 } }
+
+/// The agent says that it is done and its turn ends, and nobody else tries it.
+priv fn server.Keeper.is_done(mut k: server.Keeper, id: str, words: str) needs { rt.World } {
+    k.said.insert(id.clone(), words.clone())
+    assert k.hears(id, over()) == [server.Act.Done { id: id.clone(), words: words.clone() }]
+    k.stands_still(id, .SaysDone, words, NOW)
+}
+
+priv fn server.Keeper.stage(k: server.Keeper, id: str) -> protocol.Stage { if k.all().get(id) is .Some(i) { i.stage } else { .Open } }
+
+/// Why an intent waits for its user: the kind and the text.
+priv fn server.Keeper.why(k: server.Keeper, id: str) -> (protocol.WhyKind, str) {
+    if k.all().get(id) is .Some(i) { if i.why is .Some(w) { return (w.kind, w.text.clone()) } }
+    (.AllDone, "there is no reason")
+}
+
+priv fn inbox(k: server.Keeper, waits: [server.Wait]) -> Vec<protocol.Waiting> needs { rt.World } {
+    server.whole_of([], { _ => protocol.About {} }, k.all().to_owned(), server.questions_of(waits, { _ => false }, { s => s.clone() })).inbox
+}
+
+test "two are at work at once and what they ask waits in the inbox" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("One", "")?
+        k.ready("Two", "")?
+        k.ready("Three", "")?
+        assert k.takes() == [] && k.stage("One") == .Open
+        assert (try k.runs(.Some(true), .Some(2), NOW)).is_ok()
+        assert [t.0.clone() for t in k.takes()] == ["One", "Two"]
+
+        let q = server.asked_by(.Question { id: "q1", text: "Which bank?", choices: [protocol.Choice.new("A", ""), protocol.Choice.new("B", "")], fields: [], server: "" }, NOW) ?? protocol.Why {}
+        let p = server.asked_by(.Permission { ask: Box.new(protocol.PermissionAsk { id: "p1", call: "c", tool: "bash", detail: "curl -s x", why: "it leaves the computer" }) }, NOW + 1) ?? protocol.Why {}
+        assert q.kind == .Question && q.text == "Which bank?" && q.choices.len() == 2 && q.id == "q1"
+        assert p.kind == .Permission && p.text == "curl -s x" && p.note == "it leaves the computer" && !p.context && !p.there
+        let waits = [server.Wait { session: "One", why: q.clone() }, server.Wait { session: "Two", why: p.clone() }]
+        for w in waits { assert k.hears_with(w.session, .Settled { id: "other", allowed: true }, server.Around { asked: .Some(w.why.clone()), now: NOW }) == [] }
+        assert k.stage("One") == .NeedsYou && k.stage("Two") == .NeedsYou
+        // They are entries of their sessions alone, not of their intents too, and the latest first.
+        let all = inbox(k, waits)
+        assert all.len() == 2 && all[1].session == "One" && all[1].title == "Which bank?" && all[0].session == "Two" && all[0].chat == "Two"
+
+        // One who looks at the session sees the question there.
+        assert server.questions_of(waits, { s => s == "One" }, { s => s.clone() }).len() == 1
+        assert server.questions_of(waits, { _ => false }, { s => s.clone() }).len() == 2
+
+        // Once it is answered the agent is at it again.
+        assert k.hears("One", .Answered { id: "q1", text: "B" }) == [] && k.stage("One") == .Working
+        k.is_done("One", "With bank B.")
+        k.is_done("Two", "Two.")
+        assert k.why("One") == (.SaysDone, "With bank B.")
+        let all = inbox(k, [])
+        assert all.len() == 2 && all.all({ w => w.why.kind == .SaysDone })
+    }
+}
+
+test "the agents stop once the credits are used up, and run gives them as many again" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("First", "")?
+        k.ready("Second", "")?
+        k.ready("Third", "")?
+        let most = server.Around { at: .Some(server.Seat {}), most_credits: 3, now: NOW }
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert [t.0.clone() for t in k.takes()] == ["First"]
+        assert k.hears_with("First", used(0), most.clone()) == []
+        assert k.hears_with("First", used(2000), most.clone()) == []
+        assert k.all().get("First") is .Some(i) && i.spent_millicredits == 2000
+        k.is_done("First", "It works.")
+
+        assert [t.0.clone() for t in k.takes()] == ["Second"]
+        assert k.hears_with("Second", used(500), most.clone()) == []
+        assert k.hears_with("Second", used(1500), most.clone()) == [server.Act.WrapUp { id: "Second" }]
+        assert !k.all().run && k.all().paused.contains("credits")
+        assert k.hears_with("Second", .Landed { how: "credits", why: "" }, most.clone()) == []
+        assert k.hears_with("Second", over(), most.clone()) == []
+        let (kind, words) = k.why("Second")
+        assert kind == .Stopped && words.contains("credits")
+        assert k.why("First") == (.SaysDone, "It works.")
+        assert k.stage("Third") == .Open && k.takes() == []
+
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert k.all().run && k.all().paused == ""
+        assert [t.0.clone() for t in k.takes()] == ["Second"]
+        assert k.hears_with("Second", used(1600), most.clone()) == []
+        k.is_done("Second", "Now it works.")
+        assert [t.0.clone() for t in k.takes()] == ["Third"]
+        k.is_done("Third", "This too.")
+        assert k.why("Second") == (.SaysDone, "Now it works.") && k.why("Third") == (.SaysDone, "This too.")
+    }
+}
+
+test "one that stops without a word is asked once why, and then its user is" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Job", "")?
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert k.takes().map({ t => t.1.clone() }) == ["Work on the intent of this chat until all that its page wants is there."]
+        assert k.hears("Job", .Answer { text: "Hm." }) == []
+        let asks = k.hears("Job", over())
+        assert asks.len() == 1 && asks[0] is .Say { id, words } && id == "Job" && words.contains("didn't say that it is done")
+        assert k.stage("Job") == .Working
+        assert k.hears("Job", .Answer { text: "I can't." }) == []
+        assert k.hears("Job", over()) == []
+        assert k.why("Job") == (.Stopped, "I can't.")
+        assert inbox(k, []).len() == 1
+
+        // A turn with a command in the background still to end is no stop.
+        k.ready("Waits", "")?
+        assert [t.0.clone() for t in k.takes()] == ["Waits"]
+        assert k.hears_with("Waits", over(), server.Around { at: .Some(server.Seat { has_tasks: true }), now: NOW }) == []
+        assert k.stage("Waits") == .Working
+        // One whose agent has no way to say that it is done is done with what it said last.
+        assert k.hears("Waits", .Answer { text: "Built." }) == []
+        assert k.hears_with("Waits", over(), server.Around { at: .Some(server.Seat { reports: false }), now: NOW }) == []
+        assert k.why("Waits") == (.SaysDone, "Built.")
+    }
+}
+
+test "what its user writes by hand is no reason to ask why the agent stopped" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Roof", "")?
+        assert k.hears("Roof", .Busy) == [] && k.stage("Roof") == .Working
+        assert k.hears("Roof", .Answer { text: "Slate or tiles?" }) == []
+        // It is still ready, for when its turn comes.
+        assert k.hears("Roof", over()) == [] && k.stage("Roof") == .Open && inbox(k, []) == []
+
+        // One that is done is done still after a question, as the agent said it.
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert [t.0.clone() for t in k.takes()] == ["Roof"]
+        k.is_done("Roof", "Look at it.")
+        assert k.hears("Roof", .Busy) == [] && k.stage("Roof") == .Working
+        assert k.hears("Roof", .Answer { text: "Because." }) == []
+        assert k.hears("Roof", over()) == [server.Act.Done { id: "Roof", words: "Look at it." }]
+    }
+}
+
+test "one that is stopped or that fails is left to the user" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Slow", "")?
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert [t.0.clone() for t in k.takes()] == ["Slow"]
+        k.stops("Slow", NOW)
+        assert k.why("Slow").0 == .Stopped && inbox(k, []) == []
+        // The end of the turn that was stopped says nothing more.
+        assert k.hears("Slow", .Idle { aborted: true }) == [] && k.why("Slow") == (.Stopped, "You stopped it.")
+        // Its user puts it away, or Run would try it again.
+        k.edit("Slow") { mut i => i.archived = true }
+
+        k.ready("Dear", "")?
+        k.ready("Next", "")?
+        assert [t.0.clone() for t in k.takes()] == ["Dear"]
+        // A failure while its turn goes on is taken in at the end of it.
+        assert k.hears_with("Dear", .Error { text: "Nothing left", way: .Model }, server.Around { at: .Some(server.Seat { working: true }), now: NOW }) == []
+        assert k.stage("Dear") == .Working
+        assert k.hears("Dear", over()) == []
+        assert k.why("Dear") == (.Failed, "Nothing left")
+        // What all would meet with pauses them all.
+        assert !k.all().run && k.all().paused == "Nothing left"
+        assert k.stage("Next") == .Open && k.takes() == []
+
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert k.all().paused == ""
+        // Both are begun again, one after the other.
+        let seen: Vec<str> = []
+        for _ in 0..2 {
+            let begun = k.takes()
+            assert begun.len() == 1
+            k.is_done(begun[0].0, "${begun[0].0}.")
+            seen.push(begun[0].0.clone())
+        }
+        seen.sort()
+        assert seen == ["Dear", "Next"] && k.why("Dear") == (.SaysDone, "Dear.")
+        // Without a turn there is none to wait for, and what may be over by the next one pauses
+        // them only when it comes again.
+        k.ready("Again", "")?
+        assert [t.0.clone() for t in k.takes()] == ["Again"]
+        assert k.hears("Again", .Error { text: "Busy there", way: .Retry }) == []
+        assert k.why("Again") == (.Failed, "Busy there") && k.all().run
+        k.ready("Last", "")?
+        assert [t.0.clone() for t in k.takes()] == ["Last"]
+        assert k.hears("Last", .Error { text: "Still busy", way: .Retry }) == []
+        assert !k.all().run && k.all().paused == "Still busy"
+    }
+}
+
+test "one goes with its session, and one that is put away stays" {
+    let d = disk()
+    d.put("/w/home/sessions/slow/session.json", serde.encode(agent.SessionInfo { title: "Slow" }))
+    d.put("/w/home/sessions/slow/about.json", serde.encode(protocol.About { standing: .Archived }))
+    provide { rt.Still, rt.Holds(d.all) } {
+        let k = none_kept()
+        k.ready("slow", "")?
+        k.ready("dear", "")?
+        // The session of the second one was deleted.
+        k.refresh()
+        assert k.all().get("dear") is .None
+        assert k.all().get("slow") is .Some(i) && i.archived && i.title == "Slow"
+    }
+}
+
+test "the end of an engine stops one that is at work, unless the server ends" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Job", "")?
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert [t.0.clone() for t in k.takes()] == ["Job"]
+        assert k.hears_with("Job", .Stopped, server.Around { stopping: true, now: NOW }) == [] && k.stage("Job") == .Working
+        // One that is to be taken up again once it is closed goes on.
+        k.later.push(("Job", "go on"))
+        assert k.hears("Job", .Stopped) == [] && k.stage("Job") == .Working
+        k.later.clear()
+        assert k.hears("Job", .Stopped) == []
+        assert k.why("Job") == (.Stopped, "You stopped it.")
+    }
+}
+
+test "one whose time is up is stopped, and its agent halted" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Long", "")?
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert [t.0.clone() for t in k.takes()] == ["Long"]
+        let capped = server.AgentDefaults { time_cap_mins: 5 }
+        assert !k.over_caps("Long", { => capped.clone() }, NOW + 60_000)
+        assert k.stage("Long") == .Working
+        assert k.over_caps("Long", { => capped.clone() }, NOW + HOUR)
+        assert k.why("Long") == (.Stopped, "Time cap reached (5 min)")
+        assert k.all().get("Long") is .Some(i) && i.ran_ms == HOUR && i.started_run_at == 0
+        assert !k.over_caps("Long", { => capped.clone() }, NOW + HOUR)
+        // A tool that ends looks at it too.
+        k.ready("Also", "")?
+        assert [t.0.clone() for t in k.takes()] == ["Also"]
+        let late = server.Around { now: NOW + HOUR }
+        assert k.minds("Also", protocol.Happened.of(.ToolEnd { id: "c", ok: true, output: "", ms: 1 }), late, { => capped.clone() }) == [server.Act.Halt { id: "Also" }]
+    }
+}
+
+test "none is begun where no harness is on" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Job", "")?
+        assert (try k.runs(.Some(true), .Some(1), NOW)).is_ok()
+        assert k.next_up({ => server.AgentDefaults { explicit_enabled: true, enabled: [] } }) is .None && k.at_rest
+        // It looks again once something changed.
+        k.ready("Other", "")?
+        assert !k.at_rest && k.next_up({ => server.AgentDefaults {} }) is .Some(_)
+    }
+}
+
+test "only the user moves a ticket to ready or done" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Parent", "")?
+        k.ensure_number("Parent")
+        assert k.all().get("Parent") is .Some(i) && i.number > 0
+        for c in [protocol.IntentChange.Ready { under: false }, .Agree] {
+            assert server.may_not(k.all(), .Agent, "Parent", c.clone()) is .Some(why) && why.contains("Only the user")
+            assert server.may_not(k.all(), .Bloodcode, "Parent", c.clone()) is .Some(_)
+            assert server.may_not(k.all(), .You, "Parent", c.clone()) is .None
+        }
+        assert server.may_not(k.all(), .Agent, "Parent", .Text { text: "x" }) is .None
+        let i = if k.all().of("Parent") is .Some(p) { p.to_owned() } else { protocol.Intent {} }
+        assert server.state_refused(i, "ready") is .Some(r) && r.contains("to Ready")
+        assert server.state_refused(i, "done") is .Some(d) && d.contains("to Done")
+        assert server.state_refused(i, "in_review") is .Some(m) && m.contains("cannot move a ticket from")
+        assert server.state_refused(i, "") is .None
+        // Who asks is what the request says.
+        assert server.hand_of("agent") == .Agent && server.hand_of(" Agent ") == .Agent && server.hand_of("") == .You
+        assert server.hand_of("bloodcode") == .Bloodcode && server.hand_of("system") == .Bloodcode
+        let said = server.Says.read(serde.parse(r#"{"part": {"title": "Sub", "intent": "Done when: Sub works"}}"#)?)?
+        assert said.part == .Some(server.Later { title: "Sub", intent: "Done when: Sub works" })
+
+        // What an agent proposes as a part stays a draft, and is never begun.
+        k.proposes("Parent", "Sub", protocol.NewIntent { title: "Sub", text: "Sub works" }, true, "", NOW)?
+        let sub = if k.all().get("Sub") is .Some(p) { p.to_owned() } else { protocol.Intent {} }
+        assert sub.draft && sub.part && !sub.signed && sub.ticket_state() == .Draft && sub.number > i.number
+        assert k.all().updates.any({ u => u.ticket_id == "Sub" && u.text == "proposed sub-ticket as Draft" })
+        assert (try k.runs(.Some(true), .Some(5), NOW)).is_ok()
+        assert !k.takes().any({ t => t.0 == "Sub" })
+    }
+}
+
+test "one is called by what its page says first" {
+    assert server.called_by("", "Why: it is slow\nWhat: Make the parser faster.\nDone when: it is") == .Some(("Make the parser faster", true))
+    assert server.called_by("", "the docs say how") == .Some(("the docs say how", true))
+    // It has a name from then on.
+    assert server.called_by("the docs say how", "the docs say why") is .None
+}
+
+test "what an agent came to by itself waits in the inbox until it is dealt with" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        assert server.came_to(.Goal { text: "make it whole", state: .Met, turns: 1, why: "all there" }) == .Some((.SaysDone, "make it whole"))
+        assert server.came_to(.Goal { text: "g", state: .Impossible, turns: 1, why: "no way" }) == .Some((.Stopped, "no way"))
+        assert server.came_to(.Landed { how: "done", why: "w" }) == .Some((.SaysDone, "w"))
+        assert server.came_to(.Landed { how: "failed", why: "w" }) == .Some((.Failed, "w"))
+        assert server.came_to(.Landed { how: "time", why: "w" }) == .Some((.Stopped, "w"))
+        assert server.came_to(.Idle { aborted: false }) is .None
+
+        let k = none_kept()
+        k.ready("Part", "")?
+        k.stands_still("Part", .SaysDone, "Look at it.", NOW)
+        let sent = protocol.Attachment { name: "The part", about: "b", review: .Some(protocol.Review { number: 1, sent: 5 }) }
+        let sessions = [agent.SessionInfo { id: "Part", title: "Part" }, agent.SessionInfo { id: "goal", title: "make it whole" }].to_vec()
+        let says = protocol.Why { kind: .SaysDone, text: "reached", at: 2 * NOW }
+        let all = server.whole_of(sessions.clone(), { id => if id == "Part" { protocol.About { attachments: [sent.clone()] } } else { protocol.About { says: .Some(says.clone()) } } }, k.all().to_owned(), []).inbox
+        // One entry for the review and for its intent saying that it is done, and the latest first.
+        assert all.len() == 2 && all[0].session == "goal" && all[0].why.kind == .SaysDone && all[0].chat == "make it whole"
+        assert all[1].session == "Part" && all[1].why.kind == .Review && all[1].title == "The part"
+
+        // Once it is agreed and dealt with, and the other was seen, nothing waits.
+        k.change({ mut t => try t.change("Part", .Agree, NOW) })?
+        assert server.whole_of(sessions, { _ => protocol.About {} }, k.all().to_owned(), []).inbox == []
+    }
+}
+
+// ------------------------------------------------------------ what an agent says of its progress
+
+priv fn says(p: str) -> server.Says fails { serde.Bad } { server.Says.read(serde.parse(p.replace("'", "\"")) ?? .Null)? }
+
+test "what an agent says of its progress comes to these, in this order" {
+    assert server.doings(says("{}")?) == [] && server.doings(says("{'page': ' ', 'link': '', 'done': ''}")?) == []
+    assert server.doings(says("{'part': {'title': 'Sub', 'intent': 'Done when: Sub works'}}")?) == [server.Doing.Part { part: server.Later { title: "Sub", intent: "Done when: Sub works" } }]
+    assert server.doings(says("{'later': {'title': 'Tidy up', 'open': 'Which?'}}")?) == [server.Doing.Later { later: server.Later { title: "Tidy up", open: "Which?" } }]
+    let all = server.doings(says("{'done': 'It is.', 'link': 'https://github.com/o/r/pull/7', 'steps': ['Look'], 'before': 'slow', 'page': 'New', 'fold': {'text': 'a'}, 'comment': {'words': 'w', 'text': 't'}}")?)
+    let names = [match d { .Steps { .. } => "steps", .Write { .. } => "write", .Fold { .. } => "fold", .Comment { .. } => "comment", .Attach { .. } => "attach", .Later { .. } => "later", .Part { .. } => "part", .Show => "show", .Pull { .. } => "pull", .Done { .. } => "done" } for d in all]
+    assert names == ["steps", "write", "fold", "comment", "attach", "show", "pull", "done"]
+    // A link to something else than a pull request is only attached.
+    assert server.doings(says("{'link': 'https://example.org/x'}")?) == [server.Doing.Attach { link: "https://example.org/x" }]
+}
+
+test "steps, what is shown and a pull request are kept, and the user hears of it" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Job", "")?
+        // As some models write it.
+        let s = says("{'steps': [{'text': 'Look', 'state': 'done'}, {'text': 'Write', 'state': 'doing'}]}")?
+        let steps = s.steps ?? []
+        assert steps.len() == 2
+        k.takes_steps("Job", steps.clone(), NOW)?
+        assert k.all().get("Job") is .Some(i) && i.steps.len() == 2 && i.steps[1].state == .Doing
+        assert k.all().updates.any({ u => u.ticket_id == "Job" && u.text == "completed step: Look" })
+        let told = k.all().updates.len()
+        k.takes_steps("Job", steps, NOW)?
+        assert k.all().updates.len() == told
+
+        k.shows("Job", says("{'before': 'slow', 'now': 'fast', 'use': 'run it', 'look': ['a.rs:1, here'], 'show': [{'text': 'a table'}]}")?, NOW)?
+        assert k.all().get("Job") is .Some(i) && i.how == "run it" && i.look == ["a.rs:1, here"] && i.shown.len() == 1 && i.noticed is .Some(n) && n.now == "fast"
+        k.pull_attached("Job", "https://github.com/o/r/pull/7", NOW)
+        assert k.all().updates.any({ u => u.text == "attached pull request https://github.com/o/r/pull/7" })
+    }
+}
+
+test "an agent says that it is done, and shows what for" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Job", "")?
+        let i = if k.all().get("Job") is .Some(p) { p.to_owned() } else { protocol.Intent {} }
+        // Only one that its user signed off has anything to show.
+        assert k.said_done(i, says("{'done': 'y'}")?, "y", true) is .None
+        i.signed = true
+        k.said.remove("Job")
+        // One that shows nothing of it is told once what to show.
+        let bare = says("{'done': ' It is. '}")?
+        assert k.said_done(i, bare, " It is. ", false) is .Some(why) && why.contains("\"shows\"") && k.said.lookup("Job") is .None
+        assert k.said_done(i, bare, " It is. ", false) is .None && k.said.lookup("Job") == .Some("It is.")
+        // Another agent that tries it has to know how it is used.
+        assert k.said_done(i, bare, "It is.", true) is .Some(_) && k.said_done(i, bare, "It is.", true) is .Some(_)
+        assert k.said_done(i, says("{'done': 'x', 'use': 'run it', 'before': 'a'}")?, "x", true) is .None
+
+        // Not while something under it is still to be done.
+        k.ready("Sub", "Job")?
+        let i = if k.all().get("Job") is .Some(p) { p.to_owned() } else { protocol.Intent {} }
+        i.signed = true
+        assert k.said_done(i, bare, "It is.", false) is .Some(why) && why.contains("under it isn't done yet")
+    }
+}
+
+// ------------------------------------------------------------ what follows a change
+
+priv fn next_of(by: protocol.Hand, c: protocol.IntentChange, now: server.Changed) -> Vec<server.Follow> { server.follows(by, "a", c, now) }
+
+test "what is still to be done after a change" {
+    let quiet = server.Changed {}
+    let drop = server.Follow.DropChecks
+    assert next_of(.You, .Agree, quiet.clone()) == [server.Follow.Through, drop.clone()]
+    assert next_of(.You, .Draft, server.Changed { before: ["a", "b"], after: ["b"] }) == [server.Follow.Halt { id: "a" }, drop.clone()]
+    assert next_of(.Agent, .Text { text: "x" }, server.Changed { draft: true }) == [drop.clone(), .AsksAnew]
+    assert next_of(.You, .Text { text: "x" }, server.Changed { draft: true, before: ["a"], after: ["a"] }) == [drop.clone(), .Changed]
+    assert next_of(.You, .SendBack { text: " No. " }, quiet.clone()) == [drop.clone(), .SendBack { words: "${server.SENT_BACK}\n\nNo." }]
+    assert next_of(.You, .Land, quiet.clone()) == [drop.clone(), .Land]
+    assert next_of(.You, .Chat { session: "c", on: true }, quiet.clone()) == [drop.clone(), .WriteHome { session: "c" }]
+    assert next_of(.You, .Out { undo: true }, quiet.clone()) == [drop.clone(), .TakesOut { undo: true }]
+    assert next_of(.You, .Leave, quiet.clone()) == [drop.clone(), .LeftAsItIs]
+    assert next_of(.You, .Unshow { id: 1 }, server.Changed { gone: ["/w/f"] }) == [drop.clone(), .Remove { file: "/w/f" }]
+    assert next_of(.You, .NotYet { text: "" }, quiet.clone()) == [drop.clone(), .TakeUp { says: server.NOT_YET.clone() }]
+    assert next_of(.You, .NotYet { text: " The end " }, quiet.clone()) == [drop.clone(), .TakeUp { says: "The end" }]
+    assert next_of(.You, .NotYet { text: "" }, server.Changed { holds_others: true }) == [drop.clone()]
+    let resume = protocol.IntentChange.State { to: .InProgress, note: "" }
+    assert next_of(.You, resume.clone(), server.Changed { was_stopped: true }) == [drop.clone(), .TakeUp { says: server.RESUMED.clone() }]
+    assert next_of(.You, resume.clone(), quiet) == [drop.clone()] && next_of(.You, resume, server.Changed { was_stopped: true, holds_others: true }) == [drop]
+
+    let t = protocol.Intents { intents: [protocol.Intent { id: "a", shown: [protocol.Shown { id: 1, kind: .File, target: "/w/f" }, protocol.Shown { id: 2, kind: .Text, target: "t" }] }] }
+    assert server.unshown_files(t, "a", .Unshow { id: 1 }) == ["/w/f"] && server.unshown_files(t, "a", .Unshow { id: 2 }) == [] && server.unshown_files(t, "a", .Agree) == []
+}
+
+test "one that is sent back is noted so" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.ready("Job", "")?
+        k.sent_back("Job", " The end is missing ", .User, NOW)
+        assert k.all().updates.any({ u => u.ticket_id == "Job" && u.text == "sent back to In progress: The end is missing" })
+        k.sent_back("Job", "", .User, NOW)
+        assert k.all().updates.any({ u => u.text == "sent back to In progress" })
+    }
+}
+
+// ------------------------------------------------------------ laying out and taking it back
+
+priv fn goal() -> Vec<protocol.Laid> fails { serde.Bad } {
+    serde.from_value<Vec<protocol.Laid>>(serde.parse("[{'title':'Pay','by_yourself':true,'open':'Which bank?','under':[{'title':'Look at two','intent':'A table of both'}]},{'title':'Imprint','by_yourself':true,'intent':'There is a page'}]".replace("'", "\"")) ?? .Null)?
+}
+
+priv fn a_chat() -> protocol.Intents { protocol.Intents { intents: [protocol.Intent { id: "s", title: "Chat", plain: true }] } }
+
+test "what an agent lays out becomes a tree, and the sessions to be written" {
+    let plan = server.planned(a_chat(), "s", goal()?, false, { _ => false }, NOW)?
+    assert plan.new.map({ n => n.1.clone() }) == ["Pay", "Look at two", "Imprint"] && !plan.goal && plan.renames == []
+    assert plan.new[0].2 == "s" && plan.new[1].2 == plan.new[0].0 && plan.new[2].2 == "s"
+    // The sessions are written, and the new ones go by their ids from then on.
+    let ids: Map<str, str> = Map.new()
+    for (n, id) in [(0u64, "p"), (1, "l"), (2, "i")] { ids.insert(plan.new[n].0.clone(), id.clone()) }
+    plan.given(ids, ["p", "l", "i"])
+    assert plan.lot.added == ["p", "l", "i"]
+    assert plan.t.get("p") is .Some(pay) && pay.parent == "s" && pay.needs_intent()
+    assert plan.t.get("l") is .Some(look) && look.parent == "p" && !look.needs_intent()
+    assert plan.t.get("i") is .Some(page) && page.parent == "s" && page.draft
+    let told = server.laid_words(plan.t, "s", false, "")
+    assert told.starts_with("What stands under this session now:") && told.contains("Look at two")
+    assert server.laid_words(a_chat(), "s", true, " And not.") == "The goal of this session is written down. Nothing stands under it yet. And not."
+
+    assert (try server.planned(a_chat(), "none", goal()?, false, { _ => false }, NOW)) is .Err(e) && e.why.contains("isn't kept")
+    // The user has made its instructions their own, and nothing is laid out.
+    let mine = serde.from_value<Vec<protocol.Laid>>(serde.parse("[{'id':'this','prompt':'Never ask.','intent':'A shop'}]".replace("'", "\"")) ?? .Null)?
+    assert (try server.planned(a_chat(), "s", mine.clone(), false, { id => id == "s" }, NOW)) is .Err(e) && e.why.contains("The user has changed the instructions of")
+    assert (try server.planned(a_chat(), "s", mine.clone(), false, { _ => false }, NOW)) is .Ok(p) && p.goal
+    // A session that its user titled keeps that.
+    let renamed = serde.from_value<Vec<protocol.Laid>>(serde.parse("[{'id':'this','title':'Shop','intent':'A shop'}]".replace("'", "\"")) ?? .Null)?
+    assert (try server.planned(a_chat(), "s", renamed.clone(), false, { _ => false }, NOW)) is .Ok(p) && p.renames == [("s", "Shop")]
+    assert (try server.planned(a_chat(), "s", renamed, true, { _ => false }, NOW)) is .Ok(p) && p.renames == [] && p.t.get("s") is .Some(i) && i.title == "Chat"
+}
+
+test "what the user had to do with stays when the rest is taken back" {
+    let t = protocol.Intents { intents: [
+        protocol.Intent { id: "a" }, protocol.Intent { id: "b" }, protocol.Intent { id: "d" }, protocol.Intent { id: "under d", parent: "d", plain: true },
+    ] }
+    let holds: Map<str, u64> = Map.new()
+    holds.insert("d", 1)
+    // One that is open stays, and one that a session of its own stands under.
+    assert server.still_used(t, ["a", "b", "d"], { id => id == "b" }, holds) == ["b", "d"]
+    assert server.took_back(1, 0) == "Took back 1 draft."
+    assert server.took_back(1, 2) == "Took back 1 draft. 2 stay, since you had to do with them."
+    assert server.took_back(3, 1) == "Took back 3 drafts. 1 stays, since you had to do with it."
+
+    let was = protocol.OwnPrompt { text: "before" }
+    let now = protocol.OwnPrompt { text: "since" }
+    let lot = protocol.Lot {
+        added: ["new"], changed: [(protocol.Intent { id: "stays" }, protocol.Intent { id: "stays" }), (protocol.Intent { id: "back" }, protocol.Intent { id: "back" })],
+        prompts: [("new", was.clone(), now.clone()), ("stays", was.clone(), now.clone()), ("back", was.clone(), now.clone()), ("other", was.clone(), now.clone()), ("theirs", was.clone(), now.clone())],
+    }
+    let back = server.prompts_back(lot, ["back"], { id => if id == "theirs" { protocol.OwnPrompt { text: "mine", theirs: true } } else { now.clone() } })
+    assert back.map({ p => p.0.clone() }) == ["other", "back"] && back.all({ p => p.1 == was })
+}
+
+// ------------------------------------------------------------ moving sessions about
+
+/// Chats `a`, `b` and `c`, used in this order, and intents `x` and `y`, all at the top but for what
+/// `under` says.
+priv fn standing(under: [(str, str)]) -> server.tree.Standing {
+    let all: Vec<(str, str)> = []
+    for id in ["y", "x", "c", "b", "a"] {
+        let up: str = "-"
+        for (s, of) in under { if s == id { up = of.clone() } }
+        all.push((id.clone(), up))
+    }
+    server.tree.Standing { all, next: Map.new() }
+}
+
+priv fn two_intents() -> protocol.Intents fails { protocol.No } {
+    let t = protocol.Intents {}
+    t.add("x", protocol.NewIntent { title: "X" }, 1)?
+    t.add("y", protocol.NewIntent { title: "Y" }, 2)?
+    t
+}
+
+priv fn placed(t: server.tree.Standing, ids: Vec<str>, parent: str, before: Option<str>, all: protocol.Intents, order: protocol.Places) -> server.Placing fails { protocol.RpcError } {
+    server.placing(t, protocol.PlaceThere { sessions: ids.clone(), parent: parent.clone(), before: before.clone() }, all, order, { _ => false }, { _ => "" })?
+}
+
+test "what taking sessions somewhere comes to" {
+    let all = two_intents()?
+    let none = protocol.Places {}
+    // Under another it only gets another parent, and nothing is put in order.
+    let p = placed(standing([]), ["a"], "b", .None, all.clone(), none.clone())?
+    assert p.of == "b" && p.moves == ["a"] && p.puts == [] && p.chats == [] && p.order == none
+    assert p.back.stood == [("a", "")] && p.back.places == none
+
+    // Between two others.
+    let p = placed(standing([]), ["a"], "-", .Some("c"), all.clone(), none.clone())?
+    assert p.moves == [] && p.order.of("-") == .Some(["x", "y", "a", "c", "b"])
+    // An intent goes among the chats, and stands in the same order in the view of intents.
+    let p = placed(standing([]), ["y"], "-", .Some("x"), all.clone(), p.order.clone())?
+    assert p.puts == [("y", "x")] && p.order.of("-") == .Some(["y", "x", "a", "c", "b"])
+    assert p.back.intents == [("y", "", "")]
+    let moved = all.clone()
+    moved.change("y", .Move { parent: "", before: "x" }, 3)?
+    let p = placed(standing([]), ["x"], "-", .Some(""), moved.clone(), p.order.clone())?
+    assert p.puts == [("x", "")] && p.order.of("-") == .Some(["y", "a", "c", "b", "x"])
+    // And the other way round: what is moved among the intents has its place here.
+    let there = moved.clone()
+    there.change("x", .Move { parent: "", before: "y" }, 4)?
+    assert server.followed(p.order, there).of("-") == .Some(["x", "a", "c", "b", "y"])
+
+    // Several at once, in the order in which they are named.
+    let p = placed(standing([]), ["c", "a"], "b", .Some(""), all.clone(), none.clone())?
+    // That is how they stand by themselves, by when they were used, so no order is kept. The other way
+    // round one is.
+    assert p.moves == ["c", "a"] && p.order == none
+    let q = placed(standing([]), ["a", "c"], "b", .Some(""), all.clone(), none.clone())?
+    assert q.order.of("b") == .Some(["a", "c"])
+    // What stands under another of them goes along with that.
+    let p = placed(standing([("a", "b")]), ["a", "b"], "c", .None, all.clone(), none.clone())?
+    assert p.ids == ["b"] && p.moves == ["b"]
+
+    for (id, parent, part) in [("a", "a", "under itself"), ("b", "a", "under itself"), ("none", "-", "no chat none"), ("a", "none", "no chat none")] {
+        let t = standing([("a", "b")])
+        assert (try placed(t, [id.clone()], parent, .None, all.clone(), none.clone())) is .Err(e) && e.message.contains(part)
+    }
+    assert (try placed(standing([]), [], "-", .None, all.clone(), none.clone())) is .Err(e) && e.message.contains("names none")
+    // One that is only open is there too.
+    let open = protocol.PlaceThere { sessions: ["new"], parent: "-" }
+    assert (try server.placing(standing([]), open, all, none, { id => id == "new" }, { _ => "" })) is .Ok(_)
+}
+
+test "a chat that is put onto an intent is one of its chats, and no more once it is taken away" {
+    let all = two_intents()?
+    let none = protocol.Places {}
+    let p = placed(standing([]), ["c"], "x", .None, all.clone(), none.clone())?
+    assert p.moves == ["c"] && p.chats == [("c", "x", true)] && p.back.homes == [("c", "")]
+    let joined = all.clone()
+    joined.change("x", .Chat { session: "c", on: true }, 3)?
+    let p = placed(standing([("c", "x")]), ["c"], "-", .Some("a"), joined.clone(), none)?
+    assert p.chats == [("c", "x", false)] && p.back.homes == [("c", "x")]
+    // Taken back, it is one again, or no more.
+    assert server.chats_back(all.clone(), p.back.homes.clone()) == [("c", "x", true)]
+    assert server.chats_back(joined, [("c", "")]) == [("c", "x", false)]
+    assert server.chats_back(all, [("c", "")]) == []
+}
+
+// ------------------------------------------------------------ looking, names and damaged files
+
+test "who looks at a session sees it until they look elsewhere or leave" {
+    assert server.looking("", "a", true) == .Some("a") && server.looking("a", "a", true) is .None
+    assert server.looking("a", "b", true) == .Some("b")
+    // Leaving it, or a word that they don't see it, but not about another.
+    assert server.looking("a", "a", false) == .Some("") && server.looking("a", "b", false) is .None && server.looking("", "a", false) is .None
+}
+
+test "a session is unread until its user has seen it" {
+    let a = protocol.About {}
+    assert !server.tree.seen(mut a)
+    server.tree.one_more_unseen(mut a, 5)
+    server.tree.one_more_unseen(mut a, 9)
+    assert a.unread == 5 && a.turns == 2
+    assert server.tree.seen(mut a) && a.unread == 0 && a.turns == 0
+    // What an agent came to by itself goes with that.
+    a.says = .Some(protocol.Why { kind: .SaysDone, text: "reached" })
+    assert server.tree.seen(mut a) && a.says is .None && !server.tree.seen(mut a)
+}
+
+test "one takes the title of its session" {
+    provide { rt.Still, rt.Holds(disk().all) } {
+        let k = none_kept()
+        k.change({ mut t => try t.add("one", protocol.NewIntent {}, NOW) })?
+        k.edit("one") { mut i => i.laid = true }
+        k.takes_title("one", "Make the parser faster")
+        assert k.all().get("one") is .Some(i) && i.title == "Make the parser faster" && !i.laid
+        k.edit("one") { mut i => i.laid = true }
+        k.takes_title("one", "Make the parser faster")
+        assert k.all().get("one") is .Some(i) && i.laid
+    }
+}
+
+test "a damaged file is said and moved to a name that is free" {
+    let d = disk()
+    d.put("/w/home/todo.json", "{\"todo\": {\"items\": [")
+    d.put("/w/home/todo.json.damaged", "one from before")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let k = none_kept()
+        assert k.broken() is .Some(why) && why.contains("/w/home/todo.json.damaged-2") && why.contains("The chats are all there")
+        assert k.all().intents.is_empty()
+        // The next new intent begins a new file.
+        k.change({ mut t => try t.add("new", protocol.NewIntent { title: "New" }, NOW) })?
+        assert k.broken() is .None && k.all().intents.len() == 1
+    }
+}

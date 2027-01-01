@@ -3,7 +3,7 @@
 mouse, each with a project and a scripted model of its own, and compares what stands in each cell, its
 colors, the caret and the title after every step.
 
-    blood build term.alone.main -o build/window
+    blood build alone.term.main -o build/window
     export BLOODCODE_TEST_RUNTIME=...the Copilot runtime
     scripts/windows.py DEMO RUST build/window [NAME...]
 

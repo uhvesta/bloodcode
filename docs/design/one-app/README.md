@@ -227,7 +227,7 @@ Read against `main` at `05ddd28`. Check each before you build.
 | Links to a chat, pull request, file and line, web page | `protocol/marks.blood` (`Pointer`, the `[[kind:…]]` marks) |
 | Chief of staff: routing, memory, board, inbox | `server/conductor/` (`router.blood`, `rpc.blood`, `memory.blood`, `mcp_server.blood`, `store.blood`), `protocol/conductor.blood`, RPC `conductor.*`, `router.*`, `inbox.*`, `memory.*` |
 | The other harnesses, with live thinking and permissions | `agent/engine/external.blood` (`/backend`), `server/conductor/{codex_app,claude_sdk,acp,agy_native,drivers,pending}.blood` |
-| Local and GitHub pull requests, landing them | `server/prs/`, `server/pulls.blood`, `protocol/pulls.blood`, `cli/pulls.blood` |
+| Local and GitHub pull requests, landing them | `server/prs/`, `server/pulls.blood`, `protocol/pulls.blood`, `commands/pulls.blood` |
 | The three review views | `review/` (`code/`, `pull/`, `ycode/`), `desktop/shell/review.blood`, `reviews.blood`, `pulls.blood` |
 | Open ycode on a host, folder, file and line | `client/ycode.blood` (`open_ycode`, `review_in_ycode`), `server/prs/ycode.blood` |
 | Terminal | `shell.*` RPC, `desktop/shell/terminal.blood`, `boxes.Page.grid` |
@@ -255,7 +255,7 @@ Things to decide once, early: **a ticket's agent is a Bloodcode session**, and a
 
 ## 12. Build, test, ship
 
-Blood 0.0.25 (`workspace.blood`), Linux or macOS.
+Blood 0.0.30 (`workspace.blood`), Linux or macOS.
 
 ```sh
 blood pkg fetch

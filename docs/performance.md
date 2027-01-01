@@ -1,6 +1,6 @@
 # Speed and size
 
-What a user waits for, and the most it may take. The tests check these limits, which are those of the Rust app, with the real Copilot runtime; CI allows more time where its machines are slow. All numbers here come from this program, built with `--release`, on a Linux machine with 4 cores that had other work. How it does beside the Rust app is in [parity.md](parity.md).
+What a user waits for, and the most it may take. The limits are those of the Rust app. No test holds the times and the memory to them: the tests count steps, allocations and runtimes on values, and `scripts/measure.py` measures the rest ([below](#beside-the-rust-app)). All numbers here come from this program, built with `--release`, on a Linux machine with 4 cores that had other work. How it does beside the Rust app is in [parity.md](parity.md).
 
 | | At most | Measured |
 |---|---|---|
@@ -26,11 +26,10 @@ Sessions share what they need. Up to 16 of them are on one process of the Copilo
 | Runtimes then | 8 | 7 |
 | The server's own memory while they rest | 45 MB | 15.9 MB |
 
-The limits are in the tests, which also write down what they measured:
+The tests count what the program does on values, which is the same on each machine: limits on steps and allocations, and how many runtimes a number of sessions gets.
 
 ```sh
-BLOODCODE_TEST_NUMBERS=numbers.txt blood test cli/speed_tests.blood cli/many_tests.blood
-blood test term/quick_tests.blood
+blood test term/quick_tests.blood agent/core/many_stage_tests.blood agent/core/long_stage_tests.blood
 ```
 
 ## The prompt cache
@@ -147,6 +146,18 @@ With Blood `0.0.25`, `tca-blood-v2` (`0.2.0`), event-driven `POLLOUT` non-blocki
 
 ### Dev & test iteration times (`scripts/test.py`)
 
-- Helper and CLI test binaries build with `--dev` in dedicated slots (`for-*-dev`) outside `--full`, keeping `--release` artifacts separate for benchmarks.
-- Package-scoped runs (`scripts/test.py view/`) scope both `blood test --list` and `blood check` to the requested packages, and `--fast` skips the separate `blood check` pass for inner-loop edits.
-- Measured warm incremental iteration: `scripts/test.py --times --fast view/` compiles and runs all **229 tests in 5.8 s**; full workspace listing across all 1,920 tests takes **0.2 s**.
+On a Mac with Blood 0.0.30 and four jobs, next to how it was on Blood 0.0.25 (commit `5414a7a`):
+
+| What | Before | Now |
+|---|---|---|
+| Nothing changed | 249 s | 3–8 s |
+| A first run, nothing kept | 890 s | 297 s |
+| After an edit in `server/intents/pages.blood` | 232 s | 13–16 s |
+| After an edit in `agent/core/words.blood` | 322 s | 12–39 s |
+| After an edit in `desktop/shell/rows.blood` | 274 s | 24–25 s |
+| After an edit in `protocol/lay.blood`, which 2,840 tests reach | 239 s | 14–73 s, by function; once 276 s |
+
+- Of 3,200 tests Blood keeps the results of 3,043: they touch nothing of the machine. The 98 in `scripts/real_tests.txt` hold what those play to the real machine, and 63 need the Copilot runtime.
+- `scripts/fast_tests.py` refuses a new test that Blood can't keep, unless `docs/slow-tests.txt` or `scripts/real_tests.txt` says why.
+- `scripts/honest.py` holds the recordings of Copilot and of the commands to the real runtime, in about a minute.
+- The tests of a package run alone with `scripts/test.py view/`; `--fast` leaves out `blood check`.

@@ -1,0 +1,389 @@
+/// What the system itself does, tried once each. What is made of its answers is tested on those answers
+/// in the other test files here, which keep their results; these run each time.
+namespace rt.real
+
+priv fn why(r: Result<Vec<u8>, std.sys.IoError>) -> str { match r { .Ok(_) => "none", .Err(e) => rt.io_text(e) } }
+
+test "files are read, followed, made, copied and removed, and fail as recorded" {
+    provide { rt.Real } {
+        assert why(try std.sys.Fs.read("/nowhere/at/all")) == rt.tests.NOTHING_THERE
+        assert why(try std.sys.Fs.read("/")) == rt.tests.IS_FOLDER
+        assert why(try std.sys.Fs.read("/etc/passwd/x")) == rt.tests.THROUGH_FILE
+        if std.os.target() is .Linux && (try rt.set_mode("/proc/self/stat", 0o600)) is .Err(e) {
+            assert e.kind is .NotPermitted && rt.io_told(e) == "Operation not permitted (os error 1)"
+        }
+        if (try std.sys.Fs.read("/nowhere")) is .Err(_) { assert rt.io_told(std.sys.io(.Denied, "")) == "Permission denied (os error 13)" }
+
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let at = std.path.join(t.path(), "a/b")
+        rt.make_dirs(at, 0o700)?
+        rt.make_dirs(at, 0o755)?
+        assert rt.stat(std.path.join(t.path(), "a"))?.mode & 0o777 == 0o700
+        let f = std.path.join(at, "f")
+        rt.write_into(f, "one")?
+        rt.write_into(f, "2")?
+        assert std.sys.Fs.read_text(f)? == "2"
+        rt.set_mode(f, 0o640)?
+        rt.set_mode(at, 0o750)?
+        assert rt.stat(f)?.mode & 0o777 == 0o640 && rt.stat(at)?.mode & 0o777 == 0o750
+        // Also what is closed to everybody.
+        rt.set_mode(at, 0)?
+        rt.set_mode(at, 0o750)?
+        let link = std.path.join(t.path(), "link")
+        std.sys.Fs.symlink("a/b/f", link)?
+        assert rt.is_link(link) && rt.is_file(link) && !rt.is_dir(link)
+        assert rt.canonical(link)? == rt.canonical(f)?
+        assert rt.canonical(f)?.ends_with("/a/b/f")
+
+        // A copy has the bytes and the permissions, also of names that are taken.
+        let copy = std.path.join(t.path(), "copy")
+        rt.write_into(copy, "was there before")?
+        rt.set_mode(f, 0o700)?
+        rt.copy_into(f, copy)?
+        assert std.sys.Fs.read_text(copy)? == "2" && rt.stat(copy)?.mode & 0o777 == 0o700
+        assert (try rt.remove_file(at)).is_err() && (try rt.remove_dir(at)).is_err() && (try rt.remove_dir(f)).is_err()
+        rt.remove_file(f)?
+        assert !rt.exists(f) && !rt.exists(link) && (try rt.canonical(link)).is_err()
+        assert rt.Owner.of(at) == rt.Owner.of(t.path()) && rt.Owner.of(f) is .None
+
+        // A line far longer than what is read at a time.
+        let long = "x".repeat(200_000)
+        rt.write_into(copy, "one\n$long\nend")?
+        let line = std.bytes.Bytes.new()
+        let l = rt.Lines.open(copy, 0, std.u64.MAX)?
+        defer rt.Lines.close(move l)
+        for want in ["one\n", "$long\n", "end"] { assert l.next(mut line)? && line.to_str()? == want }
+        assert !l.next(mut line)?
+    }
+}
+
+test "a program gets what it is given, and the machine says of itself what programs say" {
+    provide { rt.Real } {
+        // It reads and writes at the same time.
+        let much = "0123456789abcdef\n".repeat(100_000)
+        let r = rt.Program { args: ["cat"], input: much.clone() }.run()?
+        assert r.ok && r.out == much
+        // One that doesn't read what it gets is none that failed.
+        assert rt.Program { args: ["true"], input: much }.run()?.ok
+        let r = rt.Program { args: ["sh", "-c", "echo out; echo err >&2; exit 3"] }.run()?
+        assert r == rt.Ran { ok: false, out: "out\n", err: "err\n" }
+        assert (try rt.Program { args: ["no-such-program"] }.run()).is_err()
+        assert (try rt.Program { args: ["true"], dir: "/no/such/folder" }.run()).is_err()
+
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = rt.canonical(t.path())?
+        let (a, b) = (std.path.join(dir, "a"), std.path.join(dir, "b"))
+        rt.write_into(a, "some\n\0bytes")?
+        assert rt.Program { args: ["cat"], input_from: a.clone(), out_to: b.clone() }.run()?.out == ""
+        assert std.sys.Fs.read_text(b)? == "some\n\0bytes"
+        assert rt.Own.env().contains("PATH")
+        let env: Map<str, str> = Map.new()
+        env.insert("X", "a=b c")
+        let r = rt.Program { args: ["/bin/sh", "-c", "pwd; echo $$X; env | wc -l"], dir: dir.clone(), env: .Some(env) }.run()?
+        assert r.out.starts_with("$dir\na=b c\n")
+
+        // One that takes too long is stopped.
+        let from = std.sys.Clock.now()
+        assert (try rt.Program { args: ["sleep", "20"], limit: 100_000_000 }.run()) is .Err(e) && e.kind is .TimedOut
+        assert std.sys.Clock.now() - from < 5_000_000_000
+        assert rt.Program { args: ["echo", "a"], limit: 5_000_000_000 }.run()?.out == "a\n"
+
+        // Its name and its room, the work of a thread, and its time zone.
+        {
+        assert rt.Machine.name() == rt.Program { args: ["uname", "-n"] }.run()?.out.trim()
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        // As `df` has it, which others may change meanwhile.
+        let df = rt.Program { args: ["df", "-Pk", t.path()] }.run()?
+        let words = std.text.split_whitespace(df.out.trim().split("\n")[1])
+        let left = std.num.parse_u64(words[3])? * 1024
+        let free = rt.Machine.free(t.path()) ?? 0
+        assert free > 0 && (if free > left { free - left } else { left - free }) < 1 << 30
+        assert rt.Machine.free("/nowhere/at/all") is .None
+        assert rt.Machine.takes(t.path()) && !rt.Machine.takes("/nowhere/at/all") && !rt.Machine.takes("/proc/self/fd/none")
+
+        let from = rt.Machine.worked()
+        rt.Program { args: ["sleep", "0.3"] }.run()?
+        let waited = rt.Machine.worked() - from
+        let sum: u64 = 0
+        for n in 0..20_000_000u64 { sum = sum.wrapping_mul(31).wrapping_add(n) }
+        assert sum > 0 && waited < 200_000_000 && rt.Machine.worked() - from > waited
+
+        // The zone of the machine can't be chosen, so only what holds in every zone is looked at.
+        let ms: u64 = 1_797_253_470_000
+        let z = rt.Zone.at(ms)
+        rt.holds(mut z, ms)
+        }
+    }
+}
+
+priv fn end_of(pid: i32) -> std.sys.Exit needs { rt.World } {
+    while true {
+        if rt.Groups.ended(pid) is .Some(e) { return e }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    .Unknown
+}
+
+priv fn free(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
+    let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    free
+}
+
+/// A program holds a file and its lock with us, and so does what it left. Its end wakes who waits.
+test "a group of programs holds our files, is waited for and is ended" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        rt.write_into(t.join("in")?, "given")?
+        let log = t.join("log")?
+        let input = std.sys.Fs.open(t.join("in")?, .Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        let fd = rt.open_mode(log, .CreateNew, 0o600)?
+        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        let pid = try rt.launch(["bash", "-c", "cat; echo; echo $$X; pwd; echo err >&2; sleep 30 & echo $$! > pid; exit 3"], t.path(), ["PATH=/usr/bin:/bin", "X=y"], .Some(input.borrow().raw_fd()), fd.borrow().raw_fd())
+        std.sys.Fs.close_quiet(move fd)
+        locked?
+        let pid = pid?
+        assert end_of(pid) == .Code(3)
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(log)?) == "given\ny\n${rt.canonical(t.path())?}\nerr\n"
+        assert !free(log)
+        rt.Groups.kill(pid)
+        let tries: u64 = 0
+        while !free(log) && tries < 500 { tries += 1; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert free(log)
+        // It goes by its name, wherever it was found.
+        let fd = rt.open_mode(log, .Truncate, 0o600)?
+        let said = try rt.launch(["sh", "-c", "echo $$0"], "", ["PATH=/usr/bin:/bin"], .None, fd.borrow().raw_fd())
+        std.sys.Fs.close_quiet(move fd)
+        let _ = end_of(said?)
+        assert std.text.from_utf8_lossy(std.sys.Fs.read(log)?) == "sh\n"
+        assert (try rt.launch(["true"], t.join("gone")?, [], .None, 1)).is_err()
+
+        // The end wakes whoever waits for it: once while it runs, and once it is over already.
+        let slot = std.sync.IoSlot.new()
+        let said: Vec<str> = []
+        for early in [true, false] {
+            let from = std.sys.Clock.now()
+            let pid = try rt.launch(["sleep", "0.3"], "", ["PATH=/usr/bin:/bin"], .None, 1)
+            let .Ok(pid) = pid else { said.push("not started"); continue }
+            if !early { std.sys.Clock.sleep(std.time.millis(600)) }
+            let .Some(fd) = rt.Groups.end_of(pid) else { said.push("nothing to wait for"); continue }
+            if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
+                let got = (try rt.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + 10 * rt.SECOND))).ok() ?? .None
+                let took = (std.sys.Clock.now() - from) / rt.MILLI
+                // That it ended is told as before.
+                said.push("${got is .Some(_)} ${took >= 300 && took < 5_000} ${rt.Groups.ended(pid) == .Some(.Code(0))}")
+                let _ = try slot.remove(src)
+            }
+            std.sys.Fs.close_quiet(move fd)
+        }
+        let _ = try std.sync.IoSlot.close(move slot)
+        assert said == ["true true true", "true true true"]
+
+        // A pipe says what a program writes, and that it ended.
+        let (from, into) = rt.pipe()?
+        let child = try std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions { stdout: rt.stream_to(into), ..std.sys.SpawnOptions.piped() })
+        defer std.sys.Fs.close_quiet(move from)
+        std.sys.Fs.close_quiet(move into)
+        let child = child?
+        let said = std.bytes.Bytes.new()
+        let _ = try child.write_all("hello")
+        let first = (try std.sys.Fs.read_some_max(from, mut said, 100)).ok()
+        std.sys.IoChild.abort(move child)
+        assert first == .Some(5)
+        assert std.sys.Fs.read_some_max(from, mut said, 100)? == 0
+        assert said.to_str()? == "hello"
+    }
+}
+
+test "a program has a terminal of its own" {
+    provide { rt.Real } {
+        let (end, pid) = rt.Terminals.open("/bin/sh", ["-sh", "-c", "tty; stty size; read x; echo got $$x $$0; ps -o tty= -p $$$$"], "/", ["PATH=/usr/bin:/bin"], 100, 30)?
+        let said = std.bytes.Bytes.new()
+        let typed = false
+        let front: i32 = 0
+        for _ in 0..500 {
+            match try std.sys.Fs.read_some(end, mut said) {
+                .Ok(0) => break
+                .Ok(_) => {}
+                .Err(e) => { if !(e.kind is .WouldBlock) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            }
+            if !typed && std.text.from_utf8_lossy(said).contains("30 100") { typed = true; let _ = try rt.Terminals.write(end, "yes\n"); front = rt.Terminals.front(end) }
+        }
+        let whole = std.text.from_utf8_lossy(said)
+        rt.Terminals.hang_up(pid)
+        while rt.Groups.ended(pid) is .None { std.sys.Clock.sleep(std.time.millis(5)) }
+        std.sys.Fs.close_quiet(move end)
+        assert front == pid
+        assert whole.starts_with(if std.os.target() is .MacOs { "/dev/ttys" } else { "/dev/pts/" })
+        assert whole.contains("got yes -sh")
+    }
+}
+
+linear struct Work { n: u64, out: std.sync.Sink<u64> }
+
+priv fn work(move w: Work) needs { std.sys.Process } {
+    let Work { n, out } = move w
+    if n % 1000 == 0 { let _ = try std.sys.run_bytes(std.sys.argv_command(["/bin/echo", "hi"]), 100) }
+    let _ = out.send(n)
+    std.sync.Sink.release(move out)
+}
+
+/// How often this thread gave up the processor by itself, which only Linux says.
+priv fn naps() -> u64 needs { std.sys.Fs } {
+    let said = std.sys.Fs.read_text("/proc/thread-self/status") ?? ""
+    for l in said.split("\n") { if l.starts_with("voluntary_ctxt_switches:") { return std.num.parse_u64(l[24..].trim()) ?? 0 } }
+    0
+}
+
+priv linear struct Late { to: std.sync.Sink<u8> }
+
+priv fn late(move l: Late) needs { rt.World } {
+    let Late { to } = move l
+    std.sys.Clock.sleep(std.time.millis(1_200))
+    let _ = to.send(7)
+    std.sync.Sink.release(move to)
+}
+
+test "a crew of threads does its work, and one that waits takes nothing until there is something" {
+    provide { rt.Real } {
+        let mail: rt.Mail<u64> = rt.Mail.new()
+        let crew = rt.Crew.new()
+        for i in 0..3000u64 {
+            match std.sys.Thread.spawn(Work { n: i, out: mail.sink() }, rt.named("work"), { move w => work(move w) }) {
+                .Ok(t) => crew.keep(move t)
+                .Err(e) => work(rt.arg_of(move e))
+            }
+        }
+        let sum: u64 = 0
+        for _ in 0..3000u64 { sum += mail.next(.None) ?? 0 }
+        assert sum == 3000 * 2999 / 2
+        assert mail.next(.Some(std.sys.Clock.now() + rt.MILLI)) is .None
+        rt.Crew.end(move crew)
+        assert rt.Mail.close(move mail).is_empty()
+
+        let (from, into) = rt.pipe()?
+        defer std.sys.Fs.close_quiet(move from)
+        defer std.sys.Fs.close_quiet(move into)
+        let ch: std.sync.Channel<u8> = std.sync.Channel.new(0)
+        let own = ch.sink()
+        let slot = std.sync.IoSlot.new()
+        let crew = rt.Crew.new()
+        let said: Vec<str> = []
+        let (had, took) = ch.with_receiver { rx =>
+            let words = slot.chan<u8>(rx)
+            let there = slot.io(from.borrow(), std.sys.Interest.of(.Readable)) catch { _ => std.sync.WaitSource.none() }
+            let all = [there, words.source()]
+            let (had, begun) = (naps(), std.sys.Clock.now())
+            let first = (try rt.wait_any(mut slot, all, .Some(std.sync.wait_clock_ns() + 2_300 * rt.MILLI))).ok()
+            let (had, took) = (naps() - had, std.sys.Clock.now() - begun)
+            said.push("${first ?? .Some(9)}")
+            // What another thread sends wakes it, and so does the pipe.
+            match std.sys.Thread.spawn(Late { to: own.share() }, rt.named("late"), { move l => late(move l) }) {
+                .Ok(t) => crew.keep(move t)
+                .Err(e) => late(rt.arg_of(move e))
+            }
+            said.push("${(try rt.wait_any(mut slot, all, .None)).ok() ?? .None}")
+            said.push("${slot.chan_recv<u8>(words).ok()}")
+            let _ = try std.sys.Fs.write_all(into, "x")
+            said.push("${(try rt.wait_any(mut slot, all, .None)).ok() ?? .None}")
+            let _ = try slot.remove(there)
+            let _ = slot.remove_chan<u8>(move words)
+            (had, took)
+        }
+        rt.Crew.end(move crew)
+        let _ = try std.sync.IoSlot.close(move slot)
+        std.sync.Sink.release(move own)
+        std.sync.Channel.release(move ch)
+        assert said == ["Option.None", "Option.Some { value: 1 }", "Option.Some { value: 7 }", "Option.Some { value: 0 }"]
+        assert took >= 2_300 * rt.MILLI && took < 4_000 * rt.MILLI
+        assert had <= 1
+    }
+}
+
+priv linear struct Ear { fd: std.os.Fd }
+
+priv fn hear(move e: Ear) -> u64 needs { std.sys.Net } {
+    let Ear { fd } = move e
+    let got = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv(fd, mut got) ?? 99
+    std.sys.Net.close_quiet(move fd)
+    n
+}
+
+test "sockets with a path are talked over, waited for and cut" {
+    provide { rt.Real } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "rt")?
+        defer std.r#test.TempDir.close(move dir)?
+        let at = std.path.join(dir.path(), "s")
+        let l = rt.Sockets.listen(at, 0o600)?
+        defer std.sys.Net.close_quiet(move l)
+        assert (std.sys.Fs.stat(at)?.mode & 0o777) == 0o600
+        match std.sys.Thread.spawn(at.clone(), rt.named("asks"), { move at =>
+            let .Ok(fd) = try rt.Sockets.connect(at) else { return "" }
+            let _ = try std.sys.Net.send(fd, "hello")
+            let said = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv_upto(fd, mut said, 100)
+            std.sys.Net.close_quiet(move fd)
+            (try said.to_str()).ok() ?? ""
+        }) {
+            .Ok(t) => {
+                defer { assert std.sys.Thread.join(move t) == "you" }
+                let fd = rt.Sockets.accept(l)?
+                defer std.sys.Net.close_quiet(move fd)
+                let said = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(fd, mut said, 100)?
+                assert said.to_str()? == "hello"
+                assert rt.Sockets.pid(fd) is .Some(p) && p > 0
+                std.sys.Net.send(fd, "you")?
+            }
+            .Err(_) => assert false
+        }
+        match try rt.Sockets.connect("$at.none") {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+            .Err(e) => assert e.kind == .NotFound
+        }
+
+        // Who was taken in is waited for, whatever the listener does.
+        std.sys.Net.set_nonblocking(l, true)?
+        match std.sys.Thread.spawn(at.clone(), rt.named("late"), { move at =>
+            let .Ok(near) = try rt.Sockets.connect(at) else { return }
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = try std.sys.Net.send(near, "late")
+            std.sys.Net.close_quiet(move near)
+        }) {
+            .Ok(t) => {
+                defer std.sys.Thread.join(move t)
+                std.sys.Clock.sleep(std.time.millis(100))
+                let fd = rt.Sockets.accept(l)?
+                defer std.sys.Net.close_quiet(move fd)
+                let said = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv_upto(fd, mut said, 100)?
+                assert said.to_str()? == "late"
+            }
+            .Err(_) => assert false
+        }
+
+        // A thread that reads hears that nothing comes any more.
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let own = rt.Wires.second(a) catch { e => { std.sys.Net.close_quiet(move a); fail e } }
+        defer std.sys.Net.close_quiet(move own)
+        let t = match std.sys.Thread.spawn(Ear { fd: move a }, rt.named("ear"), { move e => hear(move e) }) { .Ok(t) => t, .Err(e) => { let _ = hear(rt.arg_of(move e)); assert false; return } }
+        std.sys.Clock.sleep(std.time.millis(20))
+        rt.Wires.deafen(own)
+        assert std.sys.Thread.join(move t) == 0
+        // What goes the other way still goes.
+        std.sys.Net.send(own, "x")?
+        let got = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(b, mut got)? == 1
+        // Then that is shut as well, though the first way is already.
+        rt.Wires.cut(own)
+        assert std.sys.Net.recv(b, mut got)? == 0
+    }
+}

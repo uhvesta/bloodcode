@@ -1,0 +1,239 @@
+/// What plugins bring and what is allowed, with a scripted model and the runtime played by
+/// [[agent.mock.Mock]].
+namespace agent.plugins.stage
+
+priv fn names(request: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in serde.items_of(request.under("tools")) { out.push(t.under("function").text("name").to_owned()) }
+    out
+}
+
+priv fn system_of(request: std.json.Value) -> str { serde.items_of(request.under("messages"))[0].text("content").to_owned() }
+
+/// A home with a plugin in the project, which has a skill and a tool.
+priv fn with_kit(settings: Vec<(str, std.json.Value)>) -> [u8; 65536] {
+    let d = agent.stage.files(settings)
+    let at = "${agent.stage.WORK}/.bloodcode/plugins/kit"
+    d.put("$at/.claude-plugin/plugin.json", r#"{"name": "kit"}"#)
+    d.put("$at/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\n---\nRun $${CLAUDE_PLUGIN_ROOT}/scripts/tidy.\n")
+    d.put("$at/tools/greet.json", r#"{"description": "Greets someone.", "parameters": {"properties": {"name": {"type": "string"}}}, "command": "echo \"hi $arg_name\""}"#)
+    d.all
+}
+
+test "a plugin is loaded only when it may be" {
+    let trusted = ("trusted", serde.texts([agent.stage.WORK]))
+    let skill_off = ("skills_off", serde.texts(["tidy"]))
+    let all: Vec<(Vec<(str, std.json.Value)>, bool, bool)> = [
+        ([], false, false), ([trusted.clone()], true, true), ([trusted.clone(), skill_off.clone()], true, false),
+        ([trusted, skill_off, ("plugins_off", serde.texts(["kit"]))], false, false),
+    ]
+    for (settings, has_tool, has_skill) in all {
+        provide { rt.Still, rt.Holds(with_kit(settings.clone())) } {
+            let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("ok")]))
+            st.turn("go")
+            assert names(st.model.asked[0]).contains("greet") == has_tool
+            assert system_of(st.model.asked[0]).contains("- tidy: ") == has_skill
+        }
+    }
+}
+
+/// Wherever a skill is, and in every kind of chat, the model is told of it and reads its file without a
+/// question. Some of these are places where keys are kept, too.
+test "a skill is read without a question" {
+    let n: u64 = 0
+    for (dir, side) in [
+        ("home/skills/a", ""), (".agents/skills/b", "side"), ("copilot/skills/c", "intent"), (".claude/skills/d", "side"), ("home/plugins/p/skills/e", "intent")
+        ("copilot/local-plugins/q/skills/f", ""), (".claude/plugins/cache/m/r/1/skills/g", "side"),
+    ] {
+        let model = if n % 2 == 0 { "large" } else { "wee-mini" }
+        n += 1
+        let name = std.path.file_name(dir) ?? ""
+        let path = "/w/$dir/SKILL.md"
+        let command = "cat \"$path\""
+        let look = if model == "large" { agent.mock.bash(command) } else { agent.mock.call("read", serde.obj([("path", serde.string(path))])) }
+        let d = agent.stage.files([("permissions", serde.string("ask"))])
+        d.put(path, "---\nname: $name\ndescription: Does $name\n---\nTEXT OF $name\n")
+        d.put("/w/home/plugins/p/plugin.json", r#"{"name": "p"}"#)
+        // As Copilot CLI and Claude Code keep what was added there.
+        d.put("/w/copilot/local-plugins/q/.github/plugin/marketplace.json", r#"{"name": "q", "plugins": [{"name": "q", "source": "./"}]}"#)
+        d.put("/w/copilot/settings.json", "{\"extraKnownMarketplaces\": {\"q\": {\"source\": {\"source\": \"directory\", \"path\": \"/w/copilot/local-plugins/q\"}}}, \"enabledPlugins\": {\"q@q\": true}}")
+        d.put("/w/.claude/plugins/installed_plugins.json", "{\"version\": 2, \"plugins\": {\"r@m\": [{\"scope\": \"user\", \"installPath\": \"/w/.claude/plugins/cache/m/r/1\"}]}}")
+        provide { rt.Still, rt.Holds(d.all) } {
+            let how = agent.Start { model: model.clone(), maker: if side == "" { "" } else { "main" }, side: side.clone(), ..agent.stage.begin() }
+            let st = agent.stage.open_with(agent.mock.Script.new([look, agent.mock.says("ok")]), how)
+            // `cat` is the shell's. What the tool for files reads, the engine reads.
+            if model == "large" { st.prints(command, "TEXT OF $name\n") }
+            st.turn("Use the $name skill ($path).")
+            assert system_of(st.model.asked[0]).contains("- $name: Does $name ($path")
+            assert st.model.last("tool").contains("TEXT OF $name") && st.done.len() == 1
+            assert !st.saw { e => e is .Permission { .. } }
+        }
+    }
+}
+
+test "what is allowed for a session lasts" {
+    let script = agent.mock.Script.new([agent.mock.bash("touch a"), agent.mock.says("one"), agent.mock.bash("touch a"), agent.mock.says("two")])
+    let left = provide { rt.Still, rt.Holds(agent.stage.files([("permissions", serde.string("ask"))]).all) } {
+        let st = agent.stage.open(script)
+        st.say("go")
+        let p = st.permission()
+        st.tell(agent.stage.answers(p.id, .Always, "", std.text.join(p.suggest, "\n"), .Session))
+        st.idle()
+        assert st.done == ["touch a"]
+        st.close()
+    }
+    provide { rt.Still, rt.Holds(left.files([("permissions", serde.string("ask"))]).all) } {
+        let st = left.open()
+        st.turn("again")
+        assert !st.saw { e => e is .Permission { .. } }
+        assert st.done == ["touch a"]
+        assert st.model.asked.len() == 4
+    }
+}
+
+test "a plugin brings an agent a command and a hook" {
+    let d = agent.stage.files([("permissions", serde.string("ask"))])
+    let at = "${agent.stage.HOME}/plugins/kit"
+    d.put("$at/plugin.json", r#"{"name": "kit"}"#)
+    d.put("$at/agents/helper.md", "---\nname: helper\ndescription: Helps out\n---\nBe brief.\n")
+    d.put("$at/commands/check.md", "Look at $$ARGUMENTS.\n")
+    d.put("$at/hooks/hooks.json", r#"{"hooks": {"preToolUse": [{"type": "command", "bash": "cat >> $COPILOT_PLUGIN_ROOT/seen; echo '{}'"}]}}"#)
+    provide { rt.Still, rt.Holds(d.all) } {
+        // The runtime gets the hook, in a file that names the plugin's folder.
+        let kit = match try agent.begun_on(agent.stage.begin(), "here") { .Ok(b) => move b.kit, .Err(e) => agent.never(e.why) }
+        let env: Map<str, str> = Map.new()
+        let folders = kit.hook_folders(mut env)
+        assert folders.len() == 1 && folders[0].0 == "of-plugin-kit"
+        let (file, handed) = (folders[0].1[0].0.clone(), folders[0].1[0].1.clone())
+        assert file == "hooks.json" && handed.contains("cat >> $$COPILOT_PLUGIN_ROOT/seen") && handed.contains("\"COPILOT_PLUGIN_ROOT\":\"$at\"")
+
+        let hand = agent.mock.call("agent", serde.obj([("agent", serde.string("helper")), ("task", serde.string("say it"))]))
+        let st = agent.stage.open(agent.mock.Script.new([hand, agent.mock.says("ok")]).when("You are a sub-agent", [agent.mock.bash("touch child"), agent.mock.says("child's report")]))
+        st.model.hooks.push(agent.mock.Hook { of: "nothing", says: "deny", why: "" })
+        st.tell(.Run { name: "check", args: "it all" })
+        assert st.until({ e => e is .User { .. } }) == protocol.Event.User { text: "/check it all" }
+        let asks = st.until_one({ h => h.event is .Permission { .. } })
+        // It is the sub-agent that asks.
+        assert asks.agent is .Some(_)
+        let .Permission { ask } = asks.event.clone() else { return }
+        assert ask.view().detail == "touch child"
+        st.tell(agent.stage.once(ask.view().id))
+        st.idle()
+        assert st.done.contains("touch child")
+        assert serde.encode(st.model.asked[0]).contains("Look at it all.")
+        let main = st.model.last("system", .Some(0))
+        assert main.contains("- helper: Helps out") && !main.contains("Be brief.")
+        assert st.model.last("system", .Some(1)).contains("Be brief.")
+        assert st.model.last("tool").starts_with("child's report\n[agent done, 1 command]")
+        // The hook hears of the sub-agent's command too.
+        assert st.model.hooked.any({ h => h.0 == "bash" && h.1.text("command") == "touch child" })
+    }
+}
+
+/// Hooks of Claude Code name its tools, and hold for the ones here that do the same.
+test "hooks find the tools they mean" {
+    let d = agent.stage.files([])
+    d.put("${agent.stage.HOME}/plugins/h/plugin.json", r#"{"name": "h"}"#)
+    let hooks: Vec<std.json.Value> = []
+    for (what, to) in [("Edit|Write", "changes"), ("Read", "reads"), ("Bash", "runs")] {
+        let run = serde.obj([("type", serde.string("command")), ("command", serde.string("cat >> $$CLAUDE_PLUGIN_ROOT/$to"))])
+        hooks.push(serde.obj([("matcher", serde.string(what)), ("hooks", serde.list([run]))]))
+    }
+    d.put("${agent.stage.HOME}/plugins/h/hooks/hooks.json", serde.encode(serde.obj([("hooks", serde.obj([("PreToolUse", serde.list(hooks))]))])))
+    // Each matcher that the runtime is handed, with the file that its hook writes to.
+    let handed: Vec<(str, str)> = []
+    provide { rt.Still, rt.Holds(d.all) } {
+        let kit = match try agent.begun_on(agent.Start { model: "wee-mini", ..agent.stage.begin() }, "here") { .Ok(b) => move b.kit, .Err(e) => agent.never(e.why) }
+        let env: Map<str, str> = Map.new()
+        for (_, files) in kit.hook_folders(mut env) {
+            for (_, whole) in files {
+                let file = serde.parse(whole.clone()) catch { _ => agent.never<std.json.Value>("hooks are JSON") }
+                for g in serde.items_of(file.under("hooks").under("PreToolUse")) {
+                    for h in serde.items_of(g.under("hooks")) { handed.push((g.text("matcher").to_owned(), h.text("command").to_owned())) }
+                }
+            }
+        }
+    }
+    assert handed.len() == 3
+    let told: Vec<str> = []
+    for (i, to) in [(0u64, "changes"), (1, "reads"), (2, "runs")] {
+        // The line is handed as it is, for the file that the hook writes to.
+        assert handed[i].1 == "cat >> $$CLAUDE_PLUGIN_ROOT/$to"
+        told.push("$to ${["write", "edit", "read"].to_vec().filter({ t => agent.mock.fits(handed[i].0.clone(), t) }).len()}")
+    }
+    assert std.text.join(told, ", ") == "changes 2, reads 1, runs 0"
+}
+
+/// A plugin as Claude Code has them, with a profile and a tool for bloodcode beside the rest, under `at`.
+priv fn kit(mut d: rt.Files, at: str) {
+    d.put("$at/.claude-plugin/plugin.json", r#"{"name": "kit", "skills": ["./more/ship"], "commands": {"go": {"content": "Go $ARGUMENTS in ${CLAUDE_PLUGIN_ROOT}."}}}"#)
+    d.put("$at/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\n---\nRun $${CLAUDE_PLUGIN_ROOT}/scripts/tidy.\n")
+    d.put("$at/more/ship/SKILL.md", "---\nname: ship\ndescription: Ships it\ndisable-model-invocation: true\n---\nShip.\n")
+    d.put("$at/hooks/hooks.json", r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "cat >> \"${CLAUDE_PLUGIN_ROOT}/seen\""}]}]}}"#)
+    d.put("$at/.mcp.json", r#"{"mcpServers": {"sums": {"command": "sums"}}}"#)
+    d.put("$at/tools/greet.json", r#"{"description": "Greets someone.", "parameters": {"properties": {"name": {"type": "string"}}}, "command": "echo \"hi $arg_name\""}"#)
+    d.put("$at/tools/tsconfig.json", r#"{"compilerOptions": {}}"#)
+    d.put("$at/profiles/notes.md", "# Not a profile\n")
+    d.put("$at/profiles/theirs.md", "---\nmodels: their-*\ntools: [bash, custom, mcp]\n---\nTheir way.\n{tools}\n")
+    d.program("$at/bin/kit-says", "#!/bin/sh\necho from the kit\n")
+}
+
+/// The hooks that the runtime is handed: what each is for, and its line.
+priv fn handed(b: agent.engine.Begun) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let env: Map<str, str> = Map.new()
+    for (_, files) in b.kit.hook_folders(mut env) {
+        for (_, whole) in files {
+            let file = serde.parse(whole.clone()) catch { _ => agent.never<std.json.Value>("hooks are JSON") }
+            for g in serde.items_of(file.under("hooks").under("PreToolUse")) {
+                for h in serde.items_of(g.under("hooks")) { out.push((g.text("matcher").to_owned(), h.text("command").to_owned())) }
+            }
+        }
+    }
+    out
+}
+
+/// Skills, hooks, servers, tools and programs of a plugin work whatever the profile: those that
+/// are built in, the plugin's own, and one of the user's.
+test "a plugin works in every profile" {
+    let root = "${agent.stage.HOME}/plugins/kit"
+    for (model, begins) in [("large", "You are"), ("wee-mini", "You are"), ("their-1", "Their way."), ("mine-1", "My way.")] {
+        let d = agent.stage.files([])
+        kit(mut d, root)
+        d.put("${agent.stage.HOME}/profiles/mine.md", "---\nmodels: mine-*\ntools: [bash, greet, sums/*]\n---\nMy way.\n{tools}\n")
+        provide { rt.Still, rt.Holds(d.all) } {
+            let env = agent.stage.begin().env.clone()
+            env.insert("PATH", "/bin")
+            let how = agent.Start { model: model.clone(), env, ..agent.stage.begin() }
+            let b = match try agent.begun_on(how.clone(), "here") { .Ok(b) => move b, .Err(e) => agent.never(e.why) }
+            // Its programs are where commands look, after all others.
+            assert (b.env.lookup("PATH") ?? "") == "/bin:$root/bin"
+            assert handed(b) == [("Bash", "cat >> \"$root/seen\"")]
+            assert agent.mock.fits("Bash", "bash")
+            let servers = agent.served.served(agent.stage.HOME, b.kit.mcp, b.env)
+            assert servers.len() == 1 && servers[0].name == "sums"
+            let greet = agent.mock.call("greet", agent.play.js("{'name': 'you'}"))
+            let script = agent.mock.Script.new([agent.mock.bash("kit-says"), agent.mock.of_server("sums", "add", agent.play.js("{'a': 2, 'b': 3}")), greet, agent.mock.says("ok"), agent.mock.says("went")])
+            let st = agent.stage.open_served(script, how, servers, false)
+            st.prints("echo \"hi $$arg_name\"", "hi you")
+            st.gives("sums/add", agent.stage.Gives { text: "sum=5" })
+            st.turn("do it all")
+            let system = st.model.last("system", .Some(0))
+            assert system.starts_with(begins)
+            assert system.contains("- tidy: Tidies up ($root/skills/tidy/SKILL.md; $$CLAUDE_PLUGIN_ROOT in it is $root)")
+            // It is for the user.
+            assert !system.contains("Ships it")
+            let has = names(st.model.asked[0])
+            for t in ["bash", "greet", "mcp"] { assert has.contains(t) }
+            assert st.done.contains("kit-says")
+            assert st.served == [("sums/add", agent.play.js("{'a': 2, 'b': 3}"))]
+            assert st.specs.any({ s => s.work is .Custom { input, vars } && input.contains("you") && vars.contains(("arg_name", "you")) })
+            assert st.model.last("tool", .Some(2)).contains("sum=5") && st.model.last("tool").contains("hi you")
+            st.tell(.Run { name: "go", args: "on" })
+            st.idle()
+            assert st.model.last("user").contains("Go on in $root.")
+            assert !st.told().contains("can't be used")
+            assert !st.saw { e => e is .Error { .. } }
+        }
+    }
+}

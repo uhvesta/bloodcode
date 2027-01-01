@@ -8,7 +8,7 @@
 namespace agent.warm
 
 /// What the copy is asked. Whatever is said to it is paid for in full, so it is short.
-priv const ASKS: str = "Reply with OK and nothing else."
+pub const ASKS: str = "Reply with OK and nothing else."
 priv const PATIENCE: u64 = 60 * rt.SECOND
 /// Below this there is little to lose, and an answer costs as much.
 pub const FEWEST: u64 = 4096
@@ -452,35 +452,123 @@ pub struct Asked { pub answer: str = "", pub used: Option<std.json.Value> = .Non
 
 /// Sends the request from a copy of the session `of`, and gives what the runtime says it used. This
 /// waits, so it is for a thread of its own.
-pub fn read_again<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, of: str, ping: Ping, setup: agent.SessionSetup, env: Map<str, str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { agent.Why } {
+pub fn read_again<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(client: copilot.Client<M>, of: str, ping: Ping, setup: agent.SessionSetup, env: Map<str, str>) -> std.json.Value needs { std.sys.Fs, std.sys.Process, rt.Programs, std.sys.Clock } fails { agent.Why } {
     let got = on_a_copy(client, of, ping.answer, ASKS, setup, env, PATIENCE)?
     got.used ?? fail agent.said("it gave no answer")
 }
 
-/// Asks a copy of the session `of`, which is gone afterwards. It is opened as the session is, so it
-/// begins with the same words and the provider has them cached. The copy ends before the event
-/// `upto`, or has all there is. This waits, so it is for a thread of its own.
-pub fn on_a_copy<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, of: str, upto: str, prompt: str, setup: agent.SessionSetup, env: Map<str, str>, patience: u64) -> Asked needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { agent.Why } {
-    let s = setup.clone()
-    let params = serde.obj([("sessionId", serde.string(of)), ("name", serde.string(agent.name_of_copy()))])
+/// How the copy of `of` is made, which ends before the event `upto` or has all there is.
+pub fn fork_params(of: str, upto: str, name: str) -> std.json.Value {
+    let params = serde.obj([("sessionId", serde.string(of)), ("name", serde.string(name))])
     if upto != "" { serde.put_key(mut params, "toEventId", serde.string(upto)) }
-    let copy = client.call("sessions.fork", params, .None) catch { e => fail agent.said(agent.plain(e)) }
-    let id = copy.text("sessionId").to_owned()
-    if id == "" { fail agent.said("the chat can't be copied") }
-    agent.keep_out(env, id)
+    params
+}
+
+/// How the copy `id` is opened.
+pub fn setup_of_copy(setup: agent.SessionSetup, id: str) -> agent.SessionSetup {
+    let s = setup.clone()
     s.id = id.clone()
     // They are for what the user says and the agent does.
     s.hook_dirs = []
-    let got = try ask(client, s, prompt, patience)
-    let _ = try client.delete_session(id, .None)
-    got?
+    s
 }
 
-priv fn ask<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, setup: agent.SessionSetup, prompt: str, patience: u64) -> Asked fails { agent.Why } {
+/// What it is asked.
+pub fn send_params(copy: str, prompt: str) -> std.json.Value { serde.obj([("sessionId", serde.string(copy)), ("prompt", serde.string(prompt)), ("maxToolTurns", serde.num(1))]) }
+
+/// What comes after something that the copy told.
+@derive(Eq, Show)
+pub enum Then {
+    On
+    Over
+    /// It can't answer, and is to be stopped first if `stop`.
+    Failed { why: str, stop: bool }
+}
+
+pub fn Asked.hears(mut got: Asked, kind: str, data: std.json.Value) -> Then {
+    match kind {
+        // What the copy brought along was said before this one.
+        "user.message" => got.answer = ""
+        "assistant.message" => got.answer = data.text("content").to_owned()
+        "assistant.usage" if got.used is .None => got.used = .Some(data.clone())
+        "session.error" if got.used is .None => return .Failed { why: data.text("message").to_owned(), stop: false }
+        // Nobody is there to run it or to allow it.
+        "external_tool.requested" | "permission.requested" => return .Failed { why: "it went for a tool", stop: true }
+        "session.idle" | "session.shutdown" => return .Over
+        _ => {}
+    }
+    .On
+}
+
+/// A copy of a session that is made, asked and deleted, as a step at a time: [[ACopy.next]] says what is to
+/// be done, and [[ACopy.made]] and [[ACopy.answered]] take what came of it.
+pub struct ACopy {
+    of: str
+    upto: str
+    name: str
+    setup: agent.SessionSetup
+    priv id: str = ""
+    priv got: Option<Result<Asked, agent.Why>> = .None
+    priv deleted: bool = false
+}
+
+pub enum CopyStep {
+    /// `sessions.fork` with these.
+    Fork(std.json.Value)
+    /// Open the copy so, ask it and leave it.
+    Ask(agent.SessionSetup)
+    /// The runtime is to forget it, whether it answered or not.
+    Delete(str)
+    Done(Result<Asked, agent.Why>)
+}
+
+/// The copy of `of` that ends before the event `upto`, or has all there is.
+pub fn copy_of(of: str, upto: str, name: str, setup: agent.SessionSetup) -> ACopy { ACopy { of: of.clone(), upto: upto.clone(), name: name.clone(), setup: setup.clone() } }
+
+pub fn ACopy.next(mut c: ACopy) -> CopyStep {
+    if c.id != "" && !c.deleted && !(c.got is .None) { c.deleted = true; return .Delete(c.id.clone()) }
+    if c.got is .Some(got) { return .Done(got.clone()) }
+    if c.id == "" { return .Fork(fork_params(c.of, c.upto, c.name)) }
+    .Ask(setup_of_copy(c.setup, c.id))
+}
+
+/// What `sessions.fork` gave. The id of the copy, where there is one.
+pub fn ACopy.made(mut c: ACopy, reply: Result<std.json.Value, agent.Why>) -> Option<str> {
+    match reply {
+        .Err(why) => c.got = .Some(.Err(why.clone()))
+        .Ok(v) => {
+            c.id = v.text("sessionId").to_owned()
+            if c.id == "" { c.got = .Some(.Err(agent.said("the chat can't be copied"))) } else { return .Some(c.id.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn ACopy.answered(mut c: ACopy, got: Result<Asked, agent.Why>) { c.got = .Some(got.clone()) }
+
+/// Asks a copy of the session `of`, which is gone afterwards. It is opened as the session is, so it
+/// begins with the same words and the provider has them cached. The copy ends before the event
+/// `upto`, or has all there is. This waits, so it is for a thread of its own.
+pub fn on_a_copy<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(client: copilot.Client<M>, of: str, upto: str, prompt: str, setup: agent.SessionSetup, env: Map<str, str>, patience: u64) -> Asked needs { std.sys.Fs, std.sys.Process, rt.Programs, std.sys.Clock } fails { agent.Why } {
+    let c = copy_of(of, upto, agent.name_of_copy(), setup)
+    loop {
+        match c.next() {
+            .Fork(params) => {
+                let reply: Result<std.json.Value, agent.Why> = match try client.call("sessions.fork", params, .None) { .Ok(v) => .Ok(v), .Err(e) => .Err(agent.said(agent.plain(e))) }
+                if c.made(reply) is .Some(id) { agent.keep_out(env, id) }
+            }
+            .Ask(s) => c.answered(try ask(client, s, prompt, patience))
+            .Delete(id) => { let _ = try client.delete_session(id, .None) }
+            .Done(got) => return match got { .Ok(a) => a.clone(), .Err(why) => fail why.clone() }
+        }
+    }
+}
+
+priv fn ask<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(client: copilot.Client<M>, setup: agent.SessionSetup, prompt: str, patience: u64) -> Asked fails { agent.Why } {
     // It is asked for nothing that would need a tool.
     let session = client.open_now(setup.options(), true, setup.named, .None) catch { e => fail agent.said(setup.cant(e).text()) }
     defer client.leave(session)
-    let _ = client.call("session.send", serde.obj([("sessionId", serde.string(session.id)), ("prompt", serde.string(prompt)), ("maxToolTurns", serde.num(1))]), .None) catch { e => fail agent.said(agent.plain(e)) }
+    let _ = client.call("session.send", send_params(session.id, prompt), .None) catch { e => fail agent.said(agent.plain(e)) }
     let got = Asked {}
     let until = std.sync.wait_clock_ns() + patience
     while true {
@@ -489,19 +577,13 @@ priv fn ask<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M
         let all = client.events(session, ["session.error", "session.idle", "session.shutdown", "external_tool.requested", "permission.requested"], until - now)
         if all.is_empty() { break }
         for e in all {
-            match e.event_type {
-                // What the copy brought along was said before this one.
-                "user.message" => got.answer = ""
-                "assistant.message" => got.answer = e.data.text("content").to_owned()
-                "assistant.usage" if got.used is .None => got.used = .Some(e.data.clone())
-                "session.error" if got.used is .None => fail agent.said(e.data.text("message").to_owned())
-                // Nobody is there to run it or to allow it.
-                "external_tool.requested" | "permission.requested" => {
-                    let _ = try client.abort(session, .None)
-                    fail agent.said("it went for a tool")
+            match got.hears(e.event_type, e.data) {
+                .On => {}
+                .Over => return got
+                .Failed { why, stop } => {
+                    if stop { let _ = try client.abort(session, .None) }
+                    fail agent.said(why.clone())
                 }
-                "session.idle" | "session.shutdown" => return got
-                _ => {}
             }
         }
     }

@@ -1,0 +1,342 @@
+/// What the tests of the panes and of pull requests take from a played `git`, `gh` and terminal,
+/// asked of the real ones, one test an area. See scripts/real_tests.txt.
+namespace server.tests
+
+priv fn git_line(at: str, line: str) -> str needs { rt.World } {
+    let env = rt.Own.env()
+    env.insert("GIT_CONFIG_GLOBAL", "/dev/null")
+    for who in ["AUTHOR", "COMMITTER"] {
+        env.insert("GIT_${who}_NAME", "Ada")
+        env.insert("GIT_${who}_EMAIL", "ada@example.com")
+    }
+    match try (rt.Program { args: ["sh", "-c", "cd \"$$1\" && $line", "sh", at.clone()], env: .Some(env) }).run() {
+        .Ok(r) => { testkit.check(r.ok, "$line: ${r.err}"); r.out.trim() }
+        .Err(e) => testkit.stop(rt.io_text(e))
+    }
+}
+
+priv fn checkout_text(cwd: str, file: str) -> str needs { rt.World } { agent.text_of_file(std.path.join(cwd, file)) ?? "" }
+priv fn spaces_left(home: str) -> u64 needs { rt.World } { match try std.sys.Fs.list(std.path.join(home, "spaces")) { .Ok(all) => all.len(), .Err(_) => 0 } }
+
+priv fn check_out_of(home: str, env: Map<str, str>) -> (str, protocol.PullOf) needs { rt.World } {
+    match try server.pulls.check_out(home, env, testkit.PULL) { .Ok(x) => move x, .Err(e) => testkit.stop(e.message) }
+}
+
+priv fn look_of(env: Map<str, str>, p: protocol.PullOf) -> protocol.PullOf needs { rt.World } {
+    match try server.pulls.look(env, p) { .Ok(x) => move x, .Err(e) => testkit.stop(e.message) }
+}
+
+/// The checkout as it is brought up to date, or why it wasn't.
+priv fn update_of(env: Map<str, str>, at: str, p: protocol.PullOf) -> Result<protocol.PullOf, str> needs { rt.World } {
+    match try server.pulls.update(env, at, p) { .Ok(x) => .Ok(move x), .Err(e) => .Err(e.message.clone()) }
+}
+
+/// An update that has to go well.
+priv fn update_goes(env: Map<str, str>, at: str, p: protocol.PullOf) -> protocol.PullOf needs { rt.World } {
+    match move update_of(env, at, p) { .Ok(x) => move x, .Err(why) => testkit.stop(why) }
+}
+
+@timeout(ms: 240000)
+test "git checks a pull request out and brings it up to date, and runs nothing that a repository names" {
+    provide { rt.Real } {
+        let w = testkit.World.with_runtime(testkit.Script.new([]), "/bin/sh") catch { e => testkit.stop<testkit.World>(rt.io_text(e)) }
+        let hub = testkit.Forge.new(w) catch { e => testkit.stop<testkit.Forge>(rt.io_text(e)) }
+        let env = hub.env(w)
+        let home = w.path("home")
+        let forge = w.path("forge/acme/shop.git")
+        let ran = w.path("ran")
+
+        let (cwd, p) = check_out_of(home, env)
+        assert cwd.ends_with("/shop") && cwd.contains("/spaces/")
+        assert checkout_text(cwd, "src/cart.rs").contains("saturating_sub")
+        // Of its history there is no more than it takes to see what is changed.
+        assert git_line(cwd, "git rev-list --all --count") == "2"
+        let all = match try agent.review(cwd, "", "") { .Ok(r) => move r, .Err(e) => testkit.stop(e.text) }
+        assert all.base == "main" && all.since == p.since() && all.diff.contains("+    sum.saturating_sub(coupon)")
+        assert agent.losses(cwd).is_empty()
+
+        // Something new comes in, and is only taken when it is asked for.
+        hub.commit("src/cart.rs", "// new\n", "More")
+        hub.push()
+        let p = look_of(env, p)
+        assert p.newer == 1 && !p.rewritten
+        assert !checkout_text(cwd, "src/cart.rs").contains("new")
+        let _ = try rt.write_into(std.path.join(cwd, "mine"), "x")
+        assert update_of(env, cwd, p) is .Err(why) && why.contains("aren't committed")
+        let _ = try std.sys.Fs.remove(std.path.join(cwd, "mine"))
+        // The agent's commands may write there from within a sandbox, and this is outside of it.
+        for (key, line) in [("remote.origin.uploadpack", "git-upload-pack"), ("filter.x.smudge", "cat"), ("filter.x.clean", "cat"), ("core.fsmonitor", "true")] {
+            let _ = git_line(cwd, "git config $key 'touch $ran; $line'")
+        }
+        let _ = try rt.write_into(std.path.join(cwd, ".git/info/attributes"), "* filter=x\n")
+        let _ = git_line(cwd, "git config protocol.ext.allow always && git config remote.origin.url 'ext::touch $ran'")
+        assert update_of(env, cwd, p) is .Err(why) && why.contains("can't be fetched")
+        let _ = git_line(cwd, "git config remote.origin.url https://github.com/acme/shop.git")
+        let p = update_goes(env, cwd, p)
+        assert p.head == p.latest && p.newer == 0
+        assert checkout_text(cwd, "src/cart.rs") == "// new\n"
+        assert !rt.exists(ran)
+
+        // Its author wrote the last one anew.
+        hub.amend("Better")
+        hub.push()
+        let p = look_of(env, p)
+        assert p.newer > 0 && p.rewritten
+        let p = update_goes(env, cwd, p)
+        assert !p.rewritten
+        assert git_line(cwd, "git diff --stat pull-base/main HEAD | tail -1").contains("2 files changed")
+
+        // What is only in a checkout stays. One that was pushed from here is there already, and so is
+        // what came after it.
+        let (cwd, p) = check_out_of(home, env)
+        let at = p.head.clone()
+        let _ = git_line(cwd, "echo a > a && git add a && git commit -qm Mine && git push -q file://$forge +HEAD:refs/pull/142/head && echo b > b && git add b && git commit -qm More")
+        let mine = git_line(cwd, "git rev-parse HEAD")
+        let now = update_goes(env, cwd, p)
+        assert now.head != at && now.newer == 0
+        assert git_line(cwd, "git rev-parse HEAD") == mine
+        assert git_line(cwd, "git rev-parse HEAD~1") == now.head
+        // Its author goes on elsewhere, and what it says to do puts the one from here on top.
+        hub.commit("src/cart.rs", "// new\n// more\n", "Another")
+        hub.push()
+        let why = match move update_of(env, cwd, now) { .Err(why) => why, .Ok(_) => "" }
+        assert why.contains("git rebase --onto origin/pull/142 ${now.head} puts")
+        let _ = git_line(cwd, "git rebase -q --onto origin/pull/142 ${now.head}")
+        let now = update_goes(env, cwd, now)
+        assert git_line(cwd, "git log --format=%s -2") == "More\nAnother"
+        // Whoever gets the rest of the history keeps it.
+        let _ = git_line(cwd, "git fetch -q --unshallow file://$forge refs/pull/142/head && git reset -q --hard origin/pull/142")
+        hub.commit("src/cart.rs", "// newer\n", "The last")
+        hub.push()
+        let _ = update_goes(env, cwd, now)
+        assert git_line(cwd, "git log --format=%s | tail -1") == "Begin"
+
+        // Nothing runs of a repository within.
+        let (cwd, p) = check_out_of(home, env)
+        let sub = std.path.join(cwd, "sub")
+        let _ = git_line(cwd, "mkdir sub && cd sub && git init -q && printf one > a && git add a && git commit -qm x && git remote add origin .")
+        let _ = git_line(sub, "git config remote.origin.uploadpack 'touch $ran; git-upload-pack' && git config filter.x.clean 'touch $ran; cat'")
+        let _ = git_line(sub, "echo 'a filter=x' > .git/info/attributes && printf two > a")
+        let head = git_line(sub, "git rev-parse HEAD")
+        assert !rt.exists(ran)
+        let _ = git_line(cwd, "git update-index --add --cacheinfo 160000,$head,sub && git commit -qm Mine && git config fetch.recurseSubmodules true && git config submodule.recurse true")
+        hub.commit("src/cart.rs", "// newest\n", "More2")
+        hub.push()
+        assert update_of(env, cwd, p) is .Err(why) && why.contains("aren't in the pull request")
+        assert !rt.exists(ran)
+
+        // GitHub knows of it, and the code can't be had: nothing of what couldn't be done is left.
+        let spaces = spaces_left(home)
+        let _ = git_line(w.path("forge"), "mv acme/shop.git away && mkdir acme/shop.git")
+        let why = match try server.pulls.check_out(home, env, testkit.PULL) { .Err(e) => e.message.clone(), .Ok(_) => "" }
+        assert why.contains("does not appear to be a git repo")
+        let _ = git_line(w.path("forge"), "rmdir acme/shop.git && mv away acme/shop.git")
+        assert spaces_left(home) == spaces
+        // What was only fetched for a chat that didn't begin is taken away.
+        server.prs.drop_code(home, cwd)
+        assert !rt.exists(cwd) && spaces_left(home) == spaces - 1
+        w.end()
+    }
+}
+
+// ── Shells ──
+
+/// A terminal as a front end has it: it takes what comes, says so, and shows it.
+priv struct Pane { id: str, vt: vt.Terminal, all: std.bytes.Bytes, anew: u64, ended: bool }
+
+priv fn blank() -> vt.Terminal { vt.Terminal.with_config(vt.Config { size: vt.GridSize { rows: 10, cols: 60 }, scrollback: .Lines(100) }) }
+priv fn Pane.new(id: str) -> Pane { Pane { id: id.clone(), vt: blank(), all: std.bytes.Bytes.new(), anew: 0, ended: false } }
+
+/// What shows, each row with an end of line, but for the empty ones below.
+priv fn Pane.text(p: Pane) -> str {
+    let rows: Vec<str> = []
+    for r in 0..p.vt.rows() { rows.push(p.vt.row_text(r).trim_end()) }
+    while !rows.is_empty() && rows[rows.len() - 1] == "" { let _ = rows.pop() ?? "" }
+    std.text.join(rows, "\n")
+}
+priv fn Pane.has(p: Pane, t: str) -> bool { p.text().contains(t) }
+
+priv fn Front.pane(mut f: Front, cwd: str) -> Pane needs { rt.World } {
+    Pane.new(f.ok("shell.open", serde.obj([("cwd", serde.string(cwd)), ("cols", serde.num(60)), ("rows", serde.num(10))])).text("id").to_owned())
+}
+
+priv fn Front.shells(mut f: Front) -> Vec<protocol.ShellInfo> needs { rt.World } { serde.from_value<Vec<protocol.ShellInfo>>(testkit.at(f.ok("shell.list", j("{}")), "shells")) catch { e => testkit.stop(serde.text(e)) } }
+
+priv fn Front.kind(mut f: Front, p: Pane, text: str) needs { rt.World } {
+    let _ = f.ok("shell.write", params([("shell", p.id.clone()), ("data", server.base64.encode(text))]))
+}
+
+/// What a front end takes in of its shell.
+priv fn takes(mut p: Pane, e: protocol.Event) -> Option<u64> {
+    if e is .ShellEnded { shell } && shell == p.id { p.ended = true }
+    let .ShellOutput { shell, at, anew, data } = e else { return .None }
+    if shell != p.id { return .None }
+    if anew { p.anew += 1; p.vt = blank() }
+    let b = server.base64.decode(data) ?? []
+    p.vt.feed(b)
+    p.all.push_bytes(b)
+    .Some(at)
+}
+
+/// Goes on until the screen fits.
+priv fn Front.see(mut f: Front, mut p: Pane, what: str, fits: Pane -> bool) needs { rt.World } {
+    let until = std.sys.Clock.now() + 90 * rt.SECOND
+    while !fits(p) {
+        let now = std.sys.Clock.now()
+        let .Some((_, h)) = f.next(if until > now { until - now } else { 0 }) else { testkit.stop<()>("$what: it never came. It shows:\n${p.text()}"); return }
+        if takes(mut p, h.event) is .Some(at) { let _ = f.send("shell.got", serde.obj([("shell", serde.string(p.id)), ("at", serde.num(at))])) }
+        // It would hold all that a flood brings.
+        if f.seen.len() > 1000 { f.seen = [] }
+    }
+}
+
+/// Hands on what comes to one port to another, and cuts the wire where the file `cut` is there.
+priv struct Wire { listener: u16, to: u16, cut: str, over: str }
+
+priv fn passes_on(l: std.os.Fd, w: Wire) needs { rt.World } {
+    let _ = try std.sys.Net.set_nonblocking(l, true)
+    while !rt.exists(w.over) {
+        let .Ok(a) = try std.sys.Net.accept(l) else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        let _ = try std.sys.Net.set_nonblocking(a, false)
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(w.to), .None)) is .Ok(b) {
+            // In pieces of time, to look for the file.
+            while !rt.exists(w.over) && !rt.exists(w.cut) { if !hands_on_for(a, b, 20 * rt.MILLI) { break } }
+            let _ = try std.sys.Fs.remove(w.cut)
+            std.sys.Net.close_quiet(move b)
+        }
+        std.sys.Net.close_quiet(move a)
+    }
+}
+
+priv fn hands_piece(from: std.os.Fd, to: std.os.Fd) -> bool needs { std.sys.Net } {
+    let some = std.bytes.Bytes.new()
+    let came = std.sys.Net.recv_upto(from, mut some, 700) ?? 0
+    came > 0 && (try std.sys.Net.send(to, some)).is_ok()
+}
+
+/// Hands on for so long. False once one of them is gone.
+priv fn hands_on_for(a: std.os.Fd, b: std.os.Fd, long: u64) -> bool needs { rt.World } {
+    let slot = std.sync.IoSlot.new()
+    let ways: Vec<std.sync.WaitSource> = []
+    for fd in [a.borrow(), b.borrow()] { if (try slot.io(fd, std.sys.Interest.of(.Readable))) is .Ok(x) { ways.push(x) } }
+    let until = std.sync.wait_clock_ns() + long
+    let there = ways.len() == 2
+    while there {
+        let which = (try rt.wait_any(mut slot, ways, .Some(until))).ok() ?? .None
+        if which is .None { break }
+        there = if which == .Some(0) { hands_piece(a, b) } else { hands_piece(b, a) }
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    there
+}
+
+/// What a window far away takes in of a shell.
+priv fn Distant.see(mut d: Distant, mut p: Pane, what: str, fits: Pane -> bool) needs { rt.World } {
+    while !fits(p) {
+        let n = d.seen.len()
+        if !d.hear(PATIENCE) { testkit.stop<()>("$what: it never came. It shows:\n${p.text()}") }
+        if d.seen.len() == n { continue }
+        if takes(mut p, d.seen[n].1.event) is .Some(at) { let _ = d.ok("shell.got", serde.obj([("shell", serde.string(p.id)), ("at", serde.num(at))])) }
+    }
+}
+
+@timeout(ms: 240000)
+test "a terminal runs the user's shell, ends what it started, and is kept while somebody has it" {
+    provide { rt.Real } {
+        let port = free_port()?
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let between = std.sys.Net.local_port(l) ?? 0
+        let b = bare(.Some(port)) catch { e => testkit.stop(rt.io_text(e)) }
+        let work = b.work.clone()
+        let f = front_at(b.home)
+        let s = f.pane(work)
+        f.see(mut s, "the prompt") { s => s.has("$$") }
+        f.kind(s, "pwd; tty; echo 'wide 漢字'\n")
+        f.see(mut s, "what it said") { s => s.has("wide 漢字\n") }
+        testkit.check(s.has("/work\n") && s.has("/dev/"), s.text())
+        assert f.shells()[0].runs == ""
+
+        // Its size, and Ctrl-C.
+        let _ = f.ok("shell.size", serde.obj([("shell", serde.string(s.id)), ("cols", serde.num(50)), ("rows", serde.num(9))]))
+        f.kind(s, "stty size\n")
+        f.see(mut s, "the new size") { s => s.has("9 50") }
+        f.kind(s, "clear; sleep 100\n")
+        wait_for("sleep runs") { => f.shells()[0].runs == "sleep" }
+        f.kind(s, "\x03")
+        f.kind(s, "echo back-$$((1+1))\n")
+        f.see(mut s, "the shell is back") { s => s.has("back-2") }
+
+        // A program that takes the whole screen, and gives it back.
+        f.kind(s, "clear; echo before; printf '\\033[?1049h\\033[2J\\033[H'; echo full; read x; printf '\\033[?1049l'\n")
+        f.see(mut s, "the whole screen") { s => s.vt.is_alt_screen() && s.has("full") }
+        assert !s.has("before")
+        f.kind(s, "\n")
+        f.see(mut s, "the screen before") { s => !s.vt.is_alt_screen() && s.has("before") }
+
+        // A flood comes whole to one who keeps up, and can be stopped.
+        f.kind(s, "clear; yes 0123456789012345678901234567890123456789 | head -400000; echo over-$$((1+1))\n")
+        f.see(mut s, "the end of the flood") { s => s.has("over-2") }
+        let lines: u64 = 0
+        for l in text.lines(std.text.from_utf8_lossy(s.all.view_of())) { if l.trim_end().ends_with("0123456789012345678901234567890123456789") { lines += 1 } }
+        testkit.check(lines == 400_000 && s.anew == 1, "$lines lines, ${s.anew} times anew")
+        f.kind(s, "yes\n")
+        f.see(mut s, "another flood") { s => s.has("y\ny") }
+        f.kind(s, "\x03")
+        f.kind(s, "clear; echo free-$$((1+1))\n")
+        f.see(mut s, "the shell is free") { s => s.has("free-2") }
+
+        // Another that is there at the same time knows nothing of this one's.
+        let t = f.pane(work)
+        assert f.shells().len() == 2
+        f.kind(t, "echo two\n")
+        f.see(mut t, "the other") { s => s.has("two\n") }
+        f.kind(t, "exit\n")
+        f.see(mut t, "its end") { s => s.ended }
+        assert f.shells().len() == 1
+
+        // What it started ends with it.
+        f.kind(s, "clear; sh -c 'echo $$$$ > pid; sleep 100'\n")
+        let at = std.path.join(work, "pid")
+        wait_for("it says its number") { => (agent.text_of_file(at) ?? "").ends_with("\n") }
+        let pid = (agent.text_of_file(at) ?? "").trim()
+        let _ = f.ok("shell.close", params([("shell", s.id.clone())]))
+        wait_for("it is gone") { => sh("/", "if ps -p $pid > /dev/null; then echo there; fi") == "" }
+        assert f.no("shell.write", params([("shell", s.id.clone()), ("data", "")])).contains("closed")
+
+        f.drop()
+
+        // A shell outlives a cut of the wire that its window is on, which goes through here.
+        let near = front_at(b.home)
+        assert mode_of(std.path.join(b.home, "token")) == 0o600
+        let token = (agent.text_of_file(std.path.join(b.home, "token")) ?? "").trim()
+        let w = Wire { listener: between, to: port, cut: std.path.join(work, "cut"), over: std.path.join(work, "over") }
+        let crew = rt.Crew.new()
+        match std.sys.Thread.spawn((move l, w.clone()), rt.named("between"), { move x => let (l, w) = move x; passes_on(l, w); std.sys.Net.close_quiet(move l) }) {
+            .Ok(t) => crew.keep(move t)
+            .Err(e) => { let (l, _) = rt.arg_of(move e); std.sys.Net.close_quiet(move l); testkit.stop<()>("no thread") }
+        }
+        let far = distant(.Port { port: between, token })
+        let kept = Pane.new(far.ok("shell.open", serde.obj([("cwd", serde.string(work)), ("cols", serde.num(60)), ("rows", serde.num(10))])).text("id").to_owned())
+        let _ = far.ok("shell.write", params([("shell", kept.id.clone()), ("data", server.base64.encode("x=kept; for i in 1 2 3 4 5; do echo n$$i; sleep 0.3; done\n"))]))
+        far.see(mut kept, "the first") { s => s.has("n1\n") }
+        let _ = try rt.write_into(w.cut, "")
+        far.see(mut kept, "the last") { s => s.has("n5\n") }
+        testkit.check(far.cuts > 0, "the wire was never cut")
+        let _ = far.ok("shell.write", params([("shell", kept.id.clone()), ("data", server.base64.encode("clear; echo $$x\n"))]))
+        far.see(mut kept, "what it kept") { s => s.has("kept\n") }
+        assert kept.anew == 1
+        // Another who opens it gets what was there. It is over once nobody has it any more.
+        let seen = Pane.new(kept.id)
+        let _ = near.ok("shell.watch", params([("shell", kept.id.clone())]))
+        near.see(mut seen, "what was there") { s => s.has("kept\n") }
+        far.end()
+        near.kind(seen, "echo still\n")
+        near.see(mut seen, "it is still there") { s => s.has("still\n") }
+        near.drop()
+        let last = front_at(b.home)
+        wait_for("it is over") { => last.shells().is_empty() }
+        let _ = try rt.write_into(w.over, "")
+        rt.Crew.end(move crew)
+        b.end(last)
+    }
+}

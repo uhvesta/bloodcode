@@ -83,21 +83,33 @@ pub fn client.find_ycode(env: Map<str, str>) -> Option<str> needs { std.sys.Fs }
     .None
 }
 
+/// What is said at the door of a window: the file, its line and column. Nothing where the path would
+/// say more than that.
+fn knock_words(path: str, line: u64) -> Option<str> {
+    if path.is_empty() || path.contains("\n") || path.contains("\r") { return .None }
+    let column: u64 = if line > 0 { 1 } else { 0 }
+    .Some("$path\n$line\n$column\ngo\n\n")
+}
+
+fn is_door(name: str) -> bool { name.ends_with(".sock") }
+
+/// Whether the window behind a door says that it opens it.
+fn took_it(answer: [u8]) -> bool { answer.len() > 0 && answer[0] == 'y' }
+
 /// Knocks on any open `ycode` window door socket. Returns `true` if a live window accepted `path`.
 pub fn client.knock_ycode(env: Map<str, str>, path: str, line: u64) -> bool needs { std.sys.Fs, rt.Sockets, std.sys.Net, std.sys.Clock } {
-    if path.is_empty() || path.contains("\n") || path.contains("\r") { return false }
+    let .Some(words) = knock_words(path, line) else { return false }
     let folder = client.ycode_door_folder(env)
     if folder.is_empty() { return false }
     let .Ok(entries) = try std.sys.Fs.list(folder) else { return false }
-    let col: u64 = if line > 0 { 1 } else { 0 }
     let total_until = std.sys.Clock.now() + 800 * rt.MILLI
     for e in entries {
         if std.sys.Clock.now() >= total_until { break }
-        if !e.name.ends_with(".sock") { continue }
+        if !is_door(e.name) { continue }
         let door = std.path.join(folder, e.name)
         let .Ok(fd) = try rt.Sockets.connect(door) else { continue }
         let yes = false
-        if (try std.sys.Net.send(fd, "$path\n$line\n$col\ngo\n\n")) is .Ok(_) {
+        if (try std.sys.Net.send(fd, words)) is .Ok(_) {
             let answer = std.bytes.Bytes.new()
             let until = std.num.min(total_until, std.sys.Clock.now() + 250 * rt.MILLI)
             while answer.is_empty() && std.sys.Clock.now() < until {
@@ -107,7 +119,7 @@ pub fn client.knock_ycode(env: Map<str, str>, path: str, line: u64) -> bool need
                     std.sys.Clock.sleep(std.time.millis(2))
                 }
             }
-            yes = !answer.is_empty() && answer.view_of()[0] == 'y'
+            yes = took_it(answer.view_of())
         }
         std.sys.Net.close_quiet(move fd)
         if yes { return true }
@@ -120,9 +132,12 @@ priv fn no_window(env: Map<str, str>) -> bool {
     client.has(env, "SSH_CONNECTION") || !std.os.macos() && !client.has(env, "DISPLAY") && !client.has(env, "WAYLAND_DISPLAY")
 }
 
-/// Starts a program that goes on without this one. It gets no folder of anybody's to look for files in.
+/// A program that gets no folder of anybody's to look for files in.
+fn apart(argv: Vec<str>) -> std.sys.Command { std.sys.Command { cwd: "/", ..std.sys.argv_command(argv) } }
+
+/// Starts a program that goes on without this one.
 priv fn start_apart(argv: Vec<str>) -> bool needs { rt.World } {
-    let cmd = std.sys.Command { cwd: "/", ..std.sys.argv_command(argv) }
+    let cmd = apart(argv)
     let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) else { return false }
     match std.sys.IoChild.detach(move child) {
         .Ok(_) => {}
@@ -217,17 +232,22 @@ fn client.patch_name(name: str) -> str {
     if all.is_empty() { "changes.patch" } else { "$all.patch" }
 }
 
-/// Writes the patch where only this user can read it. The system clears that folder by itself.
-priv fn keep_patch(env: Map<str, str>, name: str, patch: str) -> Option<str> needs { rt.World } {
+/// Where a patch is written down: in a folder of its own that only this user can read. The system
+/// clears the one that it is in by itself.
+fn patch_at(env: Map<str, str>, name: str, word: str) -> str {
     let temp = env.lookup("TMPDIR") ?? ""
-    let dir = std.path.join(if temp.starts_with("/") { temp } else { "/tmp" }, "bloodcode-${client.new_word()[0..12]}")
-    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(_) { return .None }
-    let at = std.path.join(dir, client.patch_name(name))
+    let dir = std.path.join(if temp.starts_with("/") { temp } else { "/tmp" }, "bloodcode-${word[0..12]}")
+    std.path.join(dir, client.patch_name(name))
+}
+
+priv fn keep_patch(at: str, patch: str) -> bool needs { rt.World } {
+    let dir = std.path.parent(at) ?? "/"
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(_) { return false }
     if (try rt.write_into(at, std.bytes.of_str(patch))) is .Err(_) {
         let _ = try std.sys.Fs.remove_tree(dir)
-        return .None
+        return false
     }
-    .Some(at)
+    true
 }
 
 /// Shows a change in the review of `ycode`, in a window of its own, since one that is open can't be
@@ -235,6 +255,18 @@ priv fn keep_patch(env: Map<str, str>, name: str, patch: str) -> Option<str> nee
 pub fn client.review_in_ycode(r: protocol.YcodeReview) -> str needs { rt.World } fails { protocol.No } { client.review_with(rt.Own.env(), r)? }
 
 fn client.review_with(env: Map<str, str>, r: protocol.YcodeReview) -> str needs { rt.World } fails { protocol.No } {
+    let s = review_planned(env, r, client.new_word())?
+    if s.write is .Some((at, patch)) && !keep_patch(at, patch) { fail protocol.No { why: "The change can't be written down for ycode." } }
+    if !start_apart(s.argv) { fail protocol.No { why: "Couldn't start ycode." } }
+    s.says.clone()
+}
+
+/// The program to start for a review, what is to be written first, and what the user is told once it
+/// runs.
+struct Starting { argv: Vec<str>, write: Option<(str, str)> = .None, says: str }
+
+/// Decides that. `word` names the folder of a patch.
+fn review_planned(env: Map<str, str>, r: protocol.YcodeReview, word: str) -> Starting needs { rt.World } fails { protocol.No } {
     if r.since.is_empty() && text.is_blank(r.patch) { fail protocol.No { why: "Nothing is changed." } }
     if no_window(env) {
         let how = if r.since.is_empty() { "" } else { " Where that is: ycode review ${r.since} ${r.root}" }
@@ -252,13 +284,11 @@ fn client.review_with(env: Map<str, str>, r: protocol.YcodeReview) -> str needs 
         // Of a folder that was only begun to be copied, Git's part comes last.
         let copied = r.host.is_empty() || rt.exists(std.path.join(here, ".git"))
         if !copied { argv = client.ycode_after_copy(bin, "${r.host}:${r.root}", argv) }
-        if !start_apart(argv) { fail protocol.No { why: "Couldn't start ycode." } }
-        return if copied { "Opening the changes of ${r.name} in ycode." } else { "ycode copies ${r.host}:${r.root} first, then it opens the changes." }
+        return Starting { argv, says: if copied { "Opening the changes of ${r.name} in ycode." } else { "ycode copies ${r.host}:${r.root} first, then it opens the changes." } }
     }
-    let .Some(patch) = keep_patch(env, r.name, r.patch) else { fail protocol.No { why: "The change can't be written down for ycode." } }
-    let folder = if there { here } else { std.path.parent(patch) ?? "/" }
-    if !start_apart(client.ycode_review_argv(bin, real, patch, folder, "", 0)) { fail protocol.No { why: "Couldn't start ycode." } }
-    "Opening ${r.name} in ycode, as a patch: it isn't what is checked out."
+    let at = patch_at(env, r.name, word)
+    let folder = if there { here } else { std.path.parent(at) ?? "/" }
+    Starting { argv: client.ycode_review_argv(bin, real, at, folder, "", 0), write: .Some((at, r.patch.clone())), says: "Opening ${r.name} in ycode, as a patch: it isn't what is checked out." }
 }
 
 /// The user's own themes for code: what each is called and what is in its file. ycode reads the same

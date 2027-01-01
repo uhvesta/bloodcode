@@ -82,8 +82,8 @@ class Code:
 def ours():
     c = Code(HERE, '.blood')
     c.wire(*(c.read(f'protocol/{n}.blood') for n in ('command', 'event', 'about', 'intents', 'notes')))
-    c.methods('server', 'client', 'view', 'desktop', 'term', 'cli')
-    c.environment('agent', 'server', 'client', 'view', 'desktop', 'term', 'cli', 'names', 'copilot', 'testkit')
+    c.methods('server', 'client', 'view', 'desktop', 'term', 'commands', 'cli')
+    c.environment('agent', 'server', 'client', 'view', 'desktop', 'term', 'commands', 'cli', 'names', 'copilot', 'testkit')
     c.has('Settings', re.findall(r'Setting \{ key: "(\w+)"', c.read('agent/settings.blood')))
     slash = c.read('view/commands.blood')
     c.has('Slash commands', [f'/{n}' for n in re.findall(r'Builtin \{ name: "([^"]+)"', slash)])
@@ -95,7 +95,7 @@ def ours():
     c.has('Keys in the desktop app', keys(c.read('desktop/keys.blood').split('\npub fn')[0]))
     c.has('Pages of the settings', re.findall(r'Group \{ name: "([^"]+)"', c.read('view/settings.blood')))
     c.screens('term')
-    args = c.read('cli/args.blood')
+    args = c.read('commands/args.blood')
     c.has('Command line', [f'--{n}' for n in re.findall(r'\b(?:opt|flag)\("\w?", "([a-z-]+)"', args) + re.findall(r'\brule\("([a-z-]+)"', args)])
     for of, start in (('sessions ', 'fn sessions()'), ('mcp ', 'fn servers()'), ('', 'fn changes('), ('', 'pub fn command(')):
         # The first is the command that the others belong to.

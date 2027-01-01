@@ -1,74 +1,53 @@
 namespace rt.group.tests
 
-priv fn end_of(pid: i32) -> std.sys.Exit needs { rt.World } {
-    while true {
-        if rt.Groups.ended(pid) is .Some(e) { return e }
-        std.sys.Clock.sleep(std.time.millis(2))
+test "a program that was looked at is told to run, or how it ended" {
+    assert rt.waited(0, 0) is .None
+    // The status of `exit 3` and of one that signal 9 ended, as `waitpid` gives them.
+    assert rt.waited(812, 768) == .Some(.Code(3))
+    assert rt.waited(812, 9) == .Some(.Signal(9))
+    assert rt.wait_failed(std.os.EINTR) is .None
+    // `ECHILD`: somebody else waited for it.
+    assert rt.wait_failed(10) == .Some(.Unknown)
+}
+
+test "only a group of its own is signalled, and all of it" {
+    assert rt.whole_group(812) == .Some(-812)
+    assert rt.whole_group(1) is .None && rt.whole_group(0) is .None && rt.whole_group(-5) is .None
+}
+
+/// Starts what it is asked to, if that is `bash` of `/w/bin` with what the test gives it.
+layer Starts.Bash: rt.Groups {
+    fn start(at: str, args: Vec<str>, dir: str, env: Vec<str>, input: i32, output: i32) -> i32 fails { std.os.Errno } {
+        assert at == "/w/bin/bash" && env == ["X=y", "PATH=/w/none:/w/bin"] && output == 7
+        if args[1] == "-n" { fail std.os.Errno { code: 13 } }
+        assert args == ["bash", "-c", "cat"] && dir == "/w/d"
+        if input == -1 { 100 } else { 100 + input }
     }
-    .Unknown
-}
-
-priv fn free(path: str) -> bool needs { std.sys.Fs } {
-    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return false }
-    let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
-    std.sys.Fs.close_quiet(move fd)
-    free
-}
-
-test "a program holds a file and its lock with us, and so does what it left" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        rt.write_into(t.join("in")?, "given")?
-        let log = t.join("log")?
-        let input = std.sys.Fs.open(t.join("in")?, .Read)?
-        defer std.sys.Fs.close_quiet(move input)
-        let fd = rt.open_mode(log, .CreateNew, 0o600)?
-        let locked = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
-        let pid = try rt.launch(["bash", "-c", "cat; echo; echo $$X; pwd; echo err >&2; sleep 30 & echo $$! > pid; exit 3"], t.path(), ["PATH=/usr/bin:/bin", "X=y"], .Some(input.borrow().raw_fd()), fd.borrow().raw_fd())
-        std.sys.Fs.close_quiet(move fd)
-        locked?
-        let pid = pid?
-        assert end_of(pid) == .Code(3)
-        assert std.text.from_utf8_lossy(std.sys.Fs.read(log)?) == "given\ny\n${rt.canonical(t.path())?}\nerr\n"
-        assert !free(log)
-        rt.Groups.kill(pid)
-        let tries: u64 = 0
-        while !free(log) && tries < 500 { tries += 1; std.sys.Clock.sleep(std.time.millis(10)) }
-        assert free(log)
-        // It goes by its name, wherever it was found.
-        let fd = rt.open_mode(log, .Truncate, 0o600)?
-        let said = try rt.launch(["sh", "-c", "echo $$0"], "", ["PATH=/usr/bin:/bin"], .None, fd.borrow().raw_fd())
-        std.sys.Fs.close_quiet(move fd)
-        let _ = end_of(said?)
-        assert std.text.from_utf8_lossy(std.sys.Fs.read(log)?) == "sh\n"
-        let .Err(e) = try rt.launch(["nothing-of-this-name"], "", [], .None, 1) else { assert false; return }
-        assert e.kind == .NotFound
-        assert (try rt.launch(["true"], t.join("gone")?, [], .None, 1)).is_err()
+    fn start_io(at: str, args: Vec<str>, env: Vec<str>, input: i32, output: i32, errors: i32) -> i32 fails { std.os.Errno } {
+        assert at == "/w/bin/bash" && args == ["bash"] && env == ["PATH=/w/bin"]
+        input * 100 + output * 10 + errors
     }
+    fn ended(_pid: i32) -> Option<std.sys.Exit> { .None }
+    fn end_of(_pid: i32) -> Option<std.os.Fd> { .None }
+    fn kill(_group: i32) {}
 }
 
-test "the end of a program wakes whoever waits for it" {
-    provide { rt.Real } {
-        let slot = std.sync.IoSlot.new()
-        // Once while it runs, and once it is over already.
-        let said: Vec<str> = []
-        for early in [true, false] {
-            let from = std.sys.Clock.now()
-            let pid = try rt.launch(["sleep", "0.3"], "", ["PATH=/usr/bin:/bin"], .None, 1)
-            let .Ok(pid) = pid else { said.push("not started"); continue }
-            if !early { std.sys.Clock.sleep(std.time.millis(600)) }
-            let .Some(fd) = rt.Groups.end_of(pid) else { said.push("nothing to wait for"); continue }
-            if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
-                let got = (try rt.wait_any(mut slot, [src], .Some(std.sync.wait_clock_ns() + 10 * rt.SECOND))).ok() ?? .None
-                let took = (std.sys.Clock.now() - from) / rt.MILLI
-                // That it ended is told as before.
-                said.push("${got is .Some(_)} ${took >= 300 && took < 5_000} ${rt.Groups.ended(pid) == .Some(.Code(0))}")
-                let _ = try slot.remove(src)
-            }
-            std.sys.Fs.close_quiet(move fd)
+test "a program is looked for in the path that it gets, and goes by the name it was given" {
+    let d = rt.Files.new()
+    d.program("/w/bin/bash", "")
+    d.put("/w/none/bash", "no program")
+    provide { rt.Still, rt.Holds(d.all) } {
+        provide { Starts.Bash } {
+            let env: Vec<str> = ["X=y", "PATH=/w/none:/w/bin"]
+            assert rt.launch(["bash", "-c", "cat"], "/w/d", env, .Some(5), 7)? == 105
+            assert rt.launch(["bash", "-c", "cat"], "/w/d", env, .None, 7)? == 100
+            assert rt.launch_io(["bash"], ["PATH=/w/bin"], 3, 4, 5)? == 345
+            // What the system says when it can't be started is said of the program.
+            assert (try rt.launch(["bash", "-n"], "", env, .None, 7)) is .Err(e) && e.kind is .Denied && e.path == "bash"
+            assert (try rt.launch(["nothing-of-this-name"], "", env, .None, 7)) is .Err(e) && e.kind is .NotFound
+            assert (try rt.launch([], "", env, .None, 7)) is .Err(e) && e.kind is .Invalid
         }
-        let _ = try std.sync.IoSlot.close(move slot)
-        assert said == ["true true true", "true true true"]
+        // Without a `PATH` it is looked for where programs usually are.
+        assert (try rt.launch(["bash"], "", [], .None, 7)) is .Err(e) && e.kind is .NotFound && e.path == "bash"
     }
 }

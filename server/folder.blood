@@ -105,13 +105,12 @@ struct Here { id: str, working: bool, asks: bool, failed: bool }
 /// What it is done with.
 linear struct Desk { home: str, env: Map<str, str>, shelf: server.Shelf, names: server.Names }
 
-fn Desk.new(home: str, env: Map<str, str>, shelf: server.Shelf, names: server.Names) -> Desk { Desk { home: home.clone(), env: env.clone(), shelf: shelf.share(), names: names.share() } }
+fn Desk.new(home: str, env: Map<str, str>, shelf: server.Shelf, names: server.Names) -> Desk { Desk { home: home.clone(), env: env.clone(), shelf: shelf.clone(), names: names.share() } }
 
 fn Desk.share(d: Desk) -> Desk { Desk.new(d.home, d.env, d.shelf, d.names) }
 
-fn Desk.release(move d: Desk) needs { std.sys.Process } {
+fn Desk.release(move d: Desk) needs { std.sys.Process, rt.Programs } {
     let Desk { shelf, names, .. } = move d
-    server.Shelf.release(move shelf)
     server.Names.release(move names)
 }
 
@@ -126,25 +125,34 @@ fn folder_of(cwd: str) -> str needs { std.sys.Fs } fails { protocol.RpcError } {
     fail protocol.RpcError.bad("There is no folder $cwd.")
 }
 
-priv fn put_right(e: agent.ConfigError) -> protocol.RpcError {
+/// Writes down one setting.
+fn set(env: Map<str, str>, key: str, value: str) needs { rt.World } fails { protocol.RpcError } {
+    // What it is about may be out of view, and the change looks as if it was made.
+    let c = agent.Config.load(env) catch { e => fail put_right(e) }
+    agent.set_setting(c, key, value) catch { e => fail protocol.RpcError.bad("${e.text()}.") }
+}
+
+fn put_right(e: agent.ConfigError) -> protocol.RpcError {
     protocol.RpcError.failed("Nothing was changed, as the settings have to be put right first. ${e.text()}.")
 }
 
+/// The answer to a search.
+fn said_found(all: Vec<(str, str)>) -> str {
+    let found: Vec<std.json.Value> = []
+    for (id, text) in all { found.push(serde.to_value(protocol.SaidIn { id: id.clone(), text: text.clone() })) }
+    serde.encode(serde.obj([("sessions", serde.list(found))]))
+}
+
 /// Does it, and gives the answer as JSON. Some are megabytes, so none is a `Value` first.
-fn Desk.work(d: Desk, t: Task) -> str needs { rt.World } fails { protocol.RpcError } {
+fn Desk.work(d: Desk, t: Task) -> str needs { server.Served } fails { protocol.RpcError } {
     match t {
-        .List { cwd, elsewhere, near, open, places } => serde.encode(d.sessions(cwd, near, elsewhere, open, places))
-        .GitHub { cwd } => {
-            let (repo, branch) = agent.on_github(cwd)
-            serde.encode(serde.obj([("repo", serde.string(repo)), ("branch", serde.string(branch))]))
-        }
+        .GitHub { .. } | .Settings | .Kinds { .. } | .Files { .. } | .PutFile { .. } | .Checkouts { .. } => alone(d.home, d.env, t)?
+        .List { cwd, elsewhere, near, open, places } => serde.encode(sessions_listed(d.shelf, d.home, d.env, cwd, near, elsewhere, open, places))
         .Find { text } => {
-            let found: Vec<std.json.Value> = []
-            for (id, text) in agent.find_said(d.env, d.home, text, FOUND) { found.push(serde.to_value(protocol.SaidIn { id: id.clone(), text: text.clone() })) }
-            serde.encode(serde.obj([("sessions", serde.list(found))]))
+            said_found(agent.find_said(d.env, d.home, text, FOUND))
         }
         .Intents { all, inbox } => serde.encode(server.whole_intents(d.shelf, d.home, all.clone(), inbox.clone()))
-        .Beside { main, open } => serde.encode(list(d.shelf, d.home, d.shelf.beside(d.home), { s => s.origin.from == main || s.origin.how == protocol.ASK && s.about == "" }, open))
+        .Beside { main, open } => serde.encode(list(d.shelf, d.home, d.shelf.beside(d.home), { s => listed_beside(s, main) }, open))
         .About { session, live, change } => serde.encode(server.tree.change(d.shelf, d.home, session, live, change)?)
         .Archive { session, on, force, busy } => {
             let done = server.tree.archive(d.shelf, d.home, session, on, force, busy)?
@@ -154,15 +162,7 @@ fn Desk.work(d: Desk, t: Task) -> str needs { rt.World } fails { protocol.RpcErr
         .Losses { sessions, open } => serde.encode(protocol.Losses { pulls: server.prs.open_of(d.shelf, d.home, d.env, sessions), ..server.tree.lost_with(d.home, sessions, open) })
         .Pull { url, again } => serde.encode(server.pulls.read(d.shelf, d.home, d.env, url, again)?)
         .Pulls => serde.encode(server.pulls.list(d.env)?)
-        .AllPulls { cwd, live } => {
-            // What an earlier version kept is there from the first list on.
-            let _ = d.shelf.once({ => server.prs.carry_over(d.shelf, d.home, d.env) })
-            server.reviews.take_left(d.shelf, d.home, d.env, live)
-            server.prs.settle(d.shelf, d.home, d.env, cwd)
-            let all = protocol.AllPulls { pulls: server.prs.all(d.shelf, d.home, d.env) }
-            if cwd != "" && agent.common_git(cwd) is .Some(git) { all.here = server.prs.shelf_name(git); all.repo = agent.on_github(cwd).0.clone() }
-            serde.encode(all)
-        }
+        .AllPulls { cwd, live } => serde.encode(server.prs.listed(d.shelf, d.home, d.env, cwd, live))
         .PullPage { name, again, whole } => serde.encode(server.prs.page(d.shelf, d.home, d.env, name, again, whole)?)
         .PullLand { name, anyway, to } => {
             let l = d.shelf.alone({ => try server.prs.land(d.shelf, d.home, d.env, name, anyway) })?
@@ -184,12 +184,8 @@ fn Desk.work(d: Desk, t: Task) -> str needs { rt.World } fails { protocol.RpcErr
         .Talk { name } => serde.encode(server.talk.talk(d.env, name)?)
         .FileAt { name, path, at } => serde.encode(serde.obj([("text", serde.string(server.pulls.file_at(d.env, name, path, at)?))]))
         .Mark { name, how } => serde.encode(server.waiting.mark(d.shelf, d.home, name, how)?)
-        .Settings => serde.encode(agent.describe_settings(load(d.env)?))
         .Set { key, value } => {
-            // What it is about may be out of view, and the change looks as if it was made.
-            let c = agent.Config.load(d.env) catch { e => fail put_right(e) }
-            agent.set_setting(c, key, value) catch { e => fail protocol.RpcError.bad("${e.text()}.") }
-            let updated_cfg = load(d.env)?
+            let updated_cfg = set_to(d.env, key, value)?
             if key == "conductor_max_depth" {
                 let dval = updated_cfg.conductor_max_depth.to_u8()
                 d.shelf.held(|| {
@@ -212,20 +208,6 @@ fn Desk.work(d: Desk, t: Task) -> str needs { rt.World } fails { protocol.RpcErr
             }
             serde.encode(agent.describe_settings(updated_cfg))
         }
-        .Kinds { cwd, change } => {
-            let c = load(d.env)?
-            let cwd = folder_of(cwd)?
-            let done: Result<(), agent.Why> = match change {
-                .None => .Ok(())
-                .Set { name, key, value } => try agent.set_kind(c, d.env, cwd, name, key, value)
-                .Add { name, of, models } => try agent.add_kind(c, d.env, cwd, name, of, models)
-                .Remove { name } => try agent.remove_kind(c, d.env, cwd, name)
-            }
-            if done is .Err(why) { fail protocol.RpcError.bad(why.text.clone()) }
-            let c = load(d.env)?
-            serde.encode(agent.describe_kinds(c, agent.Kit.gather(c, d.env, cwd)))
-        }
-        .Files { cwd } => serde.encode(protocol.FolderFiles { files: agent.project_files(folder_of(cwd)?) })
         .Folder { cwd, trust } => serde.encode(folder(d.env, folder_of(cwd)?, trust)?)
         .Worktree { cwd, name } => {
             let cwd = folder_of(cwd)?
@@ -235,8 +217,6 @@ fn Desk.work(d: Desk, t: Task) -> str needs { rt.World } fails { protocol.RpcErr
         .Read { cwd, path } => serde.encode(server.files.read(cwd, path)?)
         .End { cwd, path, size } => serde.encode(server.files.end(cwd, path, size)?)
         .Write { cwd, path, text, stamp, .. } => serde.encode(server.files.write(cwd, path, text, stamp)?)
-        .PutFile { name, data } => serde.encode(serde.obj([("path", serde.string(put_file(d.home, name, data)?))]))
-        .Checkouts { cwd } => serde.encode(serde.obj([("checkouts", serde.texts(agent.checkouts(folder_of(cwd)?)))]))
         .Checkout { root } => {
             let root = folder_of(root)?
             serde.encode(agent.review(root, "", "") catch { why => fail protocol.RpcError.failed(why.text.clone()) })
@@ -267,21 +247,63 @@ fn Desk.work(d: Desk, t: Task) -> str needs { rt.World } fails { protocol.RpcErr
         .Switch { skill, name, on } => { server.plugins.switch(load(d.env)?, skill, name, on)?; "{}" }
         .Export { cwd, path, title, log, inline } => {
             if inline { serde.encode(serde.obj([("name", serde.string(name_for(title))), ("text", serde.string(agent.markdown_of(title, log)))])) }
-            else { serde.encode(serde.obj([("path", serde.string(export(cwd, path, title, log)?))])) }
+            else {
+                // What it wrote is for a test that holds the disk in memory.
+                let made: Vec<agent.ToDisk> = []
+                serde.encode(serde.obj([("path", serde.string(export(cwd, path, title, log, mut made)?))]))
+            }
         }
     }
 }
+
+/// The work that needs neither the open sessions nor a helper of its own, which a test can do.
+fn alone(home: str, env: Map<str, str>, t: Task) -> str needs { rt.World } fails { protocol.RpcError } {
+    match t {
+        .GitHub { cwd } => {
+            let (repo, branch) = agent.on_github(cwd)
+            serde.encode(serde.obj([("repo", serde.string(repo)), ("branch", serde.string(branch))]))
+        }
+        .Settings => serde.encode(agent.describe_settings(load(env)?))
+        .Kinds { cwd, change } => {
+            let c = load(env)?
+            let cwd = folder_of(cwd)?
+            let done: Result<(), agent.Why> = match change {
+                .None => .Ok(())
+                .Set { name, key, value } => try agent.set_kind(c, env, cwd, name, key, value)
+                .Add { name, of, models } => try agent.add_kind(c, env, cwd, name, of, models)
+                .Remove { name } => try agent.remove_kind(c, env, cwd, name)
+            }
+            if done is .Err(why) { fail protocol.RpcError.bad(why.text.clone()) }
+            let c = load(env)?
+            serde.encode(agent.describe_kinds(c, agent.Kit.gather(c, env, cwd)))
+        }
+        .Files { cwd } => serde.encode(protocol.FolderFiles { files: agent.project_files(folder_of(cwd)?) })
+        .PutFile { name, data } => serde.encode(serde.obj([("path", serde.string(put_file(home, name, data)?))]))
+        .Checkouts { cwd } => serde.encode(serde.obj([("checkouts", serde.texts(agent.checkouts(folder_of(cwd)?)))]))
+        _ => "{}"
+    }
+}
+
+/// Makes a setting so, and gives the settings as they are then.
+fn set_to(env: Map<str, str>, key: str, value: str) -> agent.Config needs { rt.World } fails { protocol.RpcError } {
+    set(env, key, value)?
+    load(env)?
+}
+
+/// Whether a session is in the list of `cwd`, or of all for an empty one. Nobody knows the folder of a
+/// damaged one.
+fn shown_in(s: agent.SessionInfo, cwd: str) -> bool { cwd == "" || server.same_path(s.cwd, cwd) || s.damaged is .Some(_) }
 
 /// `==` of two paths in Rust, which goes by their parts.
 fn server.same_path(a: str, b: str) -> bool { a == b || a.starts_with("/") == b.starts_with("/") && rt.parts_of(a) == rt.parts_of(b) }
 
 /// The saved sessions of a folder or of all, with those of Copilot CLI if they are asked for, and
 /// how near each is to the folder `near`.
-priv fn Desk.sessions(d: Desk, cwd: str, near: str, elsewhere: bool, open: Vec<Here>, places: protocol.Places) -> protocol.SessionList needs { rt.World } {
-    let known = d.shelf.list(d.home)
-    let others: Vec<agent.Foreign> = if elsewhere { d.shelf.foreign(d.env, d.home, known) } else { [] }
-    let l = list(d.shelf, d.home, known, { s => cwd == "" || server.same_path(s.cwd, cwd) || s.damaged is .Some(_) }, open)
-    if !places.levels.is_empty() { in_places(mut l.sessions, server.tree.standing(d.shelf, d.home).now(places)) }
+fn sessions_listed(shelf: server.Shelf, home: str, env: Map<str, str>, cwd: str, near: str, elsewhere: bool, open: Vec<Here>, places: protocol.Places) -> protocol.SessionList needs { server.Served } {
+    let known = shelf.list(home)
+    let others: Vec<agent.Foreign> = if elsewhere { shelf.foreign(env, home, known) } else { [] }
+    let l = list(shelf, home, known, { s => shown_in(s, cwd) }, open)
+    if !places.levels.is_empty() { in_places(mut l.sessions, server.tree.standing(shelf, home).now(places)) }
     let now = agent.now_ms()
     // What a record says of a folder that may be gone by now.
     let repos: Map<str, str> = Map.new()
@@ -328,7 +350,7 @@ priv fn nearness(mut all: Vec<protocol.SessionEntry>, near: str, repos: Map<str,
 }
 
 /// Those of these sessions that fit.
-priv fn list(shelf: server.Shelf, home: str, all: Vec<agent.SessionInfo>, fits: agent.SessionInfo -> bool, open: Vec<Here>) -> protocol.SessionList needs { rt.World } {
+fn list(shelf: server.Shelf, home: str, all: Vec<agent.SessionInfo>, fits: agent.SessionInfo -> bool, open: Vec<Here>) -> protocol.SessionList needs { server.Served } {
     let now = agent.now_ms()
     let next = agent.left_for(all)
     let out: Vec<protocol.SessionEntry> = []
@@ -350,7 +372,7 @@ priv fn list(shelf: server.Shelf, home: str, all: Vec<agent.SessionInfo>, fits: 
 priv fn kept(name: str, description: str, path: str) -> protocol.Kept { protocol.Kept { name: name.clone(), description: description.clone(), path: path.clone() } }
 
 /// What a session in `cwd` would load, after trusting the folder if asked.
-priv fn folder(env: Map<str, str>, cwd: str, trust: bool) -> protocol.FolderInfo needs { rt.World } fails { protocol.RpcError } {
+fn folder(env: Map<str, str>, cwd: str, trust: bool) -> protocol.FolderInfo needs { rt.World } fails { protocol.RpcError } {
     let c = load(env)?
     if trust { c.trust_project(cwd) catch { e => fail protocol.RpcError.failed("${e.text()}.") } }
     let k = agent.Kit.gather(c, env, cwd)
@@ -392,16 +414,13 @@ priv fn is_plain(name: str) -> bool {
 
 /// Keeps a file that a client on another machine sends, such as a picture for the model.
 fn put_file(home: str, name: str, data: str) -> str needs { rt.World } fails { protocol.RpcError } {
-    if name == "" || name.starts_with(".") || name.len() > 200 || !is_plain(name) { fail protocol.RpcError.bad("\"name\" has to be the plain name of a file.") }
-    let bytes = server.base64.decode(data) catch { e => fail protocol.RpcError.bad("\"data\" has to be Base64: ${e.why}.") }
-    let dir = std.path.join(home, RECEIVED)
     let id = match try std.sys.Random.bytes(8) {
         .Ok(b) => std.enc.hex_str(b)
         .Err(_) => "${agent.now_ms()}-${std.sys.Process.pid()}"
     }
-    let at = std.path.join(dir, "$id-$name")
+    let (at, bytes) = received(home, name, data, id)?
     try {
-        rt.make_dirs(dir, 0o700)?
+        rt.make_dirs(std.path.join(home, RECEIVED), 0o700)?
         let fd = rt.open_mode(at, .CreateNew, 0o600)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, bytes)?
@@ -409,16 +428,29 @@ fn put_file(home: str, name: str, data: str) -> str needs { rt.World } fails { p
     at
 }
 
+/// Where a file that a client sends goes, under `id`, and what it holds.
+fn received(home: str, name: str, data: str, id: str) -> (str, Vec<u8>) fails { protocol.RpcError } {
+    if name == "" || name.starts_with(".") || name.len() > 200 || !is_plain(name) { fail protocol.RpcError.bad("\"name\" has to be the plain name of a file.") }
+    let bytes = server.base64.decode(data) catch { e => fail protocol.RpcError.bad("\"data\" has to be Base64: ${e.why}.") }
+    (std.path.join(std.path.join(home, RECEIVED), "$id-$name"), bytes)
+}
+
 /// Writes a conversation as Markdown into a file that isn't there yet.
-priv fn export(cwd: str, path: str, title: str, log: Vec<protocol.Happened>) -> str needs { rt.World } fails { protocol.RpcError } {
+fn export(cwd: str, path: str, title: str, log: Vec<protocol.Happened>, mut made: Vec<agent.ToDisk>) -> str needs { rt.World } fails { protocol.RpcError } {
     let at = server.joined(cwd, if path == "" { name_for(title) } else { path })
     try {
         let fd = std.sys.Fs.open(at, .CreateNew)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, agent.markdown_of(title, log))?
+        let text = agent.markdown_of(title, log)
+        std.sys.Fs.write_all(fd, text)?
+        made.push(.Whole { path: at.clone(), text })
     } catch { e => {
         if e.kind is .Exists { fail protocol.RpcError.bad("There is a file $at already. Give another name.") }
         fail protocol.RpcError.bad("$at can't be written: ${rt.io_told(e)}.")
     } }
     at
 }
+
+/// Whether a chat is listed beside the session `main`: one of its own, or one that goes along with
+/// its user, wherever that was begun.
+fn listed_beside(s: agent.SessionInfo, main: str) -> bool { s.origin.from == main || s.origin.how == protocol.ASK && s.about == "" }

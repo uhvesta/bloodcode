@@ -13,30 +13,36 @@ priv const LAST_BREATH: u64 = 1_000_000_000
 /// Whether the runtime leaves out what a model of OpenAI's thought before a session was opened again.
 /// The conversation then isn't the one that the provider has cached, and is paid for in full. Where
 /// the provider won't take it any more, the runtime leaves it out by itself and asks once more.
-priv const STRIPS: str = "COPILOT_STRIP_REASONING_ON_RESUME"
+const STRIPS: str = "COPILOT_STRIP_REASONING_ON_RESUME"
 
 /// What a provider of the user's own is called there.
 pub const PROVIDER_NAME: str = "byok"
 
 /// `linux-x64` and the like: how the SDK names this machine.
-pub fn platform() -> str {
-    let arm = std.os.host_arch_raw() is .Some(.Aarch64)
-    if std.os.target() is .MacOs { if arm { "darwin-arm64" } else { "darwin-x64" } }
+pub fn platform() -> str { platform_of(std.os.target() is .MacOs, std.os.host_arch_raw() is .Some(.Aarch64)) }
+
+/// The same of a machine that is described.
+pub fn platform_of(mac: bool, arm: bool) -> str {
+    if mac { if arm { "darwin-arm64" } else { "darwin-x64" } }
     else if arm { "linux-arm64" } else { "linux-x64" }
 }
 
-pub fn installed_runtime(home: str) -> str {
-    let p = platform()
+pub fn installed_runtime(home: str) -> str { installed_for(home, platform()) }
+
+/// The same for a machine of this platform.
+pub fn installed_for(home: str, p: str) -> str {
     std.path.join(home, "runtime/node_modules/@microsoft/copilot-sdk-$p/prebuilds/$p/copilot-runtime")
 }
 
 /// Where the runtime is: the setting, `$BLOODCODE_RUNTIME`, what `bloodcode setup` installed, or the
 /// `PATH`.
-pub fn find_runtime(c: Config, env: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+pub fn find_runtime(c: Config, env: Map<str, str>) -> Option<str> needs { std.sys.Fs } { runtime_at(c, env, installed_runtime(c.home)) }
+
+/// The same, where `ours` is where `bloodcode setup` puts it.
+pub fn runtime_at(c: Config, env: Map<str, str>, ours: str) -> Option<str> needs { std.sys.Fs } {
     if c.runtime != "" { return .Some(c.runtime.clone()) }
     if var_of(env, "BLOODCODE_RUNTIME") is .Some(p) { return .Some(p) }
-    let ours = installed_runtime(c.home)
-    if rt.exists(ours) { return .Some(ours) }
+    if rt.exists(ours) { return .Some(ours.clone()) }
     let path = env.lookup("PATH") ?? return .None
     for d in path.split(":") {
         let at = std.path.join(d, "copilot-runtime")
@@ -83,17 +89,24 @@ priv fn RuntimeTemp.end(move t: RuntimeTemp) needs { std.sys.Fs } {
 
 /// Takes away those in `dir` that a server or a `bloodcode -p` left when it was killed.
 pub fn sweep_temp(dir: str) needs { std.sys.Fs, std.sys.Clock } {
-    let now = std.sys.Clock.wall().ns
+    for at in settled_temps(dir, std.sys.Clock.wall().ns) {
+        let .Ok(fd) = try std.sys.Fs.open(at, .Read) else { continue }
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { let _ = try std.sys.Fs.remove_tree(at) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// The temporary folders in `dir` that go, unless somebody holds them, as it is `now`.
+fn settled_temps(dir: str, now: i64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
     for e in std.sys.Fs.list(dir) ?? [] {
         if !e.name.starts_with(TEMP) { continue }
         let at = std.path.join(dir, e.name)
         // Between its making and its lock it is nobody's.
         let .Ok(st) = try std.sys.Fs.stat(at) else { continue }
-        if now - st.modified.ns <= SETTLED { continue }
-        let .Ok(fd) = try std.sys.Fs.open(at, .Read) else { continue }
-        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { let _ = try std.sys.Fs.remove_tree(at) }
-        std.sys.Fs.close_quiet(move fd)
+        if now - st.modified.ns > SETTLED { out.push(at) }
     }
+    out
 }
 
 /// The temporary folder of whoever has this environment.
@@ -125,7 +138,7 @@ pub linear struct Runtime<M> { pub client: copilot.Client<M>, pub thread: std.sy
 
 linear struct RuntimeKeeper<M> { link: copilot.Link<M>, temp: Option<RuntimeTemp> }
 
-priv fn keep_runtime<M: ?Discard + std.Portable + copilot.Hears>(move k: RuntimeKeeper<M>) needs { rt.World } {
+priv fn keep_runtime<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(move k: RuntimeKeeper<M>) needs { rt.World } {
     let RuntimeKeeper { link, temp } = move k
     copilot.Link.run(move link)
     if move temp is .Some(t) { RuntimeTemp.end(move t) }
@@ -136,19 +149,15 @@ priv fn keep_runtime<M: ?Discard + std.Portable + copilot.Hears>(move k: Runtime
 /// Starts one, and waits until it says hello. What goes wrong with it is written to the file `log`,
 /// or nowhere. Without `signs_in` it doesn't look for a GitHub sign-in, for which it would run `gh`
 /// three times before it answers.
-pub fn Runtime.start<M: ?Discard + std.Portable + copilot.Hears>(program: str, env: Map<str, str>, log: Option<str>, signs_in: bool, nr: u64) -> Runtime<M> needs { rt.World } fails { Why } {
+pub fn Runtime.start<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(program: str, env: Map<str, str>, log: Option<str>, signs_in: bool, nr: u64) -> Runtime<M> needs { rt.World } fails { Why } {
     // It looks for its other half beside itself, and on macOS a program that is started by a link
     // finds itself where the link is.
     let real = rt.canonical(program) ?? program.clone()
     let temp = RuntimeTemp.new(env)
-    let all = env.clone()
-    if temp is .Some(t) { all.insert("TMPDIR", t.at.clone()) }
-    if !all.contains(STRIPS) { all.insert(STRIPS.clone(), "false") }
-    let args: Vec<str> = ["--headless", "--no-auto-update", "--stdio"]
-    if !signs_in { args.push("--no-auto-login") }
+    let (args, all) = started_with(env, if temp is .Some(t) { .Some(t.at.clone()) } else { .None }, signs_in)
     let (client, link) = copilot.start<M>(copilot.How { program: real, args, env: rt.env_list(all), errors: log.clone() }, nr) catch { e => {
         if move temp is .Some(t) { RuntimeTemp.end(move t) }
-        fail said("The Copilot runtime at $program can't be started: ${rt.io_told(e)}. Run `bloodcode setup` again.")
+        fail not_started(program, rt.io_told(e))
     } }
     let thread = match std.sys.Thread.spawn(RuntimeKeeper { link: move link, temp: move temp }, rt.named("runtime"), { move k => keep_runtime(move k) }) {
         .Ok(t) => move t
@@ -162,10 +171,7 @@ pub fn Runtime.start<M: ?Discard + std.Portable + copilot.Hears>(program: str, e
     }
     let hello = try client.hello(HELLO)
     if hello is .Err(e) {
-        let why = if e.code == copilot.TIMED_OUT { "nothing came for 30 seconds" }
-            // Where a pipe broke, its end says more, and comes in a moment.
-            else if is_over_soon(client) { how_it_ended(client.exit()) }
-            else { plain(e) }
+        let why = why_silent(e, { => if is_over_soon(client) { .Some(how_it_ended(client.exit())) } else { .None } })
         client.kill()
         copilot.Client.release(move client)
         std.sys.Thread.join(move thread)
@@ -174,9 +180,29 @@ pub fn Runtime.start<M: ?Discard + std.Portable + copilot.Hears>(program: str, e
     Runtime { client: move client, thread: move thread }
 }
 
-priv fn no_hello(why: str) -> Why { said("The Copilot runtime doesn't answer: $why. Run `bloodcode setup` to install the matching one.") }
+/// The arguments and the environment that it is started with. `temp` is its own folder for what is
+/// temporary.
+fn started_with(env: Map<str, str>, temp: Option<str>, signs_in: bool) -> (Vec<str>, Map<str, str>) {
+    let all = env.clone()
+    if temp is .Some(at) { all.insert("TMPDIR", at.clone()) }
+    if !all.contains(STRIPS) { all.insert(STRIPS.clone(), "false") }
+    let args: Vec<str> = ["--headless", "--no-auto-update", "--stdio"]
+    if !signs_in { args.push("--no-auto-login") }
+    (args, all)
+}
 
-priv fn is_over_soon<M: ?Discard + std.Portable + copilot.Hears>(c: copilot.Client<M>) -> bool needs { std.sys.Clock } {
+fn not_started(program: str, why: str) -> Why { said("The Copilot runtime at $program can't be started: $why. Run `bloodcode setup` again.") }
+
+/// Why it didn't say hello. `ended` says how it ended, where it does so in a moment.
+fn why_silent(e: copilot.Error, ended: () -> Option<str> from { ended }) -> str {
+    if e.code == copilot.TIMED_OUT { return "nothing came for 30 seconds" }
+    // Where a pipe broke, its end says more, and comes in a moment.
+    ended() ?? plain(e)
+}
+
+fn no_hello(why: str) -> Why { said("The Copilot runtime doesn't answer: $why. Run `bloodcode setup` to install the matching one.") }
+
+priv fn is_over_soon<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(c: copilot.Client<M>) -> bool needs { std.sys.Clock } {
     let until = std.sys.Clock.now() + 2 * LAST_BREATH
     while !c.is_over() {
         if std.sys.Clock.now() > until { return false }
@@ -203,7 +229,7 @@ priv fn signal_name(signal: u8) -> str {
 }
 
 /// Lets it write its session files, then ends it.
-pub fn Runtime.stop<M: ?Discard + std.Portable + copilot.Hears>(move r: Runtime<M>) {
+pub fn Runtime.stop<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(move r: Runtime<M>) {
     let Runtime { client, thread } = move r
     client.end()
     copilot.Client.release(move client)
@@ -211,7 +237,7 @@ pub fn Runtime.stop<M: ?Discard + std.Portable + copilot.Hears>(move r: Runtime<
 }
 
 /// Its halves, for who looks after them otherwise.
-pub fn Runtime.parts<M: ?Discard + std.Portable + copilot.Hears>(move r: Runtime<M>) -> (copilot.Client<M>, std.sys.Thread<()>) {
+pub fn Runtime.parts<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(move r: Runtime<M>) -> (copilot.Client<M>, std.sys.Thread<()>) {
     let Runtime { client, thread } = move r
     (move client, move thread)
 }
@@ -275,7 +301,7 @@ pub fn permission_result(allow: bool, feedback: str) -> copilot.PermissionResult
 }
 
 /// What the runtime hears of a question that nobody will answer any more: the turn was stopped.
-pub fn dismiss<M: ?Discard + std.Portable + copilot.Hears>(client: copilot.Client<M>, ask: copilot.Ask) needs { std.sys.Fs } {
+pub fn dismiss<M: ?Discard + std.Portable + std.Storable + copilot.Hears>(client: copilot.Client<M>, ask: copilot.Ask) needs { std.sys.Fs } {
     match ask.kind() {
         .Tool => client.answer_tool(ask, tool_result("stopped", false, ""))
         .Permit => client.answer_permit(ask, copilot.PermissionResult.user_not_available())

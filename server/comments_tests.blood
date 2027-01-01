@@ -1,286 +1,473 @@
 /// Comments on the changes of a session: they go to its agent, which answers each in its thread.
 namespace server.tests
 
-/// A session that may do all, in a folder with a file of six lines, and a comment on one of them.
-priv linear struct Talk { r: Rig, f: Front, s: str }
-
-priv fn talk(s: testkit.Script, first: (mut testkit.World) -> ()) -> Option<Talk> needs { rt.World, std.sys.Env } {
-    let r = rig_with(s, .None) { mut w =>
-        w.write("work/a.txt", "one\ntwo\nthree\nfour\nfive\nsix\n")
-        first(mut w)
-    }
-    let .Some(r) = move r else { return .None }
-    let f = r.front()
-    let s = f.begin(with(r.new_session(), .All))
-    .Some(Talk { r: move r, f: move f, s })
-}
-
-priv fn Talk.end(move t: Talk) needs { rt.World } { let Talk { r, f, s: _ } = move t; r.end(f) }
-
-priv fn Talk.ask(mut t: Talk, what: str, p: str) -> Vec<protocol.Thread> needs { rt.World } {
-    let v = j(p)
-    serde.put_key(mut v, "session", serde.string(t.s))
-    serde.from_value<Vec<protocol.Thread>>(testkit.at(t.f.ok(what, v), "threads")) catch { e => testkit.stop(serde.text(e)) }
-}
-
-priv fn Talk.no(mut t: Talk, what: str, p: str) -> str needs { rt.World } {
-    let v = j(p)
-    serde.put_key(mut v, "session", serde.string(t.s))
-    t.f.no(what, v)
-}
-
-priv fn Talk.change(mut t: Talk, c: str) needs { rt.World } { let _ = t.ask("notes.change", "{'change': $c}") }
-priv fn Talk.note(mut t: Talk, line: u64, code: str, text: str) needs { rt.World } { t.change("{'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': $line}, 'code': '$code', 'text': '$text'}") }
-priv fn Talk.reply(mut t: Talk, text: str) needs { rt.World } { t.change("{'do': 'reply', 'id': 1, 'text': '$text'}") }
-priv fn Talk.all(mut t: Talk) -> Vec<protocol.Thread> needs { rt.World } { t.ask("notes.list", "{}") }
-/// Sends them all, or one, and waits until the agent is done.
-priv fn Talk.send(mut t: Talk, only: u64) needs { rt.World } {
-    let _ = t.ask("notes.send", if only > 0 { "{'only': $only}" } else { "{}" })
-    let _ = t.f.idle()
-}
-
 priv fn last_said(t: protocol.Thread) -> str { if t.said.is_empty() { "" } else { t.said[t.said.len() - 1].text.clone() } }
 
-@timeout(ms: 180000)
+priv const SIX: str = "one\ntwo\nthree\nfour\nfive\nsix\n"
+
+/// The comments of a session whose agent works on that file, as the server holds them. `file` is what is in
+/// it, or nothing once it is gone.
+priv struct Sheet { n: server.Notes = server.Notes { root: "/w/work" }, file: Option<str> = .Some(SIX) }
+
+priv fn Sheet.disk(t: Sheet) -> rt.Files {
+    let d = rt.Files.new()
+    d.folder("/w/work")
+    if t.file is .Some(whole) { d.put("/w/work/a.txt", whole) }
+    d
+}
+
+priv fn Sheet.change(mut t: Sheet, c: protocol.NoteChange) {
+    let d = t.disk()
+    provide { rt.Still, rt.Holds(d.all) } { assert (try t.n.change(c, "")) is .Ok(_) }
+}
+
+priv fn Sheet.note(mut t: Sheet, line: u32, code: str, text: str) { t.change(.Add { root: "", at: protocol.Spot { file: "a.txt", side: .New, line }, code: code.clone(), text: text.clone() }) }
+
+/// Sends them all, or one: the message that the agent gets, and it has it then.
+priv fn Sheet.send(mut t: Sheet, only: u64) -> str {
+    let d = t.disk()
+    provide { rt.Still, rt.Holds(d.all) } {
+        match try t.n.send(if only > 0 { .Some([only]) } else { .None }) {
+            .Ok((message, ids)) => {
+                t.n.sent(ids)
+                let _ = t.n.minds(.User { text: message.clone() }, false)
+                message
+            }
+            .Err(e) => e.message.clone()
+        }
+    }
+}
+
+priv fn Sheet.hears(mut t: Sheet, e: protocol.Event, wrong: bool) {
+    let d = t.disk()
+    provide { rt.Still, rt.Holds(d.all) } { let _ = t.n.minds(e, wrong) }
+}
+
+/// The agent's turn ends with these words.
+priv fn Sheet.answers(mut t: Sheet, said: str) {
+    t.hears(.Answer { text: said.clone() }, false)
+    t.hears(.Idle { aborted: false }, false)
+}
+
+/// Somebody looks, and the comments are where their lines are now.
+priv fn Sheet.looks(mut t: Sheet) {
+    let d = t.disk()
+    provide { rt.Still, rt.Holds(d.all) } { let _ = t.n.follow() }
+}
+
 test "each comment is answered in its thread" {
-    provide { rt.Real } {
-        let s = script([
-            says("Hello."),
-            // Lines move, and one that was spoken about is changed.
-            bash("{ printf 'zero\\nhalf\\n'; cat a.txt; } > b && mv b a.txt"),
-            bash("sed s/five/FIVE/ a.txt > b && mv b a.txt"),
-            says("**#1:** It says two because it follows one.\n\n[#2] Done.\n\nIt shouts now."),
-            says("It was so before."),
-            says("I looked at other things."),
-        ])
-        let .Some(t) = talk(s) { mut _ => } else { return }
-        t.f.turn(t.s, "hi")
-        t.note(2, "two", "why?")
-        t.note(5, "five", "make it loud")
-        assert t.all().all { t => t.stands == .Unsent }
-        assert t.ask("notes.send", "{}").all { t => t.stands == .Sent }
-        let _ = t.f.idle()
-        let asked = t.r.w.model.last("user", .Some(1))
-        check(asked.contains("#1 a.txt:2\n> two\nwhy?"), asked)
-        check(asked.contains("#2 a.txt:5\n> five\nmake it loud"), asked)
+    let t = Sheet {}
+    t.note(2, "two", "why?")
+    t.note(5, "five", "make it loud")
+    assert t.n.threads.all { x => x.stands == .Unsent }
+    let asked = t.send(0)
+    assert t.n.threads.all { x => x.stands == .Sent }
+    assert asked.contains("#1 a.txt:2\n> two\nwhy?")
+    assert asked.contains("#2 a.txt:5\n> five\nmake it loud")
 
-        let all = t.all()
-        assert all.all { t => t.stands == .Answered }
-        assert last_said(all[0]) == "It says two because it follows one."
-        assert last_said(all[1]) == "Done.\n\nIt shouts now."
-        // The first stays on its line, and the second on what became of it.
-        assert all[0].at.line == 4 && all[1].at.line == 7
-        assert all[1].said[1].changed == .Some(protocol.Spot { file: "a.txt", line: 7 })
+    // Lines move, and one that was spoken about is changed.
+    t.file = .Some("zero\nhalf\n${SIX.replace("five", "FIVE")}")
+    t.answers("**#1:** It says two because it follows one.\n\n[#2] Done.\n\nIt shouts now.")
+    let all = t.n.threads.clone()
+    assert all.all { x => x.stands == .Answered }
+    assert last_said(all[0]) == "It says two because it follows one."
+    assert last_said(all[1]) == "Done.\n\nIt shouts now."
+    // The first stays on its line, and the second on what became of it.
+    assert all[0].at.line == 4 && all[1].at.line == 7
+    assert all[1].said[1].changed == .Some(protocol.Spot { file: "a.txt", line: 7 })
 
-        // One reply goes alone, and is answered though the agent forgets its number.
-        t.reply("since when?")
-        t.send(1)
-        assert last_said(t.all()[0]) == "It was so before."
-        let asked = t.r.w.model.last("user")
-        check(asked.contains("since when?") && !asked.contains("why?"), asked)
+    // One reply goes alone, and is answered though the agent forgets its number.
+    t.change(.Reply { id: 1, text: "since when?" })
+    let asked = t.send(1)
+    assert asked.contains("since when?") && !asked.contains("why?")
+    t.answers("It was so before.")
+    assert last_said(t.n.threads[0]) == "It was so before."
 
-        // Two that nothing is said to are still open.
-        t.note(1, "zero", "a")
-        t.note(3, "one", "b")
-        t.send(0)
-        assert t.all().map({ t => t.stands }) == [protocol.Stands.Answered, .Answered, .Open, .Open]
-        // The user changes the file by hand, and looks at all changes again.
-        t.r.w.write("work/a.txt", "begin\n${t.r.w.read("work/a.txt")}")
-        let _ = try t.f.call("review.diff", params([("root", t.r.w.path("work"))]))
-        let _ = t.f.until { e => e is .Notes { threads, .. } && !threads.is_empty() && threads[0].at.line == 5 }
-        // Its line goes away with the file.
-        let _ = try std.sys.Fs.remove(t.r.w.path("work/a.txt"))
-        assert t.all().all { t => t.gone }
+    // Two that nothing is said to are still open.
+    t.note(1, "zero", "a")
+    t.note(3, "one", "b")
+    let _ = t.send(0)
+    t.answers("I looked at other things.")
+    assert t.n.threads.map({ x => x.stands }) == [protocol.Stands.Answered, .Answered, .Open, .Open]
+    // The user changes the file by hand, and looks at all changes again.
+    t.file = .Some("begin\n${t.file ?? ""}")
+    t.looks()
+    assert t.n.threads[0].at.line == 5
+    // Its line goes away with the file.
+    t.file = .None
+    t.looks()
+    assert t.n.threads.all { x => x.gone }
 
-        // They are there after the server was.
-        let Talk { r, f, s } = move t
-        let r = r.restart(move f)
-        let t = Talk { f: r.front(), r: move r, s }
-        assert t.no("notes.send", "{'only': 3}").contains("isn't open")
-        let _ = t.f.open(t.r.again(t.s))
-        let (_, e) = t.f.until { e => e is .Notes }
-        assert e is .Notes { threads, .. } && threads.len() == 4
-        // One on a line that is gone can be sent, and says that.
-        t.send(3)
-        let asked = t.r.w.model.last("user")
-        check(asked.contains("(no longer there)\n> zero\na"), asked)
-        t.end()
-    }
+    // They are there after the server was.
+    let d = t.disk()
+    d.put(agent.notes_path("/w/home", "s"), serde.encode(t.n.threads))
+    provide { rt.Still, rt.Holds(d.all) } { t.n = server.Notes.load("/w/home", "s", "/w/work") }
+    assert t.n.threads.len() == 4
+    // One on a line that is gone can be sent, and says that.
+    let asked = t.send(3)
+    assert asked.contains("(no longer there)\n> zero\na")
+
+    // A window that asks for all changes again is told where they are now, without asking for them.
+    let t = Asking.new([])
+    t.note(2, "two", "why?")
+    let _ = t.p.until(t.f, { e => e is .Notes { threads, .. } && !threads.is_empty() && threads[0].at.line == 2 })
+    t.p.files.put("/w/work/a.txt", "begin\n$SIX")
+    let _ = t.p.send(t.f, "review.diff", serde.obj([("root", serde.string("/w/work"))]))
+    let _ = t.p.until(t.f, { e => e is .Notes { threads, .. } && !threads.is_empty() && threads[0].at.line == 3 })
 }
 
-@timeout(ms: 120000)
 test "a busy agent takes comments too" {
-    provide { rt.Real } {
-        let .Some(t) = talk(script([bash("sleep 1"), says("[#1] Two is two.\n\nAll else is done as well."), testkit.Say.fails_with(400, "no more")])) { mut _ => } else { return }
-        t.f.say(t.s, "work")
-        let _ = t.f.until { e => e is .ToolStart }
-        t.note(2, "two", "why?")
-        let _ = t.ask("notes.send", "{}")
-        // Its writer says more while the agent is at it.
-        t.reply("or not")
-        let _ = t.f.idle()
-        let one = t.all()[0].clone()
-        assert one.said.map({ s => s.agent }) == [false, true, false] && one.stands == .Unsent
+    let t = Sheet {}
+    t.note(2, "two", "why?")
+    let _ = t.send(0)
+    // Its writer says more while the agent is at it.
+    t.change(.Reply { id: 1, text: "or not" })
+    t.answers("[#1] Two is two.\n\nAll else is done as well.")
+    let one = t.n.threads[0].clone()
+    assert one.said.map({ x => x.agent }) == [false, true, false] && one.stands == .Unsent
 
-        // A turn that goes wrong leaves it where it was.
-        t.send(0)
-        assert t.all()[0].stands == .Unsent
-        t.change("{'do': 'remove', 'id': 1}")
-        assert t.all()[0].stands == .Answered
-        t.end()
+    // A turn that goes wrong leaves it where it was.
+    let _ = t.send(0)
+    t.hears(.Idle { aborted: false }, true)
+    assert t.n.threads[0].stands == .Unsent
+    t.change(.Remove { id: 1 })
+    assert t.n.threads[0].stands == .Answered
+}
+
+/// The comments that a window was told of last.
+priv fn Play.comments(mut p: Play, f: u64) -> Vec<protocol.Thread> {
+    let out: Vec<protocol.Thread> = []
+    while p.windows[f].events.pop_front() is .Some((_, h)) { if h.event is .Notes { threads, .. } { out = threads.clone() } }
+    out
+}
+
+test "comments go to the session's agent, and what it says comes to their threads" {
+    let p = Play.new()
+    let f = p.front()
+    let s = p.begin(f, p.new_session())
+    p.files.put("/w/work/a.txt", SIX)
+    let add = "{'change': {'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': 2}, 'code': 'two', 'text': 'why?'}}"
+    assert testkit.at(p.ok(f, "notes.change", of_chat(s, add)), "threads").len() == 1
+    let _ = p.ok(f, "notes.send", of_chat(s, "{}"))
+    let asked = [c.clone() for c in p.given(s) if c is .Prompt]
+    assert asked.len() == 1 && asked[0] is .Prompt { text, .. } && text.contains("#1 a.txt:2\n> two\nwhy?")
+    let text = if asked[0] is .Prompt { text, .. } { text.clone() } else { "" }
+    assert p.comments(f).map({ t => t.stands }) == [protocol.Stands.Sent]
+    p.emit(s, .Busy)
+    p.emit(s, .User { text: text.clone() })
+    p.emit(s, .Answer { text: "[#1] It follows one." })
+    p.emit(s, .Idle { aborted: false })
+    let all = p.comments(f)
+    assert all.len() == 1 && all[0].stands == .Answered && last_said(all[0]) == "It follows one."
+
+    // A turn that goes wrong leaves it where it was.
+    let _ = p.ok(f, "notes.change", of_chat(s, "{'change': {'do': 'reply', 'id': 1, 'text': 'since when?'}}"))
+    let _ = p.ok(f, "notes.send", of_chat(s, "{'only': 1}"))
+    let asked = [c.clone() for c in p.given(s) if c is .Prompt]
+    let text = if asked[0] is .Prompt { text, .. } { text.clone() } else { "" }
+    p.emit(s, .Busy)
+    p.emit(s, .User { text: text.clone() })
+    p.emit(s, .Error { text: "no more", way: .Retry })
+    p.emit(s, .Idle { aborted: false })
+    assert p.comments(f).map({ t => t.stands }) == [protocol.Stands.Unsent]
+
+    // The user changes the file by hand, and looks at all changes again.
+    p.files.put("/w/work/a.txt", "begin\n$SIX")
+    let _ = p.send(f, "review.diff", serde.obj([("root", serde.string("/w/work"))]))
+    let all = p.comments(f)
+    assert all.len() == 1 && all[0].at.line == 3
+    p.end(f)
+}
+
+priv fn of_chat(id: str, p: str) -> std.json.Value {
+    let v = j(p)
+    serde.put_key(mut v, "session", serde.string(id))
+    v
+}
+
+priv fn threads_in(v: std.json.Value) -> Vec<protocol.Thread> {
+    serde.from_value<Vec<protocol.Thread>>(testkit.at(v, "threads")) catch { e => agent.never(serde.text(e)) }
+}
+
+const ADD_NOTE: str = "{'change': {'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': 1}, 'code': 'one', 'text': 'why?'}}"
+
+/// A disk with a chat that is written down and isn't open.
+priv fn with_old_chat() -> rt.Files {
+    let d = rt.Files.new()
+    d.put("/w/work/a.txt", SIX)
+    d.put("/w/home/sessions/old/session.json", serde.encode(agent.SessionInfo { id: "old", cwd: "/w/work" }))
+    d
+}
+
+test "comments are kept by the server and go only to an open chat" {
+    let p = Play.on(with_old_chat())
+    let f = p.front()
+    let added = p.ok(f, "notes.change", of_chat("old", ADD_NOTE))
+    assert threads_in(added).len() == 1
+    assert p.no(f, "notes.send", of_chat("old", "{'only': 1}")).contains("isn't open")
+    // A comment makes no pull request.
+    provide { rt.Still, rt.Holds(p.files.all), server.Records.Fresh } { assert server.prs.all(server.Shelf.new(), "/w/home", p.env).is_empty() }
+    p.end(f)
+
+    // What was written of it is there for the server that begins after this one.
+    let d = with_old_chat()
+    provide { rt.Still, rt.Holds(d.all) } {
+        let changes = server.notes_written("/w/home", "old", threads_in(added))
+        assert changes.len() == 2
+        for c in changes { if c is .Whole { path, text } { d.put(path, text) } }
+    }
+    let p = Play.on(d)
+    let f = p.front()
+    assert threads_in(p.ok(f, "notes.list", of_chat("old", "{}"))).len() == 1
+    p.end(f)
+}
+
+/// A window with a chat that may do all, in a folder with a file of six lines, and the chats that are
+/// asked about its comments.
+struct Asking {
+    p: Play
+    f: u64
+    s: str
+}
+
+/// `more` is also on the disk.
+fn Asking.new(more: Vec<(str, str)>) -> Asking {
+    let d = rt.Files.new()
+    d.put("/w/work/a.txt", SIX)
+    for (at, whole) in more { d.put(at, whole) }
+    let p = Play.on(d)
+    let f = p.front()
+    let o = p.new_session()
+    o.permissions = .Some(.All)
+    let s = p.begin(f, o)
+    p.say(f, s, "hi")
+    let _ = p.given(s)
+    p.emit(s, .Idle { aborted: false })
+    Asking { p, f, s }
+}
+
+fn Asking.call(mut t: Asking, what: str, params: str) -> std.json.Value {
+    let v = of_chat(t.s, params)
+    t.p.ok(t.f, what, v)
+}
+
+fn Asking.change(mut t: Asking, c: str) { let _ = t.call("notes.change", "{'change': $c}") }
+fn Asking.note(mut t: Asking, line: u64, code: str, text: str) { t.change("{'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': $line}, 'code': '$code', 'text': '$text'}") }
+fn Asking.reply(mut t: Asking, text: str) { t.change("{'do': 'reply', 'id': 1, 'text': '$text'}") }
+fn Asking.all(mut t: Asking) -> Vec<protocol.Thread> { threads_in(t.call("notes.list", "{}")) }
+
+/// The commit that has the six lines, as Git names it.
+priv const COUNTED: str = "6a652d6f5e1c167a8d3356ce91f0e92775359488"
+
+/// What Git says of the folder, on the branch main with more than that commit in it. Recorded, as all
+/// it was asked for where a question about a line begins a chat. It ends what it has no answer to as
+/// failed.
+layer Git.Counted: rt.Programs {
+    fn run(p: rt.Program) -> rt.Ran fails { std.sys.IoError } {
+        let all = std.text.join(p.args.clone(), " ")
+        match text.strip_prefix(all, "git -c core.fsmonitor=false -C /w/work ") ?? "" {
+            "rev-parse --verify -q HEAD" | "merge-base HEAD main" => rt.Ran { ok: true, out: "$COUNTED\n", err: "" }
+            "symbolic-ref --short -q HEAD" => rt.Ran { ok: true, out: "main\n", err: "" }
+            "for-each-ref --count=1 --format=%(refname:lstrip=2) refs/remotes/pull-base/" => rt.Ran { ok: true, out: "", err: "" }
+            _ => rt.Ran { ok: false, out: "", err: "" }
+        }
     }
 }
 
-priv fn answered(e: protocol.Event, n: u64) -> bool { e is .Notes { threads, .. } && !threads.is_empty() && threads[0].stands == .Answered && threads[0].said.len() == n }
+/// The same as [[Asking.note]] where the folder is a checkout.
+fn Asking.note_in_git(mut t: Asking, line: u64, code: str, says: str) {
+    let v = of_chat(t.s, "{'change': {'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': $line}, 'code': '$code', 'text': '$says'}}")
+    t.p.windows[t.f].last += 1
+    let (peer, n) = (t.p.windows[t.f].peer, t.p.windows[t.f].last)
+    t.p.steps_in_git(.Take(.Line { peer, text: text.trim(protocol.request_line(n, "notes.change", v)).to_owned() }))
+    let _ = t.p.answer(t.f, n) catch { e => agent.never<std.json.Value>(e.message) }
+}
 
-/// Replies to the first comment, and waits for what is said then: that, and the chat it is with.
-priv fn Talk.now(mut t: Talk, text: str) -> (str, str) needs { rt.World } {
-    let n = t.all()[0].said.len()
-    if text != "" { t.reply("@ask $text"); n += 1 }
-    if n % 2 == 1 { n += 1 }
-    let _ = t.f.until { e => answered(e, n) }
+/// [[Play.step]], with Git there.
+priv fn Play.steps_in_git(mut p: Play, move what: Step) {
+    provide { rt.Still, rt.Holds(p.files.all) } { provide { Clock.Stands(p.now), Chance.At(p.now), server.Starts.Played(p.keeps_steps()) } { provide { Git.Counted } { let _ = p.run(move what) } } }
+}
+
+/// The last words in the first thread, and the chat that it is with.
+fn Asking.now(mut t: Asking) -> (str, str) {
     let one = t.all()[0].clone()
     (last_said(one), one.chat.clone())
 }
 
+/// The chat that was started last is ready, and says what it was asked.
+fn Asking.ready(mut t: Asking) -> str {
+    let (id, how) = t.p.started[t.p.started.len() - 1].clone()
+    t.p.emit(id, .Ready { model: "claude-sonnet-4.5", effort: "", cwd: how.cwd.clone(), resumed: how.resume != "", mode: .Chat, permissions: .Ask, lent: [] })
+    t.asked(id)
+}
+
+/// The words that the chat was given since the last look.
+fn Asking.asked(mut t: Asking, chat: str) -> str {
+    let words: Vec<str> = []
+    for c in t.p.given(chat) { if c is .Prompt { text, .. } { words.push(text.clone()) } }
+    assert words.len() == 1
+    words[0].clone()
+}
+
+/// The engine of the chat answers and comes to rest, and ends if it is told to.
+fn Asking.answers(mut t: Asking, chat: str, words: str) {
+    t.p.emit(chat, .Busy)
+    t.p.emit(chat, .Answer { text: words.clone() })
+    t.p.emit(chat, .Idle { aborted: false })
+    t.is_over(chat)
+}
+
+fn Asking.is_over(mut t: Asking, chat: str) { if t.p.leaves(chat) { t.p.ended(chat) } }
+
+/// Replies with a question, and has it answered. `begins` says whether a chat is started for it,
+/// also one that was there before and is opened again. Gives what the chat was asked.
+fn Asking.asks(mut t: Asking, text: str, begins: bool, answer: str) -> str {
+    let was = t.p.started.len()
+    t.reply("@ask $text")
+    assert t.p.started.len() == was + if begins { 1u64 } else { 0 }
+    let (words, chat) = if begins { let w = t.ready(); (w, t.p.started[was].0.clone()) } else { let chat = t.now().1; (t.asked(chat), chat) }
+    t.answers(chat, answer)
+    words
+}
+
+/// What the chat was told to do in place of answering.
+fn Asking.told(mut t: Asking, text: str) -> (str, Vec<protocol.Command>) {
+    let was = t.p.started.len()
+    t.reply("@ask $text")
+    let chat = t.now().1
+    if t.p.started.len() > was {
+        let (id, how) = t.p.started[was].clone()
+        t.p.emit(id, .Ready { model: "claude-sonnet-4.5", effort: "", cwd: how.cwd.clone(), resumed: true, mode: .Chat, permissions: .Ask, lent: [] })
+    }
+    let orders = t.p.given(chat)
+    (chat, orders)
+}
+
 /// What works in a chat works in a comment too, where it makes sense, and the thread says what came
 /// of it.
-@timeout(ms: 180000)
 test "commands work in a question" {
-    provide { rt.Real } {
-        let s = script([says("Hello.")])
-            .when("KEEP-THIS", [says("<summary>They asked twice.</summary>")])
-            .when("am reviewing", [says("One."), says("Two."), says("Two again."), says("Anew."), says("Tidy."), says("Short."), says("Quick."), says("First.")])
-        let .Some(t) = talk(s) { mut _ => } else { return }
-        t.r.w.write("home/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\n---\nTidy.\n")
-        t.f.turn(t.s, "hi")
-        let begun = t.r.w.model.asked().len()
-        t.note(2, "two", "@ask /compact")
-        assert t.now("") == ("_Nothing was asked here yet._", "")
-        assert t.now("why one?").0 == "One."
-        let (told, chat) = t.now("why two?")
-        assert told == "Two."
+    let t = Asking.new([("/w/home/skills/tidy/SKILL.md", "---\nname: tidy\ndescription: Tidies up\n---\nTidy.\n")])
+    t.note(2, "two", "@ask /compact")
+    assert t.now() == ("_Nothing was asked here yet._", "") && t.p.started.len() == 1
+    let words = t.asks("why one?", true, "One.")
+    assert words.contains("I am reviewing a change.") && words.contains("why one?")
+    assert t.now().0 == "One."
+    let chat = t.now().1
+    assert t.p.started[1].0 == chat && t.p.started[1].1.side == "ask"
+    // The same chat, which knows what was said.
+    assert t.asks("why two?", true, "Two.") == "why two?"
+    assert t.now() == ("Two.", chat.clone())
 
-        // The last question goes, and the one before stays.
-        let (told, rewound) = t.now("/rewind")
-        assert told == "_The last question and its answer are taken back._"
-        assert rewound != chat
-        assert t.now("why two again?").0 == "Two again."
-        let all = serde.encode(t.r.latest())
-        check(all.contains("why one?") && !all.contains("why two?"), all)
-        check(all.contains("You help somebody understand code"), all)
+    // The last question goes, and the one before stays.
+    let (_, orders) = t.told("/rewind")
+    assert orders == [protocol.Command.Points]
+    t.p.emit(chat, .Points { list: [protocol.Point { id: "m1" }, protocol.Point { id: "m2" }], back: "", why: "" })
+    let orders = t.p.given(chat)
+    assert orders.len() == 1 && orders[0] is .Rewind { at, talk, files, mine } && at == "m2" && talk && !files && !mine
+    // The engine writes down the chat that is left of it.
+    let space = t.p.started[1].1.cwd.clone()
+    t.p.files.put("/w/home/sessions/rewound/session.json", serde.encode(agent.SessionInfo { id: "rewound", cwd: space }))
+    t.p.emit(chat, .Moved { to: "rewound", how: "rewound", text: "" })
+    assert t.now() == ("_The last question and its answer are taken back._", "rewound")
+    t.is_over(chat)
+    // The next question goes to what is left of it.
+    assert t.asks("why two again?", true, "Two again.") == "why two again?"
+    assert t.now() == ("Two again.", "rewound")
 
-        // Another chat, which is told again where the change is.
-        assert t.now("/clear why anew?").0 == "Anew."
-        let all = serde.encode(t.r.latest())
-        check(all.contains("My question is about") && all.contains("why anew?") && !all.contains("why one?"), all)
+    // Another chat, which is told again where the change is.
+    let words = t.asks("/clear why anew?", true, "Anew.")
+    assert words.contains("My question is about") && words.contains("why anew?") && !words.contains("why one?")
+    let chat = t.now().1
+    assert chat != "rewound" && t.now().0 == "Anew."
 
-        assert t.now("/tidy the shelf").0 == "Tidy."
-        let user = t.r.w.model.last("user")
-        check(user.contains("Use the tidy skill (") && user.contains("). the shelf"), user)
+    let words = t.asks("/tidy the shelf", true, "Tidy.")
+    assert words.contains("Use the tidy skill (") && words.contains("). the shelf")
 
-        let told = t.now("/compact KEEP-THIS").0
-        check(told.starts_with("_What was said here is a summary now: about "), told)
-        assert t.now("and now?").0 == "Short."
-        let all = serde.encode(t.r.latest())
-        check(all.contains("They asked twice.") && !all.contains("the shelf"), all)
+    let (_, orders) = t.told("/compact KEEP-THIS")
+    assert orders.len() == 1 && orders[0] is .Compact { focus, .. } && focus == "KEEP-THIS"
+    t.p.emit(chat, .Compacted { before: 900, after: 100, summary: "", n: 0, used: protocol.Tally {} })
+    assert t.now().0.starts_with("_What was said here is a summary now: about ")
+    t.is_over(chat)
+    assert t.asks("and now?", true, "Short.") == "and now?"
+    assert t.now() == ("Short.", chat.clone())
 
-        assert t.now("/model other low").0 == "_other low answers here from now on._"
-        assert t.now("who are you?").0 == "Quick."
-        assert t.r.latest().text("model") == "other"
+    let (_, orders) = t.told("/model other low")
+    assert orders.len() == 1 && orders[0] is .Model { id, effort } && id == "other" && effort == "low"
+    t.p.emit(chat, .ModelChanged { id: "other", effort: "low", waited: false })
+    assert t.now().0 == "_other low answers here from now on._"
+    t.is_over(chat)
+    assert t.asks("who are you?", true, "Quick.") == "who are you?"
+    assert t.now() == ("Quick.", chat.clone())
 
-        let told = t.now("/clear").0
-        check(told.contains("knows nothing of this"), told)
-        assert t.now("why first?").0 == "First."
-        let all = serde.encode(t.r.latest())
-        check(all.contains("My question is about") && !all.contains("who are you?"), all)
-        // With one question there is nothing left, and the next one begins anew.
-        assert t.now("/undo") == ("_The last question and its answer are taken back._", "")
+    t.reply("@ask /clear")
+    assert t.now().0.contains("knows nothing of this")
+    let words = t.asks("why first?", true, "First.")
+    assert words.contains("My question is about") && !words.contains("who are you?")
+    // With one question there is nothing left, and the next one begins anew.
+    let (chat, orders) = t.told("/undo")
+    assert orders == [protocol.Command.Points]
+    t.p.emit(chat, .Points { list: [protocol.Point { id: "m1" }], back: "", why: "" })
+    assert t.now() == ("_The last question and its answer are taken back._", "")
+    t.is_over(chat)
 
-        let told = t.now("/goal be done").0
-        check(told.starts_with("_There is no /goal in a comment. Here you have /clear"), told)
-        // The session's agent heard nothing of it all.
-        let asked = t.r.w.model.asked()
-        for i in begun..asked.len() { assert serde.encode(asked[i]).contains("understand code") }
-        t.end()
-    }
+    t.reply("@ask /goal be done")
+    assert t.now().0.starts_with("_There is no /goal in a comment. Here you have /clear")
+    // The session's agent heard nothing of it all.
+    assert t.p.given(t.s).is_empty()
 }
 
 /// What was said in a thread, each with who it was.
 priv fn said_in(t: protocol.Thread) -> Vec<(bool, str, str)> { t.said.map { s => (s.agent, s.by.clone(), s.text.clone()) } }
 
-@timeout(ms: 180000)
 test "a question is answered by another chat at once" {
-    provide { rt.Real } {
-        let look = "pwd; ls -A; git -C $$HOME/work diff HEAD; cd $$HOME/work && git log -1 --format=%s && rg -n two"
-        let s = script([says("Hello."), says("Taken out.")]).when("am reviewing", [bash(look), says("a.txt:2 is the second of six."), says("Since the start.")])
-        let .Some(t) = talk(s, { mut w =>
-            let _ = sh(w.path("work"), "git init -qb main && git add . && git commit -qm Counted && echo seven >> a.txt")
-        }) else { return }
-        t.r.w.write("home/profiles/ask.md", "---\nof: ask\nmodel: quick\neffort: low\n---\n")
-        t.f.turn(t.s, "hi")
-        t.note(2, "two", "@ask why two?")
-        let _ = t.f.until { e => answered(e, 2) }
-        let one = t.all()[0].clone()
-        assert said_in(one) == [(false, "ask", "@ask why two?"), (true, "ask", "a.txt:2 is the second of six.")]
-        assert one.with == "ask" && one.chat != ""
+    let t = Asking.new([("/w/home/profiles/ask.md", "---\nof: ask\nmodel: quick\neffort: low\n---\n")])
+    t.note_in_git(2, "two", "@ask why two?")
+    let user = t.ready()
+    let (chat, how) = t.p.started[1].clone()
+    // It works in an empty folder of its own, as the kind of chat that only looks.
+    assert how.side == "ask" && how.maker == t.s && how.brief && how.cwd.starts_with("/w/home/spaces/")
+    for part in [
+        "I am reviewing a change. The change is in the checkout /w/work, on the branch main.",
+        "All of it: cd /w/work && git diff $COUNTED",
+        "My question is about /w/work/a.txt:2\n> two\n\nwhy two?",
+    ] { assert user.contains(part) }
+    t.answers(chat, "a.txt:2 is the second of six.")
+    let one = t.all()[0].clone()
+    assert said_in(one) == [(false, "ask", "@ask why two?"), (true, "ask", "a.txt:2 is the second of six.")]
+    assert one.with == "ask" && one.chat == chat
+    // The session's agent hears nothing of it, and nothing waits to be sent.
+    assert t.p.given(t.s).is_empty()
+    let only = of_chat(t.s, "{}")
+    let _ = t.p.no(t.f, "notes.send", only)
 
-        // It is another model with a prompt of its own, and hears no more than it has to.
-        let its: std.json.Value = .Null
-        for v in t.r.w.model.asked() { if v.text("model") == "quick" { its = v.clone() } }
-        let system = messages(its, "system")
-        check(system.contains("You help somebody understand code"), system)
-        let user = messages(its, "user")
-        let work = rt.canonical(t.r.w.path("work")) catch { e => testkit.stop<str>(rt.io_text(e)) }
-        for part in [
-            "I am reviewing a change. The change is in the checkout $work, on the branch main.",
-            "All of it: cd $work && git diff ",
-            "My question is about $work/a.txt:2\\n> two\\n\\nwhy two?",
-        ] { check(user.contains(part), "$part: $user") }
-        // It works in an empty folder of its own.
-        let spaces = rt.canonical(t.r.w.path("home/spaces")) catch { e => testkit.stop<str>(rt.io_text(e)) }
-        let names = (try std.sys.Fs.list(spaces)).ok() ?? []
-        let own = std.path.join(spaces, names[0].name)
-        check(system.contains("Working directory: $own\\n"), system)
-        let saw = messages(its, "tool")
-        check(saw.starts_with("\"$own\\ndiff --git") && saw.contains("Counted\\n"), saw)
-        assert testkit.at(its, "tools").len() == 3
-        // It can look elsewhere, and has nobody to pass anything on to.
-        let all = serde.encode(its)
-        assert all.contains("- search-sessions: ") && !all.contains("- send-review: ")
-        // The session's agent hears nothing of it, and nothing waits to be sent.
-        for v in t.r.w.model.asked() { assert v.text("model") == "quick" || !serde.encode(v).contains("why two?") }
-        let _ = t.no("notes.send", "{}")
+    // Another question goes to the same chat.
+    t.reply("@ask since when?")
+    let _ = t.call("notes.send", "{'only': 1}")
+    assert t.ready() == "since when?"
+    t.answers(chat, "Since the start.")
+    assert t.all()[0].said.len() == 4
 
-        // Another question goes to the same chat, which knows what was said.
-        t.reply("@ask since when?")
-        let _ = t.ask("notes.send", "{'only': 1}")
-        let _ = t.f.until { e => answered(e, 4) }
-        let last = serde.encode(testkit.at(t.r.latest(), "messages"))
-        check(last.contains("why two?") && last.contains("since when?"), last)
+    // What nobody is named for goes to the session's agent, which gets all of it.
+    t.reply("then take it out")
+    assert t.all()[0].stands == .Unsent
+    let _ = t.call("notes.send", "{}")
+    let got = t.asked(t.s)
+    assert got.contains("(@ask answered: Since the start.)\nthen take it out")
+    t.p.emit(t.s, .User { text: got.clone() })
+    t.p.emit(t.s, .Answer { text: "Taken out." })
+    t.p.emit(t.s, .Idle { aborted: false })
+    let said = said_in(t.all()[0])
+    assert said[said.len() - 1] == (true, "", "Taken out.")
 
-        // What nobody is named for goes to the session's agent, which gets all of it.
-        t.reply("then take it out")
-        assert t.all()[0].stands == .Unsent
-        t.send(1)
-        let got = t.r.w.model.last("user")
-        check(got.contains("(@ask answered: Since the start.)\nthen take it out"), got)
-        let said = said_in(t.all()[0])
-        assert said[said.len() - 1] == (true, "", "Taken out.")
-
-        // A word of the code is no kind of chat, and one that nobody can take otherwise is refused.
-        t.note(3, "three", "@param is missing")
-        assert t.all()[1].stands == .Unsent
-        let add = "{'change': {'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': 1}, 'code': 'one', 'text': 'WORDS'}}"
-        let why = t.no("notes.change", add.replace("WORDS", "@! aks why"))
-        check(why.contains("There is no @aks") && why.contains("@ask"), why)
-        for words in ["@ask", "@side why?"] { let _ = t.no("notes.change", add.replace("WORDS", words)) }
-        // With the session its folder goes, whatever is in it.
-        let _ = try rt.make_dirs(own, 0o755)
-        let _ = try rt.write_into("$own/copy", "x")
-        t.f.close(t.s)
-        let _ = t.f.ok("session.delete", serde.obj([("sessions", serde.texts([t.s.clone()]))]))
-        assert !rt.exists(own)
-        t.end()
+    // A word of the code is no kind of chat, and one that nobody can take otherwise is refused.
+    t.note(3, "three", "@param is missing")
+    assert t.all()[1].stands == .Unsent
+    let add = "{'change': {'do': 'add', 'at': {'file': 'a.txt', 'side': 'new', 'line': 1}, 'code': 'one', 'text': 'WORDS'}}"
+    let wrong = of_chat(t.s, add.replace("WORDS", "@! aks why"))
+    let why = t.p.no(t.f, "notes.change", wrong)
+    assert why.contains("There is no @aks") && why.contains("@ask")
+    for words in ["@ask", "@side why?"] {
+        let v = of_chat(t.s, add.replace("WORDS", words))
+        let _ = t.p.no(t.f, "notes.change", v)
     }
 }

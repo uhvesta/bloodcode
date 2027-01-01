@@ -2,16 +2,21 @@
 /// and the server passes on what goes between them.
 namespace agent.engine
 
-/// Has something done in another session. The answer is there at once.
-fn Engine.reach(mut e: Engine, move spec: agent.AgentSpec) {
+/// What `core` wants of whoever has the sessions.
+fn errand_of(core: agent.Core, spec: agent.AgentSpec) -> agent.Errand {
     let rules: Vec<protocol.Rule> = []
-    for r in e.core.rules.list() { if r.keep is .Session && !(r.verdict is .Allow) { rules.push(r.clone()) } }
-    let want = agent.Errand {
+    for r in core.rules.list() { if r.keep is .Session && !(r.verdict is .Allow) { rules.push(r.clone()) } }
+    agent.Errand {
         call: spec.call.clone(), to: if spec.session == "new" { "" } else { spec.session.clone() }, text: spec.task.clone(), agent: spec.kind.clone(),
         // One that is asked for brings the effort that it has by itself.
-        model: if spec.model == "" { e.core.model.clone() } else { spec.model.clone() }, effort: if spec.model == "" { e.core.effort.clone() } else { "" },
-        mode: e.core.mode, permissions: e.core.permissions, rules,
+        model: if spec.model == "" { core.model.clone() } else { spec.model.clone() }, effort: if spec.model == "" { core.effort.clone() } else { "" },
+        mode: core.mode, permissions: core.permissions, rules,
     }
+}
+
+/// Has something done in another session. The answer is there at once.
+fn Engine.reach(mut e: Engine, move spec: agent.AgentSpec) {
+    let want = errand_of(e.core, spec)
     e.errands.push(spec)
     e.want(.Errand(want))
 }
@@ -19,8 +24,7 @@ fn Engine.reach(mut e: Engine, move spec: agent.AgentSpec) {
 /// Passes on how far the agent says it is with its intent. What it shows is copied first, and what it
 /// calls a part of that goes to a second model.
 fn Engine.say_progress(mut e: Engine, call: str, given: std.json.Value) needs { rt.World } {
-    let said = given.clone()
-    for name in ["before", "now", "show", "use", "look"] { if given.under("shows").get_view(name) is .Some(v) { serde.put_key(mut said, name.clone(), v.to_owned()) } }
+    let said = agent.shown.lifted(given)
     e.errands.push(agent.AgentSpec { call: call.clone() })
     agent.shown.keep_shown(e.core.ground, agent.session_dir(e.core.opts.home, e.core.session), mut said) catch { why => return e.word(.Back { call: call.clone(), text: why.text, ok: false, new: .None }) }
     if said.under("part") is .Null { return e.pass_progress(call, said) }
@@ -65,24 +69,38 @@ fn Engine.renew(mut e: Engine) needs { rt.World } {
 /// what is said next.
 fn Engine.change_profile(mut e: Engine, name: str) needs { rt.World } {
     let all = agent.Kit.gather(e.c, e.env, e.core.ground.cwd).profiles
-    let p = all.get(name) catch { why => return e.error(why.text) }
-    let p = p.to_owned()
-    if !e.core.is_idle() || !e.has_idle_subs() { return e.note("The chat is at work. Stop it first, or wait until it is done.") }
-    if e.runtime is .Some(_) && !e.renews_soon() { return e.error("This chat can't change its profile now, since it holds a sign-in or can't be written down.") }
-    // One that can't be opened would leave the chat with nothing.
-    let tools = agent.Toolset.of(p, all.tools, e.core.opts.agents, e.core.opts.questions, e.core.opts.builtins)
-    if (try tools.servers(e.mcp, e.core.servers.off)) is .Err(why) { return e.error("The profile ${p.name} ${why.text}.") }
-    let (name, model, effort) = (p.name.clone(), p.model.clone(), p.effort.clone())
-    e.core.change_profile(all, p)
+    let (subs_idle, stuck) = (e.has_idle_subs(), e.runtime is .Some(_) && !e.renews_soon())
+    let fx = agent.Fx {}
+    let took = takes_profile(mut e.core, move all, name, e.mcp, subs_idle, stuck, mut fx)
+    e.apply(e.core.session.clone(), fx)
+    let .Some((model, effort)) = took else { return }
     e.end_servers()
     if e.runtime is .Some(_) {
         e.renews = true
         e.renew()
     }
     if e.core.title != "" { e.save() }
-    e.note("This chat goes by the profile $name now.")
+    e.note("This chat goes by the profile ${e.core.profile_name()} now.")
     if model != "" && model != e.core.model { e.command(.Model { id: model, effort }) }
 }
+
+/// Has the core go by the profile `name` of `all`, where the chat can. `stuck`: it can't leave its
+/// runtime now. Gives the model and effort that the profile asks for, where it was taken.
+fn takes_profile(mut core: agent.Core, move all: agent.Profiles, name: str, mcp: std.json.Value, subs_idle: bool, stuck: bool, mut fx: agent.Fx) -> Option<(str, str)> needs { rt.Disk } {
+    let p = all.get(name) catch { why => { fx.error(why.text); return .None } }
+    let p = p.to_owned()
+    if !core.is_idle() || !subs_idle { fx.note("The chat is at work. Stop it first, or wait until it is done."); return .None }
+    if stuck { fx.error("This chat can't change its profile now, since it holds a sign-in or can't be written down."); return .None }
+    // One that can't be opened would leave the chat with nothing.
+    let tools = agent.Toolset.of(p, all.tools, core.opts.agents, core.opts.questions, core.opts.builtins)
+    if (try tools.servers(mcp, core.servers.off)) is .Err(why) { fx.error("The profile ${p.name} ${why.text}."); return .None }
+    let asks = (p.model.clone(), p.effort.clone())
+    core.change_profile(all, p)
+    .Some(asks)
+}
+
+/// What is told of a session that an agent started for itself.
+fn child_begun(call: str, child: str, title: str) -> protocol.Event { .Child { call: call.clone(), child: child.clone(), title: title.clone(), handed: false, on: "" } }
 
 fn Engine.word(mut e: Engine, move w: agent.Word) needs { rt.World } {
     match move w {
@@ -93,7 +111,7 @@ fn Engine.word(mut e: Engine, move w: agent.Word) needs { rt.World } {
             }
             let .Some(at) = e.errands.find_index({ x => x.call == call }) else { return }
             let spec = e.errands.remove(at) catch { _ => return }
-            if new is .Some(n) { e.tell(.Child { call, child: n.0.clone(), title: n.1.clone(), handed: false, on: "" }) }
+            if new is .Some(n) { e.tell(child_begun(call, n.0, n.1)) }
             let main = e.core.session.clone()
             e.answer_for(main, spec, agent.JobDone { text: said, ok })
         }
@@ -115,7 +133,7 @@ fn Engine.word(mut e: Engine, move w: agent.Word) needs { rt.World } {
         }
         .Release { session } => e.release(session)
         // One that rests has none that run, and needn't wake for it.
-        .Servers => if e.is_resting() { e.look_at_servers() } else { e.servers(.Mcp) }
+        .Servers => if asked_of_servers(e.is_resting()) is .Some(c) { e.servers(c) } else { e.look_at_servers() }
         .Bounds(most) => {
             e.with_core { mut c, _, mut fx => c.bound(most.clone(), mut fx) }
             e.hold_subs()

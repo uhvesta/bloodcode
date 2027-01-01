@@ -1,0 +1,123 @@
+/// The legs of a move between two machines, on what they answer: where it can be stopped, what waits
+/// for a turn to end, and what is carried through or taken back after it was broken off.
+namespace client
+
+/// What the two ends of a move answer, and what was asked of them.
+priv struct Ends {
+    /// Stops where this is asked for: a method, or `pour`.
+    stops: str = ""
+    /// How often the chat is still found at work.
+    busy: u64 = 0
+    /// Refused where this is asked of this machine, as `box:move.room`, so often.
+    refuses: str = ""
+    refusal: i64 = 0
+    times: u64 = 0
+    asked: Vec<str> = []
+    legs: Vec<protocol.Leg> = []
+}
+
+priv fn going(busy: bool) -> protocol.Going { protocol.Going { session: "s", busy: if busy { ["s"] } else { [] } } }
+
+priv fn Ends.call(mut e: Ends, machine: str, method: str) -> Result<std.json.Value, Broke> {
+    let what = "$machine:$method"
+    e.asked.push(what.clone())
+    if method == e.stops { return .Err(.Stopped) }
+    if what == e.refuses && e.times > 0 {
+        e.times -= 1
+        return .Err(.Wrong(protocol.RpcError { code: e.refusal, message: "no" }))
+    }
+    if method == "move.look" {
+        let busy = e.busy > 0
+        if busy { e.busy -= 1 }
+        return .Ok(serde.to_value(going(busy)))
+    }
+    if method == "move.room" { return .Ok(serde.to_value(protocol.Room { host: "box" })) }
+    .Ok(serde.obj([("stopped", serde.flag(false))]))
+}
+
+priv fn played(mut e: Ends, move a: Ask) -> Result<std.json.Value, Broke> {
+    match a {
+        .Call(machine, method, _, _, _) => return e.call(machine, method)
+        .Drop(machine, method, _) => e.asked.push("$machine:$method")
+        .Tell(leg) => e.legs.push(leg.clone())
+        .Keep(o) => e.asked.push("keep ${o.from}>${o.to}")
+        .Forget(_) => e.asked.push("forget")
+        .Pour(_, _, _) => if e.stops == "pour" { return .Err(.Stopped) }
+        .Rest(_, _) => if e.stops == "rest" { return .Err(.Stopped) }
+        .Has(_) => return .Ok(serde.flag(true))
+        .Stopped => return .Ok(serde.flag(false))
+    }
+    .Ok(.Null)
+}
+
+priv fn haul(halt: bool, busy: bool) -> protocol.Haul { protocol.Haul { from: "a", to: "b", take: protocol.Take { session: "s" }, going: going(busy), halt } }
+
+priv fn carried(mut e: Ends, move h: protocol.Haul) -> Result<Arrived, Broke> { try move_carry({ a => played(mut e, a.clone()) }, h.clone()) }
+
+test "one that is stopped at any leg stays, and both machines forget it" {
+    for (at, legs) in [("move.pack", 1u64), ("move.begin", 1), ("pour", 2), ("move.place", 3)] {
+        let e = Ends { stops: at.clone() }
+        assert carried(mut e, haul(false, false)) is .Err(.Stopped)
+        assert e.legs.len() == legs && e.legs[0] is .Packing
+        // Nothing was written down or let go of, and both are told to drop it.
+        assert e.asked[e.asked.len() - 2] == "a:move.drop" && e.asked[e.asked.len() - 1] == "b:move.drop"
+        assert !e.asked.contains("keep a>b") && !e.asked.contains("a:move.leave")
+    }
+}
+
+test "what is at work is waited for, and stopped where that is wanted" {
+    // It waits for the end of the turn, and can be stopped meanwhile.
+    let e = Ends { stops: "rest", busy: 1 }
+    assert carried(mut e, haul(false, true)) is .Err(.Stopped)
+    assert e.legs == [protocol.Leg.Waiting] && !e.asked.contains("a:session.abort") && !e.asked.contains("a:move.pack")
+    // The turn is stopped where that is wanted.
+    let e = Ends { stops: "rest", busy: 1 }
+    assert carried(mut e, haul(true, true)) is .Err(.Stopped)
+    assert e.asked[0] == "a:session.abort" && !e.legs.contains(.Waiting)
+    // Once the turn is over both are asked anew, and it goes.
+    let e = Ends { busy: 1 }
+    assert carried(mut e, haul(false, true)) is .Ok(_)
+    assert e.legs[0] is .Waiting && e.legs[1] is .Waiting && e.legs[2] is .Packing
+    let first: Vec<str> = ["a:move.look", "a:move.look", "b:move.room", "a:move.pack"]
+    for i in 0..first.len() { assert e.asked[i] == first[i] }
+}
+
+priv fn open_one() -> Open { Open { from: "a", to: "b", session: "s", parcel: "p1", name: "b" } }
+
+/// Carries through what was written down.
+priv fn gone_through(mut e: Ends, mut committed: bool) -> Result<(), Broke> { try move_through({ a => played(mut e, a.clone()) }, open_one(), mut committed) }
+
+test "one that was let go of is carried through, and one that wasnt stays" {
+    // The window went away between the two last steps: all of it can be asked again.
+    let e = Ends {}
+    let committed = false
+    assert gone_through(mut e, mut committed) is .Ok(_) && committed
+    assert e.asked == ["a:move.leave", "b:move.settle", "forget", "a:move.drop"]
+    // A machine that is away meanwhile is asked until it is there.
+    let e = Ends { refuses: "b:move.settle", refusal: protocol.RpcError.GONE, times: 2 }
+    let committed = false
+    assert gone_through(mut e, mut committed) is .Ok(_)
+    assert e.asked == ["a:move.leave", "b:move.settle", "b:move.settle", "b:move.settle", "forget", "a:move.drop"]
+    assert e.legs == [protocol.Leg.Away("b"), .Away("b")]
+    // Where the first doesn't let go of it, nothing of it stays on the other.
+    let e = Ends { refuses: "a:move.leave", refusal: 1, times: 1 }
+    let committed = false
+    assert gone_through(mut e, mut committed) is .Err(_) && !committed
+    assert e.asked == ["a:move.leave", "b:move.drop", "a:move.drop", "forget"]
+}
+
+priv fn why(mut e: Ends) -> str {
+    match try move_weigh({ a => played(mut e, a.clone()) }, "", "box", protocol.Take { session: "s" }) {
+        .Err(.Wrong(x)) => x.message.clone()
+        _ => ""
+    }
+}
+
+test "a machine that has moving off says which it is" {
+    let e = Ends { refuses: "box:move.room", refusal: protocol.RpcError.OFF, times: 1 }
+    assert why(mut e).contains("off on box")
+    let e = Ends { refuses: ":move.look", refusal: protocol.RpcError.OFF, times: 1 }
+    assert why(mut e).contains("/settings move_sessions on")
+    assert e.asked == [":move.look"]
+    assert why(mut Ends {}) == ""
+}

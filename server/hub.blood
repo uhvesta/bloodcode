@@ -80,14 +80,21 @@ enum Note {
     Stop
 }
 
-linear struct Hub {
+struct Hub {
+    /// What the steps want done. Whoever has the hub does it, and clears this.
+    post: std.VecDeque<Post> = std.VecDeque.new()
+    /// How many sessions were started.
+    starts_made: u64 = 0
+    /// Where the shells are, and when the disk was measured last, as the one who has them says.
+    shell_cwds: Vec<str> = []
+    /// Where `bloodcode setup` puts the runtime on this machine. Which machine it is is asked of the
+    /// system, which is for whoever runs the hub to do.
+    ours: str = ""
+    room_at: u64 = 0
     s: Serving
     env: Map<str, str>
     shelf: Shelf
-    names: Names
-    pending: server.conductor.PendingBridge
-    /// What the open sessions run on, and how long one does nothing before it leaves that.
-    common: agent.Common
+    /// How long a session does nothing before it leaves what it runs on.
     rests: u64
     /// The MCP servers that were off when that was last looked up.
     servers_off: Option<agent.ServersOff>
@@ -98,9 +105,7 @@ linear struct Hub {
     keep_warm: bool
     copilot_list: bool
     peers: Peers
-    gone: Leavers
-    helpers: Helpers
-    live: Vec<Live>
+    live: Vec<Live> = []
     /// Requests to open a session that is just closing.
     later: Vec<(u64, std.json.Value, protocol.OpenSession)> = []
     /// Sessions to delete once those of them that are closing have closed.
@@ -124,11 +129,9 @@ linear struct Hub {
     untidy: Vec<(str, u64)> = []
     tidy_at: Option<u64> = .None
     tidies: bool = false
-    shells: Shells
     /// How many files a client wrote that somebody saw.
     written_by_user: u64 = 0
     /// What is known of the disk, and since when nobody works.
-    room: storage.Room
     idle_at: u64
     measured_at: u64 = 0
     pulls: Pulls = Pulls {}
@@ -152,238 +155,78 @@ linear struct Hub {
     last_peer: u64 = 0
     /// What whoever comes by the port has to say.
     token: str
-    notes: std.sync.Sink<Note>
-    reports: std.sync.Sink<agent.Report>
     stopping: bool = false
 }
 
-/// A port of this machine, and the word that opens it.
-linear struct Port { listener: std.os.Fd, token: str }
-
-/// Where the hub gets its messages.
-linear struct Inbox { notes: std.sync.Channel<Note>, reports: std.sync.Channel<agent.Report> }
-
-fn Inbox.new() -> Inbox { Inbox { notes: std.sync.Channel.new(0), reports: std.sync.Channel.new(0) } }
-
-fn Inbox.end(move i: Inbox) {
-    let Inbox { notes, reports } = move i
-    std.sync.Channel.release(move notes)
-    std.sync.Channel.release(move reports)
-}
-
-/// What the hub's thread begins with.
-linear struct Begins { s: Serving, env: Map<str, str>, listener: std.os.Fd, port: Option<Port>, inbox: Inbox, lock: std.os.Fd, over: std.sync.Sink<()> }
-
-/// Where there is no thread for it.
-fn Begins.drop(move b: Begins) needs { rt.World } {
-    let Begins { listener, port, inbox, lock, over, .. } = move b
-    std.sys.Net.close_quiet(move listener)
-    if move port is .Some(p) { Port.close(move p) }
-    Inbox.end(move inbox)
-    std.sys.Fs.close_quiet(move lock)
-    std.sync.Sink.release(move over)
-}
-
-fn Hub.new(s: Serving, env: Map<str, str>, token: str, inbox: Inbox) -> Hub needs { rt.World } {
+/// A hub that has just begun, and has nobody.
+fn Hub.new(s: Serving, env: Map<str, str>, token: str) -> Hub needs { Served } {
     let settings = (try agent.Config.load(env)).ok()
-    let rests = rests_after(env)
-    let shelf = Shelf.new()
-    let names = Names.new()
-    let pending = server.conductor.PendingBridge.new()
-    let notes = inbox.notes.sink()
-    let room = storage.Room.new()
-    let helpers = Helpers.new(s.home, env, shelf, names, pending, room, notes)
     Hub {
-        s: s.clone(), env: env.clone(), shelf: move shelf, names: move names, pending: move pending, common: agent.Common.staying(rests * STAYS), rests,
+        s: s.clone(), env: env.clone(), shelf: Shelf.new(), rests: rests_after(env),
         servers_off: if settings is .Some(c) { .Some(c.servers_off.clone()) } else { .None },
         uses: if settings is .Some(c) { c.uses.clone() } else { [] },
         most_credits: if settings is .Some(c) { c.most_credits } else { 0 }, keep_warm: settings is .Some(c) && c.keep_warm,
         copilot_list: if settings is .Some(c) { c.copilot_list } else { true },
-        peers: Peers.new(), gone: Leavers.new(), helpers: move helpers, live: Vec.new_linear<Live>(), intents: Keeper.load(s.home, env), order: Order.load(s.home), shells: Shells.new(), room: move room, idle_at: std.sys.Clock.now(),
-        token: token.clone(), notes: move notes, reports: inbox.reports.sink(),
+        peers: Peers.new(), intents: Keeper.load(s.home, env), order: Order.load(s.home), idle_at: std.sys.Clock.now(), token: token.clone(),
     }
 }
 
-/// Lets go of all that it has. The sessions are over by then.
-priv fn Hub.end(move h: Hub) needs { rt.World } {
-    let Hub { shelf, names, pending, common, peers, gone, helpers, live, shells, room, notes, reports, .. } = move h
-    let gone = move gone
-    Vec.drain_with(move live) { move l => Live.end(move l) }
-    agent.Common.end(move common)
-    Shells.end(move shells)
-    Peers.end(move peers, mut gone)
-    Leavers.end(move gone, std.sys.Clock.now() + LAST_WORDS)
-    Helpers.end(move helpers)
-    storage.Room.release(move room)
-    server.conductor.PendingBridge.release(move pending)
-    Names.release(move names)
-    Shelf.release(move shelf)
-    std.sync.Sink.release(move notes)
-    std.sync.Sink.release(move reports)
-}
+/// When the hub does what comes round by itself, and since when nobody is there.
+struct Times { alone: u64, rounds: u64, files: u64, first: bool = true, sweeps: Option<u64> = .None }
 
-/// Until the server is told to stop, or nobody needs it any more.
-fn run_hub(move b: Begins) needs { rt.World } {
-    let Begins { s, env, listener, port, inbox, lock, over } = move b
-    // The folder it serves stays its own.
-    env.insert("BLOODCODE_HOME", s.home.clone())
-    let token = if port is .Some(p) { p.token.clone() } else { "" }
-    let h = Hub.new(s, env, token, inbox)
-    h.look_at_intents()
-    let slot = std.sync.IoSlot.new()
-    let doors = Doors { listener: .Some(move listener), port: move port }
-    inbox.notes.with_receiver { notes => inbox.reports.with_receiver { reports => h.run(mut slot, notes, reports, mut doors) } }
-    Doors.end(move doors)
-    let _ = try std.sync.IoSlot.close(move slot)
-    Hub.end(move h)
-    Inbox.end(move inbox)
-    let _ = try std.sys.Fs.remove(protocol.socket_path(s.home))
-    std.sys.Fs.close_quiet(move lock)
-    let _ = over.send(())
-    std.sync.Sink.release(move over)
-}
+fn Times.new(now: u64) -> Times { Times { alone: now, rounds: now, files: now } }
 
-priv fn Port.close(move p: Port) needs { std.sys.Net } {
-    let Port { listener, token: _ } = move p
-    std.sys.Net.close_quiet(move listener)
-}
+/// Before it looks at what has come.
+fn Hub.wakes_up(h: Hub, mut t: Times) needs { std.sys.Clock } { if h.peers.len() > 0 || !h.live.is_empty() { t.alone = std.sys.Clock.now() } }
 
-/// The ways in.
-linear struct Doors { listener: Option<std.os.Fd>, port: Option<Port> }
-
-priv fn Doors.end(move d: Doors) needs { std.sys.Net } {
-    d.close()
-    let Doors { listener, port } = move d
-    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    if move port is .Some(p) { Port.close(move p) }
-}
-
-priv fn Doors.close(mut d: Doors) needs { std.sys.Net } {
-    if std.mem.replace(mut d.listener, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
-    if std.mem.replace(mut d.port, .None) is .Some(p) { Port.close(move p) }
-}
-
-priv fn Hub.run(mut h: Hub, mut slot: std.sync.IoSlot, notes: std.sync.Receiver<Note>, reports: std.sync.Receiver<agent.Report>, mut doors: Doors) needs { rt.World } {
-    let said = slot.chan<Note>(notes)
-    let happened = slot.chan<agent.Report>(reports)
-    let ways: Vec<std.sync.WaitSource> = []
-    let listener_idx: Option<u64> = .None
-    let port_idx: Option<u64> = .None
-    if doors.listener is .Some(fd) {
-        if (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
-            listener_idx = .Some(2 + ways.len())
-            ways.push(src)
-        }
+/// What the hub does once all that came is dealt with: `any` did, and with `asked` more than a session
+/// at work reported. Says when it is to be woken at the latest, or nothing where it ends here.
+fn Hub.comes_round(mut h: Hub, mut t: Times, any: bool, asked: bool) -> Option<u64> needs { Starts, Served } {
+    let now = std.sys.Clock.now()
+    if asked || (t.sweeps is .Some(at) && at <= now) {
+        t.sweeps = .None
+        h.sweep()
+    } else if any && t.sweeps is .None { t.sweeps = .Some(now + SOON) }
+    if t.rounds <= now {
+        t.rounds = now + ROUNDS
+        h.round()
     }
-    if doors.port is .Some(p) {
-        if (try slot.io(p.listener.borrow(), std.sys.Interest.of(.Readable))) is .Ok(src) {
-            port_idx = .Some(2 + ways.len())
-            ways.push(src)
-        }
+    if t.files <= now {
+        t.files = now + SWEEP
+        h.help(.Sweep { first: t.first })
+        t.first = false
     }
-    h.serve(mut slot, said, happened, ways, listener_idx, port_idx, doors)
-    // From here on nobody is taken in. One that knocks meanwhile, such as a client that was just let
-    // go of, would wait for an answer, and not every system tells it when the door is taken away.
-    for src in ways { let _ = try slot.remove(src) }
-    doors.close()
-    h.stopping = true
-    h.room.stop()
-    h.intents.ends()
-    for i in 0..h.live.len_linear() { h.live[i].close() }
-    h.last(mut slot, said, happened)
-    let _ = slot.remove_chan<Note>(move said)
-    let _ = slot.remove_chan<agent.Report>(move happened)
-}
-
-priv fn Hub.serve(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>, ways: Vec<std.sync.WaitSource>, listener_idx: Option<u64>, port_idx: Option<u64>, doors: Doors) needs { rt.World } {
-    let sources: Vec<std.sync.WaitSource> = [said.source(), happened.source()]
-    for src in ways { sources.push(src) }
-    let alone = std.sys.Clock.now()
-    let rounds = alone
-    let sweep_files = alone
-    let first = true
-    let sweeps: Option<u64> = .None
+    if h.tidy_at is .Some(at) && at <= now {
+        h.tidy_at = .None
+        h.tidies = false
+        h.tidy_up()
+    }
+    let leaves = h.s.leave && h.peers.len() == 0 && h.live.is_empty()
+    if leaves && t.alone + LINGER <= now { return .None }
     h.mind_tree()
-    while !h.stopping {
-        if h.peers.len() > 0 || h.live.len_linear() > 0 { alone = std.sys.Clock.now() }
-        // What has come meanwhile is dealt with before anyone is let go of.
-        let (any, asked) = (false, false)
-        loop {
-            let some = false
-            if slot.chan_recv<Note>(said) is .Ok(n) { h.take(n); some = true; asked = true }
-            if slot.chan_recv<agent.Report>(happened) is .Ok(r) {
-                if !(r is .Happened) { asked = true }
-                h.hear(r)
-                some = true
-            }
-            if !some { break }
-            any = true
-        }
-        let now = std.sys.Clock.now()
-        if asked || (sweeps is .Some(at) && at <= now) {
-            sweeps = .None
-            h.sweep()
-        } else if any && sweeps is .None { sweeps = .Some(now + SOON) }
-        if rounds <= now {
-            rounds = now + ROUNDS
-            h.round()
-        }
-        if sweep_files <= now {
-            sweep_files = now + SWEEP
-            h.help(.Sweep { first })
-            first = false
-        }
-        if h.tidy_at is .Some(at) && at <= now {
-            h.tidy_at = .None
-            h.tidies = false
-            h.tidy_up()
-        }
-        let leaves = h.s.leave && h.peers.len() == 0 && h.live.len_linear() == 0
-        if leaves && alone + LINGER <= now { break }
-        h.mind_tree()
-        h.mind_room()
-        if h.stopping { break }
-
-        let due = std.num.min(rounds, sweep_files)
-        if sweeps is .Some(at) { due = std.num.min(due, at) }
-        if h.tidy_at is .Some(at) { due = std.num.min(due, at) }
-        if leaves { due = std.num.min(due, alone + LINGER) }
-        let now = std.sys.Clock.now()
-        let until = std.sync.wait_clock_ns() + if due > now { due - now } else { 0 }
-        let ready = rt.wait_any(mut slot, sources, .Some(until)) catch { _ => break }
-        if listener_idx is .Some(idx) && ready == .Some(idx.to_u32()) { if doors.listener is .Some(l) { if (try rt.Sockets.accept(l)) is .Ok(fd) { h.welcome(move fd, false) } } }
-        if port_idx is .Some(idx) && ready == .Some(idx.to_u32()) { if doors.port is .Some(p) { if (try std.sys.Net.accept(p.listener)) is .Ok(fd) {
-            // On a Mac it wouldn't, as its listener doesn't.
-            let _ = try std.sys.Net.set_nonblocking(fd, false)
-            h.welcome(move fd, true)
-        } } }
-    }
+    h.mind_room()
+    if h.stopping { return .None }
+    let due = std.num.min(t.rounds, t.files)
+    if t.sweeps is .Some(at) { due = std.num.min(due, at) }
+    if h.tidy_at is .Some(at) { due = std.num.min(due, at) }
+    if leaves { due = std.num.min(due, t.alone + LINGER) }
+    .Some(due)
 }
 
-/// The sessions write their files and end, but nobody waits for them any longer than that takes.
-priv fn Hub.last(mut h: Hub, mut slot: std.sync.IoSlot, said: std.sync.ChanSource<Note>, happened: std.sync.ChanSource<agent.Report>) needs { rt.World } {
-    let until = std.sync.wait_clock_ns() + GOODBYE
-    while h.live.len_linear() > 0 {
-        let some = false
-        if slot.chan_recv<Note>(said) is .Ok(n) {
-            some = true
-            if !(n is .Line | .Left | .Shell) { h.take(n) }
-        }
-        if slot.chan_recv<agent.Report>(happened) is .Ok(r) { some = true; h.hear(r) }
-        if some { continue }
-        let ready = rt.wait_any(mut slot, [said.source(), happened.source()], .Some(until)) catch { _ => break }
-        if ready is .None { break }
-    }
+/// It is to end: its sessions are told to.
+fn Hub.stops(mut h: Hub) needs { Served } {
+    h.stopping = true
+    h.intents.ends()
+    for i in 0..h.live.len() { h.leaves(i) }
 }
 
 /// What is to be done every few seconds.
-priv fn Hub.round(mut h: Hub) needs { rt.World } {
+fn Hub.round(mut h: Hub) needs { Starts, Served } {
     let over: Vec<u64> = []
-    for i in 0..h.peers.len() { if h.peers.all[i].overdue() { over.push(h.peers.all[i].id) } }
+    let now = std.sys.Clock.now()
+    for i in 0..h.peers.len() { if h.peers.all[i].overdue(now) { over.push(h.peers.all[i].id) } }
     for id in over { h.drop_peer(id) }
     if !over.is_empty() { h.sweep() }
-    h.gone.sweep()
-    h.helpers.sweep()
     h.press()
     h.look_at_servers()
     h.look_at_pulls()
@@ -395,32 +238,38 @@ priv fn Hub.round(mut h: Hub) needs { rt.World } {
 
 /// Where an open session is in the list of them.
 fn Hub.at(h: Hub, id: str) -> Option<u64> {
-    for i in 0..h.live.len_linear() { if h.live[i].id == id { return .Some(i) } }
+    for i in 0..h.live.len() { if h.live[i].story.id == id { return .Some(i) } }
     .None
 }
 
 fn Hub.is_live(h: Hub, id: str) -> bool { h.at(id) is .Some(_) }
 
-fn Hub.help(mut h: Hub, move job: Job) needs { rt.World } { h.helpers.do(job) }
+fn Hub.help(mut h: Hub, move job: Job) { h.post.push_back(.Help(job)) }
 
-priv fn Hub.welcome(mut h: Hub, move fd: std.os.Fd, strange: bool) needs { rt.World } {
+/// Takes in one who just connected, and gives its wire a number, unless too many are at the port who
+/// haven't shown the token.
+fn Hub.welcomes(mut h: Hub, strange: bool) -> Option<u64> needs { std.sys.Clock } {
     let strangers: u64 = 0
     for i in 0..h.peers.len() { if h.peers.all[i].is_strange() { strangers += 1 } }
-    if strange && strangers >= MOST_STRANGERS { std.sys.Net.close_quiet(move fd); return }
+    if strange && strangers >= MOST_STRANGERS { return .None }
     h.last_peer += 1
-    if Peer.new(h.last_peer, move fd, strange, h.notes.share()) is .Some(p) { h.peers.add(move p) }
+    h.peers.add(Peer.new(h.last_peer, strange, std.sys.Clock.now()))
+    .Some(h.last_peer)
 }
 
 /// Closes the connection of a client, and forgets it.
-fn Hub.drop_peer(mut h: Hub, id: u64) needs { rt.World } { if h.peers.take(id) is .Some(p) { Peer.drop(move p, mut h.gone) } }
+fn Hub.drop_peer(mut h: Hub, id: u64) { if h.peers.take(id) is .Some(_) { h.post.push_back(.Drop { peer: id }) } }
 
-fn Hub.take(mut h: Hub, n: Note) needs { rt.World } {
+fn Hub.take(mut h: Hub, n: Note) needs { Starts, Served } {
     match n {
         .Line { peer, text } => h.answer(peer, text)
         .Left { peer } => {
             // One whose connection outlives its wire may come back.
             let .Some(i) = h.peers.at(peer) else { return }
-            if !h.peers.all[i].cut(mut h.gone) { h.drop_peer(peer) }
+            if h.peers.all[i].link is .None { h.drop_peer(peer) } else {
+                h.peers.all[i].away = true
+                h.post.push_back(.Cut { peer })
+            }
         }
         .Say { who, line } => if h.peers.of(who) is .Some(peer) { h.send(peer, line) }
         .Tidied => h.tidy_at = .Some(std.sys.Clock.now() + TIDY)
@@ -460,14 +309,14 @@ fn Hub.take(mut h: Hub, n: Note) needs { rt.World } {
         }
         .Stored { says } => h.tell_all(.Storage { says: says.clone() })
         .Leave(ids) => h.leave_old(ids)
-        .Shell { id } => h.shell_wrote(id)
+        .Shell { id } => h.post.push_back(.ShellWrote { shell: id.clone() })
         .TellAbove { who, id, prompts } => h.told_above(who, id, prompts)
         .Stop => h.stopping = true
     }
 }
 
 /// Takes in what a session reports.
-fn Hub.hear(mut h: Hub, r: agent.Report) needs { rt.World } {
+fn Hub.hear(mut h: Hub, r: agent.Report) needs { Starts, Served } {
     match r {
         .Happened { session, h: happened } => {
             // It changed one, which is for all of them.
@@ -487,8 +336,8 @@ fn Hub.hear(mut h: Hub, r: agent.Report) needs { rt.World } {
             .Bounds(b) => {
                 let same = false
                 if h.at(session) is .Some(i) {
-                    same = h.live[i].bounds.rules == b.rules
-                    h.live[i].bounds = b.clone()
+                    same = h.live[i].story.bounds.rules == b.rules
+                    h.live[i].story.bounds = b.clone()
                 }
                 h.hold_beside(session)
                 if !same { h.hold_handed(.None) }
@@ -498,32 +347,27 @@ fn Hub.hear(mut h: Hub, r: agent.Report) needs { rt.World } {
     }
 }
 
-fn Hub.happened(mut h: Hub, of: str, what: protocol.Happened) needs { rt.World } {
+fn Hub.happened(mut h: Hub, of: str, what: protocol.Happened) needs { Starts, Served } {
     let (session, it) = h.sort_out(of, what)
     let shows = it.agent is .None && it.event is .Busy | .Idle | .Title | .Stopped || it.event is .Permission | .Question | .Settled | .Answered
     let .Some(i) = h.at(session) else { return }
-    if it.event is .Unheard { commands } { h.live[i].missed(commands); return }
-    h.live[i].remember(it)
-    if h.live[i].halted && it.agent is .None && it.event is .Busy {
+    if it.event is .Unheard { commands } { h.live[i].story.missed(commands); return }
+    h.live[i].story.remember(it)
+    if h.live[i].story.halted && it.agent is .None && it.event is .Busy {
         // A command in the background ended, and woke the agent.
-        h.live[i].give(0, .Abort)
+        h.give_at(i, 0, .Abort)
     }
     if it.event is .Due { to, id, .. } | .TakenBack { to, id, .. } { h.tell_one(session, to, id, it); return }
     // One that is closed for everybody has said its last already.
-    if h.live[i].open() || !(it.event is .Stopped) { h.publish(session, it) }
+    if h.live[i].story.open() || !(it.event is .Stopped) { h.publish(session, it) }
     if it.event is .Stopped {
-        h.live[i].close()
-        let late = std.mem.replace(mut h.live[i].late, [])
-        let peers: Vec<u64> = []
-        for (peer, _) in late { if !peers.contains(peer) { peers.push(peer) } }
-        peers.sort()
-        for peer in peers {
-            let commands = [c.clone() for (p, c) in late if p == peer]
-            h.send(peer, protocol.event_line(session, protocol.Happened.of(.Unheard { commands })))
+        h.leaves(i)
+        for (peer, commands) in by_client(std.mem.replace(mut h.live[i].story.late, [])) {
+            h.send(peer, protocol.event_line(session, protocol.Happened.of(.Unheard { commands: commands.clone() })))
         }
     }
     // It can't be opened, so nothing will tell what was done in it before.
-    if it.agent is .None && it.event is .Error && h.at(session) is .Some(i) && h.live[i].recalls { h.recalled(session) }
+    if it.agent is .None && it.event is .Error && h.at(session) is .Some(i) && h.live[i].story.recalls { h.recalled(session) }
     h.mind(session, it)
     if it.event is .Moved { to, how, .. } && how == "back" { h.went_back(to) }
     if it.agent is .None && it.event is .Idle { aborted } && !aborted {
@@ -539,18 +383,26 @@ fn Hub.happened(mut h: Hub, of: str, what: protocol.Happened) needs { rt.World }
     if shows { h.announce() }
 }
 
+/// What came too late, for each client that said it, the oldest client first.
+fn by_client(late: Vec<(u64, protocol.Command)>) -> Vec<(u64, Vec<protocol.Command>)> {
+    let peers: Vec<u64> = []
+    for (peer, _) in late { if !peers.contains(peer) { peers.push(peer) } }
+    peers.sort()
+    [(peer, [c.clone() for (p, c) in late if p == peer]) for peer in peers]
+}
+
 /// The session is over, and its files are written.
-fn Hub.ended(mut h: Hub, session: str) needs { rt.World } {
+fn Hub.ended(mut h: Hub, session: str) needs { Starts, Served } {
     h.all_let_go(session)
     if h.at(session) is .Some(i) {
         if (try h.live.remove(i)) is .Ok(l) {
-            for (peer, id, _, _) in l.wants_steps { h.reply(peer, id, .Err(protocol.RpcError.bad("The chat ended before all of it was read."))) }
-            for (peer, id, _, _) in l.asks { h.reply(peer, id, .Err(protocol.RpcError.bad("The chat ended before all of it was read."))) }
-            let cwd = l.cwd.clone()
-            Live.end(move l)
+            for (peer, id, _, _) in l.story.wants_steps { h.reply(peer, id, .Err(protocol.RpcError.bad("The chat ended before all of it was read."))) }
+            for (peer, id, _, _) in l.story.asks { h.reply(peer, id, .Err(protocol.RpcError.bad("The chat ended before all of it was read."))) }
+            let cwd = l.story.cwd.clone()
+            h.post.push_back(.End { session: session.clone() })
             let same = false
-            for j in 0..h.live.len_linear() { if h.live[j].cwd == cwd { same = true } }
-            if !same { agent.drop_empty_space(h.s.home, cwd) }
+            for j in 0..h.live.len() { if h.live[j].story.cwd == cwd { same = true } }
+            if !same && agent.empty_space(h.s.home, cwd) is .Some(space) { h.post.push_back(.Vacate(space)) }
         }
     }
     h.asks.retain { _, s => s != session }
@@ -574,9 +426,7 @@ fn Hub.ended(mut h: Hub, session: str) needs { rt.World } {
 
 /// Sends a line to those whom it is for, and lets go of who can't take it.
 fn Hub.send_to(mut h: Hub, line: str, to: Peer -> bool) needs { rt.World } {
-    let gone: Vec<u64> = []
-    for i in 0..h.peers.len() { if to(h.peers.all[i]) && !h.peers.all[i].send(line) { gone.push(h.peers.all[i].id) } }
-    for id in gone { h.drop_peer(id) }
+    for i in 0..h.peers.len() { if to(h.peers.all[i]) { h.post.push_back(.Send { peer: h.peers.all[i].id, line: line.clone() }) } }
 }
 
 fn Hub.publish(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
@@ -593,19 +443,25 @@ priv fn hears_of(p: Peer, session: str, on: bool) -> bool { if on { p.pairing.co
 /// Tells those who follow a session what its agents do.
 priv fn Hub.tell_followers(mut h: Hub, session: str, it: protocol.Happened) needs { rt.World } {
     let .Some(i) = h.at(session) else { return }
-    let .Some(f) = move std.mem.replace(mut h.live[i].follower, .None) else { return }
+    let .Some(f) = move std.mem.replace(mut h.live[i].story.follower, .None) else { return }
     let steps = f.takes(it, agent.now_ms())
-    h.live[i].follower = .Some(f)
-    if h.live[i].keeps { for s in steps { if s.event is .Step { step } && (step.view().state == "done" || step.view().state == "failed") { agent.steps.keep(h.s.home, session, s) } } }
+    h.live[i].story.follower = .Some(f)
+    for s in to_keep(h.live[i].story.keeps, steps) { agent.steps.keep(h.s.home, session, s) }
     for s in steps { h.send_to(protocol.event_line(session, s), { p => p.following.contains(session) }) }
     // Who only follows hears of the end too.
     if it.event is .Stopped { h.send_to(protocol.event_line(session, it), { p => p.following.contains(session) && !p.watching.contains(session) }) }
 }
 
+/// Those of `steps` that are written down: each once, as it ended.
+fn to_keep(keeps: bool, steps: Vec<protocol.Happened>) -> Vec<protocol.Happened> {
+    if !keeps { return [] }
+    steps.filter { s => s.event is .Step { step } && (step.view().state == "done" || step.view().state == "failed") }
+}
+
 /// Somebody wrote a file beside the sessions that work there: those who follow them see it.
 priv fn Hub.user_wrote(mut h: Hub, path: str, diff: str, new: bool) needs { rt.World } {
     let ids: Vec<str> = []
-    for i in 0..h.live.len_linear() { if h.live[i].follower is .Some(_) && path.starts_with("${h.live[i].cwd}/") { ids.push(h.live[i].id.clone()) } }
+    for i in 0..h.live.len() { if h.live[i].story.follower is .Some(_) && path.starts_with("${h.live[i].story.cwd}/") { ids.push(h.live[i].story.id.clone()) } }
     for id in ids {
         h.written_by_user += 1
         let step = protocol.FollowStep { id: "user-${agent.now_ms()}-${h.written_by_user}", does: if new { "write" } else { "edit" }, state: "done", path: path.clone(), by: "user", diff: diff.clone(), at: agent.now_ms() }
@@ -618,7 +474,7 @@ priv fn Hub.tell_one(mut h: Hub, session: str, to: u64, id: u64, it: protocol.Ha
     for i in 0..h.peers.len() {
         if h.peers.all[i].who == to && h.peers.all[i].watching.contains(session) { h.send(h.peers.all[i].id, protocol.event_line(session, it)); return }
     }
-    if it.event is .Due { if h.at(session) is .Some(i) { h.live[i].give(0, .Done { id }) } }
+    if it.event is .Due { if h.at(session) is .Some(i) { h.give_at(i, 0, .Done { id }) } }
 }
 
 /// Tells whoever watches a session something that the server has to say about it, also those that
@@ -626,18 +482,23 @@ priv fn Hub.tell_one(mut h: Hub, session: str, to: u64, id: u64, it: protocol.Ha
 fn Hub.say(mut h: Hub, session: str, e: protocol.Event) needs { rt.World } {
     let it = protocol.Happened.of(e.clone())
     if h.at(session) is .Some(i) {
-        h.live[i].remember(it)
+        h.live[i].story.remember(it)
         h.publish(session, it)
     }
 }
 
 /// A turn is over. Unless somebody has its end before their eyes there is something unread now.
-priv fn Hub.over(h: Hub, session: str) needs { rt.World } { if !h.is_looked_at(session) && h.is_for_user(session) { tree.unread(h.shelf, h.s.home, session) } }
+priv fn Hub.over(mut h: Hub, session: str) needs { Served } {
+    if h.is_looked_at(session) || !h.is_for_user(session) { return }
+    let made: Vec<agent.ToDisk> = []
+    tree.unread(h.shelf, h.s.home, session, mut made)
+    h.says_made(made)
+}
 
 fn Hub.is_looked_at(h: Hub, session: str) -> bool { h.peers.any { p => p.looks == session } }
 
 /// Goes on with the intents, and tells those who show them when they aren't what they were.
-priv fn Hub.mind_tree(mut h: Hub) needs { rt.World } {
+fn Hub.mind_tree(mut h: Hub) needs { Starts, Served } {
     if h.stopping { return }
     h.drive_intents()
     if std.mem.replace(mut h.intents.news, false) { h.send_to(protocol.event_line("", protocol.Happened.of(.Intents)), { p => p.intents }) }
@@ -647,13 +508,14 @@ priv fn Hub.mind_tree(mut h: Hub) needs { rt.World } {
 fn Hub.tell_of_intents(mut h: Hub, peer: u64) { if h.peers.at(peer) is .Some(i) { h.peers.all[i].intents = true } }
 
 /// The person at `peer` has the end of this session before their eyes, or no more.
-priv fn Hub.looks(mut h: Hub, peer: u64, session: str, on: bool) needs { rt.World } {
+priv fn Hub.looks(mut h: Hub, peer: u64, session: str, on: bool) needs { Served } {
     let .Some(i) = h.peers.at(peer) else { return }
-    if on && h.peers.all[i].looks != session {
-        h.peers.all[i].looks = session.clone()
-        if tree.read(h.shelf, h.s.home, session) { h.announce() }
-    } else if !on && h.peers.all[i].looks == session { h.peers.all[i].looks = "" }
-    else { return }
+    let .Some(now) = looking(h.peers.all[i].looks, session, on) else { return }
+    h.peers.all[i].looks = now
+    if on && tree.read(h.shelf, h.s.home, session) {
+        h.wrote_about(session, { mut a => let _ = tree.seen(mut a) })
+        h.announce()
+    }
     // What it waits for is only in the inbox of those who don't see it.
     h.intents.news = true
 }
@@ -663,22 +525,28 @@ fn Hub.announce(mut h: Hub) needs { rt.World } { h.tell_all(.Sessions) }
 
 fn Hub.tell_all(mut h: Hub, e: protocol.Event) needs { rt.World } { h.send_to(protocol.event_line("", protocol.Happened.of(e.clone())), { p => p.lists }) }
 
-fn Hub.send(mut h: Hub, peer: u64, line: str) needs { rt.World } { if h.peers.at(peer) is .Some(i) { if !h.peers.all[i].send(line) { h.drop_peer(peer) } } }
+fn Hub.send(mut h: Hub, peer: u64, line: str) { if h.peers.at(peer) is .Some(_) { h.post.push_back(.Send { peer, line: line.clone() }) } }
 
 /// Has every open session look which MCP servers the user turned off, which programs' setup is no
 /// longer in use, how many credits it may use and whether it keeps the cache warm, if that isn't what
 /// it was. They do so by themselves before each request to the model, and one that is only looked at
 /// would keep the servers running.
 fn Hub.look_at_servers(mut h: Hub) needs { rt.World } {
-    if h.live.len_linear() == 0 { return }
+    if h.live.len() == 0 { return }
     let c = agent.Config.load(h.env) catch { _ => return }
     let most = std.mem.replace(mut h.most_credits, c.most_credits)
     let warm = std.mem.replace(mut h.keep_warm, c.keep_warm)
     let uses = std.mem.replace(mut h.uses, c.uses.clone())
     let before = std.mem.replace(mut h.servers_off, .Some(c.servers_off.clone()))
-    let same = if before is .Some(b) { b == c.servers_off } else { true }
-    if same && most == c.most_credits && warm == c.keep_warm && uses == c.uses { return }
-    for i in 0..h.live.len_linear() { h.live[i].word(.Servers) }
+    if !news_for_sessions(before, most, warm, uses, c) { return }
+    for i in 0..h.live.len() { h.word_to(i, .Servers) }
+}
+
+/// Whether the settings say something else to open sessions than they did: which servers are off,
+/// how many credits may be used, whether the cache is kept warm, or which setups are in use.
+fn news_for_sessions(off: Option<agent.ServersOff>, most: u64, warm: bool, uses: Vec<agent.theirs.Tool>, c: agent.Config) -> bool {
+    let same = if off is .Some(b) { b == c.servers_off } else { true }
+    !same || most != c.most_credits || warm != c.keep_warm || uses != c.uses
 }
 
 /// The user may want their sessions in Copilot CLI's list from now on, or no more.
@@ -690,31 +558,30 @@ fn Hub.look_at_list(mut h: Hub) needs { rt.World } {
 /// One that was opened again has all that was said before, and no turn ends that would press it.
 priv fn Hub.press(mut h: Hub) needs { rt.World } {
     let much: Vec<str> = []
-    for i in 0..h.live.len_linear() { if !h.live[i].working() && h.live[i].is_much() { much.push(h.live[i].id.clone()) } }
+    for i in 0..h.live.len() { if !h.live[i].story.working() && h.live[i].story.is_much() { much.push(h.live[i].story.id.clone()) } }
     for id in much { h.write_down(id) }
 }
 
 /// Ends the sessions that nobody watches and that have nothing left to do.
-priv fn Hub.sweep(mut h: Hub) needs { rt.World } {
+fn Hub.sweep(mut h: Hub) needs { rt.World } {
     let needed = h.needed()
-    for i in 0..h.live.len_linear() {
-        let id = h.live[i].id.clone()
+    for i in 0..h.live.len() {
+        let id = h.live[i].story.id.clone()
         let on = h.peers.any { p => h.has_under(id, p.pairing) || h.has_under(id, p.following) }
-        if h.live[i].follower is .Some(_) && !h.live[i].keeps && !h.peers.any({ p => p.following.contains(id) }) { h.live[i].follower = .None }
-        if on != h.live[i].paired {
-            h.live[i].paired = on
-            h.live[i].order(.Pair { on })
+        if h.live[i].story.follower is .Some(_) && !h.live[i].story.keeps && !h.peers.any({ p => p.following.contains(id) }) { h.live[i].story.follower = .None }
+        if on != h.live[i].story.paired {
+            h.live[i].story.paired = on
+            h.order_to(i, .Pair { on })
         }
         let there = h.peers.watchers(id)
-        h.live[i].let_go { who => there.contains(who) }
-        if h.live[i].is_through() && !h.is_watched(id) && !needed.contains(id) { h.live[i].close() }
+        h.lets_go(i) { who => there.contains(who) }
+        if h.live[i].story.is_through() && !h.is_watched(id) && !needed.contains(id) { h.leaves(i) }
     }
-    let there = h.peers.ids()
-    h.shells.sweep { p => there.contains(p) }
+    h.post.push_back(.SweepShells { there: h.peers.ids() })
     h.sweep_moving()
 }
 
-priv fn Hub.answer(mut h: Hub, peer: u64, text: str) needs { rt.World } {
+fn Hub.answer(mut h: Hub, peer: u64, text: str) needs { Starts, Served } {
     let frame = try protocol.read_frame(text)
     let .Some(i) = h.peers.at(peer) else { return }
     if frame is .Ok(.Request { method, params, .. }) && method.starts_with("link.") { h.linked(peer, method, params); return }
@@ -723,7 +590,8 @@ priv fn Hub.answer(mut h: Hub, peer: u64, text: str) needs { rt.World } {
         h.drop_peer(peer)
         return
     }
-    h.peers.all[i].hears()
+    h.peers.all[i].heard = std.sys.Clock.now()
+    h.post.push_back(.Hears { peer })
     h.peers.all[i].taken += 1
     match frame {
         .Ok(.Request { id, method, params }) => if (try h.act(peer, id, method, params)) is .Err(e) { h.reply(peer, id, .Err(e)) }
@@ -737,14 +605,17 @@ priv fn Hub.linked(mut h: Hub, peer: u64, method: str, params: std.json.Value) n
     if method == protocol.link.BEGIN { h.begins(peer, serde.from_value<protocol.link.Begin>(params) ?? protocol.link.Begin {}) }
     else if method == protocol.link.PING {
         let got = serde.from_value<protocol.link.Got>(params) ?? protocol.link.Got {}
-        if h.peers.at(peer) is .Some(i) { h.peers.all[i].ping(got.got) }
+        let .Some(i) = h.peers.at(peer) else { return }
+        if h.peers.all[i].link is .None { return }
+        h.peers.all[i].heard = std.sys.Clock.now()
+        h.post.push_back(.Pong { peer, got: got.got, line: protocol.link.link_line(protocol.link.PONG, protocol.link.Got { got: h.peers.all[i].taken }) })
     } else if method == protocol.link.END { h.drop_peer(peer) }
 }
 
 priv fn Hub.begins(mut h: Hub, peer: u64, begin: protocol.link.Begin) needs { rt.World } {
     let p = match h.peers.take(peer) { .Some(p) => p, .None => return }
-    if begin.link == "" || p.is_strange() && !same(begin.token, h.token) {
-        Peer.refuse(move p, protocol.fault_line(.Null, protocol.RpcError.failed("The token is wrong.")), mut h.gone)
+    if !lets_in(begin, p.is_strange(), h.token) {
+        h.post.push_back(.Refuse { peer, line: protocol.fault_line(.Null, protocol.RpcError.failed("The token is wrong.")) })
         return
     }
     let old: Option<u64> = .None
@@ -755,20 +626,23 @@ priv fn Hub.begins(mut h: Hub, peer: u64, begin: protocol.link.Begin) needs { rt
         for i in 0..h.leaving.len() { if h.leaving[i].0 == old { h.leaving[i].0 = peer } }
         for i in 0..h.packing.len() { if h.packing[i].peer == old { h.packing[i].peer = peer } }
         for i in 0..h.moving.len() { if h.moving[i].peer == old { h.moving[i].peer = peer } }
-        for i in 0..h.live.len_linear() {
-            for j in 0..h.live[i].wait.len() { if h.live[i].wait[j] == old { h.live[i].wait[j] = peer } }
-            for j in 0..h.live[i].asks.len() { if h.live[i].asks[j].0 == old { h.live[i].asks[j].0 = peer } }
-            for j in 0..h.live[i].wants_steps.len() { if h.live[i].wants_steps[j].0 == old { h.live[i].wants_steps[j].0 = peer } }
-            for j in 0..h.live[i].late.len() { if h.live[i].late[j].0 == old { h.live[i].late[j].0 = peer } }
+        for i in 0..h.live.len() {
+            for j in 0..h.live[i].story.wait.len() { if h.live[i].story.wait[j] == old { h.live[i].story.wait[j] = peer } }
+            for j in 0..h.live[i].story.asks.len() { if h.live[i].story.asks[j].0 == old { h.live[i].story.asks[j].0 = peer } }
+            for j in 0..h.live[i].story.wants_steps.len() { if h.live[i].story.wants_steps[j].0 == old { h.live[i].story.wants_steps[j].0 = peer } }
+            for j in 0..h.live[i].story.late.len() { if h.live[i].story.late[j].0 == old { h.live[i].story.late[j].0 = peer } }
         }
         h.pulls.moved(old, peer)
-        h.shells.moved(old, peer)
+        h.post.push_back(.ShellsMoved { old, new: peer })
     }
     let known = before is .Some(_)
-    let (env, s) = (h.env.clone(), h.s.clone())
-    let there = p.link(begin, move before, mut h.gone, { got => made(env, s, got, known) })
-    // Without all of its lines a client can't go on, and it is told by being let go.
-    if there { h.peers.add(move p) } else { Peer.drop(move p, mut h.gone) }
+    p.strange = false
+    p.heard = std.sys.Clock.now()
+    p.link = .Some(begin.link.clone())
+    if move before is .Some(b) { p.goes_on(mut b) }
+    let first = made(h.env, h.s, h.ours, p.taken, known)
+    h.peers.add(p)
+    h.post.push_back(.Link { peer, old, first, got: begin.got })
 }
 
 fn Hub.reply(mut h: Hub, peer: u64, id: std.json.Value, r: Result<std.json.Value, protocol.RpcError>) needs { rt.World } {
@@ -786,25 +660,25 @@ fn texts_in(p: std.json.Value, method: str, key: str) -> Vec<str> fails { protoc
 
 priv fn Hub.all_open(h: Hub) -> Vec<folder.Here> {
     let out: Vec<folder.Here> = []
-    for i in 0..h.live.len_linear() { if h.live[i].open() { out.push(h.here(h.live[i])) } }
+    for i in 0..h.live.len() { if h.live[i].story.open() { out.push(h.here(h.live[i])) } }
     out
 }
 
 /// Does what a request asks for and answers it, unless it fails here.
-priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
+priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.json.Value) needs { Starts, Served } fails { protocol.RpcError } {
     let task: folder.Task = match method {
         "server.info" => {
             let sessions: u64 = 0
-            for i in 0..h.live.len_linear() { if h.live[i].open() { sessions += 1 } }
-            let info = protocol.ServerInfo { version: protocol.VERSION, build: h.s.build.clone(), protocol: protocol.PROTOCOL, pid: std.sys.Process.pid(), sessions }
+            for i in 0..h.live.len() { if h.live[i].story.open() { sessions += 1 } }
+            let info = server_info(h.s.build, std.sys.Process.pid(), sessions)
             h.reply(peer, id, .Ok(serde.to_value(info)))
             return
         }
         "file.put" => .PutFile { name: p.text("name").to_owned(), data: p.text("data").to_owned() }
         "server.stop" => {
             let working = false
-            for i in 0..h.live.len_linear() { if h.live[i].working() { working = true } }
-            h.stopping = p.flag("force") || !working
+            for i in 0..h.live.len() { if h.live[i].story.working() { working = true } }
+            h.stopping = stops(p.flag("force"), working)
             h.reply(peer, id, .Ok(serde.obj([("stopped", serde.flag(h.stopping))])))
             return
         }
@@ -825,7 +699,7 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
         }
         "session.archive" => {
             let busy: Vec<str> = []
-            for i in 0..h.live.len_linear() {
+            for i in 0..h.live.len() {
                 let here = h.here(h.live[i])
                 if here.working || here.asks { busy.push(here.id) }
             }
@@ -929,7 +803,7 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
         }
         "pointers.look" => {
             let keys = serde.from_value<Vec<str>>(p.under("keys")) catch { e => fail protocol.RpcError.bad("pointers.look: \"keys\": ${serde.text(e)}.") }
-            h.reply(peer, id, .Ok(serde.obj([("all", serde.to_value(h.look_behind(p.text("cwd").to_owned(), keys)))])))
+            h.reply(peer, id, .Ok(behind_reply(h.look_behind(p.text("cwd").to_owned(), keys))))
             return
         }
         _ => {
@@ -941,12 +815,12 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
             else if text.strip_prefix(method, "intents.") is .Some(name) { h.in_intents(peer, id, name.to_owned(), p)? }
             else if text.strip_prefix(method, "move.") is .Some(name) { h.in_move(peer, id, name.to_owned(), p)? }
             else if text.strip_prefix(method, "storage.") is .Some(name) { h.in_storage(peer, id, name.to_owned(), p)? }
-            else if text.strip_prefix(method, "shell.") is .Some(name) { h.in_shell(peer, id, name.to_owned(), p)? }
+            else if text.strip_prefix(method, "shell.") is .Some(name) { h.post.push_back(.Shell { peer, id: id.clone(), name: name.to_owned(), p: p.clone() }) }
             else if text.strip_prefix(method, "session.") is .Some(name) { h.in_session(peer, id, name.to_owned(), p)? }
             else if method.starts_with("conductor.") || method.starts_with("manifest.") || method.starts_with("router.") || method.starts_with("inbox.") || method.starts_with("memory.") {
                 let .Some(who) = h.who_is(peer) else { return }
                 let live: Vec<str> = []
-                for i in 0..h.live.len_linear() { live.push(h.live[i].id.clone()) }
+                for i in 0..h.live.len() { live.push(h.live[i].story.id.clone()) }
                 h.help(.Conductor { who, id: id.clone(), method: method.clone(), p: p.clone(), live })
             }
             else { fail no_method(method) }
@@ -956,12 +830,35 @@ priv fn Hub.act(mut h: Hub, peer: u64, id: std.json.Value, method: str, p: std.j
     h.away(peer, id, task)
 }
 
+fn server_info(build: str, pid: u32, sessions: u64) -> protocol.ServerInfo {
+    protocol.ServerInfo { version: protocol.VERSION, build: build.clone(), protocol: protocol.PROTOCOL, pid, sessions }
+}
+
+/// Whether a server that is asked to stop does.
+fn stops(force: bool, working: bool) -> bool { force || !working }
+
+/// Why a session that is open isn't deleted.
+fn delete_refused(title: str, working: bool, elsewhere: bool) -> Option<protocol.RpcError> {
+    let why = if working { "is working. Stop it first." } else if elsewhere { "is open in another window. Close it there first." } else { return .None }
+    let title = if title != "" { "\"$title\"" } else { "This chat" }
+    .Some(protocol.RpcError.failed("$title $why"))
+}
+
+/// The session that a `session.NAME` is for.
+fn named_session(p: std.json.Value) -> str fails { protocol.RpcError } {
+    let session = p.text("session").to_owned()
+    if session == "" { fail protocol.RpcError.bad("\"session\" is missing.") }
+    session
+}
+
+fn not_open(session: str) -> protocol.RpcError { protocol.RpcError.failed("The chat $session isn't open.") }
+
 fn no_method(name: str) -> protocol.RpcError { protocol.RpcError { code: protocol.RpcError.NO_METHOD, message: "There is no method $name." } }
 
 /// Where the open sessions work that aren't among these.
 fn Hub.open_beside(h: Hub, ids: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
-    for i in 0..h.live.len_linear() { if !ids.contains(h.live[i].id) { out.push(h.live[i].cwd.clone()) } }
+    for i in 0..h.live.len() { if !ids.contains(h.live[i].story.id) { out.push(h.live[i].story.cwd.clone()) } }
     out
 }
 
@@ -970,15 +867,14 @@ fn Hub.is_elsewhere(h: Hub, peer: u64, session: str) -> bool { h.peers.any { p =
 
 /// Deletes sessions, and the folders that were made for them once nobody else works there. What
 /// is nowhere else than in those only goes with `force`.
-priv fn Hub.delete(mut h: Hub, peer: u64, id: std.json.Value, some: Vec<str>, force: bool) needs { rt.World } fails { protocol.RpcError } {
+priv fn Hub.delete(mut h: Hub, peer: u64, id: std.json.Value, some: Vec<str>, force: bool) needs { Served } fails { protocol.RpcError } {
     let ids = h.with_all(some)
     for s in ids {
         let .Some(i) = h.at(s) else { continue }
-        if h.live[i].beside is .Some(_) && h.live[i].open() && h.is_elsewhere(peer, s) { fail protocol.RpcError.failed("This chat is open in another window. Close it there first.") }
-        if !h.live[i].open() { continue }
-        let why = if h.live[i].working() { "is working. Stop it first." } else if h.is_elsewhere(peer, s) { "is open in another window. Close it there first." } else { continue }
-        let title = if agent.load_session(h.s.home, s) is .Some(s) && s.title != "" { "\"${s.title}\"" } else { "This chat" }
-        fail protocol.RpcError.failed("$title $why")
+        if h.live[i].story.beside is .Some(_) && h.live[i].story.open() && h.is_elsewhere(peer, s) { fail protocol.RpcError.failed("This chat is open in another window. Close it there first.") }
+        if !h.live[i].story.open() { continue }
+        let title = if agent.load_session(h.s.home, s) is .Some(s) { s.title.clone() } else { "" }
+        if delete_refused(title, h.live[i].story.working(), h.is_elsewhere(peer, s)) is .Some(e) { fail e }
     }
     if ids.any({ s => h.is_live(s) }) {
         for s in ids {
@@ -999,23 +895,22 @@ fn Hub.who_is(h: Hub, peer: u64) -> Option<u64> { if h.peers.at(peer) is .Some(i
 /// Does work that reads files elsewhere, and answers when it is done.
 fn Hub.away(mut h: Hub, peer: u64, id: std.json.Value, move t: folder.Task) needs { rt.World } { if h.who_is(peer) is .Some(who) { h.help(.Away { who, id: id.clone(), task: t }) } }
 
-priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { rt.World } fails { protocol.RpcError } {
-    let session = p.text("session").to_owned()
-    if session == "" { fail protocol.RpcError.bad("\"session\" is missing.") }
+priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.json.Value) needs { Starts, Served } fails { protocol.RpcError } {
+    let session = named_session(p)?
     if name == "report" {
         if h.report(session, p.text("agent").to_owned()) is .Some(done) {
             h.reply(peer, id, match done { .Ok(_) => .Ok(serde.none()), .Err(e) => .Err(e) })
             return
         }
     }
-    let i = h.at(session) ?? fail protocol.RpcError.failed("The chat $session isn't open.")
-    if !h.live[i].open() { fail protocol.RpcError.failed("The chat $session isn't open.") }
+    let i = h.at(session) ?? fail not_open(session)
+    if !h.live[i].story.open() { fail not_open(session) }
     match name {
         "leave" | "close" => {
             // Where it is open in another window as well, one that closes only leaves.
             if name == "close" && !h.is_elsewhere(peer, session) {
                 h.publish(session, protocol.Happened.of(.Stopped))
-                if h.at(session) is .Some(i) { h.live[i].close() }
+                if h.at(session) is .Some(i) { h.leaves(i) }
             }
             if h.peers.at(peer) is .Some(i) {
                 h.peers.all[i].watching.retain { w => w != session }
@@ -1023,9 +918,9 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
                 h.peers.all[i].following.retain { w => w != session }
             }
             if h.at(session) is .Some(i) {
-                h.live[i].wait.retain { p => p != peer }
-                h.live[i].asks.retain { a => a.0 != peer }
-                h.live[i].wants_steps.retain { a => a.0 != peer }
+                h.live[i].story.wait.retain { p => p != peer }
+                h.live[i].story.asks.retain { a => a.0 != peer }
+                h.live[i].story.wants_steps.retain { a => a.0 != peer }
             }
             h.looks(peer, session, false)
         }
@@ -1034,11 +929,11 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
             if p.flag("on") { h.peers.all[i].pairing.push(session.clone()) }
         }
         "follow" | "steps" => {
-            if name == "steps" && h.live[i].recalls {
-                h.live[i].wants_steps.push((peer, id.clone(), p.text("before").to_owned(), p.num("last")))
+            if name == "steps" && h.live[i].story.recalls {
+                h.live[i].story.wants_steps.push((peer, id.clone(), p.text("before").to_owned(), p.num("last")))
                 return
             }
-            let (f, steps) = h.live[i].steps(h.s.home, p.text("before").to_owned(), p.num("last"))
+            let (f, steps) = h.live[i].story.steps(h.s.home, p.text("before").to_owned(), p.num("last"))
             if name == "follow" {
                 let on = p.flag("on")
                 if h.peers.at(peer) is .Some(k) {
@@ -1046,7 +941,7 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
                     if on { h.peers.all[k].following.push(session.clone()) }
                 }
                 // One that somebody follows already knows more than what is kept.
-                if on && h.live[i].follower is .None { h.live[i].follower = .Some(f) }
+                if on && h.live[i].story.follower is .None { h.live[i].story.follower = .Some(f) }
                 if !on { h.agree(peer, id); return }
             }
             h.reply(peer, id, .Ok(steps.to_value()))
@@ -1060,18 +955,18 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
         }
         "export" => {
             let l = h.live[i]
-            h.away(peer, id, .Export { cwd: l.cwd.clone(), path: p.text("path").to_owned(), title: l.title(), log: l.all(), inline: p.flag("inline") })
+            h.away(peer, id, .Export { cwd: l.story.cwd.clone(), path: p.text("path").to_owned(), title: l.story.title(), log: l.story.all(), inline: p.flag("inline") })
             return
         }
         _ => {
             let c = protocol.Command.from_params(name, p) catch { e => fail protocol.RpcError { code: if e is .Unknown { protocol.RpcError.NO_METHOD } else { protocol.RpcError.BAD_PARAMS }, message: e.text() } }
             if c is .Ask { text: asks, at, queue } {
                 // It goes by what it was first asked, and not by where that was.
-                if h.live[i].title() == "" && !text.is_blank(asks) { h.tell(session, .Called { title: text.first_line(asks, 60) }) }
+                if h.live[i].story.title() == "" && !text.is_blank(asks) { h.tell(session, .Called { title: text.first_line(asks, 60) }) }
                 c = .Prompt { text: h.asked(session, asks, at), queue }
             }
             if c is .Prompt { selection: .Some(sel), .. } && sel.is_active() {
-                h.tell(session, .Heard { text: sel.aside_note(h.live[i].cwd) })
+                h.tell(session, .Heard { text: sel.aside_note(h.live[i].story.cwd) })
             }
             if c is .Intent { to, text } && h.takes_intent(session, to, text) { h.agree(peer, id); return }
             if c is .Prompt | .Run | .Later {
@@ -1081,7 +976,7 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
             }
             let to = h.asker(session, c) ?? session.clone()
             let who = h.who_is(peer) ?? 0
-            if h.at(to) is .Some(i) { c = h.live[i].sign(c, who) }
+            if h.at(to) is .Some(i) { c = h.live[i].story.sign(c, who) }
             h.give(peer, to, c)?
         }
     }
@@ -1089,11 +984,12 @@ priv fn Hub.in_session(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: 
 }
 
 /// Its user writes in a session, so it is archived no longer.
-priv fn Hub.bring_back(mut h: Hub, session: str) needs { rt.World } {
+priv fn Hub.bring_back(mut h: Hub, session: str) needs { Served } {
     if h.shelf.about(h.s.home, session).standing != .Archived { return }
-    if (try tree.archive(h.shelf, h.s.home, session, false, false, [])).is_ok() {
+    if (try tree.archived(h.shelf, h.s.home, session, false, false, [])) is .Ok((_, wrote)) {
+        for (path, text) in wrote { h.post.push_back(.Made(.Whole { path: path.clone(), text: text.clone() })) }
         h.say(session, .Note("This chat was archived. It is back, since you write in it."))
-        let _ = h.notes.send(.Moved)
+        h.post.push_back(.Note(.Moved))
     }
 }
 
@@ -1104,32 +1000,32 @@ priv fn wants_for(things: u64, turns: u64) -> Wants {
 }
 
 /// What the server says of a session that is opened, but for what was said in it.
-priv fn Hub.said_of(h: Hub, session: str, joined: bool) -> protocol.Opened needs { rt.World } {
+priv fn Hub.said_of(h: Hub, session: str, joined: bool) -> protocol.Opened needs { Served } {
     protocol.Opened {
         session: session.clone(), joined, turns: h.shelf.about(h.s.home, session).turns, intent: h.intents.all().of(session) is .Some(_),
-        works: if h.at(session) is .Some(i) { h.live[i].works() } else { 0 },
+        works: if h.at(session) is .Some(i) { h.live[i].story.works() } else { 0 },
     }
 }
 
 /// Has the client see a session that is open already, and tells it what happened there.
-priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: Option<u64>, joined: bool) needs { rt.World } {
+priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: Option<u64>, joined: bool) needs { Served } {
     let said = h.said_of(session, joined)
     let .Some(i) = h.at(session) else { return }
     let all: Vec<protocol.Happened> = match last {
-        .None => h.live[i].replay()
+        .None => h.live[i].story.replay()
         .Some(least) => {
-            let (page, before) = h.live[i].last(wants_for(least, said.turns))
-            said.glance = h.live[i].has_glance()
-            if said.glance && !h.live[i].wait.contains(peer) { h.live[i].wait.push(peer) }
+            let (page, before) = h.live[i].story.last(wants_for(least, said.turns))
+            said.glance = h.live[i].story.has_glance()
+            if said.glance && !h.live[i].story.wait.contains(peer) { h.live[i].story.wait.push(peer) }
             if !(said.glance && page.is_empty()) { said.before = before }
-            page.append_move(h.live[i].states())
+            page.append_move(h.live[i].story.states())
             page
         }
     }
     // That is no part of what was said before, and stays where a glance turns out to be wrong.
     all.retain { it => !it.event.follows() }
     said.past = all.len()
-    let since: Vec<str> = if said.glance { [protocol.event_line(session, it) for it in h.live[i].since() if !it.event.follows()] } else { [] }
+    let since: Vec<str> = if said.glance { [protocol.event_line(session, it) for it in h.live[i].story.since() if !it.event.follows()] } else { [] }
     h.reply(peer, id, .Ok(serde.to_value(said)))
     for it in all { h.send(peer, protocol.event_line(session, it)) }
     for line in since { h.send(peer, line) }
@@ -1140,35 +1036,35 @@ priv fn Hub.join(mut h: Hub, peer: u64, id: std.json.Value, session: str, last: 
 /// Sends the page of about `size` bytes before the `end`th thing that was said, once that is known.
 priv fn Hub.earlier(mut h: Hub, peer: u64, id: std.json.Value, session: str, end: u64, size: u64) needs { rt.World } {
     let .Some(i) = h.at(session) else { return }
-    match h.live[i].earlier(end, Wants { size }) {
+    match h.live[i].story.earlier(end, Wants { size }) {
         .Some((page, before)) => { page.retain { it => !it.event.follows() }; h.send(peer, protocol.reply_text(id, protocol.Earlier.text(page, before))) }
-        .None => h.live[i].asks.push((peer, id.clone(), end, size))
+        .None => h.live[i].story.asks.push((peer, id.clone(), end, size))
     }
 }
 
 /// What was done in the session is known now, or never will be: whoever asked for it gets what there is.
 priv fn Hub.recalled(mut h: Hub, session: str) needs { rt.World } {
     let .Some(i) = h.at(session) else { return }
-    h.live[i].recalls = false
-    for (peer, id, before, last) in std.mem.replace(mut h.live[i].wants_steps, []) {
+    h.live[i].story.recalls = false
+    for (peer, id, before, last) in std.mem.replace(mut h.live[i].story.wants_steps, []) {
         let .Some(i) = h.at(session) else { return }
-        let (_, steps) = h.live[i].steps(h.s.home, before, last)
+        let (_, steps) = h.live[i].story.steps(h.s.home, before, last)
         h.reply(peer, id, .Ok(steps.to_value()))
     }
 }
 
 /// Whether anybody sees or keeps what is done in some session.
 priv fn Hub.follows_any(h: Hub) -> bool {
-    for i in 0..h.live.len_linear() { if h.live[i].follower is .Some(_) { return true } }
+    for i in 0..h.live.len() { if h.live[i].story.follower is .Some(_) { return true } }
     false
 }
 
 /// Now it is known what was said in a session before it was opened.
-priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>) needs { rt.World } {
+priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>) needs { Served } {
     let turns = h.shelf.about(h.s.home, session).turns
     let .Some(i) = h.at(session) else { return }
-    let events = h.live[i].learn(events)
-    let wait = std.mem.replace(mut h.live[i].wait, [])
+    let events = h.live[i].story.learn(events)
+    let wait = std.mem.replace(mut h.live[i].story.wait, [])
     let all_peers: Vec<u64> = []
     for p in h.peers.all {
         if p.watching.contains(session) && !wait.contains(p.id) { all_peers.push(p.id) }
@@ -1183,9 +1079,9 @@ priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>
     }
     let past: Vec<protocol.Happened> = [protocol.Happened.of(e.clone()) for e in events]
     let .Some(i) = h.at(session) else { return }
-    let (rest, before) = h.live[i].past_came(move events, wants_for(0, turns))
+    let (rest, before) = h.live[i].story.past_came(move events, wants_for(0, turns))
     rest.retain { it => !it.event.follows() }
-    let asks = std.mem.replace(mut h.live[i].asks, [])
+    let asks = std.mem.replace(mut h.live[i].story.asks, [])
     for peer in wait {
         if before is .Some(b) { h.send(peer, protocol.event_line(session, protocol.Happened.of(.Earlier { before: b }))) }
         for it in rest { h.send(peer, protocol.event_line(session, it)) }
@@ -1194,7 +1090,7 @@ priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>
     h.recalled(session)
     // Those who follow it knew nothing of what came before.
     if h.peers.any({ p => p.following.contains(session) }) && h.at(session) is .Some(i) {
-        let (_, steps) = h.live[i].steps(h.s.home, "", 0)
+        let (_, steps) = h.live[i].story.steps(h.s.home, "", 0)
         for s in steps.list { h.send_to(protocol.event_line(session, s), { p => p.following.contains(session) }) }
     }
     let last_end: Option<protocol.Happened> = .None
@@ -1211,12 +1107,12 @@ priv fn Hub.past_came(mut h: Hub, session: str, move events: Vec<protocol.Event>
 }
 
 /// Opens a session, or joins the client to one that is open already.
-fn Hub.open(mut h: Hub, peer: u64, id: std.json.Value, how: protocol.OpenSession) needs { rt.World } {
+fn Hub.open(mut h: Hub, peer: u64, id: std.json.Value, how: protocol.OpenSession) needs { Starts, Served } {
     if how.beside != "" { h.take_along(how.beside) }
     let o = h.beside(how) catch { e => { h.reply(peer, id, .Err(e)); return } }
     h.opens_handed(o.resume)
     if h.at(o.resume) is .Some(i) {
-        if !h.live[i].open() {
+        if !h.live[i].story.open() {
             // It is on its way out, and still writes its files.
             h.later.push((peer, id.clone(), o))
             return
@@ -1225,8 +1121,8 @@ fn Hub.open(mut h: Hub, peer: u64, id: std.json.Value, how: protocol.OpenSession
         return
     }
     if o.pull != "" && o.resume == "" { h.open_pull(peer, id, o); return }
-    let o = h.taken_over(o) catch { e => { h.reply(peer, id, .Err(e)); return } }
-    h.begin_with(peer, id, o, .None)
+    let (o, copied) = h.taken_over(o) catch { e => { h.reply(peer, id, .Err(e)); return } }
+    h.begin_with(peer, id, o, .None, copied)
 }
 
 /// What the session has of whoever opens it.
@@ -1240,24 +1136,25 @@ fn Hub.env_of(h: Hub, o: protocol.OpenSession) -> Map<str, str> {
 
 /// The environment of a live session, sharing the hub's map when it has no overrides.
 fn Hub.env_of_live(h: Hub, i: u64) -> view Map<str, str> from { h } {
-    if h.live[i].own_env is .Some(e) { e } else { h.env }
+    if h.live[i].story.own_env is .Some(e) { e } else { h.env }
 }
 
-/// Goes on in a copy where the session is one that Copilot CLI keeps.
-priv fn Hub.taken_over(h: Hub, o: protocol.OpenSession) -> protocol.OpenSession needs { rt.World } fails { protocol.RpcError } {
+/// Goes on in a copy where the session is one that Copilot CLI keeps, and gives the record that
+/// was written for it.
+priv fn Hub.taken_over(h: Hub, o: protocol.OpenSession) -> (protocol.OpenSession, Option<agent.SessionInfo>) needs { rt.World } fails { protocol.RpcError } {
     let env = h.env_of(o)
     if o.resume != "" && agent.is_foreign(env, h.s.home, o.resume) {
-        let copy = agent.copy_foreign(env, h.s.home, o.resume) catch { e => fail protocol.RpcError.failed(e.text()) }
-        return protocol.OpenSession { resume: copy, ..o.clone() }
+        let copy = agent.copy_foreign_record(env, h.s.home, o.resume) catch { e => fail protocol.RpcError.failed(e.text()) }
+        return (protocol.OpenSession { resume: copy.id.clone(), ..o.clone() }, .Some(copy))
     }
-    o.clone()
+    (o.clone(), .None)
 }
 
 /// Opens a session that isn't open. A new one may be about a pull request, which is checked out.
-fn Hub.begin_with(mut h: Hub, peer: u64, id: std.json.Value, o: protocol.OpenSession, pull: Option<protocol.PullOf>) needs { rt.World } {
-    let session = h.begins_with(o, pull) catch { e => {
+fn Hub.begin_with(mut h: Hub, peer: u64, id: std.json.Value, o: protocol.OpenSession, pull: Option<protocol.PullOf>, copied: Option<agent.SessionInfo>) needs { Starts, Served } {
+    let session = h.begins_with(o, pull, copied) catch { e => {
         // The code was only fetched for it.
-        if pull is .Some(p) && !p.is_local() { server.prs.drop_code(h.s.home, o.cwd) }
+        if pull is .Some(p) && !p.is_local() { h.post.push_back(.DropCode { at: o.cwd.clone() }) }
         h.reply(peer, id, .Err(e))
         return
     } }
@@ -1268,7 +1165,7 @@ fn Hub.begin_with(mut h: Hub, peer: u64, id: std.json.Value, o: protocol.OpenSes
             if !about.attachments.is_empty() { about.attachments[0].about = "${p.state} · ${p.title}" }
             about.pull = .Some(p.clone())
         }
-        let _ = try agent.save_about(h.s.home, session, about)
+        h.keeps_about(session, about)
         // One that nobody has is its own from now on.
         if pull is .Some(p) && p.is_local() { h.takes_pull(p.name, session) }
     }
@@ -1280,8 +1177,27 @@ fn Hub.begin_with(mut h: Hub, peer: u64, id: std.json.Value, o: protocol.OpenSes
     h.announce()
 }
 
-priv fn Hub.begins_with(mut h: Hub, o: protocol.OpenSession, pull: Option<protocol.PullOf>) -> str needs { rt.World } fails { protocol.RpcError } {
-    let s = h.start(o)?
+/// Says what was done to the disk, for whoever holds the disk in memory.
+fn Hub.says_made(mut h: Hub, made: Vec<agent.ToDisk>) { for change in made { h.post.push_back(.Made(change.clone())) } }
+
+/// Writes what is kept about a session, and says so.
+fn Hub.saves_about(mut h: Hub, session: str, about: protocol.About) needs { rt.World } fails { std.sys.IoError } {
+    for change in agent.saving_about(h.s.home, session, about)? {
+        agent.carry_out(change)?
+        h.post.push_back(.Made(change.clone()))
+    }
+}
+
+/// Says what was written about a session, for whoever holds the disk in memory.
+fn Hub.writes_about(mut h: Hub, session: str, about: protocol.About) {
+    h.post.push_back(.Made(.Whole { path: std.path.join(agent.session_dir(h.s.home, session), agent.ABOUT), text: serde.encode(about) }))
+}
+
+/// Writes what is kept about a session that the hub has just started.
+priv fn Hub.keeps_about(mut h: Hub, session: str, about: protocol.About) needs { rt.World } { let _ = try h.saves_about(session, about) }
+
+priv fn Hub.begins_with(mut h: Hub, o: protocol.OpenSession, pull: Option<protocol.PullOf>, copied: Option<agent.SessionInfo>) -> str needs { Starts, Served } fails { protocol.RpcError } {
+    let s = h.starts_as(o, copied)?
     if pull is .Some(p) {
         s.title = p.title.clone()
         s.hears = pulls.line_of(p)
@@ -1292,7 +1208,7 @@ priv fn Hub.begins_with(mut h: Hub, o: protocol.OpenSession, pull: Option<protoc
 }
 
 /// Starts a session, which reports to the hub from then on.
-fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { rt.World } fails { protocol.RpcError } {
+fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { Starts, Served } fails { protocol.RpcError } {
     if h.is_gone(how.resume) is .Some(e) { fail e }
     let reports = h.has_intent(how.resume)
     let beside = beside_of(h.s.home, how)
@@ -1301,23 +1217,25 @@ fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { rt.World } fails
     let bounds: Option<agent.Bounds> = if beside is .Some(b) { h.bounds_of(b.0) } else { .None }
     let glance: u64 = if !how.resume.is_empty() { wants_for(0, h.shelf.about(h.s.home, how.resume).turns).messages } else { 0 }
     let s = agent.Start { intent: reports, glance, rests: .Some(h.rests), bounds, ..how }
-    let a = agent.start(s, h.common, h.reports.share()) catch { e => fail protocol.RpcError.failed(e.why.clone()) }
+    h.starts_made += 1
+    let a = Starts.start(h.starts_made, s.clone()) catch { e => fail protocol.RpcError.failed(e.why.clone()) }
     let session = a.id.clone()
     let held = a.bounds.clone()
     let end = std.mem.replace(mut a.glance, .None)
+    h.post.push_back(.Started { session: session.clone(), how: s.clone() })
     let keeps = a.keeps
     let own_env: Option<Map<str, str>> = if s.env == h.env { .None } else { .Some(s.env.clone()) }
-    let l = Live.new(session, s.cwd, .Some(move a), move own_env)
-    l.beside = beside
-    l.born = agent.now_ms()
-    l.keeps = keeps
-    l.recalls = end is .Some(_)
-    if keeps { l.follower = .Some(protocol.Follower.new(l.cwd, l.born)) }
-    l.made = made
-    l.reports = reports
-    l.bounds = held
-    if end is .Some(g) { l.is_opening(g) }
-    h.live.push_linear(move l)
+    let l = Live.new(session, s.cwd, true, move own_env)
+    l.story.beside = beside
+    l.story.born = agent.now_ms()
+    l.story.keeps = keeps
+    l.story.recalls = end is .Some(_)
+    if keeps { l.story.follower = .Some(protocol.Follower.new(l.story.cwd, l.story.born)) }
+    l.story.made = made
+    l.story.reports = reports
+    l.story.bounds = held
+    if end is .Some(g) { l.story.is_opening(g) }
+    h.live.push(move l)
     h.hold_beside(session)
     h.hold_handed(.Some(session.clone()))
     h.know_reviews(session)
@@ -1325,7 +1243,7 @@ fn Hub.launch(mut h: Hub, move how: agent.Start) -> str needs { rt.World } fails
     session
 }
 
-priv fn Hub.send_notes(mut h: Hub, peer: u64, session: str) needs { rt.World } {
+priv fn Hub.send_notes(mut h: Hub, peer: u64, session: str) needs { Served } {
     if h.notes_for(session) is .Some(e) { h.send(peer, protocol.event_line(session, protocol.Happened.of(e))) }
     if pulls.pull_for(h.shelf, h.s.home, session) is .Some(pull) {
         h.send(peer, protocol.event_line(session, protocol.Happened.of(.Pull { pull })))
@@ -1348,19 +1266,28 @@ fn Hub.folder_for(h: Hub, o: protocol.OpenSession) -> str needs { rt.World } fai
         return folder.folder_of(o.cwd)?
     }
     if o.parent == "" { return agent.make_space(h.s.home) catch { e => fail protocol.RpcError.failed("There can't be a folder for it: ${rt.io_told(e)}.") } }
-    if h.at(o.parent) is .Some(i) { return folder.folder_of(h.live[i].cwd)? }
-    let known = agent.load_session(h.s.home, o.parent) ?? fail protocol.RpcError.failed("There is no chat ${o.parent}.")
-    if agent.space_of(h.s.home, known.cwd) is .Some(_) { let _ = try rt.make_dirs(known.cwd, 0o777) }
+    let open: Option<str> = if h.at(o.parent) is .Some(i) { .Some(h.live[i].story.cwd.clone()) } else { .None }
+    folder_under(h.s.home, o.parent, open)?
+}
+
+/// The folder of a chat that a person puts under `parent`, which works in `open` if it is open now.
+fn folder_under(home: str, parent: str, open: Option<str>) -> str needs { rt.World } fails { protocol.RpcError } {
+    if open is .Some(cwd) { return folder.folder_of(cwd)? }
+    let known = agent.load_session(home, parent) ?? fail protocol.RpcError.failed("There is no chat $parent.")
+    if agent.space_of(home, known.cwd) is .Some(_) { let _ = try rt.make_dirs(known.cwd, 0o777) }
     folder.folder_of(known.cwd)?
 }
 
-fn Hub.start(h: Hub, o: protocol.OpenSession) -> agent.Start needs { rt.World } fails { protocol.RpcError } {
+fn Hub.start(h: Hub, o: protocol.OpenSession) -> agent.Start needs { Served } fails { protocol.RpcError } { h.starts_as(o, .None)? }
+
+/// `record`: what was just written for `o.resume`, where it was made a moment ago.
+fn Hub.starts_as(h: Hub, o: protocol.OpenSession, record: Option<agent.SessionInfo>) -> agent.Start needs { Served } fails { protocol.RpcError } {
     let cwd = ""
     if o.resume == "" { cwd = h.folder_for(o)? } else {
-        h.house(o.resume)?
-        let known = agent.load_session(h.s.home, o.resume) ?? fail protocol.RpcError.failed("There is no chat ${o.resume}.")
+        let made = h.house(o.resume)?
+        let known = record ?? agent.load_session(h.s.home, o.resume) ?? fail protocol.RpcError.failed("There is no chat ${o.resume}.")
         // Without a folder its record is damaged.
-        cwd = if known.cwd == "" { h.folder_for(o)? } else { known.cwd.clone() }
+        cwd = if made is .Some(at) { at } else if known.cwd == "" { h.folder_for(o)? } else { known.cwd.clone() }
         // One of its own that somebody took away is made again, empty.
         if agent.space_of(h.s.home, cwd) is .Some(_) { let _ = try rt.make_dirs(cwd, 0o777) }
     }
@@ -1373,6 +1300,9 @@ fn Hub.start(h: Hub, o: protocol.OpenSession) -> agent.Start needs { rt.World } 
 
 fn reply_of(id: std.json.Value, r: Result<std.json.Value, protocol.RpcError>) -> str { match r { .Ok(v) => protocol.reply_line(id, v), .Err(e) => protocol.fault_line(id, e) } }
 
+/// Whether a client that asks for a connection may have it.
+fn lets_in(begin: protocol.link.Begin, strange: bool, token: str) -> bool { begin.link != "" && (!strange || same(begin.token, token)) }
+
 /// Whether two words are the same, without telling by the time it takes how much of them is.
 priv fn same(a: str, b: str) -> bool {
     let differ: u32 = 0
@@ -1381,8 +1311,8 @@ priv fn same(a: str, b: str) -> bool {
 }
 
 /// What the server says to a client that wants a connection which outlives its wire.
-priv fn made(env: Map<str, str>, s: Serving, got: u64, known: bool) -> str needs { rt.World } {
-    let runtime = if (try agent.Config.load(env)) is .Ok(c) { agent.find_runtime(c, env) is .Some(_) } else { true }
+priv fn made(env: Map<str, str>, s: Serving, ours: str, got: u64, known: bool) -> str needs { rt.World } {
+    let runtime = if (try agent.Config.load(env)) is .Ok(c) { agent.runtime_at(c, env, ours) is .Some(_) } else { true }
     let host = rt.Machine.name()
     protocol.link.link_line(protocol.link.MADE, protocol.link.Made {
         got, known, version: protocol.VERSION, protocol: protocol.PROTOCOL, host: if text.split_once(host, ".") is .Some((first, _)) { first.to_owned() } else { host.clone() }, home: env.lookup("HOME") ?? "", folder: s.home.clone(), runtime,

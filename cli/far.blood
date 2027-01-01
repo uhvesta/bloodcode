@@ -1,221 +1,35 @@
-/// `bloodcode --host` and `--connect`: the window here, and the session on another machine.
+/// `bloodcode --host` and `--connect`: the window here, and the session on another machine. All of it but
+/// the window itself is [[commands.far]].
 namespace cli.far
 
-/// The machine that the command line names, and the folder there.
-priv fn place_of(env: Map<str, str>, t: cli.args.Task) -> (client.Place, str) fails { cli.Stop } {
-    if t.connect is .Some(at) {
-        let token = env.lookup("BLOODCODE_TOKEN") ?? ""
-        let place = client.Place.by_hand(at, text.trim(token).to_owned()) catch { e => fail cli.misused(e.text()) }
-        return (place, t.dir.clone() ?? "")
-    }
-    let host = client.Host.parse(t.host ?? "") catch { e => fail cli.misused(e.text()) }
-    let folder = t.dir.clone() ?? host.folder.clone()
-    (.Host(host), folder)
-}
-
-/// The folder to work in there, and the session to go on with, if any.
-priv fn session_of(c: client.Client, far: client.Far, named: str, t: cli.args.Task) -> (str, str) needs { rt.World } fails { cli.Stop } {
-    // A list of thousands is a megabyte, and a way there and back.
-    if t.resume is .None && !t.go_on && named != "" { return ("", far.folder(named)) }
-    let all = (c.sessions("") catch { e => fail cli.fell(e.text()) }).sessions
-    if t.named() is .Some(start) {
-        let id = cli.one_of(all.map { s => s.id.clone() }, start)?
-        for s in all { if s.id == id { return (id, s.cwd.clone()) } }
-        return (id, "")
-    }
-    // Whoever comes back mostly wants to go on where they were.
-    let cwd = if named == "" && !all.is_empty() { all[0].cwd.clone() } else { far.folder(named) }
-    if !t.go_on { return ("", cwd) }
-    for s in all { if s.cwd == cwd && !s.left && s.about.went is .None { return (s.id.clone(), cwd) } }
-    fail cli.misused("There is no chat to continue in $cwd on ${far.name}")
-}
-
-/// Connects, and puts what is missing onto the other machine if the user wants that.
-priv fn connect(place: client.Place, own: client.Own) -> client.Client needs { cli.Front } fails { cli.Stop } {
-    let tries: u64 = 0
-    while true {
-        let why = match try client.join(place, .Some(own.share()), true, "") {
-            .Ok(c) => return move c
-            .Err(e) => e
-        }
-        // Each of the two may be missing, one after the other.
-        tries += 1
-        let place = place.clone()
-        let .Host(h) = place else { fail cli.fell(why.text()) }
-        if tries > 2 { fail cli.fell(why.text()) }
-        let name = h.name()
-        match why {
-            .NoProgram(_) => {
-                if cli.setup.ask("bloodcode isn't on $name, or not on the PATH there. Copy this one to ~/.local/bin of $name? [Y/n]").starts_with("n") { fail cli.fell(why.text()) }
-                h.copy_program(cli.server.program()) catch { e => fail cli.misused(e.text()) }
-            }
-            .NoRuntime(_) => {
-                if cli.setup.ask("The Copilot runtime isn't on $name yet. Install it there from npm (about 250 MB)? [Y/n]").starts_with("n") { fail cli.fell(why.text()) }
-                let ran = h.there("exec bloodcode setup") catch { e => fail cli.fell(rt.io_told(e)) }
-                if ran != (std.sys.Exit.Code { code: 0 }) { fail cli.misused("The runtime isn't installed on $name: ssh ended with ${client.exit_text(ran)}") }
-            }
-            _ => fail cli.fell(why.text())
-        }
-    }
-    fail cli.fell("")
-}
-
-/// The settings of this machine, read anew each time that a session on another one wants them.
-priv linear struct Desk { env: Map<str, str>, ch: std.sync.Channel<client.OwnAsk> }
-
-priv fn keep(move d: Desk) needs { rt.World } {
-    let Desk { env, ch } = move d
-    while true {
-        let ask = match try ch.recv() { .Ok(a) => move a, .Err(_) => break }
-        let says = settings(env, ask.set)
-        let _ = ask.back.send(says)
-        client.OwnAsk.release(move ask)
-    }
-    std.sync.Channel.close_drain(move ch) { move a => client.OwnAsk.release(move a) }
-}
-
-/// Sets one, or none, and gives all.
-priv fn settings(env: Map<str, str>, set: Option<(str, str)>) -> Result<protocol.SettingsView, str> needs { rt.World } {
-    let c = agent.Config.load(env) catch { e => return .Err("${e.text()}.") }
-    if set is .Some((key, value)) {
-        agent.set_setting(c, key, value) catch { e => return .Err("${e.text()}.") }
-        c = agent.Config.load(env) catch { e => return .Err("${e.text()}.") }
-    }
-    .Ok(agent.describe_settings(c))
-}
-
-/// The thread that has them, and the way to it. It ends with the last who asks.
-priv linear struct Settings { own: client.Own, thread: std.sys.Thread<()> }
-
-priv fn Settings.end(move s: Settings) {
-    let Settings { own, thread } = move s
-    client.Own.release(move own)
-    std.sys.Thread.join(move thread)
-}
-
-priv fn Settings.new(env: Map<str, str>) -> Settings needs { rt.World } fails { cli.Stop } {
-    let ch: std.sync.Channel<client.OwnAsk> = std.sync.Channel.new(0)
-    let own = client.Own.new(ch.sink())
-    match std.sys.Thread.spawn(Desk { env: env.clone(), ch: move ch }, rt.named("settings"), { move d => keep(move d) }) {
-        .Ok(t) => Settings { own: move own, thread: move t }
-        .Err(e) => {
-            let Desk { env: _, ch } = rt.arg_of(move e)
-            client.Own.release(move own)
-            std.sync.Channel.close_drain(move ch) { move a => client.OwnAsk.release(move a) }
-            fail cli.fell("There is no room for one more thread")
-        }
-    }
-}
-
-/// Holds signals back from all threads that are started from now on, as the window wants it, and ends
-/// the program with one until the window is there.
-priv linear struct Guard { watcher: std.sys.SignalWatcher, stop: std.sync.Sink<bool>, thread: std.sys.Thread<()> }
-
-priv linear struct Watch { fd: i32, ch: std.sync.Channel<bool> }
-
-/// Nothing but the first thread can tell which signal it was. Of those that a person sends here all
-/// but a few are Ctrl-C.
-priv fn watch(move w: Watch) needs { std.sys.Process, std.sys.Poll } {
-    let Watch { fd, ch } = move w
-    let slot = std.sync.IoSlot.new()
-    let over = ch.with_receiver { rx => slot.chan(rx) }
-    let signals = std.os.from_raw(fd)
-    let ends = slot.io(signals.borrow(), std.sys.Interest.of(.Readable)) ?? std.sync.WaitSource.none()
-    while ends.is_valid() {
-        if slot.chan_recv(over) is .Ok(_) { break }
-        let came = rt.wait_any(mut slot, [over.source(), ends], .None) catch { _ => break }
-        if came == .Some(1u32) { std.sys.Process.exit(130) }
-    }
-    if ends.is_valid() { let _ = try slot.remove(ends) }
-    let _ = std.os.into_raw(move signals)
-    let _ = slot.remove_chan(move over)
-    let _ = try std.sync.IoSlot.close(move slot)
-    std.sync.Channel.close_drain(move ch) { move _x => {} }
-}
-
-/// `None` where signals do what they always do.
-priv fn Guard.new() -> Option<Guard> needs { cli.Front } {
-    let watcher = match try std.sys.Signals.open([.Hup, .Term, .Int, .Quit]) { .Ok(w) => move w, .Err(_) => return .None }
-    let fd = if std.sys.Signals.poll_fd(watcher) is .Some(f) { f.raw_fd() } else { -1i32 }
-    let ch: std.sync.Channel<bool> = std.sync.Channel.new(0)
-    let stop = ch.sink()
-    match std.sys.Thread.spawn(Watch { fd, ch: move ch }, rt.named("signals"), { move w => watch(move w) }) {
-        .Ok(t) => .Some(Guard { watcher: move watcher, stop: move stop, thread: move t })
-        .Err(e) => {
-            let Watch { fd: _, ch } = rt.arg_of(move e)
-            std.sync.Sink.release(move stop)
-            std.sync.Channel.close_drain(move ch) { move _x => {} }
-            let_go(move watcher)
-            .None
-        }
-    }
-}
-
-/// From now on nobody but the window hears of signals. They are held back until what this gives is
-/// closed.
-priv fn Guard.rest(move g: Guard) -> std.sys.SignalWatcher {
-    let Guard { watcher, stop, thread } = move g
-    let _ = stop.send(true)
-    std.sync.Sink.release(move stop)
-    std.sys.Thread.join(move thread)
-    move watcher
-}
-
-priv fn let_go(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
-
-/// What the window is to begin with, once the other machine is there.
-priv linear struct Ready { link: client.Client, st: term.Start }
-
-pub fn run(env: Map<str, str>, t: cli.args.Task) -> u8 needs { cli.Front, ts.Sys } fails { cli.Stop } {
-    let (place, named) = place_of(env, t)?
+pub fn run(env: Map<str, str>, t: commands.args.Task) -> u8 needs { commands.Front, ts.Sys } fails { commands.Stop } {
+    let (place, named) = commands.far.place_of(env, t)?
     if t.print is .Some(_) {
         let how = if place is .Host(h) { ": ${h.by_hand("'cd ${if named == "" { "FOLDER" } else { named.clone() }} && bloodcode -p MESSAGE'")}" } else { "" }
-        fail cli.misused("One task without the window is best done there$how")
+        fail commands.misused("One task without the window is best done there$how")
     }
-    cli.window.need_terminal()?
-    let config = agent.Config.load(env) catch { e => fail cli.fell(e.text()) }
+    commands.window.need_terminal()?
+    let config = agent.Config.load(env) catch { e => fail commands.fell(e.text()) }
     agent.make_home(config.home)
-    let guard = Guard.new()
-    let own = match try Settings.new(env) {
+    let guard = commands.far.Guard.new()
+    let own = match try commands.far.Settings.new(env) {
         .Ok(o) => move o
         .Err(e) => {
-            if move guard is .Some(g) { let_go(Guard.rest(move g)) }
+            if move guard is .Some(g) { commands.far.let_go(commands.far.Guard.rest(move g)) }
             fail e
         }
     }
-    defer Settings.end(move own)
-    let got = try ready(config, place, named, own.own, t)
-    let held: Option<std.sys.SignalWatcher> = if move guard is .Some(g) { .Some(Guard.rest(move g)) } else { .None }
-    defer { if move held is .Some(w) { let_go(move w) } }
-    let begins: Ready = match move got { .Ok(r) => move r, .Err(e) => fail e }
-    let Ready { link, st } = move begins
+    defer commands.far.Settings.end(move own)
+    let got = try commands.far.ready(config, place, named, own.own, t)
+    let held: Option<std.sys.SignalWatcher> = if move guard is .Some(g) { .Some(commands.far.Guard.rest(move g)) } else { .None }
+    defer { if move held is .Some(w) { commands.far.let_go(move w) } }
+    let begins: commands.far.Ready = match move got { .Ok(r) => move r, .Err(e) => fail e }
+    let (link, st) = commands.far.Ready.open(move begins)
     let shown = cli.window.show(config, st, .Some(move link), .Some(own.own.share()))?
     if shown is .Some(l) {
         let to = if t.connect is .Some(at) { "--connect $at" } else if place is .Host(h) { "--host ${h.text()}" } else { "" }
-        cli.say("To go on with this chat: bloodcode $to -r ${cli.window.short(l.session)}")
+        commands.say("To go on with this chat: bloodcode $to -r ${commands.window.short(l.session)}")
     }
     0
 }
 
-/// Connects, and finds the folder and the session there.
-priv fn ready(config: agent.Config, place: client.Place, named: str, own: client.Own, t: cli.args.Task) -> Ready needs { cli.Front } fails { cli.Stop } {
-    if place is .Host(h) { cli.say("Connecting to ${h.text()}…") }
-    // The first time ssh may ask for a password, so this is before the window takes the terminal.
-    let c = connect(place, own)?
-    errdefer client.Client.end(move c)
-    let .Some(far) = c.far() else { fail cli.misused("That server is on this machine") }
-    let (resume, cwd) = session_of(c, far, named, t)?
-    if t.plain && resume == "" { let _ = c.folder(cwd) catch { e => fail if e.code == protocol.RpcError.BAD_PARAMS { cli.misused(t.no_folder()) } else { cli.fell(e.text()) } } }
-    if t.trust { let _ = c.trust(cwd) catch { e => fail cli.fell(e.text()) } }
-    if t.worktree is .Some(branch) {
-        let w = c.call("folder.worktree", serde.obj([("cwd", serde.string(cwd)), ("name", serde.string(branch))])) catch { e => fail cli.fell(e.text()) }
-        cwd = w.text("cwd").to_owned()
-        let known = w.flag("known")
-        cli.say("${if known { "Back in" } else { "Made" }} the worktree $cwd on the branch $branch of ${far.name}.")
-    }
-    let opening = protocol.OpenSession { dirs: t.dirs.map { d => std.path.join(cwd, d) }, ..cli.window.opening_of(t) }
-    Ready {
-        link: move c
-        st: term.Start { home: config.home.clone(), user_home: far.made.home.clone(), place: place.clone(), cwd, opening, resume, lists: t.lists(), message: cli.window.first_message(t) }
-    }
-}

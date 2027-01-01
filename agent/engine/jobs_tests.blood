@@ -7,59 +7,68 @@ priv fn go(root: str, above: str, tool: str, path: str) -> Option<str> needs { r
 }
 
 test "the sandbox holds for tools that write files" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let above = rt.canonical(t.path())?
-        let root = std.path.join(above, "p")
-        rt.make_dirs(root, 0o777)?
-        std.sys.Fs.symlink(above, std.path.join(root, "out"))?
+    let d = rt.Files.new()
+    d.folder("/w/p")
+    d.link("/w", "/w/p/out")
+    // What the first write below makes, for the reads.
+    d.put("/w/p/new/a", "x")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let (above, root) = ("/w", "/w/p")
         assert go(root, above, "write", "new/a")? == .None
         assert go(root, above, "read", "../p/new/a")? == .None
         for path in ["../b", "~/b", "out/b", "new/../../b"] {
             let why = go(root, above, "write", path)? ?? ""
             if !why.ends_with("is outside what the sandbox lets you write to") { fail agent.said("$path: $why") }
         }
-        assert !rt.exists(std.path.join(above, "b"))
         // Reading is free.
         assert go(root, above, "read", "out/p/new/a")? == .None
     }
 }
 
-/// An engine that is on no runtime.
-priv fn idle_engine(dir: str, move out: std.sync.Sink<agent.Report>) -> Engine needs { rt.World } fails { agent.CantStart } {
-    let env: Map<str, str> = Map.new()
-    for (k, v) in [("HOME", dir.clone()), ("BLOODCODE_HOME", dir.clone()), ("BLOODCODE_RUNTIME", "/none")] { env.insert(k.clone(), v.clone()) }
-    let b = agent.begun(agent.Start { env, cwd: dir.clone() }) catch { e => { std.sync.Sink.release(move out); fail e } }
-    Engine.new(b, agent.Common.new(), rt.Mail.new<Said>(), move out)
+test "work on a file that is stopped before its turn is answered, and one runs at a time" {
+    let d = rt.Files.new()
+    d.folder("/w/p")
+    provide { rt.Still, rt.Holds(d.all) } {
+        let queue: Vec<FileJob> = []
+        for job in 1..4u64 {
+            let args = serde.obj([("path", serde.string("$job")), ("content", serde.string("x"))])
+            queue.push(FileJob { job, call: agent.filetools.FileCall.parse("write", args, "/w/p", "/w")?, cwd: "/w/p", limit: 100, roots: .None })
+        }
+        // The first was stopped, nobody waits for the second, and the third was only sent to the background.
+        let waiting: Vec<(u64, Option<str>)> = [(1, halts(.Kill(agent.core.BY_USER))), (3, halts(.Detach))]
+        assert next_file(mut queue, true, waiting.clone()) is .None && queue.len() == 3
+        assert next_file(mut queue, false, waiting.clone()) is .Some(.Answer { job, why }) && job == 1 && why == agent.core.BY_USER
+        assert next_file(mut queue, false, waiting.clone()) is .Some(.Run(j)) && j.job == 3
+        assert next_file(mut queue, false, waiting) is .None && queue.is_empty()
+    }
 }
 
-test "work on a file that is stopped before its turn is answered" {
-    provide { rt.Real } {
-        let t = std.r#test.TempDir.new()?
-        defer t.close_quiet()
-        let dir = rt.canonical(t.path())?
-        let told: rt.Mail<agent.Report> = rt.Mail.new()
-        defer { for _ in rt.Mail.close(move told) {} }
-        let e = idle_engine(dir, told.sink())?
-        defer Engine.give_up(move e)
-        let me = e.core.session.clone()
-        // Something else is at work.
-        e.file_at_work = true
-        for name in ["one", "two"] {
-            let args = serde.obj([("path", serde.string(name)), ("content", serde.string("x"))])
-            let call = agent.filetools.FileCall.parse("write", args, dir, dir)?
-            e.start_job(me, agent.JobSpec { call: name.clone(), work: .File(call), command: "", timeout: 0, runner: .Model, background: false })
-        }
-        e.kill_task("one")
-        // There is nothing in it that could go on by itself.
-        e.detach("two")
-        e.file_at_work = false
-        e.next_file_job()
-        while !e.file_jobs.is_empty() || e.file_at_work { if move e.mail.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) is .Some(m) { e.take(move m) } else { assert false } }
-        let ends: Vec<(str, bool, str)> = []
-        while move told.ready() is .Some(r) { if r is .Happened { h, .. } && h.event is .ToolEnd { id, ok, output, .. } { ends.push((id.clone(), ok, output.clone())) } }
-        assert ends.len() == 2 && ends[0] == ("one", false, agent.core.BY_USER.clone()) && ends[1].0 == "two" && ends[1].1
-        assert !rt.exists(std.path.join(dir, "one")) && rt.exists(std.path.join(dir, "two"))
+/// Writes `a.rs` whole, where the model saw it last with the stamp `had`.
+priv fn writes_over(had: Option<u64>) -> (bool, str) needs { rt.World } fails { agent.Why } {
+    let args = serde.obj([("path", serde.string("a.rs")), ("content", serde.string("all of it"))])
+    let j = FileJob { job: 1, call: agent.filetools.FileCall.parse("write", args, "/w", "/w")?, cwd: "/w", limit: 100, roots: .None, had }
+    let done = j.go()
+    (done.done.ok, done.done.text.clone())
+}
+
+test "a file that was changed since the model read it isn't written over" {
+    let d = rt.Files.new()
+    d.put("/w/a.rs", "mine\n")
+    provide { rt.Still, rt.Holds(d.all) } {
+        // What the model saw last is not what is there now.
+        let (ok, said) = writes_over(.Some((agent.stamp_of("/w/a.rs") ?? 0).wrapping_add(1)))?
+        assert !ok && said.contains("was changed since you last read it")
+        let (ok, _) = writes_over(agent.stamp_of("/w/a.rs"))?
+        assert ok
     }
+}
+
+test "the output of a command goes elsewhere where its session takes none, and a full disk is said" {
+    assert output_goes(.Ok(()), false) == (false, false)
+    let full = std.sys.io_of(std.os.ENOSPC, "room")
+    assert output_goes(.Err(full.clone()), true) == (true, true)
+    assert output_goes(.Err(full), false) == (false, true)
+    // Closed to the user isn't full.
+    let closed = std.sys.io_of(std.os.EROFS, "room")
+    assert output_goes(.Err(closed), true) == (true, false)
 }

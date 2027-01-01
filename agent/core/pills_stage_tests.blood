@@ -1,0 +1,431 @@
+/// Parts of a conversation that are put aside and read again, with the runtime played by
+/// [[agent.mock.Mock]]. What the core writes down is on the disk for what comes after it.
+namespace agent.pills.stage
+
+/// What is there in the end of all that was written, which takes less of the room.
+priv fn latest(wrote: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..wrote.len() {
+        let (at, what) = (wrote[i].0.clone(), wrote[i].1.clone())
+        let again = false
+        for j in i + 1..wrote.len() { if wrote[j].0 == at { again = true } }
+        if !again { out.push((at, what)) }
+    }
+    out
+}
+
+/// A world in which all of that was written.
+priv fn with(move d: rt.Files, wrote: Vec<(str, str)>) -> [u8; 65536] {
+    let d = d
+    for (at, what) in latest(wrote) { d.put(at, what) }
+    d.all
+}
+
+/// What `seq 1 n` writes.
+priv fn counted(n: u64) -> str {
+    let out = ""
+    for i in 1..n + 1 { out.push("$i\n") }
+    out
+}
+
+priv fn messages(st: agent.stage.Stage) -> Vec<std.json.Value> { serde.items_of(st.model.asked[st.model.asked.len() - 1].under("messages")) }
+
+priv fn last_messages(st: agent.stage.Stage) -> str { serde.encode(serde.list(messages(st))) }
+
+/// Has the conversation put aside with these words, or with what the model says of it where there are
+/// none. Gives what is told of the pill.
+priv fn compact(mut st: agent.stage.Stage, words: str) -> protocol.Event needs { rt.World } {
+    st.tell(.Compact { focus: "", with: words.clone(), label: "", from: "", to: "", show: false })
+    st.until { e => e is .Pill { place, .. } && place is .Some(_) }
+}
+
+priv fn pill_id(e: protocol.Event) -> str { if e is .Pill { id, .. } { id.clone() } else { "" } }
+
+priv fn points(mut st: agent.stage.Stage) -> str needs { rt.World } { std.text.join(st.points().map({ p => p.text.clone() }), "|") }
+
+test "a conversation becomes a pill and comes back" {
+    let grep = "grep -c 2999 $$BLOODCODE_HOME/sessions/*/pills/*.md"
+    let disk = agent.stage.files([])
+    disk.put_bytes("${agent.stage.WORK}/dot.png", agent.engine_more.stage.DOT)
+    let (st, before, id) = provide { rt.Still, rt.Holds(disk.all) } {
+        let st = agent.stage.open(agent.mock.Script.new([
+            agent.mock.bash("seq 1 3000"), agent.mock.says("Counted, and saw a dot."), agent.mock.bash("sleep 30"), agent.mock.says("After it.")
+            agent.mock.bash(grep), agent.mock.says("Looked it up."), agent.mock.says("All there.")
+        ]))
+        st.prints("seq 1 3000", counted(3000))
+        st.runs("sleep 30", agent.stage.Ran { ms: 30_000 })
+        st.prints(grep, "1\n")
+        st.turn("count, and look at @dot.png")
+        // A turn that is cut off belongs to it too.
+        st.say("sleep")
+        let _ = st.until { e => e is .ToolStart { .. } }
+        st.tell(.Abort)
+        st.idle()
+        let before = messages(st)
+
+        let id = pill_id(compact(mut st, "We counted to 3000. Next: the invoice."))
+        st.turn("go on")
+        let now = last_messages(st)
+        assert now.len() < 4000 && serde.encode(serde.list(before.clone())).len() > 14_000
+        assert now.contains("{{compacted:$id|count, and look at @dot.png}}")
+
+        // The model can look into it with what it has.
+        st.turn("was 2999 there?")
+        assert st.model.last("tool").starts_with("1")
+        assert st.core.wrote.any({ w => w.0.ends_with("/pills/$id.md") && w.1.contains("2999") })
+        (move st, before, id)
+    }
+    let again = agent.stage.files([])
+    again.put_bytes("${agent.stage.WORK}/dot.png", agent.engine_more.stage.DOT)
+    provide { rt.Still, rt.Holds(with(again, st.core.wrote.clone())) } {
+        st.tell(.ReadPill { id: id.clone() })
+        let e = st.until { e => e is .PillRead { .. } }
+        // Two turns, each with what was said, when, and what came of it.
+        let shown = ""
+        if e is .PillRead { events, .. } { for x in events { shown.push("${protocol.Happened.of(x.clone()).to_params().text("event")} ") } }
+        assert shown == "user sent tool_start tool_end answer user sent tool_start "
+
+        st.tell(.Uncompact { id })
+        let _ = st.until { e => e is .PillGone { .. } }
+        st.turn("and now?")
+        let back = messages(st)
+        // The runtime writes the time before each message anew; the rest is the same.
+        for i in 0..std.num.min(before.len(), back.len()) {
+            if before[i].text("role") != "user" { assert serde.encode(back[i]) == serde.encode(before[i]) }
+        }
+        let back = serde.encode(serde.list(back))
+        assert back.contains("data:image/png;base64,iVBOR") && back.contains("2999") && !back.contains("{{compacted:")
+    }
+}
+
+test "every compaction is a checkpoint" {
+    let tagged = "<overview>\nCounted.\n</overview>\n\n<checkpoint_title>All counted</checkpoint_title>"
+    let (st, first) = provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Noted."), agent.mock.says(tagged), agent.mock.says("Going on."), agent.mock.says("Still here."), agent.mock.says("And here.")]))
+        st.turn("count")
+        let first = compact(mut st, "")
+        let .Pill { n, text: words, used, .. } = first else { assert false; return }
+        assert n == 1 && words.contains("Counted.")
+        assert used.requests > 0 && used.input > 0
+        st.turn("go on")
+        // The model has all of the summary, as it was written.
+        assert last_messages(st).contains("Counted.")
+        (move st, first.clone())
+    }
+    let (left, wrote) = provide { rt.Still, rt.Holds(with(agent.stage.files([]), st.core.wrote.clone())) } {
+        let second = compact(mut st, "My own words.")
+        assert second is .Pill { n, .. } && n == 2
+        let wrote = st.core.wrote.clone()
+        (st.close(), wrote)
+    }
+    let .Pill { text: words, used: took, .. } = first else { assert false; return }
+    provide { rt.Still, rt.Holds(with(left.files([]), wrote)) } {
+        let st = left.open()
+        // The first lies in the second one by now.
+        st.tell(.Checkpoints)
+        let e = st.until { e => e is .Checkpoints { .. } }
+        let .Checkpoints { list } = e else { assert false; return }
+        assert std.text.join(list.map({ c => "${c.n} ${c.label}" }), "|") == "1 count|2 go on"
+        assert list[0].text == words && list[1].text == "My own words."
+        // What it was given costs nothing, and what the first one took is still known.
+        let (told, last): (Vec<(u64, protocol.Tally)>, str) = ([], "")
+        for h in st.seen { if h.event is .Pill { id, n, used, .. } { told.push((n, used.clone())); last = id.clone() } }
+        assert !told.is_empty() && told[0].0 == 2 && told[0].1.is_empty()
+        st.tell(.ReadPill { id: last })
+        let e = st.until { e => e is .PillRead { .. } }
+        let held: Vec<(u64, protocol.Tally)> = []
+        if e is .PillRead { events, .. } { for x in events { if x is .Pill { n, used, .. } { held.push((n, used.clone())) } } }
+        assert !held.is_empty() && held[0].0 == 1 && held[0].1 == took
+        // What is taken back leaves the numbers of the others alone.
+        st.tell(.Uncompact { id: "" })
+        let _ = st.until { e => e is .PillGone { .. } }
+        st.turn("and now?")
+        st.tell(.Checkpoints)
+        let e = st.until { e => e is .Checkpoints { .. } }
+        assert e is .Checkpoints { list } && list.len() == 1 && list[0].n == 1
+    }
+}
+
+/// What the user writes over a part in place of a summary, with the copies of the files going on.
+priv fn put_aside(mut t: agent.stage.Travel, mut st: agent.stage.Stage, words: str) -> str needs { rt.World } {
+    t.tell(mut st, .Compact { focus: "", with: words.clone(), label: "", from: "", to: "", show: false })
+    let e = t.until(mut st) { e => e is .Pill { .. } }
+    t.rest(mut st)
+    pill_id(e)
+}
+
+priv fn listed(mut t: agent.stage.Travel, mut st: agent.stage.Stage) -> str needs { rt.World } {
+    t.tell(mut st, .Points)
+    let e = t.until(mut st) { e => e is .Points { .. } }
+    if e is .Points { list, .. } { std.text.join(list.map({ p => p.text.clone() }), "|") } else { "" }
+}
+
+/// `left` again, over the project and the disk that were left.
+priv fn again(left: agent.stage.Left, project: agent.stage.Project, disk: Vec<(str, Vec<u8>)>) -> (agent.stage.Stage, agent.stage.Travel) needs { rt.World } {
+    let d = agent.stage.world(disk)
+    provide { rt.Holds(d.all) } {
+        let st = left.open()
+        let t = agent.stage.travel(mut st, project.clone(), disk.clone())
+        t.rest(mut st)
+        (move st, move t)
+    }
+}
+
+test "one goes back into a pill after a restart" {
+    provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+        let st = agent.stage.open(agent.mock.Script.new([
+            agent.mock.bash("seq 1 1000"), agent.mock.says("Counted."), agent.mock.says("Two."), agent.mock.says("Three."), agent.mock.says("Four."), agent.mock.says("Other.")
+        ]))
+        st.prints("seq 1 1000", counted(1000))
+        let t = agent.stage.travel(mut st, agent.stage.Project {}, [])
+        t.turn(mut st, "first")
+        t.turn(mut st, "second")
+        // One in the other.
+        let inner = put_aside(mut t, mut st, "Just the two.")
+        t.turn(mut st, "third")
+        let outer = put_aside(mut t, mut st, "All three.")
+        assert inner != "" && inner != outer
+        let (left, project, disk) = t.close(move st)
+
+        let (st, t) = again(left.clone(), project, disk)
+        assert !st.told().contains("Counted.")
+        t.turn(mut st, "fourth")
+        let last = last_messages(st)
+        assert last.contains("All three.") && last.len() < 6000 && !last.contains("998\\n999")
+        assert listed(mut t, mut st) == "first|second|third|fourth"
+        t.tell(mut st, .Points)
+        let e = t.until(mut st) { e => e is .Points { .. } }
+        let .Points { list, .. } = e else { assert false; return }
+        t.tell(mut st, .Rewind { at: list[1].id.clone(), talk: true, files: false, mine: false })
+        let e = t.until(mut st) { e => e is .Moved { .. } }
+        let .Moved { to, text: words, .. } = e else { assert false; return }
+        assert words == "second"
+        t.rest(mut st)
+        let copy = st.copy_named(to).after(st.close())
+        let (project, disk) = (t.project.clone(), t.disk.clone())
+        // The engine gave the copy the pills, and what it is to put in place when it is opened.
+        let start = "${agent.session_dir(agent.stage.HOME, to)}/pills/start.json"
+        assert disk.any({ x => x.0 == start && !x.1.is_empty() })
+
+        let (st, t) = again(copy, project, disk)
+        t.turn(mut st, "another second")
+        let last = last_messages(st)
+        assert last.contains("998\\n999") && last.contains("another second")
+        assert !last.contains("Two.") && !last.contains("{{compacted:")
+        let (copy, project, disk) = t.close(move st)
+        // What it began with is its own by now.
+        assert !disk.any({ x => x.0 == start && !x.1.is_empty() })
+
+        let (st, t) = again(copy, project, disk)
+        assert listed(mut t, mut st) == "first|another second"
+        let _ = t.close(move st)
+    }
+}
+
+priv fn count_in(whole: str, part: str) -> u64 { whole.split(part).len() - 1 }
+
+/// Whether the runtime has the pill's line in what it keeps.
+priv fn has_pill(st: agent.stage.Stage) -> bool { st.model.past.any { e => e.data.text("content").contains("{{compacted:") } }
+
+/// The runtime ends where it was asked `when` something of the pill.
+priv fn goes_on_until(mut st: agent.stage.Stage, when: str) needs { rt.World } {
+    let all = st.model.past.len()
+    while st.model.past.len() >= all { if !st.step() { assert st.told() == ""; return } }
+    if when == "session.history.truncate" { return }
+    let cut = st.model.past.len()
+    while !has_pill(st) { if !st.step() { assert st.told() == ""; return } }
+    if when == "session.history.importConversation" { return }
+    // It tells what it took in, and then answers, and is asked for the conversation once more.
+    for _ in 0..st.model.past.len() - cut + 1 { let _ = st.step() }
+}
+
+test "a runtime that dies halfway through a pill loses nothing" {
+    for when in ["session.history.truncate", "session.history.importConversation", "session.getMessages"] {
+        let (left, wrote) = provide { rt.Still, rt.Holds(agent.stage.files([]).all) } {
+            let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("Noted."), agent.mock.says("Noted that."), agent.mock.says("I know both."), agent.mock.says("Still.")]))
+            let r = agent.stage.resting()
+            st.turn("the first word is plum")
+            st.turn("the second word is quince")
+            st.tell(.Compact { focus: "", with: "Two words: plum, quince.", label: "", from: "", to: "", show: false })
+            goes_on_until(mut st, when)
+            r.lose(mut st)
+            let _ = st.until { e => e is .Stopped }
+            let wrote = st.core.wrote.clone()
+            (st.close(), wrote)
+        }
+        // It is the new one, or the old one if the end was noticed first. Never both or none.
+        let (left, wrote) = provide { rt.Still, rt.Holds(with(left.files([]), wrote.clone())) } {
+            let st = left.open()
+            st.turn("which words?")
+            let asked = last_messages(st)
+            let (new, old) = (count_in(asked, "Two words: plum"), count_in(asked, "the first word is plum\""))
+            assert new + old == 1 && new == count_in(asked, "{{compacted:")
+            assert asked.contains("Noted that.") == (old == 1)
+            let all = wrote.clone()
+            all.append_cloned(st.core.wrote)
+            (st.close(), all)
+        }
+        assert latest(wrote).all { w => !w.0.ends_with("/pills/start.json") || w.1 == "" }
+        provide { rt.Still, rt.Holds(with(left.files([]), wrote)) } {
+            let st = left.open()
+            st.turn("which words?")
+            let asked = last_messages(st)
+            let (new, old) = (count_in(asked, "Two words: plum"), count_in(asked, "the first word is plum\""))
+            assert new + old == 1 && new == count_in(asked, "{{compacted:")
+            assert asked.contains("Noted that.") == (old == 1)
+        }
+    }
+}
+
+/// The context as it was written last, with what a command made of it.
+priv fn edited(st: agent.stage.Stage, changes: Vec<(str, str)>) -> (str, str) {
+    let (path, now) = ("", "")
+    for (at, what) in st.core.wrote { if at.ends_with("/context.jsonl") { path = at.clone(); now = what.clone() } }
+    for (old, new) in changes { now = now.replace(old, new) }
+    (path, now)
+}
+
+/// Goes on until the context is written for the command with these words to edit, which is before it
+/// runs.
+priv fn written(mut st: agent.stage.Stage, words: str) needs { rt.World } {
+    while !edited(st, []).1.contains(words) { assert st.step() }
+}
+
+test "a picture survives an edit of the context" {
+    let one = r#"echo a long line; sed -i.was 's/a long line/short/' $BLOODCODE_HOME/sessions/*/context.jsonl"#
+    let two = r#"sed -i.was 's/look at/see/;s/echo a long line/true/' $BLOODCODE_HOME/sessions/*/context.jsonl"#
+    let (st, first) = provide { rt.Still, rt.Holds(own_context([]).all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash(one), agent.mock.bash(two), agent.mock.says("Done.")]))
+        st.prints(one, "a long line\n")
+        st.prints(two, "")
+        st.say("see @dot.png and tidy up")
+        written(mut st, "echo a long line;")
+        let first = edited(st, [("a long line", "short")])
+        (move st, first)
+    }
+    let second = provide { rt.Still, rt.Holds(own_context([first]).all) } {
+        let p = st.permission()
+        st.tell(agent.stage.once(p.id))
+        written(mut st, "s/look at/see/")
+        edited(st, [("look at", "see"), ("echo a long line", "true")])
+    }
+    provide { rt.Still, rt.Holds(own_context([second]).all) } {
+        let p = st.permission()
+        st.tell(agent.stage.once(p.id))
+        st.idle()
+        assert st.told().contains("context_edited")
+        assert st.last_asked().contains("data:image/png;base64,iVBOR") && st.last_asked().contains("see @dot.png")
+    }
+}
+
+/// A disk with the picture, and a profile of the user's own whose model edits its context.
+priv fn own_context(written: Vec<(str, str)>) -> rt.Files {
+    let d = agent.stage.files([("profile", serde.string("own"))])
+    d.put_bytes("${agent.stage.WORK}/dot.png", agent.engine_more.stage.DOT)
+    d.put("${agent.stage.HOME}/profiles/own.md", "---\nof: full\ncontext: edited\n---\nYou code. Your context is the file $$BLOODCODE_CONTEXT, which you may edit.\n")
+    for (at, what) in written { d.put(at, what) }
+    d
+}
+
+/// The context as it was written last, with what the result of the call `id` says replaced.
+priv fn with_result(st: agent.stage.Stage, id: str, said: str) -> (str, str) {
+    let (path, now) = edited(st, [])
+    let out: Vec<str> = []
+    for line in std.text.lines(now) {
+        let m = serde.parse(line) catch { _ => agent.never<std.json.Value>("each line is JSON") }
+        if m.text("role") == "tool" && m.text("tool_call_id") == id { serde.put_key(mut m, "content", serde.string(said)) }
+        out.push(serde.encode(m))
+    }
+    (path, "${std.text.join(out, "\n")}\n")
+}
+
+/// The same where the disk holds what the core wrote last, as a real one would: else every result
+/// would find the file changed.
+priv fn written_kept(mut st: agent.stage.Stage, words: str) needs { rt.World } {
+    while !edited(st, []).1.contains(words) {
+        let now = edited(st, [])
+        let all: Vec<(str, str)> = []
+        if now.0 != "" { all.push(now) }
+        provide { rt.Holds(own_context(all).all) } { assert st.step() }
+    }
+}
+
+test "the model edits its context" {
+    let count = "seq 1 2000"
+    let trim = r#"sed -i.old 's/"role":"tool","tool_call_id":"call_1_0","content":"[^"]*"/"role":"tool","tool_call_id":"call_1_0","content":"counted to 2000"/' $BLOODCODE_CONTEXT; echo trimmed"#
+    let break_it = r#"echo oops > $(ls -t $BLOODCODE_HOME/sessions/*/context.jsonl | head -1)"#
+    let numbers = ""
+    for i in 1..2001u64 { numbers.push("$i\n") }
+    let (st, first) = provide { rt.Still, rt.Holds(own_context([]).all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.bash(count), agent.mock.bash(trim), agent.mock.bash(break_it), agent.mock.says("ok")]))
+        st.prints(count, numbers)
+        st.prints(trim, "trimmed\n")
+        st.prints(break_it, "")
+        // The command is told which file it is.
+        let told = told_of(st, st.core.session, st.core.own_context())
+        for n in ["BLOODCODE_CONTEXT", "CHEAPHAND_CONTEXT"] { assert told.any({ v => v.0 == n && v.1 == st.core.context_path() }) }
+        st.say("count for me")
+        written_kept(mut st, "\"tool_call_id\":\"call_1_0\"")
+        let first = with_result(st, "call_1_0", "counted to 2000")
+        (move st, first)
+    }
+    let second = provide { rt.Still, rt.Holds(own_context([first]).all) } {
+        // Everything runs by itself here, but this.
+        let p = st.permission()
+        assert p.tool == protocol.OWN_CONTEXT && p.suggest.is_empty()
+        assert p.detail.contains("± what `seq 1 2000` gave, 8.9 kB to 15 bytes.") && p.detail.contains("counted to 2000")
+        assert st.model.asked.len() == 2
+        st.tell(agent.stage.once(p.id))
+        written_kept(mut st, "oops > ")
+        assert st.saw({ e => e is .ContextEdited { .. } }) || st.events.any({ h => h.event is .ContextEdited { .. } })
+        (edited(st, []).0, "oops\n")
+    }
+    provide { rt.Still, rt.Holds(own_context([second]).all) } {
+        st.idle()
+        assert st.model.asked.len() == 4
+        let third = serde.encode(st.model.asked[2])
+        assert third.contains("counted to 2000") && !third.contains("1999") && third.contains("trimmed")
+        assert st.model.last("tool").contains("Your edit of the context was not used")
+    }
+}
+
+/// `grep` for the first task in the file that `$BLOODCODE_CONTEXT` names finds it in the session that
+/// heard it and in no sub-agent's, and the model is asked with the same tools and system prompt in both
+/// sessions, as what is asked again is cheap only then.
+test "each finds its own context by the same prompt" {
+    let look = r#"grep -c 'the first [t]ask' $BLOODCODE_CONTEXT"#
+    let (left, wrote) = provide { rt.Still, rt.Holds(own_context([]).all) } {
+        let st = agent.stage.open(agent.mock.Script.new([agent.mock.says("ok")]))
+        st.turn("the first task")
+        let wrote = st.core.wrote.clone()
+        (st.close(), wrote)
+    }
+    let hands = agent.mock.call("agent", serde.obj([("task", serde.string("the other"))]))
+    let all = latest(wrote)
+    provide { rt.Still, rt.Holds(own_context(all).all) } {
+        let st = left.open()
+        st.model.script = agent.mock.Script.new([agent.mock.bash(look), hands, agent.mock.says("ok"), agent.mock.says("hi")]).when("You are a sub-agent", [agent.mock.bash(look), agent.mock.says("none")])
+        st.prints(look, "")
+        st.turn("hello")
+        st.rest()
+        assert edited(st, []).1.contains("the first task")
+        // A sub-agent has its own.
+        let sub = st.subs[0].sub.core
+        let (main, theirs) = (st.core.context_path(), sub.context_path())
+        assert main != theirs && sub.own_context() == .Some(theirs.clone()) && !sub.wrote.is_empty()
+        for (at, what) in sub.wrote { assert at == theirs && !what.contains("the first task") }
+        for (who, path) in [(st.core.session.clone(), main.clone()), (sub.session.clone(), theirs.clone())] {
+            let told = told_of(st, who, .Some(path.clone()))
+            assert told.any({ v => v.0 == "BLOODCODE_CONTEXT" && v.1 == path })
+        }
+        let (a, b) = (st.model.asked[0].clone(), st.model.asked[1].clone())
+        assert serde.encode(a.under("tools")) == serde.encode(b.under("tools"))
+        assert serde.encode(serde.items_of(a.under("messages"))[0]) == serde.encode(serde.items_of(b.under("messages"))[0])
+    }
+}
+
+priv fn told_of(st: agent.stage.Stage, who: str, context: Option<str>) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = []
+    agent.engine.tell_of_session(mut vars, st.c.home, st.c.new_prs, st.core.session, who, context)
+    vars
+}

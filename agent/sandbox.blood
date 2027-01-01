@@ -18,7 +18,7 @@ pub const agent.TOKEN: str = "token"
 priv fn program() -> str { if std.os.target() is .MacOs { "sandbox-exec" } else { "bwrap" } }
 
 /// Whether commands can be kept in a sandbox on this machine, or what is missing.
-pub fn available() needs { std.sys.Fs, std.sys.Process } fails { agent.Why } {
+pub fn available() needs { std.sys.Fs, std.sys.Process, rt.Programs } fails { agent.Why } {
     let mac = std.os.target() is .MacOs
     let args: Vec<str> = if mac { ["sandbox-exec", "-p", "(version 1)(allow default)", "true"] } else { ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "true"] }
     let ran = (rt.Program { args }).run() catch { _ => fail agent.said("${program()} isn't installed${if mac { "" } else { "; it is in the package bubblewrap" }}") }
@@ -28,9 +28,8 @@ pub fn available() needs { std.sys.Fs, std.sys.Process } fails { agent.Why } {
 /// Sockets by which a program outside does anything for whoever reaches it: it starts containers and
 /// services with the user's folders in them, or types into the user's terminals. Those that aren't
 /// there are left out.
-priv fn helpers(network: bool) -> Vec<str> needs { std.sys.Fs, rt.Own } {
+priv fn helpers(network: bool, user: u32) -> Vec<str> needs { std.sys.Fs, rt.Own } {
     let env = rt.Own.env()
-    let user = std.os.current_euid() ?? 0
     let own = agent.var_of(env, "XDG_RUNTIME_DIR") ?? "/run/user/$user"
     let home = agent.var_of(env, "HOME") ?? ""
     let tmp = agent.var_of(env, "TMUX_TMPDIR") ?? "/tmp"
@@ -67,41 +66,47 @@ priv fn agent.Sandbox.places(s: agent.Sandbox) -> (str, Vec<str>, Vec<str>) need
 
 /// `bash -c COMMAND` inside it: the program and what it is given.
 pub fn agent.Sandbox.wrap(s: agent.Sandbox, command: str) -> Vec<str> needs { std.sys.Fs, rt.Own } {
-    let c: Vec<str> = [program()]
-    if std.os.target() is .MacOs {
-        c.push("-p")
-        c.push(s.profile())
-    } else {
-        for a in [
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp", "--die-with-parent",
-            // Without what it shares with other processes, theirs would lead around all this.
-            "--unshare-user-try",
-        ] { c.push(a.clone()) }
-        let (home, around, within) = s.places()
-        for r in around { bind(mut c, "--bind-try", r, r) }
-        // An empty folder in its place, so that a socket that comes later isn't there either.
-        if !rt.is_dir(home) { let _ = try rt.make_dirs(home, 0o700) }
-        if rt.is_dir(home) {
-            c.push("--tmpfs")
-            c.push(home.clone())
-            for e in std.sys.Fs.list(home) ?? [] {
-                let at = std.path.join(home, e.name)
-                // Files and folders, and no socket or symlink.
-                if e.name != agent.TOKEN && (e.kind is .File || e.kind is .Dir) { bind(mut c, "--ro-bind-try", at, at) }
-            }
-        }
-        for r in within { bind(mut c, "--bind-try", r, r) }
-        for h in helpers(s.network) {
-            if rt.is_dir(h) {
-                c.push("--tmpfs")
-                c.push(h.clone())
-            } else { bind(mut c, "--ro-bind-try", "/dev/null", h) }
-        }
-        if !s.network { c.push("--unshare-net") }
-    }
+    s.wrap_for(command, std.os.current_euid() ?? 0)
+}
+
+/// [[agent.Sandbox.wrap]] for the user of this number.
+pub fn agent.Sandbox.wrap_for(s: agent.Sandbox, command: str, user: u32) -> Vec<str> needs { std.sys.Fs, rt.Own } {
+    let c = if std.os.target() is .MacOs { ["sandbox-exec", "-p", s.profile_for(user)].to_vec() } else { s.bwrap(user) }
     c.push("bash")
     c.push("-c")
     c.push(command.clone())
+    c
+}
+
+/// Bubblewrap and what it is told to bind, in its order: what comes later covers what came before.
+fn agent.Sandbox.bwrap(s: agent.Sandbox, user: u32) -> Vec<str> needs { std.sys.Fs, rt.Own } {
+    let c: Vec<str> = ["bwrap"]
+    for a in [
+        "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp", "--die-with-parent",
+        // Without what it shares with other processes, theirs would lead around all this.
+        "--unshare-user-try",
+    ] { c.push(a.clone()) }
+    let (home, around, within) = s.places()
+    for r in around { bind(mut c, "--bind-try", r, r) }
+    // An empty folder in its place, so that a socket that comes later isn't there either.
+    if !rt.is_dir(home) { let _ = try rt.make_dirs(home, 0o700) }
+    if rt.is_dir(home) {
+        c.push("--tmpfs")
+        c.push(home.clone())
+        for e in std.sys.Fs.list(home) ?? [] {
+            let at = std.path.join(home, e.name)
+            // Files and folders, and no socket or symlink.
+            if e.name != agent.TOKEN && (e.kind is .File || e.kind is .Dir) { bind(mut c, "--ro-bind-try", at, at) }
+        }
+    }
+    for r in within { bind(mut c, "--bind-try", r, r) }
+    for h in helpers(s.network, user) {
+        if rt.is_dir(h) {
+            c.push("--tmpfs")
+            c.push(h.clone())
+        } else { bind(mut c, "--ro-bind-try", "/dev/null", h) }
+    }
+    if !s.network { c.push("--unshare-net") }
     c
 }
 
@@ -115,12 +120,17 @@ priv fn named(what: str, path: str) -> str { "($what \"${path.replace("\\", "\\\
 
 /// What `sandbox-exec` goes by.
 pub fn agent.Sandbox.profile(s: agent.Sandbox) -> str needs { std.sys.Fs, rt.Own } {
+    s.profile_for(std.os.current_euid() ?? 0)
+}
+
+/// [[agent.Sandbox.profile]] for the user of this number.
+pub fn agent.Sandbox.profile_for(s: agent.Sandbox, user: u32) -> str needs { std.sys.Fs, rt.Own } {
     let (home, around, within) = s.places()
     let around = std.text.join(around.map { r => named("subpath", r) }, " ")
     let within = std.text.join(within.map { r => named("subpath", r) }, " ")
     // The last rule that fits holds.
     let hidden: Vec<str> = []
-    for p in helpers(s.network) { hidden.push(named(if rt.is_dir(p) { "subpath" } else { "literal" }, p)) }
+    for p in helpers(s.network, user) { hidden.push(named(if rt.is_dir(p) { "subpath" } else { "literal" }, p)) }
     hidden.push(named("literal", protocol.socket_path(home)))
     hidden.push(named("literal", std.path.join(home, agent.TOKEN)))
     let network = if s.network { "" } else { "(deny network*)" }

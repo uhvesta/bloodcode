@@ -1,418 +1,708 @@
 /// What agents hand off: sessions in the tree that work on the engine of another, and go on by
-/// themselves after that.
+/// themselves after that. What the server decides is tested on the sessions as it keeps them, and the
+/// wiring once by the socket.
 namespace server.tests
 
-priv const CHILD: str = "You are a sub-agent"
+/// The sessions that are open.
+priv struct Room { all: Vec<server.Story> }
 
-priv fn hand_on(task: str) -> testkit.Say { testkit.call("agent", serde.obj([("task", serde.string(task))])) }
+priv fn main_chat() -> server.Story { server.Story.new("main", "/w", .None) }
 
-/// Waits for something in a session, of a sub-agent there too.
-priv fn Front.in_it(mut f: Front, session: str, fits: protocol.Happened -> bool) -> protocol.Event needs { rt.World } { f.until_one({ s, h => s == session && fits(h) }).1.event }
-
-/// Waits for something that the session itself did.
-priv fn Front.own(mut f: Front, session: str, fits: protocol.Event -> bool) -> protocol.Event needs { rt.World } { f.in_it(session, { h => h.agent is .None && fits(h.event) }) }
-
-priv fn Front.is_ready(mut f: Front, session: str) needs { rt.World } { let _ = f.own(session) { e => e is .Ready } }
-priv fn Front.is_idle(mut f: Front, session: str) needs { rt.World } { let _ = f.own(session) { e => e is .Idle } }
-priv fn Front.takes(mut f: Front, session: str, text: str) needs { rt.World } { f.say(session, text); f.is_idle(session) }
-
-/// Whether something of that session was seen, by a sub-agent or not.
-priv fn Front.saw_in(f: Front, session: str, fits: protocol.Happened -> bool) -> bool { f.seen.any { s => s.0 == session && fits(s.1) } }
-
-/// The list once it says this of a session.
-priv fn Front.entry_when(mut f: Front, id: str, fits: protocol.SessionEntry -> bool) -> protocol.SessionEntry needs { rt.World } {
-    for _ in 0..300 {
-        let e = f.entry(id)
-        if fits(e) { return e }
-        std.sys.Clock.sleep(std.time.millis(10))
+/// `main`, and what its agents handed off: each with who did so, and its task, which is its name.
+fn room(handed: Vec<(str, str)>) -> Room needs { std.sys.Clock } {
+    let r = Room { all: [main_chat()] }
+    for (by, id) in handed {
+        let s = server.Story.handed_off(main_chat(), by, "call-$id", id, id, 0)
+        r.all.push(s)
     }
-    testkit.stop("it never was so: ${serde.encode(serde.to_value(f.entry(id)))}")
+    r
 }
 
-/// The session that was handed off with this task.
-priv fn Rig.of_task(r: Rig, task: str) -> agent.SessionInfo needs { rt.World } {
-    for s in agent.list_sessions(r.w.path("home")) { if s.title == task && s.origin.how == "handed" { return s.clone() } }
-    testkit.stop("$task was not handed off")
+priv fn Room.at(r: Room, id: str) -> u64 { r.all.find_index({ s => s.id == id }) ?? 99 }
+priv fn Room.on(r: Room, id: str) -> Option<server.Handed> { let at = r.at(id); if at < r.all.len() { r.all[at].handed.clone() } else { .None } }
+fn Room.above(r: Room, id: str) -> Vec<str> { server.above_of(id, { s => r.on(s) }) }
+
+/// What the engine of `main` reports, taken in as the server does: where it is seen.
+priv fn Room.reports(mut r: Room, call: str, e: protocol.Event) -> str needs { std.sys.Clock } {
+    let it = protocol.Happened { agent: if call == "" { .None } else { .Some(call.clone()) }, event: e.clone() }
+    let of: Option<str> = .None
+    for s in r.all { if s.began_by("main", call) { of = .Some(s.id.clone()) } }
+    let (own, seen, up) = server.seen_in("main", of, it, { id => r.above(id) })
+    for u in up { let at = r.at(u); r.all[at].remember(it) }
+    let at = r.at(own)
+    r.all[at].remember(seen)
+    own
 }
 
-priv fn queued(e: protocol.Event, what: str) -> bool { e is .Queue { list, .. } && std.text.join(list.map({ q => q.text.clone() }), "") == what }
+/// Whether `id` shows this, as its own or as a sub-agent's.
+priv fn Room.shows(r: Room, id: str, own: bool, e: protocol.Event) -> bool {
+    r.all[r.at(id)].replay().any({ h => (h.agent is .None) == own && h.event == e })
+}
 
-@timeout(ms: 120000)
-test "one at work is opened like any other" {
-    provide { rt.Real } {
-        let s = script([hand_on("Count."), says("Counted.")]).when(CHILD, [bash("make count"), says("seven"), says("and again seven")])
-        let .Some(r) = rig_with(s, .None) { mut w => w.set("permissions", serde.string("ask")) } else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .Permission }
-        let child = r.of_task("Count.").id
+priv fn ask_for(id: str) -> protocol.Event { .Permission { ask: Box.new(protocol.PermissionAsk { id: id.clone(), call: "c", tool: "bash", detail: "make count", why: "" }) } }
+priv fn waiting_in(text: str) -> protocol.Event {
+    .Queue { list: if text == "" { [] } else { [protocol.Queued { id: 1, text: text.clone() }] }, held: false }
+}
+priv fn user(text: str) -> protocol.Event { .User { text: text.clone() } }
+priv fn said_by_model(text: str) -> protocol.Event { .Answer { text: text.clone() } }
+priv fn idle() -> protocol.Event { .Idle { aborted: false } }
 
+test "one that works for another is seen and answered as any other" {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        let r = room([("main", "count")])
+        let _ = r.reports("call-count", .Busy)
+        let c = r.at("count")
+        // It is there, works, and takes what is said.
+        assert r.all[c].open() && r.all[c].working() && !r.all[c].takes
+        let ready: protocol.Event = .Title { text: "count" }
+        assert r.all[c].title() == "count" && r.shows("count", true, ready)
+
+        assert r.reports("call-count", user("Count.")) == "count"
+        assert r.reports("call-count", ask_for("p1")) == "count"
         // It asks, and so does the one that waits for it.
-        let e = f.entry(child)
-        assert e.from == main && e.how == "handed" && e.open && e.working && e.asks
-        assert f.entry(main).asks
-        let all = f.ok("intents.get", j("{}"))
-        assert testkit.at(all, "inbox").len() == 1 && testkit.text_at(all, "inbox.0.session") == child
+        for id in ["main", "count"] { assert server.has_under(id, ["count"], { s => r.above(s) }) }
+        assert !server.has_under("count", ["main"], { s => r.above(s) })
+        assert r.all[c].here(true).working && r.all[c].here(true).asks
+        let why = server.asked_by(ask_for("p1"), 5) ?? protocol.Why {}
+        let waits = [server.Wait { session: "count", why }]
+        let inbox = server.whole_of([], { _ => protocol.About {} }, protocol.Intents {}, server.questions_of(waits, { _ => false }, { s => s.clone() })).inbox
+        assert inbox.len() == 1 && inbox[0].session == "count"
 
-        // Whoever opens it gets all of it, as its own.
-        let g = r.front()
-        assert g.open_as(r.again(child)).joined
-        let e = g.own(child) { e => e is .Permission }
-        let id = if e is .Permission { ask } { ask.view().id.clone() } else { "" }
-        assert g.saw_in(child) { h => h.agent is .None && h.event == .User { text: "Count." } }
-        assert g.saw_in(child) { h => h.event is .Ready }
-        let why = g.no("session.model", params([("session", child.clone()), ("id", "other")]))
-        assert why == "It works for \"split it\". Stop it there or wait until it is done."
+        // Whoever opens it joins them, and gets all of it, as its own.
+        assert !r.all[c].goes_alone(false)
+        assert r.shows("count", true, user("Count.")) && r.shows("count", true, ask_for("p1"))
+        assert r.all[c].way(.Model { id: "other", effort: "" }) == .Busy { main: "main" }
+        assert server.works_for("split it") == "It works for \"split it\". Stop it there or wait until it is done."
 
         // What is written there reaches it at its next step, and the answer goes to the one above.
-        g.say(child, "count again after that")
-        g.command(child, once(id, .Once))
-        g.is_idle(child)
-        f.is_idle(main)
-        assert f.saw_in(main) { h => h.agent is .Some(_) && h.event == .User { text: "count again after that" } }
-        assert !f.saw_in(main) { h => h.agent is .Some(_) && (h.event is .Ready || h.event is .Usage) }
-        let e = f.entry_when(child) { e => !e.working && e.about.unread > 0 }
-        assert !e.asks && e.about.wrote
-        g.drop()
-        r.end(f)
+        let again = "count again after that"
+        assert r.all[c].way(.Prompt { text: again.clone(), queue: false }) == .Above { main: "main", command: .Say { agent: "call-count", text: again.clone() } }
+        assert r.all[c].is_written_in(.Prompt { text: again.clone(), queue: false })
+        let yes: protocol.Command = .Answer { id: "p1", decision: .Once, feedback: "", rule: "", keep: .Session }
+        assert r.all[c].way(yes.clone()) == .Above { main: "main", command: yes.clone() }
+        let _ = r.reports("call-count", .Settled { id: "p1", allowed: true })
+        let _ = r.reports("call-count", user(again))
+        assert r.shows("main", false, user(again))
+        // What it is ready with and what it uses is its own.
+        let _ = r.reports("call-count", .Usage { context: 0, limit: 0, compact_at: 0, input: 1, output: 1, cached: 0, millicredits: 0, requests: 1, untold: 0 })
+        let _ = r.reports("call-count", .Ready { model: "m", effort: "", cwd: "/w", resumed: false, mode: .Chat, permissions: .Ask, lent: [] })
+        assert !r.all[r.at("main")].replay().any({ h => h.agent is .Some(_) && (h.event is .Ready || h.event is .Usage) })
+        let _ = r.reports("call-count", idle())
+        assert !r.all[c].working()
+        // The user wrote in it, so the end of its turn is for them to read. Nothing is where nobody did.
+        assert server.for_user(r.on("count"), { => true }) && !server.for_user(r.on("count"), { => false })
+        assert server.for_user(.None, { => false })
     }
 }
 
-/// While one works for another, what is said to it waits, joins, comes back and is sent now as in any
-/// session, and the one above gets what it says last.
-@timeout(ms: 120000)
-test "what waits for one at work is taken back or sent now" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([hand_on("Count."), says("Counted.")]).when(CHILD, [bash("sleep 4"), says("two by two"), says("nine, by twos")])) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .ToolStart { args, .. } && args.contains("sleep") }
-        let child = r.of_task("Count.").id
-        let g = r.front()
-        let _ = g.open(r.again(child))
-        g.say(child, "by threes")
-        g.say(child, "please")
-        let _ = g.in_it(child) { h => queued(h.event, "by threes\nplease") }
-        g.command(child, .TakeBack { id: 0, to: 0 })
-        let e = g.own(child) { e => e is .TakenBack }
-        assert e is .TakenBack { text, .. } && text == "by threes\nplease"
-        let _ = g.in_it(child) { h => queued(h.event, "") }
+test "what waits for one at work is shown on both, and comes back where it was taken" {
+    provide { rt.Still } {
+        let r = room([("main", "count")])
+        let _ = r.reports("call-count", .Busy)
+        let c = r.at("count")
+        let both = "by threes\nplease"
+        assert r.all[c].way(.Prompt { text: "by threes", queue: false }) == .Above { main: "main", command: .Say { agent: "call-count", text: "by threes" } }
+        let _ = r.reports("call-count", waiting_in(both))
+        assert r.shows("count", true, waiting_in(both)) && r.shows("main", false, waiting_in(both))
 
-        // The same goes where the one above shows it.
-        let agent = ""
-        for (_, h) in f.seen { if agent == "" && h.agent is .Some(a) { agent = a.clone() } }
-        let _ = f.in_it(main) { h => queued(h.event, "by threes\nplease") }
-        let _ = f.in_it(main) { h => queued(h.event, "") }
-        f.command(main, .Say { agent: agent.clone(), text: "by fours" })
-        let _ = f.in_it(main) { h => queued(h.event, "by fours") }
-        f.command(main, .Within { agent: agent.clone(), command: .TakeBack { id: 0, to: 0 } })
-        let _ = f.in_it(main) { h => h.event is .TakenBack { text, .. } && text == "by fours" }
-        let _ = g.in_it(child) { h => queued(h.event, "by fours") }
-        let _ = g.in_it(child) { h => queued(h.event, "") }
-        assert !g.saw_in(child) { h => h.event is .TakenBack { text, .. } && text == "by fours" }
-        g.say(child, "by twos")
-        let _ = f.in_it(main) { h => queued(h.event, "by twos") }
-        f.command(main, .Within { agent, command: .Force })
-        // Its command goes on, and until that ends it isn't done.
-        let _ = g.own(child) { e => e == .Answer { text: "two by two" } }
-        assert !f.seen.any { x => x.1.agent is .None && x.1.event is .ToolEnd { .. } }
-        let _ = g.own(child) { e => e == .Answer { text: "nine, by twos" } }
-        f.is_idle(main)
-        let told = r.w.model.last("tool")
-        check(told.contains("nine, by twos"), told)
-        g.drop()
-        r.end(f)
+        let back: protocol.Command = .TakeBack { id: 0, to: 0 }
+        assert r.all[c].way(back.clone()) == .Above { main: "main", command: .Within { agent: "call-count", command: back.clone() } }
+        for c in [protocol.Command.Unqueue { id: 1 }, .Force, .ForceStop] { assert r.all[r.at("count")].way(c.clone()) == .Above { main: "main", command: .Within { agent: "call-count", command: c.clone() } } }
+        assert r.all[r.at("count")].way(.Abort) == .Above { main: "main", command: .Halt { agent: "call-count" } }
+        // It was asked for there, and stays there.
+        assert r.reports("call-count", .TakenBack { to: 7, id: 0, text: both.clone() }) == "count"
+        let _ = r.reports("call-count", waiting_in(""))
+        assert !r.all[r.at("count")].replay().any({ h => h.event is .Queue { list, .. } && !list.is_empty() })
+        assert !r.all[0].replay().any({ h => h.event is .Queue { list, .. } && !list.is_empty() })
+
+        // The same goes where the one above shows it: what is said there passes as it is.
+        let say: protocol.Command = .Say { agent: "call-count", text: "by fours" }
+        assert r.all[0].way(say.clone()) == .Own(say)
+        let within: protocol.Command = .Within { agent: "call-count", command: back }
+        assert r.all[0].way(within.clone()) == .Own(within)
+        let c = r.at("count")
+        r.all[c].from_above.push((3, "main"))
+        let _ = r.reports("call-count", waiting_in("by fours"))
+        assert r.shows("main", false, waiting_in("by fours")) && r.shows("count", true, waiting_in("by fours"))
+        // It goes back to where they asked for it.
+        assert r.all[c].taken_back_in(9) == .None
+        assert r.all[c].taken_back_in(3) == .Some("main")
+        assert r.all[c].taken_back_in(3) == .None
+        assert !protocol.Event.shows_above(.TakenBack { to: 3, id: 0, text: "by fours" })
+        let _ = r.reports("call-count", said_by_model("two by two"))
+        assert r.shows("count", true, said_by_model("two by two")) && r.shows("main", false, said_by_model("two by two"))
+        let within: protocol.Command = .Within { agent: "call-count", command: .Force }
+        assert r.all[0].way(within.clone()) == .Own(within)
     }
 }
 
-@timeout(ms: 120000)
-test "one that is done goes on by itself" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([hand_on("Count."), says("Counted."), says("eight, sorry"), says("Noted.")]).when(CHILD, [bash("echo 7"), says("seven")])) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.takes(main, "split it")
-        let child = r.of_task("Count.").id
-        let e = f.entry(child)
-        assert e.open && !e.working && e.about.is_empty()
+test "one that has given its result goes on by itself, and its engine lets go of it" {
+    provide { rt.Still } {
+        let r = room([("main", "count")])
+        let c = r.at("count")
+        let _ = r.reports("call-count", .Busy)
+        let _ = r.reports("call-count", said_by_model("seven"))
+        let _ = r.reports("call-count", idle())
+        assert r.all[c].open() && !r.all[c].working() && !server.for_user(r.on("count"), { => false })
+        // The engine stays for it while somebody looks, and no longer.
+        assert r.all[c].needs_engine_of(true) == .Some("main") && r.all[c].needs_engine_of(false) == .None
 
-        // It has an engine of its own now.
-        assert !f.open_as(r.again(child)).joined
-        f.is_ready(child)
-        f.takes(child, "really?")
-        assert !f.saw_in(main) { h => h.event == .User { text: "really?" } }
-        assert f.entry(child).about.wrote
-
-        // The one that handed it off only hears of that when its user says so.
-        let _ = f.ok("session.report", of_session(child))
-        let _ = f.own(main) { e => e == .Answer { text: "Noted." } }
-        let heard = r.w.model.last("user")
-        check(heard.contains("handed off as `Count.`") && heard.contains("eight, sorry"), heard)
-        assert f.no("session.report", of_session(main)).contains("No agent handed")
-        r.end(f)
+        // Whoever opens it has an engine of its own for it: the other one is told once.
+        assert !r.all[c].goes_alone(true) && r.all[c].goes_alone(false)
+        assert r.all[c].release() == .Some("main")
+        assert r.all[c].release() == .None
+        assert !r.all[c].open() && r.all[c].needs_engine_of(false) == .Some("main")
+        assert r.all[c].last_said_there() == .Some([])
+        // From then on it is a session like any other.
+        let own = server.Story.new("count", "/w", .None)
+        own.made = true
+        let really: protocol.Command = .Prompt { text: "really?", queue: false }
+        assert own.way(really.clone()) == .Own(really.clone()) && own.is_written_in(really)
+        assert own.last_said_there() == .None
     }
 }
 
-/// Who watched it to the end writes in it: the message goes to its own engine.
-@timeout(ms: 120000)
-test "a message to one that is done is not lost" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([hand_on("Count."), says("Counted."), says("eight, sorry")]).when(CHILD, [bash("sleep 0.5"), says("seven")])) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .Child }
-        let child = r.of_task("Count.").id
-        assert f.open_as(r.again(child)).joined
-        f.is_idle(main)
-        assert f.saw_in(child) { h => h.event is .Idle }
-
-        f.say(child, "really?")
-        let _ = f.own(child) { e => e is .Stopped }
-        let late = f.own(child) { e => e is .Unheard }
-        let _ = f.open(r.again(child))
-        f.is_ready(child)
-        if late is .Unheard { commands } { f.command(child, commands[0]) }
-        let _ = f.own(child) { e => e == .Answer { text: "eight, sorry" } }
-        r.end(f)
+test "what is said to one that has just given its result is not lost" {
+    provide { rt.Still } {
+        let r = room([("main", "count")])
+        let c = r.at("count")
+        let _ = r.reports("call-count", .Busy)
+        let _ = r.reports("call-count", idle())
+        assert !r.all[c].working()
+        // It was watched to the end, so the engine still has it: the message waits for its own.
+        let really: protocol.Command = .Prompt { text: "really?", queue: false }
+        assert r.all[c].way(really.clone()) == .Alone
+        for c in [protocol.Command.Run { name: "x", args: "" }, .Shell { command: "ls", share: false }, .Retry] { assert r.all[r.at("count")].way(c) == .Alone }
+        assert r.all[c].way(.Model { id: "other", effort: "" }) == .Over && server.HAS_GIVEN.starts_with("It has given its result.")
+        assert r.all[c].way(.Abort) == .Nowhere
+        assert server.by_client([(4, really.clone()), (2, .Retry), (4, .Retry)]) == [(2, [protocol.Command.Retry]), (4, [really.clone(), .Retry])]
+        assert r.all[c].release() == .Some("main")
     }
 }
 
-priv fn archives(id: str, on: bool) -> std.json.Value { serde.obj([("session", serde.string(id)), ("on", serde.flag(on))]) }
+/// Those that go to the archive when a turn that began in `main` at `at` is over.
+priv fn tidied(t: server.tree.Tree, at: u64, used: Vec<str>) -> Vec<Vec<str>> needs { std.sys.Fs } { server.tree.tidied(t, "/w/home", [("main", at)], used) }
 
-@timeout(ms: 120000)
-test "what nobody touched goes to the archive" {
-    provide { rt.Real } {
-        let both = hand_on("Count one.").and_calls("agent", j("{'task': 'Count two.'}"))
-        let s = script([both, says("Counted."), says("Fine."), says("Fine.")]).when(CHILD, [bash("sleep 0.5"), bash("sleep 0.5"), says("seven"), says("seven"), says("seven")])
-        let .Some(r) = rig(s) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .ToolStart { args, .. } && args == "sleep 0.5" }
-        let (one, two) = (r.of_task("Count one."), r.of_task("Count two."))
-        f.command(main, .Say { agent: two.origin.call.clone(), text: "and then?" })
-        f.is_idle(main)
-        std.sys.Clock.sleep(std.time.millis(200))
-        // Its result is new.
-        assert f.entry(one.id).about.standing != .Archived
+/// A session as it is written down, and what is written about it.
+priv fn kept_one(id: str, from: str, how: str, done: bool, used: u64, about: protocol.About) -> (agent.SessionInfo, protocol.About) {
+    (agent.SessionInfo { id: id.clone(), title: id.clone(), used, origin: agent.Origin { from: from.clone(), how: how.clone(), done } }, about.clone())
+}
 
-        f.takes(main, "good")
-        let _ = f.entry_when(one.id) { e => e.about.standing == .Archived }
+priv fn two_counted(one: protocol.About) -> server.tree.Tree {
+    server.tree.Tree { all: [
+        kept_one("main", "", "", false, 0, protocol.About {}),
+        kept_one("one", "main", agent.HANDED, true, 10, one),
         // The user wrote in it.
-        assert f.entry(two.id).about.standing != .Archived
+        kept_one("two", "main", agent.HANDED, true, 10, protocol.About { wrote: true }),
+    ] }
+}
 
-        // One that is brought back stays, and one that nobody touched goes with its parent.
-        let _ = f.ok("session.archive", archives(one.id, false))
-        f.takes(main, "good")
-        std.sys.Clock.sleep(std.time.millis(200))
-        assert f.entry(one.id).about.standing != .Archived
-        f.close(main)
-        let _ = f.ok("session.delete", serde.obj([("sessions", serde.texts([main.clone()]))]))
-        assert agent.list_sessions(r.w.path("home")).map({ s => s.title.clone() }) == ["Count two."]
-        r.end(f)
+test "what nobody touched goes to the archive once its user went on" {
+    provide { rt.Still, rt.Holds(rt.NO_FILES) } {
+        // Its result is new: it was last used after the turn began.
+        assert tidied(two_counted(protocol.About {}), 10, []) == []
+        assert tidied(two_counted(protocol.About {}), 20, []) == [["one"]]
+        assert tidied(two_counted(protocol.About {}), 20, ["one"]) == []
+        // One that was brought back stays.
+        assert tidied(two_counted(protocol.About { past: [protocol.Past {}] }), 20, []) == []
+        assert tidied(two_counted(protocol.About { standing: .Archived }), 20, []) == []
+        // A message in it from where it was handed off counts as the user's.
+        let r = room([("main", "two")])
+        let say: protocol.Command = .Say { agent: "call-two", text: "and then?" }
+        assert r.all[0].way(say.clone()) == .Own(say) && r.all[r.at("two")].began_by("main", "call-two")
     }
 }
 
-/// What the command `bloodcode sessions archive` leaves is looked at once the command is done.
-@timeout(ms: 120000)
-test "an agent puts away what it no longer needs" {
-    provide { rt.Real } {
-        let s = script([hand_on("Count."), bash("echo done"), says("Put away."), bash("echo done"), says("It stays."), says("I see.")]).when(CHILD, [bash("echo 7"), says("seven")])
-        let .Some(r) = rig(s) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        let sends = agent.sends_of(r.w.path("home"), main)
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .ToolEnd { output, .. } && output.starts_with("seven") }
-        let child = r.of_task("Count.").id
-        let _ = try rt.make_dirs(sends, 0o755)
-        let _ = try rt.write_into("$sends/1.away", child)
-        f.is_idle(main)
-        let _ = f.entry_when(child) { e => e.about.standing == .Archived }
-
-        let _ = try rt.write_into("$sends/2.away", main)
-        f.takes(main, "and this one")
-        assert f.entry(main).about.standing == .Open
-        f.takes(main, "so?")
-        let heard = r.w.model.last("user")
-        check(heard.contains("wasn't put away: no agent of yours made it"), heard)
-        r.end(f)
-    }
+test "what an agent asked to have put away is looked for when its command or turn ends" {
+    assert server.puts_away(protocol.Happened.of(.ToolEnd { id: "c", ok: true, output: "", ms: 1 }))
+    assert server.puts_away(protocol.Happened.of(.Idle { aborted: false }))
+    assert !server.puts_away(protocol.Happened.of(.Busy))
+    assert !server.puts_away(protocol.Happened { agent: .Some("call"), event: .Idle { aborted: false } })
+    assert server.not_put_away("split it", "no agent of yours made it") == "\"split it\" wasn't put away: no agent of yours made it."
+    // It is said to whoever has the engine.
+    assert server.hears_of_it("count", ["main"]) == "main" && server.hears_of_it("main", []) == "main"
 }
 
-@timeout(ms: 120000)
 test "what is handed on further down shows on every level" {
-    provide { rt.Real } {
-        let s = script([hand_on("upper"), says("Done.")]).when("upper", [hand_on("lower"), says("from above")]).when("lower", [bash("make lower"), says("from below")])
-        let .Some(r) = rig_with(s, .None) { mut w => w.set("agent_depth", serde.num(2)); w.set("permissions", serde.string("ask")) } else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let e = f.in_it(main) { h => h.event is .Permission }
-        let id = if e is .Permission { ask } { ask.view().id.clone() } else { "" }
-        let (upper, lower) = (r.of_task("upper"), r.of_task("lower"))
-        assert upper.origin.from == main && lower.origin.from == upper.id
-        for s in [main.clone(), upper.id.clone(), lower.id.clone()] { check(f.entry(s).asks, s) }
-        let g = r.front()
-        let _ = g.open(r.again(upper.id))
-        let call = lower.origin.call.clone()
-        let _ = g.in_it(upper.id) { h => h.agent == .Some(call.clone()) && h.event is .Permission }
-        assert g.saw_in(upper.id) { h => h.agent is .None && h.event is .Child { child, .. } && child == lower.id }
-        g.command(upper.id, once(id, .Once))
-        g.is_idle(upper.id)
-        f.is_idle(main)
-        assert g.saw_in(upper.id) { h => h.agent is .None && h.event == .Answer { text: "from above" } }
-        g.drop()
-        r.end(f)
+    provide { rt.Still } {
+        let r = room([("main", "upper"), ("upper", "lower")])
+        assert r.above("lower") == ["upper", "main"] && r.above("upper") == ["main"] && r.above("main") == []
+        assert r.on("upper") == .Some(server.Handed { main: "main", call: "call-upper", by: "main" })
+        assert r.on("lower") == .Some(server.Handed { main: "main", call: "call-lower", by: "upper" })
+        // What the upper one says of the lower one shows there, as its own.
+        let child: protocol.Event = .Child { call: "call-lower", child: "lower", title: "lower", handed: true, on: "" }
+        assert r.reports("call-upper", child.clone()) == "upper"
+        assert r.shows("upper", true, child.clone()) && r.shows("main", false, child)
+        assert r.reports("call-lower", ask_for("p")) == "lower"
+        for id in ["main", "upper", "lower"] { assert server.has_under(id, ["lower"], { s => r.above(s) }) }
+        assert r.shows("upper", false, ask_for("p")) && r.shows("main", false, ask_for("p"))
+        let yes: protocol.Command = .Answer { id: "p", decision: .Once, feedback: "", rule: "", keep: .Session }
+        assert r.all[r.at("upper")].way(yes.clone()) == .Above { main: "main", command: yes }
+        let _ = r.reports("call-upper", said_by_model("from above"))
+        assert r.shows("upper", true, said_by_model("from above"))
+        // One between them may be on an engine of its own by now.
+        assert server.above_of("lower", { s => if s == "lower" { r.on(s) } else { .None } }) == ["upper", "main"]
+        // The one opened at work stays for what is under it.
+        let upper = r.all[r.at("upper")].handed.clone()
+        assert upper is .Some(h) && !h.leaves
     }
 }
 
-@timeout(ms: 120000)
-test "the end of the one above stops it and it can go on" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([hand_on("Count."), says("I was stopped.")]).when(CHILD, [bash("echo 7; sleep 20")])) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .ToolOutput }
-        let child = r.of_task("Count.").id
-        let _ = f.open(r.again(child))
-        f.close(main)
-        f.is_idle(child)
-        let _ = f.own(child) { e => e is .Stopped }
-        let _ = f.open(r.again(child))
-        f.is_ready(child)
-        f.takes(child, "go on")
-        let last = serde.encode(r.latest())
-        check(last.contains("sleep 20") && last.contains("go on"), last)
-        assert r.of_task("Count.").permissions == .Some(.All)
-        r.end(f)
+test "the end of the engine stops what worked there, which can go on" {
+    provide { rt.Still } {
+        let r = room([("main", "count")])
+        let c = r.at("count")
+        let _ = r.reports("call-count", .Busy)
+        assert r.all[c].last_said_there() == .Some([.Idle { aborted: true }, .Stopped])
+        let _ = r.reports("call-count", idle())
+        assert r.all[c].last_said_there() == .Some([.Stopped])
     }
 }
 
-@timeout(ms: 120000)
-test "what the user said to it waits there when the one above ends" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([hand_on("Count."), says("I was stopped.")]).when(CHILD, [bash("echo 7; sleep 20"), says("In blue it is.")])) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.in_it(main) { h => h.event is .ToolOutput }
-        let child = r.of_task("Count.").id
-        let _ = f.open(r.again(child))
-        f.say(child, "count in blue")
-        let _ = f.own(child) { e => e is .Queue { list, .. } && list.any({ q => q.text == "count in blue" }) }
-        // The record says so already, should the server be killed.
-        wait_for("it is written down") { => !r.of_task("Count.").owed.waits.is_empty() }
-        assert r.of_task("Count.").owed.waits == ["count in blue"]
-        f.close(main)
-        let _ = f.own(child) { e => e is .Stopped }
-        let _ = f.open(r.again(child))
-        f.is_ready(child)
-        f.takes(child, "go on")
-        // The runtime may have come to it while the session closed, and then it isn't said again.
-        let heard = serde.encode(testkit.at(r.latest(), "messages"))
-        check(times(heard, "count in blue") == 1 && heard.contains("go on"), heard)
-        assert r.of_task("Count.").owed.waits.is_empty()
-        r.end(f)
+priv fn record(mut d: rt.Files, id: str, from: str, how: str, rules: Vec<protocol.Rule>) {
+    let at = agent.session_dir("/w/home", id)
+    d.put(std.path.join(at, "session.json"), serde.encode(agent.SessionInfo { id: id.clone(), title: id.clone(), rules: rules.clone(), origin: agent.Origin { from: from.clone(), how: how.clone() } }))
+}
+
+test "what is forbidden is so in what was handed off, also later and further down" {
+    let deny = protocol.Rule { verdict: .Deny, rule: "bash(touch:*)", keep: .Session }
+    let allow = protocol.Rule { verdict: .Allow, rule: "bash(make:*)", keep: .Session }
+    let d = rt.Files.new()
+    record(mut d, "main", "", "", [deny.clone(), allow])
+    record(mut d, "count", "main", agent.HANDED, [])
+    record(mut d, "lower", "count", agent.HANDED, [])
+    provide { rt.Still, rt.Holds(d.all) } {
+        let origin = agent.Origin { from: "count", how: agent.HANDED }
+        // By what is written down of those that are closed.
+        assert agent.rules_above("/w/home", origin, { _ => .None }) == [deny.clone()]
+        // And by what an open one holds now, until it is lifted there.
+        assert agent.rules_above("/w/home", origin, { id => if id == "main" { .Some([]) } else { .None } }) == []
+
+        // It is told to those that an agent made and that have an engine of their own, all or one.
+        let s = server.Story.new("count", "/w", .None)
+        assert !s.is_held(.None)
+        s.made = true
+        assert s.is_held(.None) && s.is_held(.Some("count")) && !s.is_held(.Some("other"))
+        s.beside = .Some(("main", "side"))
+        assert !s.is_held(.None)
+        assert !server.Story.handed_off(main_chat(), "main", "c", "count", "Count.", 0).is_held(.None)
     }
 }
 
-@timeout(ms: 120000)
-test "one that never began can be opened" {
-    provide { rt.Real } {
-        let .Some(r) = rig(script([hand_on("Count."), says("Seven.")])) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.say(main, "split it")
-        let _ = f.own(main) { e => e is .Child }
-        // It is still being opened.
-        let child = r.of_task("Count.").id
-        let _ = f.open(r.again(child))
-        f.close(main)
-        let _ = f.own(child) { e => e is .Stopped }
-        assert r.of_task("Count.").hears != ""
-        let _ = f.open(r.again(child))
-        f.is_ready(child)
-        f.takes(child, "go on")
-        let heard = r.w.model.last("user")
-        check(heard.contains("Count.\ngo on") && heard.contains("handed off by another session"), heard)
-        r.end(f)
+test "what a session is woken with is no looser than who wants something of it" {
+    let errand = agent.Errand { permissions: .Ask, rules: [protocol.Rule { verdict: .Deny, rule: "bash(rm:*)", keep: .Session }, protocol.Rule { verdict: .Ask, rule: "bash(git:*)", keep: .Session }] }
+    for how in [agent.HANDED, "agent"] {
+        let known = agent.SessionInfo { origin: agent.Origin { how: how.clone() } }
+        let s = server.wakes_with(agent.Start { env: Map.new(), cwd: "/w" }, known.clone(), { => false }, .Some(errand.clone()))
+        assert s.at_most == .Some(.Ask) && s.deny == ["bash(rm:*)"] && s.ask == ["bash(git:*)"]
+        // One that its user wrote in is theirs, and nobody wants anything where nobody asks.
+        assert server.wakes_with(agent.Start { env: Map.new(), cwd: "/w" }, known.clone(), { => true }, .Some(errand.clone())).at_most == .None
+        assert server.wakes_with(agent.Start { env: Map.new(), cwd: "/w" }, known, { => false }, .None).at_most == .None
     }
+    assert server.wakes_with(agent.Start { env: Map.new(), cwd: "/w" }, agent.SessionInfo {}, { => false }, .Some(errand)).at_most == .None
 }
 
-@timeout(ms: 120000)
-test "what is forbidden later is so in what was handed off" {
-    provide { rt.Real } {
-        let s = script([hand_on("Count."), says("Done.")]).when("count again", [bash("touch counted"), says("I tried.")]).when(CHILD, [says("Counted.")])
-        let .Some(r) = rig(s) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.takes(main, "split it")
-        let child = r.of_task("Count.").id
-        // It goes its own way from here on.
-        let _ = f.open(r.again(child))
-        f.is_ready(child)
-        f.close(child)
-        let _ = f.own(child) { e => e is .Stopped }
-        f.command(main, .Rule { verdict: .Deny, rule: "bash(touch:*)", keep: .Session, remove: false })
-        let _ = f.own(main) { e => e is .Rules }
-        f.close(main)
-        let _ = f.own(main) { e => e is .Stopped }
-        let _ = f.open(r.again(child))
-        f.takes(child, "count again")
-        assert r.w.model.last("tool").contains("touch")
-        assert !rt.exists(r.w.path("work/counted"))
-        r.end(f)
+test "who hears what one that was gone on with says" {
+    let all = [
+        agent.SessionInfo { id: "other", origin: agent.Origin { how: "agent", call: "c" } },
+        agent.SessionInfo { id: "count", title: "Count.", origin: agent.Origin { from: "main", how: agent.HANDED, call: "c" } },
+    ].to_vec()
+    assert server.handed_with(all.clone(), "c") == .Some("count") && server.handed_with(all.clone(), "d") == .None
+    assert server.handed_off(.Some(all[1].clone()))?.id == "count"
+    for known in [Option.Some(all[0].clone()), .Some(agent.SessionInfo { id: "main" }), .None] {
+        assert (try server.handed_off(known)) is .Err(e) && e.message.contains("No agent handed")
     }
+    let s = server.Story.new("count", "/w", .None)
+    provide { rt.Still } {
+        s.remember(protocol.Happened.of(said_by_model("eight, sorry")))
+        s.remember(protocol.Happened { agent: .Some("c"), event: said_by_model("a sub-agent's") })
+    }
+    assert s.last_answer() == .Some("eight, sorry")
+    assert server.Story.new("s", "/w", .None).last_answer() == .None
+    let heard = server.gone_on_with("Count.", "eight, sorry")
+    assert heard.contains("handed off as `Count.`") && heard.contains("eight, sorry")
 }
 
-/// The same at once in one that is open, until it is lifted there.
-@timeout(ms: 180000)
-test "what is forbidden now is so in open ones that were handed off" {
-    provide { rt.Real } {
-        let s = script([hand_on("Count."), says("Done."), says("Well.")])
-            .when("count again", [bash("touch counted"), says("I tried."), bash("touch counted"), says("I did.")])
-            .when(CHILD, [says("Counted.")])
-        let .Some(r) = rig(s) else { return }
-        let f = r.front()
-        let main = f.begin(r.new_session())
-        f.takes(main, "split it")
-        let child = r.of_task("Count.").id
-        let _ = f.open(r.again(child))
-        f.is_ready(child)
-
-        f.command(main, no_touch(false))
-        let _ = f.own(child) { e => e is .Rules { list } && !list.is_empty() }
-        f.takes(child, "count again")
-        assert r.w.model.last("tool").contains("touch")
-        assert !rt.exists(r.w.path("work/counted"))
-
-        // It isn't this one's own rule.
-        f.command(child, no_touch(true))
-        let _ = f.own(child) { e => e is .Note { text } && text.contains("handed this one off") }
-        f.command(main, no_touch(true))
-        let _ = f.own(child) { e => e is .Rules { list } && list.is_empty() }
-        f.takes(child, "now count")
-        assert rt.exists(r.w.path("work/counted"))
-
-        // After a rewind another session goes on with what the first one handed off.
-        f.takes(main, "well?")
-        f.command(main, .Points)
-        let e = f.own(main) { e => e is .Points }
-        let at = if e is .Points { list, .. } { list[1].id.clone() } else { "" }
-        f.command(main, .Rewind { at, talk: true, files: false, mine: false })
-        let e = f.own(main) { e => e is .Moved }
-        let to = if e is .Moved { to, .. } { to.clone() } else { "" }
-        let _ = f.open(r.again(to))
-        f.is_ready(to)
-        f.command(to, no_touch(false))
-        let _ = f.own(child) { e => e is .Rules { list } && !list.is_empty() }
-        r.end(f)
+/// What one that was handed off said is passed to the session that handed it off, which is woken for
+/// it.
+test "what one that was handed off says wakes the session above" {
+    let files = rt.Files.new()
+    for (id, from, how) in [("main", "", ""), ("count", "main", agent.HANDED)] {
+        let info = agent.SessionInfo { id: id.clone(), title: "${id}.", cwd: "/w/work", origin: agent.Origin { from: from.clone(), how: how.clone() } }
+        files.put("/w/home/sessions/$id/session.json", serde.encode(info))
     }
+    files.put("/w/home/sessions/count/conversation.md", "## You\n\nreally?\n\neight, sorry\n")
+    let p = Play.on(move files)
+    let f = p.front()
+    assert p.no(f, "session.report", of_session("main")).contains("No agent handed")
+    assert p.started.is_empty()
+    let _ = p.ok(f, "session.report", of_session("count"))
+    assert p.started.len() == 1 && p.started[0].0 == "main"
+    assert p.hub.at("main") is .Some(i) && p.hub.live[i].story.open() && p.hub.live[i].story.working()
+    let told = false
+    while p.orders.pop_front() is .Some(o) { if o is .Word { session, w } && session == "main" && w is .Says { text } && text.contains("eight, sorry") { told = true } }
+    assert told
+    p.end(f)
 }
 
-priv fn no_touch(remove: bool) -> protocol.Command { .Rule { verdict: .Deny, rule: "bash(touch:*)", keep: .Session, remove } }
+test "after a rewind another session goes on with what the first one handed off" {
+    let all = [agent.SessionInfo { id: "main" }, agent.SessionInfo { id: "to", origin: agent.Origin { from: "main", how: "rewind" } }].to_vec()
+    assert server.tree.moved_to(all.clone()).lookup("main") == .Some("to")
+    assert server.tree.left_in(all.clone(), "to") == ["main"] && server.tree.left_in(all, "main") == []
+}
+
+// ── By the hub ──
+
+/// The engine of `main` writes down what its agent handed off and says that it is there, as
+/// `agent.Engine.hand_off` does.
+priv fn Play.hands_off(mut p: Play, main: str, call: str, child: str, title: str) {
+    let at = p.now / 1_000_000
+    p.files.put("/w/home/sessions/$child/session.json", serde.encode(agent.SessionInfo { id: child.clone(), cwd: "/w/work", title: title.clone(), used: at, created: at, owed: agent.Owed {}, origin: agent.Origin { from: main.clone(), how: agent.HANDED, call: call.clone() } }))
+    p.emit(main, .Child { call: call.clone(), child: child.clone(), title: title.clone(), handed: true, on: "" })
+}
+
+/// The engine of `main` reports something of what the call `call` began.
+priv fn Play.in_sub(mut p: Play, main: str, call: str, e: protocol.Event) { p.happened(main, protocol.Happened { agent: .Some(call.clone()), event: e.clone() }) }
+
+/// `main` is at work on a turn in which its agent handed off `count`.
+priv fn Play.split(mut p: Play, f: u64) -> str {
+    let main = p.begin(f, p.new_session())
+    p.say(f, main, "split it")
+    let _ = p.given(main)
+    p.emit(main, .User { text: "split it" })
+    p.emit(main, .Busy)
+    p.emit(main, .Title("split it"))
+    p.hands_off(main, "c1", "count", "Count.")
+    p.in_sub(main, "c1", .Busy)
+    p.in_sub(main, "c1", .Ready { model: "claude-sonnet-4.5", effort: "", cwd: "/w/work", resumed: false, mode: .Chat, permissions: .Ask, lent: [] })
+    p.in_sub(main, "c1", .User { text: "Count." })
+    main
+}
+
+/// It has given its result, and the turn of `main` is over.
+priv fn Play.counted(mut p: Play, main: str) {
+    p.in_sub(main, "c1", .Answer { text: "seven" })
+    p.in_sub(main, "c1", .Idle { aborted: false })
+    p.emit(main, .Answer { text: "Counted." })
+    p.emit(main, .Idle { aborted: false })
+}
+
+/// Those that the engine of `main` was told to let go of since the last look.
+priv fn Play.releases(mut p: Play, main: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for _ in 0..p.orders.len() {
+        let .Some(o) = p.orders.pop_front() else { break }
+        match move o {
+            .Word { session: s, w } => if s == main && w is .Release { session: child } { out.push(child.clone()) } else { p.orders.push_back(.Word { session: s, w }) }
+            other => p.orders.push_back(move other)
+        }
+    }
+    out
+}
+
+/// Whether `f` has seen something in that session, by a sub-agent or not.
+priv fn Play.saw_in(mut p: Play, f: u64, session: str, fits: protocol.Happened -> bool) -> bool {
+    while p.windows[f].events.pop_front() is .Some(e) { p.windows[f].seen.push(e.clone()) }
+    p.windows[f].seen.any { s => s.0 == session && fits(s.1) }
+}
+
+test "one at work is listed, opened and answered like any other" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    p.in_sub(main, "c1", ask_for("p1"))
+    let _ = p.until(f, { e => e is .Permission })
+
+    // It asks, and so does the one that waits for it.
+    let e = p.entry(f, "count")
+    assert e.from == main && e.how == "handed" && e.open && e.working && e.asks
+    assert p.entry(f, main).asks
+    assert p.waiting(f) == ["count"]
+
+    // Whoever opens it gets all of it, as its own.
+    let g = p.front()
+    assert p.open_as(g, p.again("count")).joined
+    assert p.started.len() == 1
+    assert p.saw_in(g, "count", { h => h.agent is .None && h.event == user("Count.") })
+    assert p.saw_in(g, "count", { h => h.agent is .None && h.event == ask_for("p1") })
+    assert p.saw_in(g, "count", { h => h.event is .Ready })
+    let why = p.no(g, "session.model", params([("session", "count"), ("id", "other")]))
+    assert why == "It works for \"split it\". Stop it there or wait until it is done."
+
+    // What is written there reaches it at its next step, and the answer goes to the one above.
+    let again = "count again after that"
+    p.say(g, "count", again)
+    assert p.given(main) == [.Say { agent: "c1", text: again.clone() }]
+    p.command(g, "count", once("p1", .Once))
+    assert p.given(main) == [once("p1", .Once)]
+    p.in_sub(main, "c1", .Settled { id: "p1", allowed: true })
+    p.in_sub(main, "c1", user(again))
+    p.in_sub(main, "c1", .Usage { context: 0, limit: 0, compact_at: 0, input: 1, output: 1, cached: 0, millicredits: 0, requests: 1, untold: 0 })
+    p.counted(main)
+    assert p.saw_in(g, "count", { h => h.agent is .None && h.event == idle() })
+    assert p.saw_in(f, main, { h => h.agent is .None && h.event == idle() })
+    assert p.saw_in(f, main, { h => h.agent is .Some(_) && h.event == user(again) })
+    assert !p.saw_in(f, main, { h => h.agent is .Some(_) && (h.event is .Ready || h.event is .Usage) })
+    // The user wrote in it, so its end is for them to read.
+    let e = p.entry(f, "count")
+    assert !e.working && !e.asks && e.about.unread > 0 && e.about.wrote
+    p.drop(g)
+    p.end(f)
+}
+
+test "what is said to one at work is queued there and comes back where it was taken" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    let g = p.front()
+    let _ = p.open(g, p.again("count"))
+    p.say(g, "count", "by threes")
+    p.say(g, "count", "please")
+    assert p.given(main) == [.Say { agent: "c1", text: "by threes" }, .Say { agent: "c1", text: "please" }]
+    p.in_sub(main, "c1", waiting_in("by threes\nplease"))
+    assert p.saw_in(g, "count", { h => h.event == waiting_in("by threes\nplease") })
+    assert p.saw_in(f, main, { h => h.agent == .Some("c1") && h.event == waiting_in("by threes\nplease") })
+    p.command(g, "count", .TakeBack { id: 0, to: 0 })
+    assert p.given(main) == [.Within { agent: "c1", command: .TakeBack { id: 0, to: p.who(g) } }]
+    p.in_sub(main, "c1", .TakenBack { to: p.who(g), id: 0, text: "by threes\nplease" })
+    assert p.saw_in(g, "count", { h => h.event is .TakenBack { text, .. } && text == "by threes\nplease" })
+    p.in_sub(main, "c1", waiting_in(""))
+
+    // The same goes where the one above shows it.
+    p.command(f, main, .Say { agent: "c1", text: "by fours" })
+    assert p.given(main) == [.Say { agent: "c1", text: "by fours" }]
+    p.in_sub(main, "c1", waiting_in("by fours"))
+    p.command(f, main, .Within { agent: "c1", command: .TakeBack { id: 0, to: 0 } })
+    assert p.given(main) == [.Within { agent: "c1", command: .TakeBack { id: 0, to: p.who(f) } }]
+    p.in_sub(main, "c1", .TakenBack { to: p.who(f), id: 0, text: "by fours" })
+    assert p.saw_in(f, main, { h => h.event is .TakenBack { text, .. } && text == "by fours" })
+    p.in_sub(main, "c1", waiting_in(""))
+    assert !p.saw_in(g, "count", { h => h.event is .TakenBack { text, .. } && text == "by fours" })
+    p.say(g, "count", "by twos")
+    p.in_sub(main, "c1", waiting_in("by twos"))
+    assert p.saw_in(f, main, { h => h.event == waiting_in("by twos") })
+    let _ = p.given(main)
+    p.command(f, main, .Within { agent: "c1", command: .Force })
+    assert p.given(main) == [.Within { agent: "c1", command: .Force }]
+    p.drop(g)
+    p.end(f)
+}
+
+test "one that is done goes on by itself, and the one above hears of it when its user says so" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    p.counted(main)
+    let e = p.entry(f, "count")
+    assert e.open && !e.working && e.about.is_empty()
+
+    // It has an engine of its own once the other one let go of it.
+    let n = p.send(f, "session.open", serde.to_value(p.again("count")))
+    assert p.releases(main) == ["count"]
+    let _ = p.step(.Hear(.Wants { session: main.clone(), want: .Gone { session: "count" } }))
+    assert p.started.len() == 2 && p.started[1].1.resume == "count"
+    let o = serde.from_value<protocol.Opened>(p.answer(f, n) catch { e => agent.never(e.message) }) catch { e => agent.never<protocol.Opened>(serde.text(e)) }
+    assert !o.joined
+    p.emit(o.session, .Ready { model: "claude-sonnet-4.5", effort: "", cwd: "/w/work", resumed: true, mode: .Chat, permissions: .Ask, lent: [] })
+    p.say(f, "count", "really?")
+    assert p.given("count").any { c => c is .Prompt { text, .. } && text == "really?" }
+    p.emit("count", .Busy)
+    p.emit("count", user("really?"))
+    p.emit("count", said_by_model("eight, sorry"))
+    p.emit("count", idle())
+    assert !p.saw_in(f, main, { h => h.event == user("really?") })
+    assert p.entry(f, "count").about.wrote
+
+    // The one that handed it off only hears of that when its user says so.
+    assert !p.orders_for(main).contains("eight, sorry")
+    let _ = p.ok(f, "session.report", of_session("count"))
+    let heard = p.orders_for(main)
+    assert heard.contains("handed off as `Count.`") && heard.contains("eight, sorry")
+    assert p.no(f, "session.report", of_session(main)).contains("No agent handed")
+    p.end(f)
+}
+
+/// What the engine of a session was handed to say to its agent, and nobody looked at yet.
+priv fn Play.orders_for(mut p: Play, session: str) -> str {
+    let out = ""
+    for _ in 0..p.orders.len() {
+        let .Some(o) = p.orders.pop_front() else { break }
+        match move o {
+            .Word { session: s, w } => if s == session && w is .Says { text } { out.push(text.clone()) } else if s == session && w is .Heard { text } { out.push(text.clone()) } else { p.orders.push_back(.Word { session: s, w }) }
+            other => p.orders.push_back(move other)
+        }
+    }
+    out
+}
+
+test "a message to one that has just given its result is said again to its own engine" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    assert p.open_as(f, p.again("count")).joined
+    p.counted(main)
+    assert p.saw_in(f, "count", { h => h.event is .Idle })
+
+    p.say(f, "count", "really?")
+    let _ = p.until_one(f, { s, h => s == "count" && h.event is .Stopped })
+    assert p.releases(main) == ["count"]
+    let _ = p.step(.Hear(.Wants { session: main.clone(), want: .Gone { session: "count" } }))
+    let (_, late) = p.until_one(f, { s, h => s == "count" && h.event is .Unheard })
+    assert late.event is .Unheard { commands } && commands == [.Prompt { text: "really?", queue: false }]
+    let n = p.send(f, "session.open", serde.to_value(p.again("count")))
+    assert (try p.answer(f, n)) is .Ok(_)
+    assert p.started.len() == 2 && p.started[1].1.resume == "count"
+    p.emit("count", .Ready { model: "claude-sonnet-4.5", effort: "", cwd: "/w/work", resumed: true, mode: .Chat, permissions: .Ask, lent: [] })
+    if late.event is .Unheard { commands } { p.command(f, "count", commands[0].clone()) }
+    assert p.given("count").any { c => c is .Prompt { text, .. } && text == "really?" }
+    p.end(f)
+}
+
+test "what is handed on further down shows on every level of the list and in a window" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    // `count` hands on to `lower`, and its engine is that of `main`.
+    p.files.put("/w/home/sessions/lower/session.json", serde.encode(agent.SessionInfo { id: "lower", cwd: "/w/work", title: "lower", used: p.now / 1_000_000, owed: agent.Owed {}, origin: agent.Origin { from: "count", how: agent.HANDED, call: "c2" } }))
+    p.in_sub(main, "c1", .Child { call: "c2", child: "lower", title: "lower", handed: true, on: "" })
+    p.in_sub(main, "c2", .Busy)
+    p.in_sub(main, "c2", ask_for("p"))
+    for s in [main.clone(), "count".clone(), "lower".clone()] { assert p.entry(f, s).asks }
+    assert p.entry(f, "lower").from == "count" && p.entry(f, "count").from == main
+
+    let g = p.front()
+    let _ = p.open(g, p.again("count"))
+    assert p.saw_in(g, "count", { h => h.agent == .Some("c2") && h.event == ask_for("p") })
+    assert p.saw_in(g, "count", { h => h.agent is .None && h.event is .Child { child, .. } && child == "lower" })
+    p.command(g, "count", once("p", .Once))
+    assert p.given(main) == [once("p", .Once)]
+    p.in_sub(main, "c1", said_by_model("from above"))
+    assert p.saw_in(g, "count", { h => h.agent is .None && h.event == said_by_model("from above") })
+    p.drop(g)
+    p.end(f)
+}
+
+test "the end of the one above stops what worked there, and it can go on" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    let _ = p.open(f, p.again("count"))
+    p.close(f, main)
+    assert p.leaves(main)
+    p.ended(main)
+    let _ = p.until_one(f, { s, h => s == "count" && h.agent is .None && h.event == .Idle { aborted: true } })
+    let _ = p.until_one(f, { s, h => s == "count" && h.event is .Stopped })
+    let _ = p.open(f, p.again("count"))
+    assert p.started.len() == 2 && p.started[1].1.resume == "count"
+    p.end(f)
+}
+
+/// The rules that the engine of a session was told are held to it from above.
+priv fn Play.held_to(mut p: Play, session: str) -> Option<Vec<protocol.Rule>> {
+    let out: Option<Vec<protocol.Rule>> = .None
+    for _ in 0..p.orders.len() {
+        let .Some(o) = p.orders.pop_front() else { break }
+        match move o {
+            .Word { session: s, w } => if s == session && w is .Above(rules) { out = .Some(rules.clone()) } else { p.orders.push_back(.Word { session: s, w }) }
+            other => p.orders.push_back(move other)
+        }
+    }
+    out
+}
+
+/// What the engine of a session says of what binds it.
+priv fn Play.bound_by(mut p: Play, session: str, rules: Vec<protocol.Rule>) {
+    let _ = p.step(.Hear(.Wants { session: session.clone(), want: .Bounds(agent.Bounds { rules: rules.clone() }) }))
+}
+
+test "what is forbidden is told to those handed off that are open, later and after a rewind" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    p.counted(main)
+    let deny = protocol.Rule { verdict: .Deny, rule: "bash(touch:*)", keep: .Session }
+    // It goes its own way from here on.
+    let _ = p.send(f, "session.open", serde.to_value(p.again("count")))
+    let _ = p.step(.Hear(.Wants { session: main.clone(), want: .Gone { session: "count" } }))
+    p.emit("count", .Ready { model: "claude-sonnet-4.5", effort: "", cwd: "/w/work", resumed: true, mode: .Chat, permissions: .Ask, lent: [] })
+    assert p.held_to("count") == .Some([])
+
+    p.bound_by(main, [deny.clone()])
+    assert p.held_to("count") == .Some([deny.clone()])
+    p.bound_by(main, [])
+    assert p.held_to("count") == .Some([])
+
+    // What is written down of one that is closed holds as well.
+    p.files.put("/w/home/sessions/$main/session.json", serde.encode(agent.SessionInfo { id: main.clone(), cwd: "/w/work", rules: [deny.clone()], owed: agent.Owed {} }))
+    p.close(f, "count")
+    p.ended("count")
+    p.close(f, main)
+    p.ended(main)
+    let _ = p.held_to("count")
+    let _ = p.open(f, p.again("count"))
+    assert p.held_to("count") == .Some([deny.clone()])
+
+    // After a rewind another session goes on with what the first one handed off.
+    p.files.put("/w/home/sessions/to/session.json", serde.encode(agent.SessionInfo { id: "to", cwd: "/w/work", title: "split it", used: p.now / 1_000_000, owed: agent.Owed {}, origin: agent.Origin { from: main.clone(), how: "rewind" } }))
+    let _ = p.open(f, p.again("to"))
+    p.emit("to", .Ready { model: "claude-sonnet-4.5", effort: "", cwd: "/w/work", resumed: true, mode: .Chat, permissions: .Ask, lent: [] })
+    p.bound_by("to", [deny.clone()])
+    assert p.held_to("count") == .Some([deny])
+    // The rules are those of the one that goes on, whatever the old one's record says.
+    p.bound_by("to", [])
+    assert p.held_to("count") == .Some([])
+    p.end(f)
+}
+
+test "what its user says to one at work, where the one above shows it, makes it theirs" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    assert !p.entry(f, "count").about.wrote
+    p.command(f, main, .Say { agent: "c1", text: "by fours" })
+    assert p.entry(f, "count").about.wrote
+    p.end(f)
+}
+
+test "an agent puts away what it made, and is told why where it is none of its own" {
+    let p = Play.new()
+    let f = p.front()
+    let main = p.split(f)
+    p.files.put("${agent.sends_of("/w/home", main)}/1.away", "count")
+    p.counted(main)
+    assert p.orders_for(main) == "" && p.entry(f, "count").about.standing == .Archived
+
+    p.files.gone("${agent.sends_of("/w/home", main)}/1.away")
+    p.files.put("${agent.sends_of("/w/home", main)}/2.away", main.clone())
+    p.turn(f, main, "and this one")
+    assert p.orders_for(main).ends_with("wasn't put away: no agent of yours made it.")
+    assert p.entry(f, main).about.standing == .Open
+    p.end(f)
+}
+
+/// What was to be tidied: after whose turns, and what is in use and stays.
+priv fn Play.tidies(mut p: Play) -> (Vec<str>, Vec<str>) {
+    let (over, used): (Vec<str>, Vec<str>) = ([], [])
+    for _ in 0..p.jobs.len() {
+        let .Some(job) = p.jobs.pop_front() else { break }
+        match move job {
+            .Tidy { over: o, used: u } => { for (s, _) in o { over.push(s.clone()) }; used.append_cloned(u) }
+            other => p.jobs.push_back(move other)
+        }
+    }
+    (over, used)
+}
+
+test "a turn that its user began has what was handed off before looked at for the archive" {
+    for watched in [false, true] {
+        let p = Play.new()
+        let f = p.front()
+        let main = p.split(f)
+        // One that a window has open is in use, and stays.
+        if watched { let g = p.front(); assert p.open_as(g, p.again("count")).joined }
+        p.counted(main)
+        let (over, used) = p.tidies()
+        assert over == [main.clone()] && used.contains("count") == watched
+        p.end(f)
+    }
+}

@@ -6,16 +6,29 @@
     scripts/test.py --all            also what passed before and hasn't changed since
     scripts/test.py --list           says what would run, and runs nothing
     scripts/test.py --full cli/      measures speed and memory at full size, with the limits of a quiet machine
+    scripts/test.py --runtime        only those that need the Copilot runtime, see scripts/runtime_tests.txt
+    scripts/test.py --real           also the few that hold recordings to the machine, see scripts/real_tests.txt
 
-`blood test` remembers a test only if nothing that it reaches can touch the machine, which is a
-quarter of ours. But for each test it tells a hash of all the code that the test reaches. So this
-keeps the hash of what passed, with that of whatever else such a test can tell: the files beside the
-code, the programs it starts, the Copilot runtime, the variables it is given, and what is installed.
-A test runs again as soon as one of them is another. What fails is never kept. Not seen are files
-elsewhere on the machine and the time of day, so --all runs everything, as the checks at GitHub do.
+`blood test` remembers a test only if nothing that it reaches can touch the machine: the native ones.
+For them nothing counts but their code, so Blood's own memory is used, and they all go into one run.
+`rt.Still` and `rt.Holds` give a test a machine and files that are code too, see rt/held.blood.
+docs/slow-tests.txt says why the others can't be so.
 
-`blood test` also goes through one package after another, with as many tests at once as there are
-processors. Most of ours wait for a program or a clock, so here packages run side by side.
+What git, a shell or the disk answered is recorded, and the native tests go by that. Those in
+scripts/real_tests.txt ask the real ones whether they still answer so. They run with --real and with
+--all, as at GitHub. Otherwise it is only said how many are due since something they reach has changed.
+
+For the others all the code of the package and of those under it counts, or only what the test reaches
+where Blood's list tells a hash of that. So this keeps that hash
+of what passed, with that of whatever else such a test can tell: the files that its package and those under it
+have or name, the programs it starts, the Copilot runtime, the variables it is given, and what is
+installed. A test runs again as soon as one of them is another. What fails is never kept. Not seen are
+files elsewhere on the machine and the time of day, so --all runs all of these, as the checks at
+GitHub do.
+
+Each run of `blood test` in a slot of its own checks all code anew, which takes longer than most tests.
+So there is one for all tests that start the same programs, and not one for each package. Most of these
+tests wait for a program or a clock, so more of them run at once than there are processors.
 """
 import argparse
 import concurrent.futures
@@ -36,13 +49,13 @@ HERE = Path(__file__).resolve().parent.parent
 KEPT = HERE / 'build' / 'passed-tests.json'
 BUILT = HERE / 'build' / 'for-tests'
 # Goes up when what is kept, or what goes into a hash, changes.
-VERSION = 5
+VERSION = 6
 # So many of what a test passed with are kept, so that nothing runs again when a change is taken back.
 KEEP = 8
 BLOOD = shutil.which('blood') or os.path.expanduser('~/.blood/bin/blood')
 TIMES = '--times' in sys.argv
 # These measure what the program takes.
-MEASURES = ('cli.speed.tests.', 'cli.many.tests.')
+MEASURES = ('cli.real.speed.',)
 # What a test starts, by how it gets that: the whole program, the one without a window, or a helper in
 # testkit/. It counts if the test says so, or what it calls in its own file. The others are told of a
 # program that isn't there, so a test that starts one all the same fails, and none is skipped for a
@@ -68,9 +81,27 @@ UNTESTED = re.compile(r'^Not tested: (.+)$', re.M)
 COUNTED = ('BLOODCODE_TEST_PROGRAM', 'BLOODCODE_TEST_HEADLESS', 'BLOODCODE_TEST_PROGRAMS', 'BLOODCODE_TEST_NUMBERS', 'SLOWER')
 # What the programs that tests start read of a user.
 READ = ('~/.gitconfig', '~/.config/git/config', '~/.config/git/ignore', '~/.ssh/config', '/etc/gitconfig', '/etc/ssh/ssh_config')
-# One `blood test` runs as many tests at once as there are processors. These packages mostly wait for
-# other programs, so they are split. A test always is in the same part, whose code is compiled already.
-PARTS = {'testkit': 3, 'server': 2}
+# The tiers of tests whose results Blood keeps.
+KEPT_BY_BLOOD = {'Pure', 'TargetPure', 'Sandboxed'}
+# The tests that do nothing without the Copilot runtime. One that isn't in it fails where there is none,
+# so that it can't be forgotten: then it would run nowhere at GitHub.
+WITH_RUNTIME = HERE / 'scripts' / 'runtime_tests.txt'
+# Those that hold what the native ones go by to the real machine, each with its reason.
+REAL = HERE / 'scripts' / 'real_tests.txt'
+# Those that hold our recordings to the real runtime. scripts/tape.py runs testkit/contract*_tests.blood
+# whole, and scripts/commands.py cli/real_record_tests.blood: they also look at what was said there. So
+# none of them runs here, with the runtime or without.
+CONTRACT = ('testkit.taped: ', 'testkit.the runtime: ', 'cli.real.record.')
+LEDGER = HERE / 'docs' / 'slow-tests.txt'
+# The tier of each test that ran, for scripts/fast_tests.py where the list doesn't tell it.
+TIERS = HERE / 'build' / 'tiers.json'
+NO_RUNTIME = "$BLOODCODE_TEST_RUNTIME doesn't name"
+# The native ones go in parts, each with a build slot of its own that it always has: `blood test` compiles
+# what it runs in one process, most of it one after the other, which leaves most processors idle.
+PARTS = {'term': 'term', 'desktop': 'desktop', 'view': 'term', 'agent': 'agent',
+         **dict.fromkeys(('server', 'testkit', 'cli', 'client', 'names', 'review'), 'server')}
+# So many tests that wait for something run at once in one lane.
+WAITING = max(8, 2 * (os.cpu_count() or 4))
 # Blood compares the code with how it was when a slot was made. The more has changed since, the longer
 # the list takes: 3 s on the first day, 50 s after a day's work. So there are two slots for it, and once
 # it takes this many seconds the other one is made new in the background, for the runs after that.
@@ -115,11 +146,63 @@ def file_hash(at):
         return '-'
 
 
-def beside_the_code():
-    """All that isn't code: what tests compare with, or read as a user's files, and how things are built."""
-    out = subprocess.run(['git', 'ls-files', '-coz', '--exclude-standard'], cwd=HERE, capture_output=True, check=True).stdout
-    names = sorted(n for n in out.decode().split('\0') if n and (not n.endswith('.blood') or n.endswith(('package.blood', 'workspace.blood'))) and not n.startswith('.github/'))
-    return hash_of(*(x for n in names for x in (n, file_hash(HERE / n))))
+def stands_on(package):
+    """It and all packages that it or its tests stand on."""
+    todo, seen = [package], set()
+    while todo:
+        one = todo.pop()
+        if one in seen:
+            continue
+        seen.add(one)
+        todo += [d for d in re.findall(r'name: "([a-z]+)"', (HERE / one / 'package.blood').read_text()) if (HERE / d).is_dir()]
+    return seen
+
+
+class Beside:
+    """What isn't code: what tests compare with, or read as a user's files, and how things are built. A
+    package can tell those files that are in it or in one that it stands on, and those that the code of
+    these names, by themselves or by a folder that they are in."""
+    # A path of more than one part, one that goes on with what a variable holds, and a name alone that is
+    # opened right there. Many a made up project has a README.md too.
+    PATH = re.compile(r'[\w.-]+(?:/[\w.-]+)+|[\w.-]+(?=/\$)')
+    OPENED = re.compile(r'\b(?:read|list|open|stat|exists|resolve|text_of_file|canonical|is_dir|is_file)\w*\("([\w.-]+)/?"')
+
+    def __init__(self):
+        out = subprocess.run(['git', 'ls-files', '-coz', '--exclude-standard'], cwd=HERE, capture_output=True, check=True).stdout
+        names = sorted(n for n in out.decode().split('\0') if n and (HERE / n).is_file())
+        self.files = [n for n in names if not n.endswith('.blood') and not n.startswith('.github/')]
+        self.hashes, self.said, self.code = {}, {}, {}
+        for n in names:
+            if n.endswith('.blood') and '/' in n:
+                text = (HERE / n).read_text()
+                self.code.setdefault(n.split('/')[0], []).extend((n, text))
+                # Of most lines one look tells that there is no path. On them all the patterns take seconds.
+                lines = [l for l in text.splitlines() if ('/' in l or '("' in l) and not l.lstrip().startswith('//')]
+                self.said.setdefault(n.split('/')[0], set()).update(
+                    self.PATH.findall('\n'.join(l for l in lines if '/' in l)), self.OPENED.findall('\n'.join(l for l in lines if '("' in l)))
+
+    def hash(self, name):
+        if name not in self.hashes:
+            self.hashes[name] = file_hash(HERE / name)
+        return self.hashes[name]
+
+    def names_of(self, package):
+        under = stands_on(package)
+        said = set().union(*(self.said.get(p, ()) for p in under))
+        # The first ones say how all is built.
+        out = ['workspace.blood', 'package.lock', *(f'{p}/package.blood' for p in sorted(under))]
+        for n in self.files:
+            parts = n.split('/')
+            if parts[0] in under or any('/'.join(parts[:i]) in said for i in range(1, len(parts) + 1)):
+                out.append(n)
+        return out
+
+    def code_of(self, package):
+        """In place of a cone."""
+        return hash_of(*(x for p in sorted(stands_on(package)) for x in self.code.get(p, [])))
+
+    def of(self, package):
+        return hash_of(*(x for n in self.names_of(package) for x in (n, self.hash(n))))
 
 
 def told_by_files():
@@ -295,10 +378,20 @@ class Memory:
     def took(self, name):
         return self.tests.get(name, {}).get('ms', 1000)
 
-    def keep(self, name, key, ms):
+    def why_not(self, name, key):
+        """Why it did nothing, if that is what came of it with this."""
+        return self.tests.get(name, {}).get('nothing', {}).get(key)
+
+    def keep(self, name, key, ms, nothing=None, tier=None):
         with self.lock:
-            had = [k for k in self.tests.get(name, {}).get('keys', []) if k != key]
-            self.tests[name] = {'keys': [key, *had][:KEEP], 'ms': ms}
+            was = self.tests.get(name, {})
+            keys = [key, *(k for k in was.get('keys', []) if k != key)][:KEEP]
+            tiers = {k: t for k, t in {**was.get('tiers', {}), key: tier}.items() if t and k in keys}
+            self.tests[name] = {'keys': keys, 'ms': ms, **({'tiers': tiers} if tiers else {}), **({'nothing': {key: nothing}} if nothing else {})}
+
+    def tier_of(self, name, key):
+        """The tier that it ran in with this, if it did."""
+        return self.tests.get(name, {}).get('tiers', {}).get(key)
 
     def forget(self, name, key, ms):
         with self.lock:
@@ -310,6 +403,22 @@ class Memory:
         with self.lock, tempfile.NamedTemporaryFile('w', dir=KEPT.parent, delete=False) as f:
             json.dump({'version': VERSION, 'tests': self.tests}, f)
         os.replace(f.name, KEPT)
+
+
+def kept_tiers(of):
+    """The tiers of the tests that ran with this compiler and this code."""
+    try:
+        kept = json.loads(TIERS.read_text())
+    except (OSError, ValueError):
+        return {}
+    return kept['tiers'] if kept.get('of') == of else {}
+
+
+def keep_tiers(of, tiers):
+    TIERS.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile('w', dir=TIERS.parent, delete=False) as f:
+        json.dump({'of': of, 'tiers': {**kept_tiers(of), **tiers}}, f)
+    os.replace(f.name, TIERS)
 
 
 def listed(slot, known):
@@ -339,12 +448,28 @@ def renew(known):
         os.replace(f.name, SLOT)
 
 
+def slow_files():
+    """The files of docs/slow-tests.txt."""
+    return {l.split()[0] for l in LEDGER.read_text().splitlines() if l and l[0] != '#'} if LEDGER.exists() else set()
+
+
+def real_tests():
+    """The names in scripts/real_tests.txt."""
+    return {l.split(' | ')[0].strip() for l in REAL.read_text().splitlines() if l.strip()} if REAL.exists() else set()
+
+
+def is_native(test):
+    return test['tier'] in KEPT_BY_BLOOD and not test['starts']
+
+
+def part_of(name):
+    return PARTS.get(name.split('.')[0], 'desktop')
+
+
 def lane_of(test):
-    if test['name'].startswith(MEASURES):
-        return ' '.join(['measures', *sorted(test['starts'])])
-    lane = ' '.join([package_of(test), *sorted(test['starts'])])
-    n = PARTS.get(lane, 1)
-    return lane if n == 1 else f'{lane} {int(hash_of(test["name"])[:8], 16) % n}'
+    if is_native(test):
+        return f'native {part_of(test["name"])}'
+    return ' '.join(['measures' if test['name'].startswith(MEASURES) else 'waits', *sorted(test['starts'])])
 
 
 def lanes(tests, memory):
@@ -358,12 +483,25 @@ def lanes(tests, memory):
 def run(lane, tests, env):
     """Gives what came of each test: whether it passed, what it said, and how long it took. One that did
     nothing here has `None` in place of whether it passed, and why."""
-    args = [BLOOD, 'test', package_of(tests[0]) + '/', '--show-output', '--all-reaching', '--slot', f'test-{lane}'.replace(' ', '-'), '--json', '--exact', '--slowest', str(len(tests))]
-    for t in tests:
-        args += ['-k', t['name']]
+    native = lane.startswith('native')
     # All of a lane start the same.
     env = dict(env)
     env.update({name: NONE for of, name in GIVES.items() if of not in tests[0]['starts']})
+    if lane.startswith('waits'):
+        env.setdefault('BLOOD_JOBS', str(WAITING))
+    # With what a test says Blood neither uses nor keeps a result. So a native one says it only once it failed.
+    out = went(lane, tests, env, [] if native else ['--show-output'])
+    bad = [t for t in tests if not out[t['name']][0]] if native else []
+    if bad:
+        for name, (good, why, ms) in went(lane, bad, env, ['--show-output']).items():
+            out[name] = (False, f'{why}\nIt passed when it ran once more: it depends on something that it must not.' if good else why, ms)
+    return out
+
+
+def went(lane, tests, env, how):
+    args = [BLOOD, 'test', *sorted({package_of(t) + '/' for t in tests}), *how, '--all-reaching', '--slot', f'test-{lane}'.replace(' ', '-'), '--json', '--exact', '--slowest', str(len(tests))]
+    for t in tests:
+        args += ['-k', t['name']]
     r = subprocess.run(args, cwd=HERE, text=True, capture_output=True, env=env)
     try:
         told = json.loads(r.stdout)
@@ -374,6 +512,8 @@ def run(lane, tests, env):
     out = {}
     for t in tests:
         c = by_name.get(t['name'])
+        if c and c.get('tier'):
+            t['ran_as'] = c['tier']
         if c is None:
             out[t['name']] = (False, 'it never ran: ' + (told.get('text') or json.dumps(told.get('refusals')) or r.stderr).strip(), 0)
             continue
@@ -395,8 +535,11 @@ def main():
     p.add_argument('--full', action='store_true')
     p.add_argument('--fast', action='store_true', help='skip separate blood check for fast inner-loop iteration')
     p.add_argument('--times', action='store_true', help='says when each part is through')
+    p.add_argument('--runtime', action='store_true', help='only those that need the Copilot runtime')
+    p.add_argument('--real', action='store_true', help='also those that hold recordings to the real machine')
+    p.add_argument('--no-measures', action='store_true', help='without those that measure speed and memory')
     p.add_argument('--renew', action='store_true', help=argparse.SUPPRESS)
-    p.add_argument('--lanes', type=int, default=int(os.environ.get('LANES', 0)) or max(2, os.cpu_count()))
+    p.add_argument('--lanes', type=int, default=int(os.environ.get('LANES', 0)) or max(2, (os.cpu_count() or 4) // 3))
     a = p.parse_args()
     # Beside others a test takes longer, and what measures does so with fewer sessions.
     slower = os.environ.get('SLOWER', '3')
@@ -424,16 +567,34 @@ def main():
         if state() == now:
             break
         programs.wait()
-    if slow and not scoped and 'CI' not in os.environ:
-        subprocess.Popen(['nice', '-n', '19', sys.executable, __file__, '--renew'], cwd=HERE, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     tests = [t for t in told['choices'] if package_of(t) in chosen]
+    runtime = os.environ.get('BLOODCODE_TEST_RUNTIME')
+    needs_it = set(WITH_RUNTIME.read_text().splitlines()) if WITH_RUNTIME.exists() else set()
+    if a.runtime and not runtime:
+        sys.exit("$BLOODCODE_TEST_RUNTIME doesn't name the Copilot runtime")
+    real = real_tests()
+    for at, names in (WITH_RUNTIME, needs_it), (REAL, real):
+        if gone := sorted(n for n in names - {t['name'] for t in tests} if n.split('.')[0] in chosen):
+            sys.exit('\n'.join([f'{at.relative_to(HERE)} has tests that are no more:', *gone]))
+    tests = [t for t in tests if not t['name'].startswith(CONTRACT)]
+    left_out = [t for t in tests if t['name'] in needs_it] if not runtime else []
+    tests = [t for t in tests if (t['name'] in needs_it if a.runtime else runtime or t['name'] not in needs_it)]
     for t in tests:
         # In doubt it starts and reads whatever there is.
         doubt = t['name'] not in found
         t['starts'] = set(STARTS) if doubt else starts[t['name']]
         t['reads'] = doubt or t['name'] in readers
+    if a.no_measures:
+        tests = [t for t in tests if not t['name'].startswith(MEASURES)]
     memory = Memory()
-    whole = (VERSION, told['compiler_hash'], told['target'], beside_the_code(), around())
+    by_code = (VERSION, told['compiler_hash'], told['target'])
+    beside, machine = Beside(), around()
+    if not all(t['tier'] and t['cone'] for t in tests):
+        slow_ones, codes = slow_files(), {p: beside.code_of(p) for p in {package_of(t) for t in tests}}
+        for t in tests:
+            t['tier'] = 'HostEffectful' if t['path'] in slow_ones else 'Pure'
+            t['cone'] = codes[package_of(t)]
+    files = {p: beside.of(p) for p in {package_of(t) for t in tests if not is_native(t)}}
     programs.also({of for t in tests for of in t['starts']})
     keys, todo, bad, skipped = {}, [], [], {}
 
@@ -443,11 +604,22 @@ def main():
     def choose(some):
         """Those that are to run, of tests whose programs are there."""
         for t in some:
-            keys[t['name']] = hash_of(*whole, t['cone'], slower_of(t), code if t['reads'] else '', *programs.of(t))
+            # Nothing but its code can make a native one come out otherwise.
+            more = () if is_native(t) else (files[package_of(t)], machine, slower_of(t), code if t['reads'] else '', *programs.of(t))
+            keys[t['name']] = hash_of(*by_code, t['cone'], *more)
+            if not a.all and (why := memory.why_not(t['name'], keys[t['name']])):
+                skipped.setdefault(why, []).append(t['name'])
         some = [t for t in some if a.all or not memory.passed(t['name'], keys[t['name']])]
         todo.extend(some)
         return some
 
+    due = 0
+    if not (a.all or a.real):
+        # Their keys tell it, and they aren't in `todo`.
+        apart = [t for t in tests if t['name'] in real]
+        tests = [t for t in tests if t['name'] not in real]
+        due = len(choose(apart))
+        todo.clear()
     measures = [t for t in tests if lane_of(t).startswith('measures')] if a.full else []
     # What starts nothing goes first, then what starts one that is built sooner.
     kinds = [[], [], [], []]
@@ -456,6 +628,8 @@ def main():
             kinds[3 if WHOLE in t['starts'] else 2 if HEADLESS in t['starts'] else 1 if t['starts'] else 0].append(t)
     if a.list:
         choose(tests)
+        if due:
+            print(f'{due} of {REAL.relative_to(HERE)} are due, which --real runs')
         print(f'{len(todo)} of {len(tests)} tests to run', *sorted(t['name'] for t in todo), sep='\n')
         return 0
     with concurrent.futures.ThreadPoolExecutor(a.lanes) as pool:
@@ -474,12 +648,17 @@ def main():
                 lane, some = jobs[job]
                 if a.times:
                     print(f'{time.monotonic() - began:7.1f} s: {lane} is through, {len(some)} tests', flush=True)
-                same = state() == now
+                same, ran_as = state() == now, {t['name']: t.get('ran_as') for t in some}
                 for name, (good, why, ms) in job.result().items():
-                    if good is None:
+                    if good is None and why.startswith(NO_RUNTIME):
+                        bad.append(name)
+                        print(f'\nFAILED {name}\nIt needs the Copilot runtime, so it has to be in {WITH_RUNTIME.relative_to(HERE)}', flush=True)
+                    elif good is None:
                         skipped.setdefault(why, []).append(name)
+                        if same:
+                            memory.keep(name, keys[name], ms, why, tier=ran_as.get(name))
                     elif good and same:
-                        memory.keep(name, keys[name], ms)
+                        memory.keep(name, keys[name], ms, tier=ran_as.get(name))
                     elif not good:
                         memory.forget(name, keys[name], ms)
                         bad.append(name)
@@ -497,12 +676,20 @@ def main():
         if checked is not None and checked.result().returncode:
             bad.append('blood check')
             print(f'\nFAILED blood check\n{(checked.result().stdout + checked.result().stderr).strip()}', flush=True)
-    nothing = sum(map(len, skipped.values()))
-    print(f'\n{len(todo) - nothing - len(set(bad) & {t["name"] for t in todo})} passed, {len(bad)} failed, {nothing} skipped, {len(tests) - len(todo)} unchanged since they passed, in {time.monotonic() - began:.1f} s')
+    keep_tiers(hash_of(told['compiler_hash'], now), {n: tier for n, tier in ((n, memory.tier_of(n, k)) for n, k in keys.items()) if tier} | {t['name']: t['ran_as'] for t in tests if 'ran_as' in t})
+    nothing, ran = {n for all in skipped.values() for n in all}, {t['name'] for t in todo}
+    print(f'\n{len(ran - nothing - set(bad))} passed, {len(bad)} failed, {len(nothing)} skipped, {len(tests) - len(ran | nothing)} unchanged since they passed, in {time.monotonic() - began:.1f} s')
+    if left_out:
+        print(f'{len(left_out)} tests need the Copilot runtime, which $BLOODCODE_TEST_RUNTIME names')
+    if due:
+        print(f'{due} tests that hold recordings to the real machine are due: scripts/test.py --real')
     for name in sorted(bad):
         print('  blood check' if name == 'blood check' else f"  blood test '{name}' --engine native")
     for why, names in sorted(skipped.items()):
         print(f'{len(names)} {"test" if len(names) == 1 else "tests"} did nothing: {why}')
+    if slow and not scoped and 'CI' not in os.environ:
+        # Only now: beside the tests it would have them wait for the processors.
+        subprocess.Popen(['nice', '-n', '19', sys.executable, __file__, '--renew'], cwd=HERE, start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return 1 if bad else 0
 
 

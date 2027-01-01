@@ -1,0 +1,1450 @@
+/// Programs as the system runs them: what is made of what it answers is tested on those answers in
+/// the other test files, which keep their results. These run each time.
+namespace agent.real.process
+
+priv fn job(dir: str, command: str) -> agent.Job needs { rt.Own } {
+    agent.Job { command: command.clone(), cwd: dir.clone(), env: rt.Own.env(), log: std.path.join(dir, "log"), home: dir.clone(), timeout: 20, limit: 1000 }
+}
+
+priv linear struct Later { to: std.sync.Sink<agent.Control>, after: u64, what: agent.Control }
+
+/// What the user saw of it, and how it went. After so many milliseconds it is told something.
+priv fn go(j: agent.Job, after: u64 = 0, what: Option<agent.Control> = .None) -> (str, agent.JobDone) needs { rt.World } {
+    let ch: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
+    let own = ch.sink()
+    let crew = rt.Crew.new()
+    if what is .Some(w) {
+        match std.sys.Thread.spawn(Later { to: ch.sink(), after, what: w.clone() }, rt.named("later"), { move l => send_late(move l) }) {
+            .Ok(t) => crew.keep(move t)
+            .Err(e) => send_late(rt.arg_of(move e))
+        }
+    }
+    let seen = ""
+    let done = agent.JobDone { status: "nothing came" }
+    j.run(ch) { n =>
+        match n {
+            .Output(t) => seen.push(t)
+            .Detached(t) => seen.push("<detached $t>")
+            .Done(d) => { done = d.clone() }
+        }
+    }
+    rt.Crew.end(move crew)
+    std.sync.Sink.release(move own)
+    std.sync.Channel.release(move ch)
+    (seen, done)
+}
+
+priv fn send_late(move l: Later) needs { std.sys.Clock } {
+    let Later { to, after, what } = move l
+    std.sys.Clock.sleep(std.time.millis(after.to_i64()))
+    let _ = to.send(what)
+    std.sync.Sink.release(move to)
+}
+
+priv fn read(dir: str, name: str) -> str needs { std.sys.Fs } { agent.text_of_file(std.path.join(dir, name)) ?? "?" }
+
+priv fn begin(what: str) -> i32 needs { rt.World } fails { std.sys.IoError } {
+    let fd = rt.open_mode("/dev/null", .Append, 0o600)?
+    let pid = try rt.launch(["sh", "-c", what.clone()], "", ["PATH=/usr/bin:/bin"], .None, fd.borrow().raw_fd())
+    std.sys.Fs.close_quiet(move fd)
+    pid?
+}
+
+priv fn wait(pid: i32) -> std.sys.Exit needs { rt.World } {
+    while true {
+        if rt.Groups.ended(pid) is .Some(e) { return e }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    .Unknown
+}
+
+/// Its command, its processes, its signals and the lock on its output, and what a killed server left.
+test "commands run, end and are cleared away as recorded" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let (_, d) = go(job(t.path(), "echo out; echo err >&2; cat; echo $$BLOODCODE$$CHEAPHAND; exit 3"))
+        assert (d.text, d.status, d.ok) == ("out\nerr\n11\n", "exit 3", false)
+        assert !rt.exists(t.join("log")?)
+        let (_, d) = go(agent.Job { cwd: t.join("gone")?, ..job(t.path(), "true") })
+        assert d.status.contains("is gone")
+        rt.remove_file(t.join("log")?)?
+        // What it is given it finds on its standard input, and nobody else finds it.
+        let (_, d) = go(agent.Job { input: "given", vars: [("A", "b c")], ..job(t.path(), "cat; echo; echo $$A; ls") })
+        assert (d.text, d.ok) == ("given\nb c\nlog\nrunning\n", true)
+        let long = agent.Job { limit: 30_000, ways: agent.large.Ways { mode: .Auto }, log: t.join("long")?, ..job(t.path(), agent.job.tests.NUMBERS) }
+        let (_, d) = go(long)
+        assert (d.status, d.ok) == ("exit 1", false)
+        assert read(t.path(), "long") == agent.job.tests.numbers()
+        assert d.text.contains("AssertionError: 41 != 42") && d.text.len() < 7000
+        let (_, d) = go(agent.Job { command: "echo short", log: t.join("short")?, ..long.clone() })
+        assert (d.text, d.whole, rt.exists(t.join("short")?)) == ("short\n", 0, false)
+
+        // Its output shows while it comes, and what it started ends with it.
+        let (news, d) = go(job(t.path(), "echo one; sleep 0.3; echo two; sleep 0.3"))
+        assert (news, d.text) == ("one\ntwo\n", "one\ntwo\n")
+        let hold = "sleep 30 & echo $$! > pid; echo early; wait"
+        let (_, e) = go(job(t.path(), hold), 300, .Some(.Kill("stopped by the user")))
+        assert (e.text, e.status) == ("early\n", "stopped by the user")
+        if std.os.target() is .Linux {
+            let left: u64 = 50
+            // Killed, though perhaps not yet collected.
+            while left > 0 && (agent.text_of_file("/proc/${text.trim(read(t.path(), "pid"))}/stat") ?? ") Z").contains(") Z") == false {
+                left -= 1
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert left > 0
+        }
+        let (news, d) = go(job(t.path(), "echo a; sleep 0.5; echo b"), 250, .Some(.Detach))
+        assert (news, d.text, d.status) == ("a\n<detached a\n>", "a\nb\n", "exit 0")
+        assert rt.exists(t.join("log")?)
+
+        // The command is over, and what it left behind has the file, which is then not swept.
+        let dir = t.join("sessions/s")?
+        rt.make_dirs(dir, 0o755)?
+        let log = std.path.join(dir, "output-1-1.txt")
+        let _ = go(agent.Job { log: log.clone(), background: true, ..job(t.path(), "echo a; sleep 30 & echo $$! > pid") })
+        let long_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 90 * 86_400_000_000_000 }
+        std.sys.Fs.set_times(log, .Omit, .At { value: long_ago })?
+        agent.sweep_output(t.path())
+        assert rt.exists(log)
+        std.sys.Process.kill(std.num.parse_u64(text.trim(read(t.path(), "pid")))?, 9)?
+        let tries: u64 = 0
+        while rt.exists(log) && tries < 200 {
+            tries += 1
+            std.sys.Clock.sleep(std.time.millis(10))
+            agent.sweep_output(t.path())
+        }
+        assert !rt.exists(log)
+
+        // A file with a hole, which takes no room.
+        rt.remove_file(t.join("log")?)?
+        let (_, d) = go(job(t.path(), "echo a; dd if=/dev/zero bs=1 count=1 seek=1100000000 2>/dev/null; sleep 30"))
+        assert d.status.contains("the first 16 MB")
+        assert d.text.starts_with("a\n")
+        assert rt.stat(t.join("log")?)?.len == agent.job.KEPT_LOG
+        assert std.sys.Fs.list(t.join("running")?)?.len() == 0
+
+        // Nobody is left to tell, so it ends.
+        rt.remove_file(t.join("log")?)?
+        let ch: std.sync.Channel<agent.Control> = std.sync.Channel.new(0)
+        std.sync.Sink.release(ch.sink())
+        let told: u64 = 0
+        job(t.path(), "sleep 30").run(ch) { _ => told += 1 }
+        std.sync.Channel.release(move ch)
+        assert told == 0 && std.sys.Fs.list(t.join("running")?)?.len() == 0
+
+        // What a server noted that is gone is ended and taken away, and nothing else.
+        let (left, other, done) = (begin("exec sleep 60")?, begin("exec sleep 60")?, begin("exec sleep 60")?)
+        agent.at_work(t.path(), left)
+        agent.end_leftovers(t.path())
+        // Its owner is there.
+        assert rt.Groups.ended(left) is .None
+        // Its owner ended, though nobody asked how.
+        let owner = begin("exit 0")?
+        while agent.leftover.age(owner) is .Some(_) { std.sys.Clock.sleep(std.time.millis(1)) }
+        rt.write_into(t.join("running/$left")?, "$owner ${agent.now_ms()}")?
+        agent.at_work(t.path(), done)
+        agent.not_at_work(t.path(), done)
+        // One with the number of a command from long ago.
+        rt.write_into(t.join("running/$other")?, "2147483647 1000")?
+        rt.write_into(t.join("running/x")?, "")?
+        agent.end_leftovers(t.path())
+        assert wait(left) == .Signal(9)
+        let _ = wait(owner)
+        for c in [other, done] {
+            assert rt.Groups.ended(c) is .None
+            rt.Groups.kill(c)
+            let _ = wait(c)
+        }
+        assert std.sys.Fs.list(t.join("running")?)?.len() == 0
+
+        // A copy goes once its process is gone.
+        let env: Map<str, str> = Map.new()
+        env.insert("COPILOT_HOME", t.join("copilot")?)
+        let kept = agent.elsewhere.kept_in(env)
+        for (id, name) in [("gone", "bloodcode's copy 2147483647 1000"), ("mine", agent.name_of_copy())] {
+            rt.make_dirs(std.path.join(kept, id), 0o777)?
+            rt.write_into(std.path.join(kept, "$id/workspace.yaml"), "id: $id\nname: $name\nuser_named: true\n")?
+        }
+        agent.delete_copies(env, t.join("home")?)
+        assert std.sys.Fs.list(kept)?.map { e => e.name.clone() } == ["mine"]
+
+        // The temporary folder of a killed server goes, and not one that is held.
+        let tmp = t.join("tmp")?
+        let long_ago = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 3600 * 1_000_000_000 }
+        for name in ["bloodcode-rt-used", "bloodcode-rt-left"] {
+            rt.make_dirs(std.path.join(tmp, name), 0o755)?
+            std.sys.Fs.set_times(std.path.join(tmp, name), .Omit, .At { value: long_ago })?
+        }
+        let used = std.sys.Fs.open(std.path.join(tmp, "bloodcode-rt-used"), .Read)?
+        defer std.sys.Fs.close_quiet(move used)
+        std.sys.Fs.lock(used, .ExclusiveNonBlocking)?
+        agent.sweep_temp(tmp)
+        assert std.sys.Fs.list(tmp)?.map { e => e.name.clone() } == ["bloodcode-rt-used"]
+
+        // A tool writes a file, and what the sandbox refuses is not written.
+        let above = rt.canonical(t.path())?
+        let root = std.path.join(above, "p")
+        rt.make_dirs(root, 0o777)?
+        std.sys.Fs.symlink(above, std.path.join(root, "out"))?
+        assert written(root, above, "new/a") && rt.exists(std.path.join(root, "new/a"))
+        for path in ["../b", "~/b", "out/b", "new/../../b"] { assert !written(root, above, path) }
+        assert !rt.exists(std.path.join(above, "b"))
+
+        // The record of the other backends is saved.
+        let st = agent.engine.ext.ExternalStore.load(above, "sess-1")
+        st.set_native_id(.Claude, "cl-sid-1")
+        st.save(above, "sess-1")
+        assert agent.engine.ext.ExternalStore.load(above, "sess-1").native_id(.Claude) == "cl-sid-1"
+
+        work_is_stopped_before_its_turn(above)?
+        sandbox_holds()?
+    }
+}
+
+/// Whether the tool wrote it, with a sandbox that leaves `root` to write to.
+priv fn written(root: str, above: str, path: str) -> bool needs { rt.Disk } {
+    let args = serde.obj([("path", serde.string(path)), ("content", serde.string("x"))])
+    let .Ok(call) = try agent.filetools.FileCall.parse("write", args, root, above) else { return false }
+    let j = agent.engine.FileJob { job: 1, call, cwd: root.clone(), limit: 100, roots: .Some([root.clone()]) }
+    (try j.run()).is_ok()
+}
+
+/// With the system's sandbox: what it says a command may do, it enforces.
+priv fn sandbox_holds() needs { rt.World, std.sys.Unix } fails { std.sys.IoError, std.Malformed } {
+    if no_sandbox() { return }
+    let base = own_base("")
+    let root = std.path.join(base, "project")
+    rt.make_dirs(root, 0o755)?
+    let s = agent.Sandbox { home: std.path.join(base, "home"), roots: [root.clone()], network: false }
+    let out = run_in(s, "echo in > $root/in; echo out > $base/out; cat $root/in")
+    let wrote_outside = rt.exists(std.path.join(base, "out"))
+    assert out == "in\n" && !wrote_outside
+
+    let home = std.path.join(base, "home")
+    let mine = std.path.join(home, "sessions/1")
+    rt.make_dirs(mine, 0o755)?
+    rt.write_into(std.path.join(home, agent.TOKEN), "t0ken")?
+    rt.write_into(std.path.join(home, "config.json"), "{}")?
+    let listener = std.sys.Unix.listen(protocol.socket_path(home), 1)?
+    defer std.sys.Fs.close_quiet(move listener)
+    // Also where the project is a folder around it.
+    for roots in [[mine.clone()].to_vec(), [base.clone(), mine.clone()].to_vec()] {
+        let s = agent.Sandbox { home: home.clone(), roots: roots.clone(), network: true }
+        let said = run_in(s, "cd $home; cat config.json; echo x > config.json; cat token; echo mine > sessions/1/a; cat sessions/1/a; test -S server.sock && echo socket; ls /proc/${std.sys.Process.pid()}/root$home/token && echo around")
+        assert said.trim() == "{}mine"
+        assert std.sys.Fs.read_text(std.path.join(home, "config.json"))? == "{}"
+    }
+    std.sys.Fs.remove_tree(base)?
+
+    // tmux would type into another window what the sandbox doesn't let a command do.
+    let dir = "/tmp/tmux-${std.os.current_euid() ?? 0}"
+    let made = (try std.sys.Fs.create_dir(dir)).is_ok()
+    let at = "$dir/test-${std.sys.Process.pid()}"
+    let tmux = std.sys.Unix.listen(at, 1)?
+    let out = run_in(agent.Sandbox { home: "/no/h", roots: [], network: true }, "test -S $at && echo there; echo end")
+    std.sys.Fs.close_quiet(move tmux)
+    let _ = try rt.remove_file(at)
+    if made { let _ = try rt.remove_dir(dir) }
+    assert out == "end\n"
+}
+
+priv fn run_in(s: agent.Sandbox, line: str) -> str needs { rt.World } {
+    let ran = (rt.Program { args: s.wrap(line) }).run() catch { _ => return "it did not run" }
+    ran.out
+}
+
+/// Whether there is no sandbox here. The tests of the Rust app pass over it too.
+priv fn no_sandbox() -> bool needs { std.sys.Fs, std.sys.Process, rt.Programs } { (try agent.sandbox.available()).is_err() }
+
+/// A folder that isn't in the temporary one, which is open to commands.
+priv fn own_base(what: str) -> str needs { rt.World } { std.path.join(rt.Own.env().lookup("HOME") ?? "/", ".bloodcode-test$what-${std.sys.Process.pid()}") }
+
+/// An engine that is on no runtime.
+priv fn idle_engine(dir: str, move out: std.sync.Sink<agent.Report>) -> agent.engine.Engine needs { rt.World } fails { agent.CantStart } {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", dir.clone()), ("BLOODCODE_HOME", dir.clone()), ("BLOODCODE_RUNTIME", "/none")] { env.insert(k.clone(), v.clone()) }
+    let b = agent.begun(agent.Start { env, cwd: dir.clone() }) catch { e => { std.sync.Sink.release(move out); fail e } }
+    agent.engine.Engine.new(b, agent.Common.new(), rt.Mail.new<agent.engine.Said>(), move out)
+}
+
+/// Work on a file runs on a thread of its own, and one that was stopped while it waited is answered.
+priv fn work_is_stopped_before_its_turn(dir: str) needs { rt.World } fails { agent.CantStart, agent.Why } {
+    let told: rt.Mail<agent.Report> = rt.Mail.new()
+    defer { for _ in rt.Mail.close(move told) {} }
+    let e = idle_engine(dir, told.sink())?
+    defer agent.engine.Engine.give_up(move e)
+    let me = e.core.session.clone()
+    // Something else is at work.
+    e.file_at_work = true
+    for name in ["one", "two"] {
+        let args = serde.obj([("path", serde.string(name)), ("content", serde.string("x"))])
+        let call = agent.filetools.FileCall.parse("write", args, dir, dir)?
+        e.start_job(me, agent.JobSpec { call: name.clone(), work: .File(call), command: "", timeout: 0, runner: .Model, background: false })
+    }
+    e.kill_task("one")
+    // There is nothing in it that could go on by itself.
+    e.detach("two")
+    e.file_at_work = false
+    e.next_file_job()
+    while !e.file_jobs.is_empty() || e.file_at_work { if move e.mail.next(.Some(std.sys.Clock.now() + 10 * rt.SECOND)) is .Some(m) { e.take(move m) } else { assert false } }
+    let ends: Vec<(str, bool, str)> = []
+    while move told.ready() is .Some(r) { if r is .Happened { h, .. } && h.event is .ToolEnd { id, ok, output, .. } { ends.push((id.clone(), ok, output.clone())) } }
+    assert ends.len() == 2 && ends[0] == ("one", false, agent.core.BY_USER.clone()) && ends[1].0 == "two" && ends[1].1
+    assert !rt.exists(std.path.join(dir, "one")) && rt.exists(std.path.join(dir, "two"))
+}
+
+// ── Lines of a shell ───────────────────────────────────────────────────────
+
+// What the kept tests of the shell have on record, by a real shell, all in one go.
+@timeout(ms: 600000)
+test "shell lines do what is recorded of them" {
+    provide { rt.Real } {
+        worst_are_replayed()?
+        let_through_is_replayed()?
+        odd_names_are_replayed()?
+    }
+}
+
+/// The worst of the ways past the check, by a real shell.
+priv fn worst_are_replayed() needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    for (line, file, made) in agent.shell.tests.DID {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        for f in ["a", "b", file.clone()] { if f != "" { agent.shell.tests.put("$dir/$f", "x\n") } }
+        let before = contents(dir)
+        let _ = try rt.Program { args: ["env", "LC_ALL=C", "bash", "-c", line.clone()], dir: dir.clone() }.run()
+        // Other systems have other programs, and an older bash.
+        if std.os.target() is .Linux { assert !before.contains(made) && contents(dir).contains(made) }
+    }
+}
+
+/// A file may be there as before and yet have lost its text.
+priv fn contents(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    (agent.shell.items(dir) ?? []).map { e => "${e.name}=${agent.shell.text_of(e.path)}" }
+}
+
+/// Every file below `dir` with what tells whether it was touched.
+priv fn touched(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in agent.shell.items(dir) ?? [] {
+        // Git may refresh what it knows of the files.
+        if e.name == ".git" { continue }
+        if agent.shell.is_dir(e.path) { touched(e.path, mut out) }
+        // The folder of the script that runs them all changes with it.
+        if e.path.ends_with("/ev") { continue }
+        let .Some(s) = agent.shell.stat_of(e.path) else { continue }
+        let len = if s.kind is .Dir { 0 } else { s.len }
+        out.push("${e.path} $len ${s.modified.ns}")
+    }
+}
+
+/// What is let through of the scripts that are put together leaves everything as it was.
+priv fn let_through_is_replayed() needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close_quiet()
+    let dir = agent.shell.real(t.path())
+    for f in agent.shell.tests.PLACED { agent.shell.tests.put("$dir/${f.0}", f.1) }
+    for name in agent.shell.tests.MARKING {
+        agent.shell.tests.put("$dir/ev/$name", "#!/bin/bash\n: > $dir/MARKED\n")
+        let _ = agent.shell.tests.run(dir, ["chmod", "755", "ev/$name"])
+    }
+    let h = agent.shell.tests.here(dir, "/homes/me")
+    let starts = agent.shell.tests.starts()
+    let ran: u64 = 0
+    for i in 0..starts.len() {
+        let lines = agent.shell.tests.let_through(starts[i], h)
+        // The same lines are let through on a real disk as the record was made of.
+        assert (lines.len(), agent.shell.tests.number_of(lines.clone())) == agent.shell.tests.LET_THROUGH[i]
+        // Enough of them to tell, as each is a shell of its own.
+        let script = ""
+        for k in 0..lines.len() {
+            if k % 11 != 0 { continue }
+            script.push("bash -c '")
+            script.push(lines[k].replace("'", "'\\''"))
+            script.push("'\n")
+            ran += 1
+        }
+        agent.shell.tests.put("$dir/ev/all", "${script}echo all ran\n")
+        let before: Vec<str> = []
+        touched(dir, mut before)
+        // One shell for all of them, each in one of its own.
+        // Where no shell ran nothing would be touched either.
+        assert rt.Program { args: ["bash", "ev/all"], dir: dir.clone() }.run()?.out.ends_with("all ran\n")
+        let after: Vec<str> = []
+        touched(dir, mut after)
+        if after != before { assert script == "" }
+    }
+    assert ran > 30
+}
+
+/// A link that leads to a name that is no text. Only Linux also has such names for files.
+priv fn odd_names_are_replayed() needs { rt.World, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer t.close_quiet()
+    let home = agent.shell.real(t.path())
+    let root = "$home/p"
+    agent.shell.tests.put("$home/.ssh/id_rsa", "KEY")
+    agent.shell.tests.put("$root/a", "")
+    let _ = agent.shell.tests.run(root, ["bash", "-c", "ln -s $$'../\\xff/../.ssh/id_rsa' note; ln -s $$'../\\xff' out"])
+    if std.os.target() is .Linux { let _ = agent.shell.tests.run(root, ["bash", "-c", "mkdir $$'../\\xff'; ln -s ../.ssh/id_rsa $$'\\xfe'"]) }
+    // What the kept test has its disk answer.
+    assert (try std.sys.Fs.resolve("$root/note")) is .Err(e) && e.kind is .Invalid
+    assert (try std.sys.Fs.read_link("$root/out")) is .Err(e) && e.kind is .Invalid
+    assert agent.shell.tests.odd_names_are_asked(home, root)
+}
+
+/// By a real shell, which says that the kept tables of searches are about what they show: one shell
+/// makes the project of each setup, and one runs every line in its project. The lines run on Linux
+/// only, with the newest Git aside: on a Mac only the setups are tried.
+@timeout(ms: 300000)
+test "what the lines above say of keys is so when they run" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let top = agent.shell.real(t.path())
+        let path = std.sys.Env.var("PATH") ?? ""
+        let every = agent.shell.tests.showing()
+        every.append_move(agent.shell.tests.leaving_out())
+        every.append_move(agent.shell.tests.told())
+        let setups: Vec<str> = [""]
+        for line in every {
+            let more = agent.shell.tests.of_line(line).0
+            if !setups.contains(more) { setups.push(more) }
+        }
+        let script = "exec 2>said-wrong\nmkdir base\n(export HOME=$$PWD/base; cd base; ${agent.shell.tests.SETUP}) >/dev/null\n"
+        for i in 0..setups.len() {
+            script.push("cp -a base p$i\n(export HOME=$$PWD/p$i; cd p$i/work/p; set -e; ${setups[i]}\necho \"MADE $i $$PWD\")\n")
+        }
+        agent.shell.tests.put("$top/make", script)
+        let said = agent.shell.tests.shell_in(top, top, path, ". ./make")
+        // Where the lines of each setup run, which may be a worktree.
+        let made: Map<str, (str, str)> = Map.new()
+        for line in said.split("\n") {
+            let .Some(rest) = agent.shell.past(line, "MADE ") else { continue }
+            let (i, at) = agent.shell.cut(rest, " ") ?? ("", "")
+            let n = std.num.parse_u64(i)?
+            made.insert(setups[n].clone(), ("$top/p$n", at.to_owned()))
+        }
+        // A setup ends at the first command that fails, and what that says is here.
+        for more in setups {
+            if made.lookup(more) is .None { assert more == "$said${agent.text_of_file("$top/said-wrong") ?? ""}" }
+        }
+
+        // The lines as they run here, each as it is written and whether it shows a key.
+        let asked: Vec<(str, str, bool)> = []
+        for line in agent.shell.tests.showing() {
+            let (more, cmd) = agent.shell.tests.of_line(line)
+            asked.push((more, cmd, true))
+        }
+        for line in agent.shell.tests.leaving_out() {
+            let (more, cmd) = agent.shell.tests.of_line(line)
+            asked.push((more, cmd, false))
+        }
+        for line in agent.shell.tests.told() {
+            let (more, cmd) = agent.shell.tests.of_line(line)
+            let (home, at) = made.lookup(more) ?? ("", "")
+            asked.push((more, agent.shell.tests.left_out(home, at, cmd), false))
+        }
+        let run = ""
+        let runs: Vec<u64> = []
+        for i in 0..asked.len() {
+            let (more, cmd, _) = asked[i].clone()
+            if !agent.shell.tests.is_real(path, cmd) { continue }
+            let (home, at) = made.lookup(more) ?? ("", "")
+            run.push("(export HOME=${agent.shell.tests.quoted(home)}; cd ${agent.shell.tests.quoted(at)} || exit; [ -e rc ] && export RIPGREP_CONFIG_PATH=rc\n")
+            run.push("out=$$(eval ${agent.shell.tests.quoted(cmd)}); case $$out in *KEYMARK*) echo \"SHOWS $i\";; esac; echo \"RAN $i\") </dev/null 2>/dev/null\n")
+            runs.push(i)
+        }
+        agent.shell.tests.put("$top/run", run)
+        let shown: Set<str> = Set.new()
+        let ran: u64 = 0
+        for line in agent.shell.tests.shell_in(top, top, path, ". ./run").split("\n") {
+            if agent.shell.past(line, "SHOWS ") is .Some(n) { let _ = shown.insert(n.to_owned()) }
+            if line.starts_with("RAN ") { ran += 1 }
+        }
+        assert ran == runs.len()
+        let odd: Vec<str> = []
+        for i in runs { if shown.contains("$i") != asked[i].2 { odd.push("${asked[i].0} => ${asked[i].1}") } }
+        assert odd == []
+    }
+}
+
+// ── A runtime, which is a shell script here ────────────────────────────────
+
+/// One that has the list of models once there is a file `go`, and writes down that it was started.
+priv const LISTS: str = r#"#!/bin/sh
+echo start >> "$DIR/said"
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+# `head` of a Mac reads more than it is to give.
+take() { if [ -d /System/Library ]; then perl -e '$n = shift; while ($n > 0) { $r = sysread(STDIN, $b, $n) or last; $n -= $r; syswrite(STDOUT, $b); }' "$1"; else head -c "$1"; fi; }
+while read -r h; do
+  read -r _; n=${h#*: }; body=$(take "${n%?}")
+  id=${body#*\"id\":}; id=${id%%,*}
+  case $body in
+    *'"method":"models.list"'*) while [ ! -e "$DIR/go" ]; do sleep 0.01; done; r='{"models":[{"id":"one"}]}';;
+    *'"method":"auth.getStatus"'*) r='{"login":"ann","host":"here"}';;
+    *) r='{"protocolVersion":4,"success":true}';;
+  esac
+  say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$r}"
+done
+"#
+
+/// What the next one hears that asked for the models.
+priv fn heard(m: rt.Mail<agent.engine.Said>) -> Result<str, str> needs { std.sys.Clock } {
+    match move m.next(.Some(std.sys.Clock.now() + 20 * rt.SECOND)) {
+        .Some(s) => agent.engine.list_in(move s) ?? .Err("something else")
+        .None => .Err("nothing")
+    }
+}
+
+priv fn drop_all(move m: rt.Mail<agent.engine.Said>) { for s in move rt.Mail.close(move m) { agent.engine.Said.drop(move s) } }
+
+/// What they have in common: `say` sends a message, `reply` answers the one that was read, and
+/// `event TYPE DATA` tells of something in the session `s1`. `head` of a Mac reads more than it is to
+/// give, and so the start of the next message with it.
+priv const COMMON: str = r#"
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+reply() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$1}"; }
+refuse() { say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$1,\"message\":\"$2\"}}"; }
+event() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"s1\",\"event\":{\"id\":\"e\",\"type\":\"$1\",\"data\":$2}}}"; }
+if [ -d /System/Library ]; then
+  take() { perl -e '$n = shift; while ($n > 0) { $r = sysread(STDIN, $b, $n) or last; $n -= $r; syswrite(STDOUT, $b); }' "$1"; }
+else
+  take() { head -c "$1"; }
+fi
+next() {
+  read -r h || exit ${over:-0}
+  read -r _; n=${h#*: }; body=$(take "${n%?}")
+  id=${body#*\"id\":}; id=${id%%,*}
+  params=${body#*\"params\":}; params=${params%?}
+  case $body in *'"method":'*) method=${body#*\"method\":\"}; method=${method%%\"*};; *) method=answer;; esac
+}
+"#
+
+/// One that does what a runtime does with calls that nobody asks about.
+priv const POLITE: str = r#"
+while next; do
+  case $method in
+    connect) reply '{"protocolVersion":4}';;
+    session.create) event session.start '{}'; reply '{"sessionId":"s1"}'; event first '{}';;
+    session.options.update) event second '{}'; reply '{"success":true}'; event third '{}';;
+    session.detach) reply '{"success":true}';;
+    SPECIAL
+    *) reply "{\"was\":$params}";;
+  esac
+done
+"#
+
+priv fn polite(special: str) -> str { POLITE.replace("SPECIAL", special) }
+
+priv linear struct Rig { mail: rt.Mail<copilot.Heard>, client: copilot.Client<copilot.Heard>, port: u64, crew: rt.Crew }
+
+priv fn rig(script: str) -> Rig needs { rt.World } fails { std.sys.IoError } { rig_of("/bin/sh", script)? }
+
+priv fn rig_of(program: str, script: str) -> Rig needs { rt.World } fails { std.sys.IoError } {
+    let how = copilot.How { program: program.clone(), args: ["-c", "$COMMON$script"], env: ["PATH=/usr/bin:/bin", "LC_ALL=C"] }
+    let (client, link) = copilot.start<copilot.Heard>(how, 7)?
+    let mail = rt.Mail.new<copilot.Heard>()
+    let port = client.join(mail.sink())
+    let crew = rt.Crew.new()
+    match std.sys.Thread.spawn(move link, rt.named("a runtime"), { move l => copilot.Link.run(move l) }) {
+        .Ok(t) => crew.keep(move t)
+        .Err(e) => copilot.Link.run(move rt.arg_of(move e))
+    }
+    Rig { mail: move mail, client: move client, port, crew: move crew }
+}
+
+/// Ends it, and gives what was still to be heard.
+priv fn Rig.done(move r: Rig) -> Vec<copilot.Heard> needs { rt.World } {
+    let Rig { mail, client, port: _, crew } = move r
+    client.end()
+    copilot.Client.release(move client)
+    rt.Crew.end(move crew)
+    rt.Mail.close(move mail)
+}
+
+/// The next that is heard, in short.
+priv fn Rig.next(r: Rig) -> str needs { rt.World } {
+    match r.mail.next(.Some(std.sys.Clock.now() + 10_000_000_000)) ?? return "nothing" {
+        .Event { event, .. } => "event ${event.event_type} ${serde.encode(event.data)}"
+        .Answer { result: .Ok(v), .. } => "answer ${serde.encode(v)}"
+        .Answer { result: .Err(e), .. } => "no: ${copilot.text(e)}"
+        .Tool { call, .. } => "tool $call"
+        .Permit { id, .. } => "permit $id"
+        .Form { id, .. } => "form $id"
+        .Over { nr } => "over $nr"
+    }
+}
+
+/// Asks something and waits for that, for ten seconds or less.
+priv fn Rig.call(r: Rig, method: str, params: str, within: u64 = 10_000_000_000) -> str {
+    match try r.client.call(method, (try serde.parse(params)).ok() ?? .Null, .Some(within)) {
+        .Ok(v) => serde.encode(v)
+        .Err(e) => "no: ${copilot.text(e)}"
+    }
+}
+
+priv fn Rig.hello(r: Rig) -> str { if (try r.client.hello(10_000_000_000)) is .Err(e) { copilot.text(e) } else { "" } }
+
+priv fn s1() -> copilot.SessionOptions { copilot.SessionOptions { session_id: "s1", client_name: "x", system: "", working_directory: "/", tools: [copilot.Tool.new("bash")] } }
+
+/// Opens `s1`, and gives the number of the call.
+priv fn Rig.open(r: Rig, needs_tools: Vec<str> = []) -> copilot.Session {
+    match try r.client.open(r.port, s1(), false, needs_tools) { .Ok((s, _)) => s, .Err(_) => copilot.nowhere() }
+}
+
+/// So many of the next that are heard.
+priv fn Rig.some(r: Rig, n: u64) -> Vec<str> needs { rt.World } {
+    let out: Vec<str> = []
+    for _ in 0..n { out.push(r.next()) }
+    out
+}
+
+/// The files and threads that this program has open. A Mac doesn't list the threads.
+priv fn held(what: str) -> u64 needs { rt.World } {
+    let at = if what == "fd" && !std.os.linux() { "/dev/fd" } else { "/proc/self/$what" }
+    ((try std.sys.Fs.list(at)).ok() ?? []).len()
+}
+
+/// Waits until it has no more of either than this, or for two seconds: a thread that was waited for may
+/// still be counted for a moment, and so may what it had open. Gives what it has then.
+priv fn settled(files: u64, threads: u64) -> (u64, u64) needs { rt.World } {
+    for _ in 0..200 { if held("fd") <= files && held("task") <= threads { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    (held("fd"), held("task"))
+}
+
+priv const ASKS: str = r#"
+    ask) reply null
+      event permission.requested '{"requestId":"h","resolvedByHook":true}'
+      event permission.requested '{"requestId":"p"}'
+      event external_tool.requested '{"requestId":"x","toolName":"other","toolCallId":"c0"}'
+      event external_tool.requested '{"requestId":"t","toolName":"bash","toolCallId":"c1"}'
+      event external_tool.requested '{"requestId":"t","toolName":"bash","toolCallId":"c1"}'
+      event external_tool.requested '{"requestId":"u","toolName":"bash","toolCallId":"c2"}'
+      event external_tool.completed '{"requestId":"u"}'
+      event elicitation.requested '{"requestId":"f"}';;
+    session.*andle*) event heard "$params"; case $params in *'"feedback"'*|*'"fine"'*) refuse -32000 bad;; *) reply null;; esac;;
+    die) event last '{}'; exit 3;;
+    slow) sleep 0.3; reply 1;;
+    big) reply "${#body}";;"#
+
+test "runtimes are programs on pipes, talked to, shared and ended, and leave nothing" {
+    provide { rt.Real } {
+        let r = rig(polite(ASKS))?
+        assert r.hello() == ""
+        assert r.call("a.b", "{\"x\":[1,\"é\"]}") == "{\"was\":{\"x\":[1,\"é\"]}}"
+        for i in 0..20 { let _ = r.client.ask(r.port, "n", serde.num(i)) }
+        for i in 0..20 { assert r.next() == "answer {\"was\":$i}" }
+        assert !r.client.is_over()
+        // One that parts hears nothing more, not even that it is over.
+        let gone = rt.Mail.new<copilot.Heard>()
+        r.client.part(r.client.join(gone.sink()))
+        assert rt.Mail.close(move gone) == []
+        // More than a pipe holds goes through as it is read.
+        let _ = r.client.ask(r.port, "slow", serde.none())
+        let _ = r.client.ask(r.port, "big", serde.string("x".repeat(3_000_000)))
+        let _ = r.client.ask(r.port, "small", serde.num(1))
+        assert r.some(3) == ["answer 1", "answer 3000052", "answer {\"was\":1}"]
+
+        let _ = r.open()
+        let _ = r.some(5)
+        let _ = r.client.ask(r.port, "ask", serde.none())
+        let asks: Vec<copilot.Ask> = []
+        for _ in 0..13 {
+            let .Some(h) = r.mail.next(.Some(std.sys.Clock.now() + 10_000_000_000)) else { break }
+            match h {
+                .Tool { ask, .. } => asks.push(ask)
+                .Permit { ask, .. } => asks.push(ask)
+                .Form { ask, .. } => asks.push(ask)
+                _ => {}
+            }
+        }
+        assert asks.len() == 4
+        r.client.answer_permit(asks[0], copilot.PermissionResult.reject(.Some("no")))
+        assert r.next() == "event heard {\"requestId\":\"p\",\"result\":{\"feedback\":\"no\",\"kind\":\"reject\"},\"sessionId\":\"s1\"}"
+        // The runtime said itself that this one is done.
+        r.client.answer_tool(asks[2], copilot.ToolResult { text_result_for_llm: "late", result_type: "success" })
+        r.client.answer_tool(asks[1], copilot.ToolResult { text_result_for_llm: "fine", result_type: "success" })
+        r.client.answer_tool(asks[1], copilot.ToolResult { text_result_for_llm: "twice", result_type: "success" })
+        assert r.next() == "event heard {\"sessionId\":\"s1\",\"requestId\":\"t\",\"result\":{\"textResultForLlm\":\"fine\",\"resultType\":\"success\"}}"
+        assert r.next() == "event heard {\"sessionId\":\"s1\",\"requestId\":\"t\",\"error\":\"RPC error -32000: bad\"}"
+        r.client.answer_form(asks[3], copilot.ElicitationResult { action: "accept", content: .Some(serde.string("fine")) })
+        assert r.next().contains("\"accept\"")
+        assert r.next() == "event heard {\"sessionId\":\"s1\",\"requestId\":\"f\",\"result\":{\"action\":\"cancel\"}}"
+        // One that is waited for keeps what happens in it until it is told where that goes.
+        let other = copilot.SessionOptions { session_id: "s1", client_name: "y", system: "", working_directory: "/", tools: [] }
+        let .Ok(s) = try r.client.open_now(other, false, [], .Some(10_000_000_000)) else { let _ = Rig.done(move r); assert false; return }
+        assert r.client.events(s, ["first"], 10_000_000_000).map { e => e.event_type.clone() } == ["session.start", "first"]
+        r.client.flow(s, r.port)
+        assert r.some(2) == ["event second {}", "event third {}"]
+        let call = r.client.ask(r.port, "forgotten", serde.num(1))
+        r.client.forget(call)
+        let _ = r.client.ask(r.port, "kept", serde.num(2))
+        assert r.next() == "answer {\"was\":2}"
+        assert (try r.client.detach(s, .Some(10_000_000_000))).is_ok()
+
+        // It dies in the middle, and nothing is left waiting.
+        let _ = r.open()
+        let _ = r.some(5)
+        let _ = r.client.ask(r.port, "die", serde.none())
+        assert r.some(2) == ["event last {}", "no: request cancelled"]
+        assert r.next() == "over 7"
+        assert r.client.is_over() && r.client.exit() == .Some(.Code(3))
+        assert r.call("a", "{}") == "no: the JSON-RPC connection is closed"
+        assert Rig.done(move r) == []
+        // One that is held up as it dies goes on.
+        let r = rig(polite(ASKS))?
+        assert r.call("die", "{}") == "no: request cancelled"
+        let _ = Rig.done(move r)
+        // One that has no `connect` is asked in the old way.
+        let r = rig(r#"while next; do case $method in connect) refuse -32601 no;; ping) reply '{"protocolVersion":4}';; esac; done"#)?
+        assert r.hello() == ""
+        let _ = Rig.done(move r)
+        // One that isn't needed ends by itself, and not before.
+        let r = rig(polite(""))?
+        assert r.client.stay(.Some(std.sync.wait_clock_ns() + 100_000_000))
+        assert r.client.stay(.None)
+        std.sys.Clock.sleep(std.time.millis(200))
+        assert r.call("a", "{}") == "{\"was\":{}}"
+        assert r.client.stay(.Some(std.sync.wait_clock_ns() + 50_000_000))
+        assert r.next() == "over 7"
+        assert !r.client.stay(.None)
+        assert Rig.done(move r) == []
+
+        // What it left running doesn't keep it alive, and isn't stopped.
+        let r = rig(polite(r#"die) sleep 60 & reply $!; exit 0;;"#))?
+        let pid = r.call("die", "{}")
+        let from = std.sys.Clock.now()
+        assert r.next() == "over 7"
+        assert std.sys.Clock.now() - from < 2_000_000_000
+        let _ = Rig.done(move r)
+        let nr = std.num.parse_u64(pid)?
+        assert (try std.sys.Process.kill(nr, 9)).is_ok()
+
+        // What started it may still be there, with its own output closed.
+        let inner = polite("die) exit 0;;")
+        let r = rig("exec 3<&0\n{ $inner } <&3 &\nexec >&-; wait; sleep 40")?
+        assert r.hello() == ""
+        let _ = r.client.ask(r.port, "die", serde.none())
+        let from = std.sys.Clock.now()
+        assert r.some(2) == ["no: request cancelled", "over 7"]
+        assert std.sys.Clock.now() - from < 2_000_000_000
+        let _ = Rig.done(move r)
+
+        // One that never answers holds nobody up.
+        let r = rig(r#"trap '' TERM HUP; exec 3<&0; sleep 9 <&3 & while :; do sleep 0.2; done"#)?
+        assert r.call("a", "{}", 100_000_000) == "no: timed out after 100ms"
+        let call = r.client.ask(r.port, "b", serde.none())
+        r.client.forget(call)
+        let _ = r.client.ask(r.port, "c", serde.none())
+        let from = std.sys.Clock.now()
+        r.client.end()
+        // That is said at once, and then it has some seconds.
+        assert r.next() == "over 7"
+        assert std.sys.Clock.now() - from < 500_000_000
+        let pid = r.client.pid()
+        assert Rig.done(move r) == []
+        let took = std.sys.Clock.now() - from
+        assert took > 2_500_000_000 && took < 8_000_000_000
+        assert (try std.sys.Process.kill(pid.to_u64(), 9)).is_err()
+
+        // One that is to go at once gets no time.
+        let r = rig("trap '' TERM HUP; while :; do sleep 0.2; done")?
+        let from = std.sys.Clock.now()
+        r.client.kill()
+        assert Rig.done(move r) == [copilot.Heard.Over { nr: 7 }]
+        assert std.sys.Clock.now() - from < 1_000_000_000
+
+        // Garbage ends it.
+        let r = rig(r#"printf 'hello\r\n\r\n'; exec sleep 60"#)?
+        let from = std.sys.Clock.now()
+        assert r.next() == "over 7"
+        assert std.sys.Clock.now() - from < 3_000_000_000
+        let _ = Rig.done(move r)
+
+        // Starting and stopping leaves nothing behind.
+        let (files, threads) = (held("fd"), held("task"))
+        assert files > 0
+        for round in 0..2 {
+            for i in 0..30 {
+                let r = rig(polite(""))?
+                if i % 3 != 0 { let _ = r.open() }
+                if i % 3 == 2 { let _ = r.next() }
+                let _ = Rig.done(move r)
+            }
+            let now = settled(files, threads)
+            // The first round may have opened what stays for good.
+            if round == 0 { files = now.0; threads = now.1 } else { assert now.0 <= files && now.1 <= threads }
+        }
+        match try rig_of("/nothing/here", "") {
+            .Ok(r) => { let _ = Rig.done(move r); assert false }
+            .Err(e) => { assert e.kind == .NotFound }
+        }
+
+        // The runtimes that sessions share.
+        {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let n = needs_of(t.path(), program(t.path(), "sleep 0.1")?)
+        let r = agent.Runtimes.staying<copilot.Heard>(0)
+        let crew = rt.Crew.new()
+        for i in 0..6 {
+            match std.sys.Thread.spawn(Comer { r: r.share(), id: "$i", n: n.clone() }, rt.named("comer"), { move c => come(move c) }) {
+                .Ok(t) => crew.keep(move t)
+                .Err(e) => come(rt.arg_of(move e))
+            }
+        }
+        rt.Crew.end(move crew)
+        // Who left last waited for its end.
+        assert said(t.path()) == ["start", "end"] && r.len() == 0 && temps(t.path()) == 0
+        agent.Runtimes.release(move r)
+        assert (agent.text_of_file(t.join("said")?) ?? "").starts_with("start --headless --no-auto-update --stdio --no-auto-login ${t.path()}/bloodcode-rt-")
+
+        let r = agent.Runtimes.staying<copilot.Heard>(60_000_000_000)
+        defer agent.Runtimes.release(move r)
+        assert fill(r, n, ["a"]) == 1 && temps(t.path()) == 1
+        r.hurt("b")
+        assert fill(r, n, ["a", "b"]) == 2
+        r.end()
+        assert r.len() == 0 && temps(t.path()) == 0
+        assert said(t.path()) == ["start", "end", "start", "start", "end", "end"]
+        r.healed("b")
+        let .Ok(l) = try place(r, "a", n) else { assert false; return }
+        let answer = try l.client.call("die", serde.none(), .Some(10_000_000_000))
+        let over = l.is_over()
+        assert !l.is_alone()
+        agent.Lease.leave(move l)
+        assert over && answer.is_err()
+        assert fill(r, n, ["a"]) == 1
+        r.kill()
+        assert temps(t.path()) == 0
+
+        let idle = agent.Runtimes.staying<copilot.Heard>(200_000_000)
+        defer agent.Runtimes.release(move idle)
+        assert fill(idle, n, ["a"]) == 1
+        assert idle.len() == 1
+        assert fill(idle, n, ["b"]) == 1
+        let until = std.sys.Clock.now() + 5_000_000_000
+        while idle.len() > 0 && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+        assert idle.len() == 0 && temps(t.path()) == 0
+
+        // What is wrong with one is said, and nothing of it stays.
+        let at = t.join("copilot-runtime")?
+        std.sys.Fs.remove(at)?
+        let n = needs_of(t.path(), at)
+        assert trouble(n) == "The Copilot runtime at $at can't be started: No such file or directory (os error 2). Run `bloodcode setup` again."
+        let _ = program(t.path(), "echo oh >&2; exit 3")?
+        assert trouble(n) == "The Copilot runtime doesn't answer: it ended at once (exit status: 3), and logs/runtime.log says why. Run `bloodcode setup` to install the matching one."
+        assert agent.text_of_file(t.join("home/logs/runtime.log")?) == .Some("oh\n")
+        // Also where something of it holds the pipe, or it only closes its output, it is said soon.
+        for script in ["sleep 40 & exit 3", "exec >&-; sleep 40"] {
+            let _ = program(t.path(), script)?
+            let from = std.sys.Clock.now()
+            assert trouble(n).contains("at once")
+            assert std.sys.Clock.now() - from < 15_000_000_000
+        }
+        let _ = program(t.path(), "kill -9 $$$$")?
+        assert trouble(n).contains("it ended at once (signal: 9 (SIGKILL))")
+        let _ = program(t.path(), "exec >/dev/null; sleep 5")?
+        assert trouble(n).contains("it closed its output at once")
+        assert temps(t.path()) == 0
+
+        // What the setup installed here is found in bloodcode's folder.
+        let env: Map<str, str> = Map.new()
+        let c = agent.Config.load(env)?
+        c.home = t.path().clone()
+        let ours = agent.installed_runtime(t.path())
+        assert agent.find_runtime(c, env) is .None
+        rt.make_dirs(std.path.parent(ours)?, 0o755)?
+        rt.write_into(ours, "")?
+        assert agent.find_runtime(c, env) == .Some(ours.clone())
+        }
+
+        // All who want the models at the same time get one answer from one runtime, which stays on the
+        // disk where it can't be had again.
+        {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let env: Map<str, str> = Map.new()
+        for (k, v) in [("PATH", "/usr/bin:/bin"), ("DIR", t.path()), ("TMPDIR", t.path())] { env.insert(k.clone(), v.clone()) }
+        let n = agent.Needs { program: std.path.join(t.path(), "copilot-runtime"), home: std.path.join(t.path(), "home"), env, signs_in: false }
+        rt.write_into(n.program, LISTS)?
+        rt.set_mode(n.program, 0o755)?
+        let all = agent.models.Models.new()
+        defer agent.models.Models.release(move all)
+        let mail: rt.Mail<agent.engine.Said> = rt.Mail.new()
+        defer drop_all(move mail)
+        // It is time to, and then two want it.
+        all.mind(n)
+        for who in ["a", "b"] { all.ask(n, agent.models.Asker.new(mail.sink(), who, .Core(.Sizes))) }
+        rt.write_into(std.path.join(t.path(), "go"), "")?
+        assert heard(mail) == .Ok(r#"{"models":[{"id":"one"}]}"#) && heard(mail) == .Ok(r#"{"models":[{"id":"one"}]}"#)
+        assert (agent.text_of_file(std.path.join(t.path(), "said")) ?? "") == "start\n"
+        assert !all.may_have_changed(n) && !all.is_due(n)
+        let next = agent.models.Models.new()
+        defer agent.models.Models.release(move next)
+        assert next.known(n) is .Some(_) && agent.models.read(n.home)[0].who == "ann@here"
+        // Nobody can ask any more once it is over, and all is through by then.
+        all.end()
+        all.ask(n, agent.models.Asker.new(mail.sink(), "a", .Core(.Sizes)))
+        assert heard(mail) == .Err("It is over")
+        for e in std.sys.Fs.list(t.path())? { assert !e.name.starts_with("bloodcode-rt-") }
+
+        // Where it can't be had again, what is known stays.
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let env: Map<str, str> = Map.new()
+        env.insert("GITHUB_TOKEN", "ann")
+        let n = agent.Needs { program: "/none", home: t.path().clone(), env, signs_in: true }
+        let key = agent.models.key_of(n)
+        agent.models.write(n.home, key, .Some(agent.models.Known { key: key.clone(), who: "ann@here", at: 1, list: r#"{"models": []}"# }))
+        let first = agent.models.Models.new()
+        defer agent.models.Models.release(move first)
+        assert first.may_have_changed(n) && first.is_due(n) && !first.is_due(n)
+        let all = agent.models.Models.new()
+        defer agent.models.Models.release(move all)
+        let mail: rt.Mail<agent.engine.Said> = rt.Mail.new()
+        defer drop_all(move mail)
+        all.ask(n, agent.models.Asker.new(mail.sink(), "me", .Core(.Sizes)))
+        let got = heard(mail)
+        assert got is .Err(why) && why.contains("bloodcode setup")
+        assert all.known(n) is .Some(_)
+        // Not again right away.
+        assert !all.is_due(n)
+        // Somebody else signs in, and the list goes, also from the file.
+        all.is_of(n, "eve@here")
+        assert all.known(n) is .None && agent.models.read(t.path()).is_empty()
+        }
+    }
+}
+/// A runtime that says hello, opens what it is asked to, and ends when it is told nothing more. It
+/// writes down that it was started and that it ended.
+priv const SCRIPT: str = r#"#!/bin/sh
+echo "start $* $TMPDIR" >> "$DIR/said"
+say() { printf 'Content-Length: %s\r\n\r\n%s' "${#1}" "$1"; }
+# `head` of a Mac reads more than it is to give.
+take() { if [ -d /System/Library ]; then perl -e '$n = shift; while ($n > 0) { $r = sysread(STDIN, $b, $n) or last; $n -= $r; syswrite(STDOUT, $b); }' "$1"; else head -c "$1"; fi; }
+HELLO
+while read -r h; do
+  read -r _; n=${h#*: }; body=$(take "${n%?}")
+  id=${body#*\"id\":}; id=${id%%,*}
+  case $body in
+    *'"method":"die"'*) exit 3;;
+    *'"method":"connect"'*) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":4}}";;
+    *) say "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"success\":true}}";;
+  esac
+done
+echo end >> "$DIR/said"
+"#
+
+/// Puts one there that does this before it says hello.
+priv fn program(dir: str, first: str) -> str needs { rt.Disk } fails { std.sys.IoError } {
+    let at = std.path.join(dir, "copilot-runtime")
+    rt.write_into(at, SCRIPT.replace("HELLO", first))?
+    rt.set_mode(at, 0o755)?
+    at
+}
+
+priv fn needs_of(dir: str, at: str) -> agent.Needs {
+    let env: Map<str, str> = Map.new()
+    env.insert("PATH", "/usr/bin:/bin")
+    env.insert("DIR", dir.clone())
+    env.insert("TMPDIR", dir.clone())
+    env.insert("TERM", "xterm")
+    agent.Needs { program: at.clone(), home: std.path.join(dir, "home"), env, signs_in: false }
+}
+
+priv fn said(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for l in text.lines(agent.text_of_file(std.path.join(dir, "said")) ?? "") { out.push((text.split_once(l, " ") ?? (l, "")).0.to_owned()) }
+    out
+}
+
+/// Of the folders for what is temporary.
+priv fn temps(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] { if e.name.starts_with("bloodcode-rt-") { n += 1 } }
+    n
+}
+
+priv fn place(r: agent.Runtimes<copilot.Heard>, id: str, n: agent.Needs) -> agent.Lease<copilot.Heard> needs { rt.World } fails { agent.Why } { r.place(id, n)? }
+
+/// Takes a place for each, says how many runtimes there were with all of them, and leaves again.
+priv fn fill(r: agent.Runtimes<copilot.Heard>, n: agent.Needs, ids: Vec<str>) -> u64 needs { rt.World } {
+    let all = Vec.new_linear<agent.Lease<copilot.Heard>>()
+    for id in ids { if move (try place(r, id, n)) is .Ok(l) { all.push_linear(move l) } }
+    let count = r.len()
+    all.drain_with { move l => agent.Lease.leave(move l) }
+    count
+}
+
+priv linear struct Comer { r: agent.Runtimes<copilot.Heard>, id: str, n: agent.Needs }
+
+/// A session that comes, stays for a moment and leaves.
+priv fn come(move c: Comer) needs { rt.World } {
+    let Comer { r, id, n } = move c
+    if move (try place(r, id, n)) is .Ok(l) {
+        std.sys.Clock.sleep(std.time.millis(300))
+        agent.Lease.leave(move l)
+    }
+    agent.Runtimes.release(move r)
+}
+
+/// Why it can't be used.
+priv fn trouble(n: agent.Needs) -> str needs { rt.World } {
+    let r = agent.Runtimes.staying<copilot.Heard>(0)
+    let why = match try place(r, "a", n) { .Ok(l) => { agent.Lease.leave(move l); "" }, .Err(e) => e.text.clone() }
+    let left = r.len()
+    agent.Runtimes.release(move r)
+    if left == 0 { why } else { "$left left: $why" }
+}
+
+/// A runtime, as far as servers go: it runs the command of one that it is to start, on a pipe, and ends
+/// it by closing that. PLACE stands for its folder.
+priv const HOSTS: str = r#"echo $$ > PLACE/runtime
+while next; do
+  case $method in
+    connect) reply '{"protocolVersion":4}';;
+    session.create) s=${body#*\"sessionId\":\"}; reply "{\"sessionId\":\"${s%%\"*}\"}";;
+    session.mcp.startServer)
+      c=${body#*\"command\":\"}; a=${body#*\"args\":[\"}; n=$((n_of + 1)); n_of=$n
+      mkfifo PLACE/in$n; ${c%%\"*} ${a%%\"*} < PLACE/in$n >/dev/null 2>&1 & last=$!
+      exec 4>PLACE/in$n; reply '{}';;
+    session.tools.getCurrentMetadata) reply '{"tools":[{"name":"sums-add","mcpServerName":"sums","mcpToolName":"add","description":"Add","input_schema":{}}]}';;
+    session.mcp.listTools) reply '{"tools":[{"name":"add"}]}';;
+    session.tools.execute) reply '{"resultType":"success","textResultForLlm":"ran","binaryResultsForLlm":[]}';;
+    session.detach) if [ -n "$last" ]; then exec 4>&-; wait $last; last=; fi; reply '{"success":true}';;
+    *) reply '{"success":true}';;
+  esac
+done
+"#
+
+/// What the call gave, once it has.
+priv fn served_to(mail: rt.Mail<agent.engine.Said>, who: str) -> str needs { rt.World } {
+    let until = std.sys.Clock.now() + 20 * rt.SECOND
+    while move mail.next(.Some(until)) is .Some(m) {
+        let got = agent.engine.given_in(m, who)
+        agent.engine.Said.drop(move m)
+        if got != "" { return got }
+    }
+    "nothing came"
+}
+
+priv fn alive(pid: str) -> bool needs { rt.World } { (try std.sys.Process.kill(std.num.parse_u64(std.text.trim(pid)) ?? 0, 0)).is_ok() }
+
+/// Whether it is gone within five seconds.
+priv fn ends(pid: str) -> bool needs { rt.World } {
+    for _ in 0..500 {
+        if !alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// What is decided of servers is in agent/serving/keeper_tests.blood. Here the keeper's thread has it
+/// done with processes.
+test "a server runs once one of its tools is called, one does for two sessions, and none outlives its runtime" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let dir = t.path().clone()
+        let runtime = "$dir/runtime.sh"
+        agent.write_whole(runtime, "#!/bin/sh\n$COMMON${HOSTS.replace("PLACE", dir)}")?
+        rt.set_mode(runtime, 0o700)?
+        agent.write_whole("$dir/server.sh", "echo $$$$ >> $dir/ran\nwhile read -r line; do :; done\n")?
+        let env: Map<str, str> = Map.new()
+        for (k, v) in [("PATH", "/usr/bin:/bin"), ("TMPDIR", dir.clone()), ("COPILOT_HOME", "$dir/copilot")] { env.insert(k.clone(), v.clone()) }
+        let setup = serde.obj([("type", serde.string("local")), ("command", serde.string("sh")), ("args", serde.texts(["$dir/server.sh"]))])
+        let add = serde.obj([("name", serde.string("add")), ("call", serde.string("sums-add"))])
+        let sums = agent.Served { name: "sums", setup, runs: .Shared, file: "$dir/sums.json", tools: .Some([add]) }
+        let home = agent.serving.Home {
+            on: agent.Needs { program: runtime, home: dir.clone(), env, signs_in: false }
+            setup: agent.SessionSetup { id: "", cwd: dir.clone(), system: "x" }
+        }
+        let runtimes: agent.Runtimes<agent.engine.Said> = agent.Runtimes.staying<agent.engine.Said>(0)
+        let shared = agent.serving.Shared.new()
+        let mail = rt.Mail.new<agent.engine.Said>()
+        for who in ["a", "b"] { assert shared.tell(runtimes, agent.serving.Order.has(who, [sums.clone()], home.clone(), mail.sink())) }
+        let call: fn(str) -> agent.serving.Order = |who| agent.serving.Order.of(.Make { who: who.clone(), call: "c", wish: agent.Wish { server: "sums", tool: "add", args: .Some(serde.none()) } })
+        assert !rt.exists("$dir/ran")
+        assert shared.tell(runtimes, call("a"))
+        assert served_to(mail, "a") == "ran"
+        assert shared.tell(runtimes, call("b"))
+        assert served_to(mail, "b") == "ran"
+        let pids = text.lines(read(dir, "ran"))
+        assert pids.len() == 1 && alive(pids[0])
+
+        // It ends with the last session that has it.
+        let ch: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        assert shared.tell(runtimes, agent.serving.Order.end(["a"], .None))
+        assert shared.tell(runtimes, call("b"))
+        assert served_to(mail, "b") == "ran" && alive(pids[0])
+        assert shared.tell(runtimes, agent.serving.Order.end(["b"], .Some(ch.sink())))
+        assert ch.recv_timeout(20 * rt.SECOND) is .Ok(_)
+        assert ends(pids[0])
+
+        // The runtime is killed while one runs.
+        assert shared.tell(runtimes, agent.serving.Order.has("c", [sums.clone()], home, mail.sink()))
+        assert shared.tell(runtimes, call("c"))
+        assert served_to(mail, "c") == "ran"
+        let pids = text.lines(read(dir, "ran"))
+        assert pids.len() == 2 && alive(pids[1])
+        let host = read(dir, "runtime")
+        assert (try std.sys.Process.kill(std.num.parse_u64(std.text.trim(host)) ?? 0, 9)).is_ok()
+        assert ends(pids[1])
+
+        std.sync.Channel.release(move ch)
+        agent.serving.Shared.release(move shared)
+        for m in move rt.Mail.close(move mail) { agent.engine.Said.drop(move m) }
+        agent.Runtimes.release(move runtimes)
+    }
+}
+
+// ── Sessions that come and go ──────────────────────────────────────────────
+
+/// A runtime for many sessions at once: each that is sent something answers and is at rest.
+const MANY: str = r#"
+ev=0
+tell() { ev=$((ev+1)); say "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"id\":\"e$$-$ev\",\"type\":\"$1\",\"data\":$2}}}"; }
+while next; do
+  sid=${body#*\"sessionId\":\"}; sid=${sid%%\"*}
+  case $method in
+    connect) reply '{"protocolVersion":4}';;
+    session.create) reply "{\"sessionId\":\"$sid\"}";;
+    session.model.getCurrent) reply '{"modelId":"byok/scripted"}';;
+    session.send) reply '{"messageId":"m"}'
+      tell user.message '{"content":"go","delivery":"idle"}'
+      tell assistant.message '{"content":"Hello.","toolRequests":[]}'
+      tell session.idle '{"mode":"interactive"}';;
+    *) reply '{"success":true}';;
+  esac
+done
+"#
+
+/// What this program has: threads and programs that it started, which only Linux tells, and open files.
+@derive(Eq, Show)
+struct Holds { threads: u64, files: u64, children: Vec<str> }
+
+priv fn holds() -> Holds needs { rt.World } {
+    let children: Vec<str> = []
+    if std.os.linux() {
+        let stats: Vec<str> = []
+        for e in std.sys.Fs.list("/proc") ?? [] { stats.push(agent.text_of_file("/proc/${e.name}/stat") ?? "") }
+        children = agent.leftover.tests.children_of(stats, (std.sys.Fs.read_link("/proc/self") ?? "").clone())
+    }
+    Holds { threads: held("task"), files: held("fd"), children }
+}
+
+/// The same once nothing of it changes. A thread that was waited for may still be counted for a
+/// moment, and so may what it had open.
+priv fn steady() -> Holds needs { rt.World } {
+    let now = holds()
+    let same_for: u64 = 0
+    for _ in 0..500 {
+        if same_for >= 10 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+        let next = holds()
+        same_for = if next == now { same_for + 1 } else { 0 }
+        now = next
+    }
+    now
+}
+
+/// It again, once it is no more than `most`, or after five seconds.
+priv fn settles(most: Holds) -> Holds needs { rt.World } {
+    let now = holds()
+    for _ in 0..500 { if now == most { break }; std.sys.Clock.sleep(std.time.millis(10)); now = holds() }
+    now
+}
+
+/// Whatever is locked under there.
+priv fn locked(at: str) -> Vec<str> needs { rt.World } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(at) ?? [] {
+        let path = std.path.join(at, e.name)
+        if e.kind is .Dir { for l in locked(path) { out.push(l.clone()) } }
+        if !e.name.ends_with(".lock") { continue }
+        let f = std.sys.Fs.open(path, .Read) catch { _ => continue }
+        if (try std.sys.Fs.lock(f, .ExclusiveNonBlocking)).is_err() { out.push(path) }
+        std.sys.Fs.close_quiet(move f)
+    }
+    out
+}
+
+/// A home under `dir` in which sessions are on [[MANY]], and what one begins with.
+priv fn many_start(dir: str) -> agent.Start needs { rt.World } fails { std.sys.IoError } {
+    let runtime = std.path.join(dir, "copilot-runtime")
+    rt.write_into(runtime, "#!/bin/sh\n$COMMON$MANY")?
+    rt.set_mode(runtime, 0o755)?
+    let provider = serde.obj([("type", serde.string("openai")), ("base_url", serde.string("http://127.0.0.1:1/v1")), ("wire_api", serde.string("completions")), ("api_key_env", serde.string("SCRIPTED_KEY"))])
+    let config = serde.obj([("model", serde.string("scripted")), ("runtime", serde.string(runtime)), ("provider", provider), ("permissions", serde.string("all"))])
+    for name in ["home", "work", "tmp"] { rt.make_dirs(std.path.join(dir, name), 0o755)? }
+    rt.write_into(std.path.join(dir, "home/config.json"), serde.encode(config))?
+    rt.write_into(std.path.join(dir, "tmp/mine"), "")?
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("HOME", dir.clone()), ("BLOODCODE_HOME", std.path.join(dir, "home")), ("COPILOT_HOME", std.path.join(dir, "copilot")), ("SCRIPTED_KEY", "none"), ("PATH", "/usr/bin:/bin"), ("TMPDIR", std.path.join(dir, "tmp"))] { env.insert(k.clone(), v.clone()) }
+    agent.Start { env, cwd: std.path.join(dir, "work") }
+}
+
+/// Waits for `n` events that `fits` holds for, at most a minute.
+priv fn hear(mail: rt.Mail<agent.Report>, n: u64, fits: protocol.Event -> bool) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 60 * rt.SECOND
+    let got: u64 = 0
+    while got < n {
+        match mail.next(.Some(until)) {
+            .Some(.Happened { h, .. }) => if fits(h.event) { got += 1 }
+            .Some(_) => {}
+            .None => { assert got == n; return }
+        }
+    }
+}
+
+/// A server has sessions come and go for weeks. `docs/performance.md` says what the program may take with
+/// a hundred of them at rest, and this is its part of that.
+@timeout(ms: 180000)
+test "a hundred sessions take little at rest and leave nothing behind" {
+    provide { rt.Real } {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let start = many_start(t.path())?
+        let mail: rt.Mail<agent.Report> = rt.Mail.new()
+        defer { for _ in rt.Mail.close(move mail) {} }
+        {
+            let common = agent.Common.staying(200 * rt.MILLI)
+            let all: Vec<agent.Agent> = Vec.new_linear()
+            let before = std.perf.rss_bytes() ?? 0
+            let from = std.sys.Clock.now()
+            for i in 0..100 {
+                let a = match try agent.start(agent.Start { rests: .Some(500 * rt.MILLI), ..start.clone() }, common, mail.sink()) { .Ok(a) => move a, .Err(e) => agent.never(e.why) }
+                // Every tenth has a conversation of three thousand lines.
+                if i % 10 == 0 { for _ in 0..10 { let _ = a.command(.Shell { command: "seq 1 300", share: true }) } }
+                let _ = a.command(.Prompt { text: "hello", queue: false })
+                all.push_linear(move a)
+            }
+            hear(mail, 100) { e => e is .Idle { .. } }
+            let answered = (std.sys.Clock.now() - from) / rt.MILLI
+            // A rest ends their runtimes, which only Linux shows.
+            std.sys.Clock.sleep(std.time.millis(500))
+            for _ in 0..500 { if holds().children.is_empty() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            assert holds().children.is_empty()
+            // They stay ready for a second after that.
+            std.sys.Clock.sleep(std.time.millis(1500))
+            let took = ((std.perf.rss_bytes() ?? 0) - before) / 1024
+            let now = holds()
+            // One that slept is back at once.
+            let from = std.sys.Clock.now()
+            let _ = all[7].command(.Prompt { text: "hello", queue: false })
+            hear(mail, 1) { e => e is .Answer { .. } }
+            let back = (std.sys.Clock.now() - from) / rt.MILLI
+            if rt.Own.env().lookup("SHOW") is .Some(at) { let _ = try rt.write_into(at, "all answered after $answered ms, $took kB, ${now.threads} threads, back in $back ms\n") }
+            // A Mac counts pages that were given back until somebody else wants them, and so it tells less
+            // closely.
+            assert took < if std.os.linux() { 45_000 } else { 90_000 }
+            assert now.threads <= 110
+            assert back < 1500
+            Vec.drain_with(move all) { move a => agent.Agent.close(move a) }
+            agent.Common.end(move common)
+        }
+        // One after the other.
+        {
+            let before = steady()
+            let common = agent.Common.staying(60 * rt.SECOND)
+            let within: Option<Holds> = .None
+            for i in 0..100 {
+                // Most of them share a runtime, as those of a server do.
+                let s = if i % 20 == 0 {
+                    let own = agent.Common.new()
+                    let begun = try agent.start(start.clone(), own, mail.sink())
+                    agent.Common.release(move own)
+                    match move begun { .Ok(a) => move a, .Err(e) => agent.never(e.why) }
+                } else {
+                    match try agent.start(start.clone(), common, mail.sink()) { .Ok(a) => move a, .Err(e) => agent.never(e.why) }
+                }
+                // One changes a file.
+                if i == 1 { let _ = s.command(.Shell { command: "echo one > one", share: true }); hear(mail, 1) { e => e is .ToolEnd { .. } } }
+                match i % 5 {
+                    1 => { let _ = s.command(.Prompt { text: "hello", queue: false }); hear(mail, 1) { e => e is .Idle { .. } } }
+                    // One that is at work when it ends.
+                    2 => { let _ = s.command(.Shell { command: "sleep 30", share: false }); hear(mail, 1) { e => e is .ToolStart { .. } } }
+                    3 => { let _ = s.command(.Mcp); let _ = s.command(.Context); hear(mail, 1) { e => e is .Mcp { .. } } }
+                    _ => {}
+                }
+                agent.Agent.close(move s)
+                // From here on there is one runtime, whatever comes and goes.
+                if i == 4 { within = .Some(steady()) }
+            }
+            let after = settles(within ?? before)
+            assert within == .Some(after.clone())
+            agent.Common.end(move common)
+            // Where much else is going on the last of a runtime goes a moment later.
+            assert settles(before) == before
+            let left: Vec<str> = []
+            for e in std.sys.Fs.list(t.join("tmp")?)? { left.push(e.name.clone()) }
+            assert left == ["mine"]
+            assert locked(t.join("home")?).is_empty()
+        }
+    }
+}
+
+// ── Sessions on a stand-in runtime ─────────────────────────────────────────────────────────
+
+/// A runtime with which a whole session gets along. It writes down its number, that a server was
+/// started, which sessions were sent to or left, and what a call was given. A message is answered, but
+/// for the first with `long one` in it, which it stays at, and one with `add them`, which calls a
+/// server's tool first.
+priv const SESSIONS: str = r#"
+echo $$ >> "$DIR/started"
+tell() { say "{\"jsonrpc\":\"2.0\",\"method\":\"session.event\",\"params\":{\"sessionId\":\"$sid\",\"event\":{\"id\":\"$1\",\"type\":\"$1\",\"data\":$2}}}"; }
+answered() { tell assistant.message '{"messageId":"a","content":"Hello."}'; tell assistant.turn_end '{"turnId":"0"}'; tell session.idle '{}'; }
+schema='{"type":"object"}'
+while next; do
+  sid=${params#*\"sessionId\":\"}; sid=${sid%%\"*}
+  case $method in
+    connect) reply '{"protocolVersion":4}';;
+    session.create|session.resume) reply "{\"sessionId\":\"$sid\"}";;
+    session.send)
+      reply '{"messageId":"m"}'
+      echo "$sid" >> "$DIR/sent"
+      mkdir -p "$COPILOT_HOME/session-state/$sid"; echo '{"type":"session.start"}' >> "$COPILOT_HOME/session-state/$sid/events.jsonl"
+      tell assistant.turn_start '{"turnId":"0"}'
+      case $body in
+        *'long one'*) if [ ! -e "$DIR/at-work" ]; then : > "$DIR/at-work"; continue; fi;;
+        *'add them'*) calls=$((calls+1)); tell external_tool.requested "{\"requestId\":\"r$calls-$$\",\"toolCallId\":\"c$calls-$$\",\"toolName\":\"mcp\",\"arguments\":{\"server\":\"used\",\"tool\":\"add\",\"args\":{}}}"; continue;;
+      esac
+      answered;;
+    session.tools.handlePendingToolCall) echo "$params" >> "$DIR/given"; reply '{"success":true}'; answered;;
+    session.detach) echo "$sid" >> "$DIR/left"; reply '{"success":true}';;
+    session.mcp.startServer) echo $$ >> "$DIR/servers"; reply '{}';;
+    session.mcp.listTools) reply "{\"tools\":[{\"name\":\"add\",\"description\":\"Adds.\",\"inputSchema\":$schema}]}";;
+    session.tools.getCurrentMetadata) reply "{\"tools\":[{\"name\":\"used-add\",\"namespacedName\":\"used/add\",\"mcpServerName\":\"used\",\"mcpToolName\":\"add\",\"description\":\"Adds.\",\"input_schema\":$schema}]}";;
+    session.tools.execute) reply '{"textResultForLlm":"sum=5","binaryResultsForLlm":[],"resultType":"success","sessionLog":"sum=5"}';;
+    *) reply '{"success":true}';;
+  esac
+done
+"#
+
+/// A folder for sessions whose runtime is that one, with these settings as well.
+priv struct Stand { dir: str, env: Map<str, str> }
+
+priv fn stand(dir: str, more: str) -> Stand needs { rt.World } fails { std.sys.IoError } {
+    let env: Map<str, str> = Map.new()
+    for (k, v) in [("PATH", "/usr/bin:/bin"), ("LC_ALL", "C"), ("DIR", dir.clone()), ("TMPDIR", "$dir/tmp"), ("HOME", dir.clone()), ("BLOODCODE_HOME", "$dir/home"), ("COPILOT_HOME", "$dir/copilot"), ("KEY", "none")] { env.insert(k.clone(), v.clone()) }
+    for f in ["home", "tmp", "work/.git"] { rt.make_dirs("$dir/$f", 0o700)? }
+    let runtime = "$dir/runtime"
+    rt.write_into(runtime, "#!/bin/sh\n$COMMON$SESSIONS")?
+    rt.set_mode(runtime, 0o700)?
+    rt.write_into("$dir/home/config.json", "{\"model\":\"m\",\"runtime\":\"$runtime\",\"permissions\":\"all\",\"provider\":{\"type\":\"openai\",\"base_url\":\"http://127.0.0.1:1/v1\",\"wire_api\":\"completions\",\"api_key_env\":\"KEY\"}$more}")?
+    Stand { dir: dir.clone(), env }
+}
+
+priv fn Stand.begin(s: Stand, rests: Option<u64> = .None) -> agent.Start { agent.Start { env: s.env.clone(), cwd: "${s.dir}/work", rests } }
+
+/// A session of its own, with where it tells what happens.
+priv linear struct Open { agent: agent.Agent, mail: rt.Mail<agent.Report> }
+
+priv fn Stand.open(s: Stand, common: agent.Common, rests: Option<u64> = .None) -> Open needs { rt.World } {
+    let mail: rt.Mail<agent.Report> = rt.Mail.new()
+    match try agent.start(s.begin(rests), common, mail.sink()) {
+        .Ok(a) => Open { agent: move a, mail: move mail }
+        .Err(e) => { let _ = rt.Mail.close(move mail); agent.never(e.why) }
+    }
+}
+
+priv fn Open.say(o: Open, whole: str) { let _ = o.agent.command(.Prompt { text: whole.clone(), queue: false }) }
+
+/// Waits until it is through with its turn, in which nothing goes wrong that the user is told.
+priv fn Open.idle(o: Open) needs { rt.World } {
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while true {
+        let .Some(r) = o.mail.next(.Some(until)) else { assert "the turn never ended" == ""; return }
+        let .Happened { h, .. } = r else { continue }
+        assert !(h.event is .Error { .. })
+        if h.event is .Idle { .. } { return }
+    }
+}
+
+priv fn Open.turn(o: Open, whole: str) needs { rt.World } { o.say(whole); o.idle() }
+
+priv fn Open.close(move o: Open) needs { rt.World } {
+    let Open { agent: a, mail } = move o
+    agent.Agent.close(move a)
+    let _ = rt.Mail.close(move mail)
+}
+
+/// The numbers that this file lists.
+priv fn numbers(s: Stand, name: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for l in text.lines(agent.text_of_file("${s.dir}/$name") ?? "") { out.push((try std.num.parse_u64(l)).ok() ?? 0) }
+    out
+}
+
+priv fn lines_in(s: Stand, name: str) -> Vec<str> needs { std.sys.Fs } { [l.to_owned() for l in text.lines(agent.text_of_file("${s.dir}/$name") ?? "")] }
+
+/// The runtimes that are at work.
+priv fn at_work_of(s: Stand) -> u64 needs { rt.World } {
+    let n: u64 = 0
+    for pid in numbers(s, "started") { if (try std.sys.Process.kill(pid, 0)).is_ok() { n += 1 } }
+    n
+}
+
+priv fn soon(what: str, is: () -> bool) needs { rt.World } {
+    for _ in 0..400 { if is() { return }; std.sys.Clock.sleep(std.time.millis(50)) }
+    assert "$what never was" == ""
+}
+
+@timeout(ms: 180000)
+test "a runtime stays for a server while its session rests, and one for a single session ends with its rest" {
+    provide { rt.Real } {
+        // A server that runs with its session, or that was used, runs on while that rests, and isn't
+        // started again.
+        {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let s = stand(t.path(), ",\"mcp_servers\":{\"sums\":{\"command\":\"true\",\"runs\":\"session\"},\"used\":{\"command\":\"true\"}}")?
+        let common = agent.Common.new()
+        let o = s.open(common, .Some(100_000_000))
+        o.turn("add them")
+        let main = lines_in(s, "sent")[0].clone()
+        soon("the session's rest", { => lines_in(s, "left").contains(main) })
+        std.sys.Clock.sleep(std.time.millis(1000))
+        // That is the servers'.
+        assert at_work_of(s) == 1
+        // Each of the two has started by now, and looking at what one has may have taken a start of
+        // its own.
+        let started = numbers(s, "servers").len()
+        assert started >= 2
+        o.turn("add them again")
+        let given = lines_in(s, "given")
+        assert given.len() == 2 && given.all({ g => g.contains("sum=5") })
+        assert numbers(s, "servers").len() == started
+        Open.close(move o)
+        soon("the end of all", { => at_work_of(s) == 0 })
+        agent.Common.end(move common)
+        }
+
+        // One that was at work on a runtime that ended has the next for itself, but not for good.
+        {
+        let t = std.r#test.TempDir.new()?
+        defer t.close_quiet()
+        let s = stand(t.path(), "")?
+        let common = agent.Common.staying(60_000_000_000)
+        let o = s.open(common, .Some(300_000_000))
+        o.say("long one")
+        soon("at work", { => rt.exists("${s.dir}/at-work") })
+        let _ = try std.sys.Process.kill(numbers(s, "started")[0], 9)
+        o.idle()
+        soon("a rest", { => at_work_of(s) == 0 })
+        // With the next one it is as it was.
+        let other = s.open(common, .Some(300_000_000))
+        o.say("again")
+        other.turn("hello")
+        o.idle()
+        assert at_work_of(s) == 1
+        Open.close(move o)
+        Open.close(move other)
+        agent.Common.end(move common)
+        }
+    }
+}
