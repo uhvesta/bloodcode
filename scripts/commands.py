@@ -71,6 +71,8 @@ def sums(line):
 def canon(lines, left):
     """What of the chat's side is the same in every run: what comes by itself comes when it does."""
     lines = [sums(l) for l in lines]
+    # Where the runtime is on the machine.
+    lines = [re.sub(r'("key":"runtime","kind":"text","value":")[^"]*/copilot-runtime"', r'\1/w/copilot-runtime"', l) for l in lines]
     # How long the parts of a context are, which hang on how long the names of folders are.
     lines = [re.sub(r'(\\*",)\d+\]', r'\g<1>1]', l) for l in lines]
     lines = [re.sub(r'"(input|output|cached|input_tokens|output_tokens|tokens|before|after|chars|size)":\d+', r'"\1":1', l) for l in lines]
@@ -194,6 +196,12 @@ def checked(logs):
             print(f'== {name}, {side}: the real thing does otherwise by now')
             for line in list(difflib.unified_diff(a, b, 'recorded', 'real', n=0, lineterm=''))[:20]:
                 print(line[:400])
+            # Where in them, as one line may hold all settings.
+            for x, y in zip(a, b):
+                if x != y and len(x) > 400:
+                    at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
+                    print(f'at {at}: recorded {x[max(0, at - 120):at + 200]!r}\n      real {y[max(0, at - 120):at + 200]!r}')
+                    break
     if bad:
         print('Record them anew with scripts/commands.py, and read what changed.', file=sys.stderr)
     else:
