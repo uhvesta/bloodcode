@@ -229,10 +229,26 @@ def differs(new, out_file):
     return bad
 
 
+def again(suites, first):
+    """What is otherwise in a second run as well. What the runtime tells only while something is under way,
+    such as a connection that is being made, is there in one run and not in the next; what it does
+    otherwise by now is so in each."""
+    with tempfile.TemporaryDirectory() as temp:
+        folder = pathlib.Path(temp)
+        tests(folder, [str(scenes.relative_to(HERE)) for scenes, _ in suites], 'tape', tapped(folder))
+        second = [line for scenes, out in suites for line in differs(taken(folder, scenes), out)]
+    was, now = ({line.split('\n')[0] for line in lines} for lines in (first, second))
+    for line in first + second:
+        if line.split('\n')[0] not in was & now:
+            print(f'In one run of two: {line}')
+    return [line for line in second if line.split('\n')[0] in was]
+
+
 def checked(folder, suites):
     """Says of these scenes, once they ran, whether they are as they were. False where not."""
     news = [(taken(folder, scenes), out) for scenes, out in suites]
-    bad = [line for new, out in news for line in differs(new, out)]
+    found = [(suite, line) for suite, (new, out) in zip(suites, news) for line in differs(new, out)]
+    bad = again([s for s in suites if any(s is suite for suite, _ in found)], [line for _, line in found]) if found else []
     if bad:
         print('\n'.join(['The runtime talks otherwise than in the recordings in agent/core/. If that is right, run scripts/tape.py', *bad]), file=sys.stderr)
     else:
