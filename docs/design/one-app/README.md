@@ -55,6 +55,8 @@ Draft, Todo, Ready, In progress, Blocked, In review, Merged, Deployed, Done, Reo
 | Ready | In progress | a free agent takes it | |
 | In progress | Blocked | the agent asks a question or a permission, fails, stops, or hits a cap | |
 | Blocked | In progress | the user answers | |
+| In progress | Blocked | the agent's process died; history says so and which machine had it | |
+| Blocked | Ready | **only the user**, or the chief of staff when the user tells it | |
 | In progress | In review | the agent submits files in a pull request | |
 | In review | In progress | the user presses **Send feedback** | (P) |
 | In review | In progress | the change no longer merges with main; it goes back to its agent | (P) |
@@ -65,9 +67,9 @@ Draft, Todo, Ready, In progress, Blocked, In review, Merged, Deployed, Done, Reo
 | Merged, Deployed, Done | Reopened | user | |
 | Reopened | In progress | queued and taken like Ready | (P) |
 | any open state | Canceled | user | |
-| In progress | Ready | the agent's process died | (P) |
 
-- **Open:** the last row moves a ticket to Ready without the user, which is against "only I can move it to Ready". Default: do it, since the user had already made it Ready, and write it in history. The other choice is Blocked.
+- A dead agent's ticket is **Blocked** (the user's decision). Nothing returns it to Ready by itself.
+- **Open:** today the server takes running work up again in the same chat when it restarts. Default: keep that, since the ticket stays In progress and never moves to Ready; if it can't be taken up, it is Blocked.
 - **Open:** how Bloodcode learns that a release contains a merged ticket. Default: a release on `main` whose commits include the ticket's merge commit marks it Deployed; a repository with no releases skips the state.
 
 Only the user (or the chief on their word) makes a ticket Ready or Done. An agent can never do either. Enforce this in the server, not in the front end.
@@ -284,6 +286,7 @@ Each should be a test where the code allows, and a scene picture where it is abo
 **Queue**
 - With two Ready tickets, the higher priority is taken; equal priority, the earlier due date.
 - A ticket that requires Codex is not taken by another harness. One that waits on an unmerged ticket is not taken.
+- Kill an agent's process: its ticket is Blocked, no agent takes it, and it is Ready again only after the user says so.
 - With no cap set, nothing stops a run for time or spend. With one, the ticket goes to Blocked and says why.
 - Pause all: no new step of new work starts; each agent stops after its step; Resume goes on in the same checkout.
 
