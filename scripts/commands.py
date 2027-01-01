@@ -73,6 +73,8 @@ def canon(lines, left):
     lines = [sums(l) for l in lines]
     # Where the runtime is on the machine.
     lines = [re.sub(r'("key":"runtime","kind":"text","value":")[^"]*/copilot-runtime"', r'\1/w/copilot-runtime"', l) for l in lines]
+    # What the agent is told of the machine it is on.
+    lines = [re.sub(r'(\\+nSystem: )(macOS|Linux)(?=\\+n)', r'\1here', l) for l in lines]
     # How long the parts of a context are, which hang on how long the names of folders are.
     lines = [re.sub(r'(\\*",)\d+\]', r'\g<1>1]', l) for l in lines]
     lines = [re.sub(r'"(input|output|cached|input_tokens|output_tokens|tokens|before|after|chars|size)":\d+', r'"\1":1', l) for l in lines]
@@ -199,8 +201,9 @@ def checked(logs):
             # Where in them, as one line may hold all settings.
             for x, y in zip(a, b):
                 if x != y and len(x) > 400:
-                    at = next((i for i, (p, q) in enumerate(zip(x, y)) if p != q), min(len(x), len(y)))
-                    print(f'at {at}: recorded {x[max(0, at - 120):at + 200]!r}\n      real {y[max(0, at - 120):at + 200]!r}')
+                    words = difflib.SequenceMatcher(None, x.split(' '), y.split(' '), autojunk=False).get_opcodes()
+                    for how, i, j, k, l in [w for w in words if w[0] != 'equal'][:10]:
+                        print(f"at word {i}: recorded {' '.join(x.split(' ')[max(0, i - 8):j + 8])[:400]!r}\n      real {' '.join(y.split(' ')[max(0, k - 8):l + 8])[:400]!r}")
                     break
     if bad:
         print('Record them anew with scripts/commands.py, and read what changed.', file=sys.stderr)
