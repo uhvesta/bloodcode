@@ -3,7 +3,7 @@ Implement Bloodcode's new desktop app, end to end, from an approved design.
 Repository: https://github.com/uhvesta/bloodcode (written in Blood 0.0.25)
 Branch with the spec: design/one-app
 Spec: docs/design/one-app/README.md
-Renders: docs/design/one-app/renders/dark and renders/light (36 screens each, 1440 × 900)
+Renders: docs/design/one-app/renders/dark and renders/light (38 screens each, 1440 × 900)
 
 Before writing code:
 1. Read the whole spec, then look at every render.

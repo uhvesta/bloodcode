@@ -1,6 +1,6 @@
 # One desktop app: implementation spec
 
-The design was approved by the user on 2027-01-01 (UTC). This file says what to build. The 36 renders in [renders/dark](renders/dark) and [renders/light](renders/light) (1440 × 900) say how it looks.
+The design was approved by the user on 2027-01-01 (UTC). This file says what to build. The 38 renders in [renders/dark](renders/dark) and [renders/light](renders/light) (1440 × 900) say how it looks.
 
 **How to read it.** Text without a mark comes from the user's own requests. **(P)** marks a proposal by the designer that the user has seen in the design or brief but did not ask for in words: build it, and say so if you change it. **Open** marks a question nobody has answered; take the default given and list it in your report.
 
@@ -30,7 +30,7 @@ Rules of the look:
 Sidebar, top to bottom:
 
 1. Header: **Bloodcode**, search, new (**+**).
-2. **Chief of Staff**, **Needs you** (with a count), **Tickets**.
+2. **Chief of Staff**, **Needs you** (with a count of Blocked, Agent stopped and In review), **Tickets**.
 3. **Working** (titled **Paused** when all are paused): one row for each agent at work, with its harness and machine.
 4. **Your chats**: chats the user started, and named chats made from a review.
 
@@ -44,7 +44,10 @@ The ticket is `protocol.Intent` grown, not a new type beside it. It holds: id (`
 
 ### States
 
-Draft, Todo, Ready, In progress, Blocked, In review, Merged, Deployed, Done, Reopened, Canceled.
+Draft, Todo, Ready, In progress, Blocked, Agent stopped, In review, Merged, Deployed, Done, Reopened, Canceled.
+
+- **Blocked** means an agent has a question or needs a permission. The user answers it.
+- **Agent stopped** means no agent is running and there is nothing to answer. The checkout and the chat are kept. The user resumes it.
 
 | From | To | Who or what | |
 |---|---|---|---|
@@ -53,10 +56,12 @@ Draft, Todo, Ready, In progress, Blocked, In review, Merged, Deployed, Done, Reo
 | Todo | Draft | user | |
 | Todo | Ready | **only the user**, or the chief of staff when the user tells it | |
 | Ready | In progress | a free agent takes it | |
-| In progress | Blocked | the agent asks a question or a permission, fails, stops, or hits a cap | |
+| In progress | Blocked | the agent asks a question or a permission | |
 | Blocked | In progress | the user answers | |
-| In progress | Blocked | the agent's process died; history says so and which machine had it | |
-| Blocked | Ready | **only the user**, or the chief of staff when the user tells it | |
+| In progress, Blocked | Agent stopped | the agent's process died, or a restart can't take its chat up again; history says so and which machine had it | |
+| In progress | Agent stopped | it failed, the user pressed **Stop**, or it hit a cap | (P) |
+| Agent stopped | In progress | **only the user** presses **Resume**, or tells the chief of staff to | |
+| Agent stopped | Ready | **only the user**, to let another agent take it | (P) |
 | In progress | In review | the agent submits files in a pull request | |
 | In review | In progress | the user presses **Send feedback** | (P) |
 | In review | In progress | the change no longer merges with main; it goes back to its agent | (P) |
@@ -68,8 +73,9 @@ Draft, Todo, Ready, In progress, Blocked, In review, Merged, Deployed, Done, Reo
 | Reopened | In progress | queued and taken like Ready | (P) |
 | any open state | Canceled | user | |
 
-- A dead agent's ticket is **Blocked** (the user's decision). Nothing returns it to Ready by itself.
-- **Open:** today the server takes running work up again in the same chat when it restarts. Default: keep that, since the ticket stays In progress and never moves to Ready; if it can't be taken up, it is Blocked.
+- Nothing resumes an Agent stopped ticket, or returns it to Ready, by itself. The queue never takes it.
+- **Resume** goes on in the same checkout and chat. If the chat can't be taken up, a new run starts in that checkout with the old chat's history. It counts against `at_once` and waits for a free slot. **Resume all** only ends a pause; it resumes no stopped agent. (P)
+- **Open:** today the server takes running work up again in the same chat when it restarts. Default: keep that, since the ticket stays In progress and never moves to Ready; if it can't be taken up, it is Agent stopped.
 - **Open:** how Bloodcode learns that a release contains a merged ticket. Default: a release on `main` whose commits include the ticket's merge commit marks it Deployed; a repository with no releases skips the state.
 
 Only the user (or the chief on their word) makes a ticket Ready or Done. An agent can never do either. Enforce this in the server, not in the front end.
@@ -82,7 +88,8 @@ Only the user (or the chief on their word) makes a ticket Ready or Done. An agen
 | Todo | not a draft, `stage: Open`, not `signed` |
 | Ready | `signed: true`, `stage: Open` |
 | In progress | `stage: Working` |
-| Blocked | `stage: NeedsYou` with `Question`, `Permission`, `Stopped` or `Failed` |
+| Blocked | `stage: NeedsYou` with `Question` or `Permission` |
+| Agent stopped | `stage: NeedsYou` with `Stopped` or `Failed` |
 | In review | `stage: NeedsYou` with `SaysDone`, `AllDone` or `Review` |
 | Merged, Deployed | new |
 | Done | `stage: Done` |
@@ -105,7 +112,7 @@ Replace this with one state type that stored data migrates into, keeping what `s
 - Harnesses: Bloodcode (Copilot), Claude Code, Codex, Antigravity, OpenCode.
 - The number that work at once is limited (`at_once`, exists).
 - Each agent works in its own checkout.
-- **No time or spend cap by default.** Each is optional, per ticket or as a default in Settings. A run that hits its cap leaves the ticket Blocked. The user sees how long each has run and can **Stop** it.
+- **No time or spend cap by default.** Each is optional, per ticket or as a default in Settings. A run that hits its cap is Agent stopped. The user sees how long each has run and can **Stop** it.
 - **Pause all** starts nothing new; each agent finishes its current step, keeps its checkout and waits. **Resume all** goes on. Today's pause lets working agents finish their whole work, so stopping at a step is new. (P) for "at a step".
 - Agents write on tickets: comments, attachments, and proposed sub-tickets, which arrive as Draft.
 - **Open:** today an agent may start a part of a signed intent by itself after a second model checks it ("By agent"). That is against "only I can move it to Ready". Default: remove it; every proposed sub-ticket is a Draft.
@@ -156,7 +163,7 @@ The main chat. It knows every ticket, chat and agent. From it the user can:
 - tell a working agent something, and see that it got it, with **Take it back** and **Open chat**;
 - be walked through blocked tickets one at a time: each card has its choices as keys `1` `2` `3`, **S** skips, `⌘↵` opens the chat, `Esc` stops. The right side lists the queue of the walk (renders 3 to 5).
 
-At its right: **Needs you** (blocked and in review), then **Updates**. A click adds an item to the message as context; several can be added.
+At its right: **Needs you** (blocked, stopped and in review), then **Updates**. A click adds an item to the message as context; several can be added.
 
 ### The pane also shows things
 
@@ -186,7 +193,7 @@ Each has `renders/dark/<file>` and `renders/light/<file>`.
 | 1 | `01-chief-of-staff.png` | Status answer with links and a preview, a chat it opened, a ticket it filed with Undo, Needs you and Updates, chosen items as context |
 | 2 | `02-telling-an-agent-something.png` | Instructing and asking agents through the chief |
 | 3 to 5 | `03-…`, `04-…`, `05-blocked-walkthrough-done.png` | The walkthrough: one card at a time, the queue at the right, a summary at the end |
-| 6 | `06-needs-you.png` | Blocked first, then in review, with due dates; a permission can be allowed from the row |
+| 6 | `06-needs-you.png` | Blocked first, then in review, with due dates; a permission can be allowed from the row. Agent stopped stands between the two (render 38) |
 | 7 | `07-all-tickets.png` | Every state as a group; done states folded; Filter, Display, New ticket; columns harness, running, due |
 | 8 | `08-queue-and-pick-order.png` | In progress and Ready in the order they will be taken; Stop on a running row |
 | 9 | `09-everything-paused.png` | After Pause all |
@@ -209,6 +216,8 @@ Each has `renders/dark/<file>` and `renders/light/<file>`.
 | 34 | `34-opened-in-ycode.png` | ycode on the agent's checkout at the line. Drawn from ycode's own screenshot; ycode itself is unchanged by this design except for the gaps in section 10 |
 | 35 | `35-the-chief-of-staff-shows-a-document.png` | A Markdown file in the pane, pinned; other tabs, one new with a dot |
 | 36 | `36-the-chief-of-staff-shows-a-change.png` | A pull request's diff in the pane |
+| 37 | `37-a-ticket-whose-agent-stopped.png` | State mark (a ringed square), Open chat and **Resume**, history of the stop; the group in the list |
+| 38 | `38-needs-you-with-a-stopped-agent.png` | The stopped ticket with **Resume** on its row |
 
 ### Keys
 
@@ -241,7 +250,7 @@ Things to decide once, early: **a ticket's agent is a Bloodcode session**, and a
 
 ## 11. What is new
 
-1. The state set, who may move what, priority, required harness and model, per-ticket caps, Canceled, Reopened, Merged, Deployed.
+1. The state set, who may move what, priority, required harness and model, per-ticket caps, Canceled, Reopened, Merged, Deployed, and Agent stopped with Resume.
 2. Queue order by priority then due date.
 3. Pause at a step boundary.
 4. Sidebar, Needs you, Tickets (All, Active, Queue), ticket page with the list beside it, properties, Settings > Agents, New ticket.
@@ -286,8 +295,9 @@ Each should be a test where the code allows, and a scene picture where it is abo
 **Queue**
 - With two Ready tickets, the higher priority is taken; equal priority, the earlier due date.
 - A ticket that requires Codex is not taken by another harness. One that waits on an unmerged ticket is not taken.
-- Kill an agent's process: its ticket is Blocked, no agent takes it, and it is Ready again only after the user says so.
-- With no cap set, nothing stops a run for time or spend. With one, the ticket goes to Blocked and says why.
+- Kill an agent's process: its ticket is Agent stopped, shows in Needs you, and keeps its checkout and chat. No agent takes it. Only the user's Resume (or the chief on their message) starts it again, and an agent's attempt is refused.
+- A question or a permission makes a ticket Blocked, never Agent stopped.
+- With no cap set, nothing stops a run for time or spend. With one, the ticket goes to Agent stopped and says why.
 - Pause all: no new step of new work starts; each agent stops after its step; Resume goes on in the same checkout.
 
 **Comments and `@`**
