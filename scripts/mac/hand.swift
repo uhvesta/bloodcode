@@ -18,6 +18,8 @@
 //   build/hand PID shot FILE.png
 //   build/hand PID color X Y                        how bright the window is there, 0 to 255
 //   build/hand PID source NAME                      an input method, as com.apple.keylayout.US
+//   build/hand PID sources                          the one that is in use, and then all that are turned on
+//   build/hand PID unsource NAME                    turns one off again
 import AppKit
 import ApplicationServices
 import Carbon
@@ -163,6 +165,13 @@ case "hold":
     let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)!
     e.flags = []
     e.post(tap: .cghidEventTap)
+case "sources", "unsource":
+    let on = TISCreateInputSourceList(nil, false).takeRetainedValue() as! [TISInputSource]
+    func id(_ s: TISInputSource) -> String { Unmanaged<CFString>.fromOpaque(TISGetInputSourceProperty(s, kTISPropertyInputSourceID)).takeUnretainedValue() as String }
+    if what == "sources" {
+        print(id(TISCopyCurrentKeyboardInputSource().takeRetainedValue()))
+        for s in on { print(id(s)) }
+    } else { for s in on where id(s) == args[0] { let r = TISDisableInputSource(s); if r != noErr { print("\(id(s)) can't be turned off: \(r)") } } }
 case "source":
     let all = TISCreateInputSourceList(nil, true).takeRetainedValue() as! [TISInputSource]
     func id(_ s: TISInputSource) -> String { Unmanaged<CFString>.fromOpaque(TISGetInputSourceProperty(s, kTISPropertyInputSourceID)).takeUnretainedValue() as String }
@@ -250,7 +259,7 @@ case "said":
             let a = area(e).offsetBy(dx: -r.minX, dy: -r.minY)
             // A thing to a line, however many its words have.
             let v = name(e, kAXValueAttribute).replacingOccurrences(of: "\n", with: "\\n")
-            print(String(repeating: "  ", count: depth) + "\(name(e, kAXRoleAttribute)) \"\(label(e))\"\(v.isEmpty ? "" : " = \"\(v)\"") [\(Int(a.minX)) \(Int(a.minY)) \(Int(a.width)) \(Int(a.height))]")
+            print(String(repeating: "  ", count: depth) + "\(name(e, kAXRoleAttribute)) \"\(label(e).replacingOccurrences(of: "\n", with: "\\n"))\"\(v.isEmpty ? "" : " = \"\(v)\"") [\(Int(a.minX)) \(Int(a.minY)) \(Int(a.width)) \(Int(a.height))]")
             return false
         }
     }
@@ -265,11 +274,11 @@ case "press":
     stop("Nothing has the name \(want).")
 case "window": let r = window().1; print(Int(r.minX), Int(r.minY), Int(r.width), Int(r.height))
 case "pointer":
+    _ = NSApplication.shared
     guard let now = NSCursor.currentSystem else { stop("There is no pointer.") }
-    // A program without a window of its own gets no pictures to compare with, so they are told by where
-    // they point.
-    let known = ["arrow": NSPoint(x: 4, y: 4), "hand": NSPoint(x: 13, y: 8), "text": NSPoint(x: 4, y: 9)]
-    print(known.first { $0.value == now.hotSpot }?.key ?? "other, at \(now.hotSpot) of \(now.image.size)")
+    // They are told by where they point, which isn't the same in each macOS.
+    let known = [("arrow", NSCursor.arrow.hotSpot), ("hand", NSCursor.pointingHand.hotSpot), ("text", NSCursor.iBeam.hotSpot), ("arrow", NSPoint(x: 4, y: 4)), ("hand", NSPoint(x: 13, y: 8)), ("text", NSPoint(x: 4, y: 9))]
+    print(known.first { $0.1 == now.hotSpot }?.0 ?? "other, at \(now.hotSpot) of \(now.image.size)")
 case "shot":
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")

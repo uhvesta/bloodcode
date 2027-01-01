@@ -1,6 +1,6 @@
 # To try on a real Mac
 
-The workflow `app` goes through the window on a runner of GitHub, by [scripts/mac/try.sh](../scripts/mac/try.sh): keys, the menu bar, the pointer, the clipboard, files that are let go of, scrolling, dark and light, the full screen, a terminal, a review, `/app` and a start by the Finder. A runner has one small screen, nobody's sign-in, no hands and no ears. What is left needs a person and a Mac, and about a quarter of an hour. Each step says what should happen; whatever else does is a fault.
+The workflow `app` goes through the window on a runner of GitHub, by [scripts/mac/try.sh](../scripts/mac/try.sh): the Chief of Staff, a ticket from a draft to done, keys, the menu bar, the pointer, the clipboard, files that are let go of, dark and light, an input method, the full screen and a narrow window, a terminal, a review, `/app` and a start by the Finder. It takes the keyboard and the pointer, so it isn't for a Mac that somebody sits at: what the window does by itself is held by the scenes of `blood test desktop`, which open no window. A runner has one small screen, nobody's sign-in, no hands and no ears. What is left needs a person and a Mac, and about a quarter of an hour. Each step says what should happen; whatever else does is a fault.
 
 Get the app with `brew install --cask uhvesta/tap/bloodcode-desktop`, or from the last run of [app](https://github.com/uhvesta/bloodcode/actions/workflows/app.yml).
 

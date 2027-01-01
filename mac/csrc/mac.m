@@ -104,6 +104,21 @@ int32_t ch_mac_put(float x, float y, float w, float h) {
     return 1;
 }
 
+// The shape that the pointer has over the page. macOS 27 asks the view for it after each move, and what
+// answers for a view that doesn't say is the arrow, whatever was set before.
+static NSCursor *shape_now;
+static void shape_asked(NSView *me, SEL _cmd, NSEvent *e) { (void)me; (void)_cmd; (void)e; [shape_now ?: NSCursor.arrowCursor set]; }
+
+// Gives the pointer its shape: 0 the arrow, 1 a hand, 2 the bar of a text, 3 to drag sideways.
+void ch_mac_pointer(int32_t shape) {
+    @autoreleasepool {
+        NSCursor *c = shape == 1 ? NSCursor.pointingHandCursor : shape == 2 ? NSCursor.IBeamCursor : shape == 3 ? NSCursor.resizeLeftRightCursor : NSCursor.arrowCursor;
+        shape_now = c;
+        NSWindow *w = window_now();
+        if (w.isKeyWindow && NSPointInRect(NSEvent.mouseLocation, w.frame)) [c set];
+    }
+}
+
 void ch_mac_zoom(void) {
     NSWindow *w = window_now();
     if (w && !w.isZoomed) [w zoom:nil];
@@ -410,6 +425,7 @@ int32_t ch_mac_dress(void) {
             class_replaceMethod(c, @selector(draggingExited:), (IMP)files_away, "v@:@");
             class_replaceMethod(c, @selector(prepareForDragOperation:), (IMP)files_wanted, "B@:@");
             class_replaceMethod(c, @selector(performDragOperation:), (IMP)files_let_go, "B@:@");
+            class_replaceMethod(c, @selector(cursorUpdate:), (IMP)shape_asked, "v@:@");
             class_replaceMethod(c, @selector(interpretKeyEvents:), (IMP)keys_come, "v@:@");
             class_replaceMethod(c, @selector(accessibilityChildren), (IMP)things_there, "@@:");
             class_replaceMethod(c, @selector(accessibilityFocusedUIElement), (IMP)thing_with_keys, "@@:");
