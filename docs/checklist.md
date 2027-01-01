@@ -46,6 +46,7 @@ Each line has three marks:
 | `--deny RULE` | x | x | x |
 | `--add-dir DIR` · another folder of the work | x | x | x |
 | `--host HOST` · `user@box` or `user@box:FOLDER`, over ssh | x | x | x |
+| `--conductor SPEC` · ours alone: choose the `driver:model` powering the Conductor / Chief of Staff | x | x |  |
 | `--connect PORT\|PATH` · through a port or socket that was forwarded by hand | x | x | x |
 | `--trust` · trust the folder from now on | x | x | x |
 | `-C`, `--cd DIR` · work there | x | x | x |
@@ -101,6 +102,7 @@ Each line has three marks:
 | `storage` · ours alone: what is on this disk, by what can be done about it; `--json` | x | x |  |
 | `storage`, `clean` · ours alone, and not for an agent: takes away what comes back when it is needed, after it showed what goes and asked; `-y`, `--yes` | x | x |  |
 | `completions SHELL` · bash, zsh, fish, elvish, powershell | x | x | x |
+| `conductor` · ours alone: multi-workstream Conductor / Chief of Staff commands | x | x |  |
 
 ## Environment and files
 
@@ -121,6 +123,8 @@ Each line has three marks:
 | `BLOODCODE_NEIGHBOUR` · ours alone: another folder of the Rust app than `~/.cheaphand`, or `-` for none; the Rust app has no such thing, so there is nothing to compare | x | x |  |
 | `CHEAPHAND`, `CHEAPHAND_TOOLS`, `CHEAPHAND_EVENT` and the others for `notify_command` · the same as those that begin with `BLOODCODE`, for commands from before the program had this name | x | x | x |
 | `BLOODCODE_YCODE` · ours alone: path to the `ycode` binary (or `ycode` on `PATH`) used for IDE editing and viewing remote files | x | x |  |
+| `BLOODCODE_BIN` · ours alone: path to the `bloodcode` binary when invoking sub-processes | x | x |  |
+| `BLOODCODE_EXTERNAL_MODELS` · ours alone: extra external harness models exposed alongside built-in providers | x | x |  |
 | `BLOODCODE_TEST_RUNTIME`, `BLOODCODE_TEST_RB`, `BLOODCODE_TEST_PROGRAMS` · for tests; nothing of the program itself reads them, so there is nothing to compare | x | x |  |
 | `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` · a sign-in, in this order, then the CLI's and that of `gh` | x | x | x |
 | `COPILOT_HOME`, `CLAUDE_CONFIG_DIR` · where the other two keep theirs | x | x | x |
@@ -246,6 +250,14 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `rewind_points` · ours alone: how long points to rewind to stay | x | x |  |
 | `archived_stay` · ours alone: whether archived chats go after a year, with a word a week before | x | x |  |
 | `copilot_list` · flag, by itself `false`. List Copilot CLI chats alongside Bloodcode chats and offer `/copilot` handoff. | x | x | x |
+| `conductor_max_depth` · ours alone: maximum workstream nesting depth for Conductor | x | x |  |
+| `conductor_drivers` · ours alone: enabled Conductor / external harness drivers | x | x |  |
+| `agent_harness` · ours alone: default harness taking Ready tickets that require nothing | x | x |  |
+| `agent_model` · ours alone: default model for the ticket harness | x | x |  |
+| `agent_time_cap` · ours alone: default time cap (minutes) per ticket run (0 means none) | x | x |  |
+| `agent_spend_cap` · ours alone: default spend cap (credits) per ticket run (0 means none) | x | x |  |
+| `harnesses_enabled` · ours alone: harnesses agents may use for tickets | x | x |  |
+| `harness_models` · ours alone: per-harness default model overrides | x | x |  |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no chat | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
 | A project's own `.bloodcode/config.json`, or `.cheaphand/config.json` · adds to the user's, but may not loosen anything | x | x | x |
@@ -270,6 +282,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | Storage · ours alone: `clean_up`, `rewind_points` and `archived_stay`, with the page of what is on the disk | x | x |  |
 | Views · ours alone: `intents`, `review_lists`, on the first page | x | x |  |
 | Intents · ours alone: `check_intents` | x | x |  |
+| Agents · ours alone: default ticket harness, model, time/spend caps, and enabled harnesses (`agent_harness`, `agent_model`, `agent_time_cap`, `agent_spend_cap`, `harnesses_enabled`, `harness_models`) | x | x |  |
 | Kinds of chats · the list of kinds: main, small, side, intent, ask and one's own | x | x | ~ |
 | A kind · its model, effort, prompt, tools, `offered`, what is really sent and its tokens | x | x | ~ |
 | A kind for some models only | x | x | ~ |
@@ -359,6 +372,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/fleet` · ours alone: all machines in one list, with what runs on each; begins chats there, connects, adds and takes off | x | x |  |
 | `/ycode [FILE[:LINE]\|diff]` · ours alone: open the project or a local/remote file (at optional line) in `ycode`, or all changes or the pull request in its review | x | x |  |
 | `/files [QUERY]` · ours alone: browse local or remote project files and open the selection in `ycode` | x | x |  |
+| `/backend [DRIVER[:MODEL]]` · ours alone: switch the chat backend harness and model on the fly | x | x |  |
 
 ## Slash commands: other names
 
@@ -783,6 +797,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `notes.change` · The same. They are kept with the session, and nobody but its clients sees them until they are sent. A text that begins … | x | x | x |
 | `notes.list` · `threads`: the comments on lines of the changes, each where its line is now. A thread has `id`, `root` (its checkout … | x | x | x |
 | `notes.send` · The same. The agent gets one message with all that wasn't sent yet, at its next step if it works. What it answers comes … | x | x | x |
+| `notes.stop` · ours alone: stops a live read-only answer on a comment thread | x | x |  |
 | `shell.close` · Ends it with all that runs in it. The same happens once no client has it open | x | x | x |
 | `shell.got` · Says how much of it was taken in. A program that writes faster waits for it, for two seconds at most | x | x | x |
 | `shell.list` · `shells`: `id`, `session`, `cwd`, and `runs`, the program in front if it isn't the shell | x | x | x |
@@ -798,6 +813,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | Event | P | T | C |
 |---|---|---|---|
 | `piped` · ours alone: context for the box of the Ask chat | x |  |  |
+| `pane_show` · ours alone: asks the desktop app to show a Markdown file, diff, image, or file in a tab beside `Now` in the Chief of Staff pane | x |  |  |
+| `cos_answer` · ours alone: streams a user-only `@cos` answer without entering the agent's session history | x |  |  |
 | `ready` · A session is open. `resumed` says its earlier messages come before this. | x | x | x |
 | `user` · A message was sent, by any client | x | x | x |
 | `delta` · A piece of the answer being written, and of the model's reasoning. | x | x | x |
@@ -918,10 +935,20 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.change: chat` · ours alone: another session belongs to it, or no longer | x | x |  |
 | `intents.change: unshow` · ours alone: takes away something that is shown | x | x |  |
 | `intents.change: out` · ours alone: an ordinary session again | x | x |  |
+| `intents.change: priority` · ours alone: sets ticket priority (`urgent`, `high`, `medium`, `low`, `none`) | x | x |  |
+| `intents.change: harness` · ours alone: sets required harness and model for a ticket | x | x |  |
+| `intents.change: caps` · ours alone: sets per-ticket time and spend caps | x | x |  |
+| `intents.change: labels` · ours alone: sets ticket labels | x | x |  |
+| `intents.change: cancel` · ours alone: moves a ticket to `Canceled` | x | x |  |
+| `intents.change: merge` · ours alone: marks a ticket `Merged` with optional merge commit | x | x |  |
+| `intents.change: deploy` · ours alone: marks a ticket `Deployed` with optional release tag | x | x |  |
+| `intents.change: state` · ours alone: transitions a ticket between allowed states (enforcing server-side actor rules) | x | x |  |
 | `notes.change: add` | x | x | x |
 | `notes.change: reply` | x | x | x |
 | `notes.change: resolve` | x | x | x |
 | `notes.change: remove` · Takes back what wasn't sent yet. | x | x | x |
+| `notes.change: edit` · ours alone: edits one of the user's own comments in place | x | x |  |
+| `notes.change: delete_comment` · ours alone: deletes one of the user's own comments | x | x |  |
 
 ## Screens in the terminal
 

@@ -488,3 +488,13 @@ All Conductor methods execute off the Hub thread and persist atomically under `$
 | `memory.list` | — | All persisted memory entries |
 | `memory.recall` | `repo`, `cwd`, `paths`, `symbol`, `goal`, `budget_chars` | Returns drift-decayed top entries within `budget_chars` (~400 tokens) plus formatted `<memory>` injection block |
 | `memory.sync` | `entries` | Deduplicated Fleet merge of remote `memory.jsonl` entries |
+| `chief.show` | `kind` (`markdown`/`diff`/`image`/`file`), `target`, `title`, `ticket_id`, `pin`, `asked` | Opens a tab beside `Now` in the Chief of Staff's right pane via `pane_show` (refuses web URLs and path traversal/symlink escapes) |
+| `notes.stop` | `session`, `id` | Stops a live read-only answer on comment thread `id` |
+
+### Unified ticket & review additions
+
+- `intents.change` accepts `priority`, `harness`, `caps`, `labels`, `cancel`, `merge`, `deploy`, and `state` (plus optional `"by"` actor checked server-side so agents cannot set `Ready` or `Done`).
+- `intents.add` accepts optional `after`, `priority`, `required_harness`, `required_model`, `time_cap_mins`, and `spend_cap_millicredits` when creating a new `Draft` ticket.
+- `notes.change` accepts `edit` (`id`, `index`, `text`) and `delete_comment` (`id`, `index`), and `Spot` includes optional `from` for inclusive multi-line ranges (`from..=line`).
+- New events: `pane_show` (`kind`, `target`, `title`, `ticket_id`, `pin`, `asked`) and `cos_answer` (`id`, `question`, `text`, `thinking`, `done` — user-only `@cos` streaming).
+- New settings under **Agents**: `agent_harness`, `agent_model`, `agent_time_cap`, `agent_spend_cap`, `harnesses_enabled`, `harness_models`.

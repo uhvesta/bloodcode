@@ -1,0 +1,488 @@
+/// Real action handlers, server event handlers (`PaneShow`, `CosAnswer`), link navigation,
+/// and migrated Conductor RPC wiring for the One-App desktop shell.
+namespace desktop
+
+/// Queries `conductor.board` across local and connected remote SSH machines.
+fn Desk.refresh_chief_board(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.one.board = protocol.BoardSnapshot {}
+    d.one.board_loading = true
+    let asked = false
+    if d.linked == .Up {
+        asked = true
+        call(mut fx, "", "conductor.board", serde.obj([]), .ChiefBoard)
+    }
+    for m in d.machines {
+        if m.state == .Up {
+            asked = true
+            call(mut fx, m.name.clone(), "conductor.board", serde.obj([]), .ChiefBoard)
+        }
+    }
+    if !asked { d.one.board_loading = false }
+}
+
+/// Persists currently pinned Chief of Staff tabs into `d.drafts` so they survive restart.
+fn Desk.sync_pinned_tabs(mut d: Desk) {
+    let pinned = d.one.pinned_tabs()
+    if d.drafts.pinned_tabs != pinned {
+        d.drafts.pinned_tabs = pinned
+        d.jotted = true
+    }
+}
+
+/// Handles `protocol.Event.PaneShow` from the server (`chief.show` / MCP tool).
+/// When `asked == false`, adds the tab with an unseen dot without stealing focus.
+fn Desk.handle_pane_show(mut d: Desk, kind_raw: str, target: str, title: str, ticket_id: str, pin: bool, asked: bool, mut fx: tca.Effect<Action, Request, Slot>) {
+    let kind: ChiefTabKind = match text.lower(kind_raw) {
+        "diff" | "pr" => .Diff
+        "image" | "img" => .Image
+        "file" => .File
+        _ => .Markdown
+    }
+    let id = "$kind_raw:$target"
+    let lbl = if title != "" { title.clone() } else if target != "" { text.folder_name(target).to_owned() } else { "Document" }
+    let tab = ChiefTab {
+        id: id.clone(),
+        kind,
+        title: lbl,
+        source: if ticket_id != "" { "From $ticket_id" } else { "From Chief of Staff" },
+        target: target.clone(),
+        ticket_id: ticket_id.clone(),
+        pinned: pin,
+        fresh: !asked,
+    }
+    d.one.open_chief_tab(move tab, asked)
+    if pin { d.sync_pinned_tabs() }
+    if kind is .Diff && !target.is_empty() && d.linked == .Up {
+        d.act(.OpenPull(target.clone()), mut fx)
+    }
+}
+
+/// Handles streaming `protocol.Event.CosAnswer` user-only answers (`@cos`) without entering agent history.
+fn Desk.handle_cos_answer(mut d: Desk, id: str, question: str, body: str, thinking: str, done: bool) {
+    if d.one.cos_exchanges.find_index({ ex => ex.id == id }) is .Some(i) {
+        let ex = d.one.cos_exchanges[i].clone()
+        if question != "" { ex.question = question.clone() }
+        ex.answer = body.clone()
+        ex.thinking = thinking.clone()
+        ex.done = done
+        d.one.cos_exchanges[i] = ex
+    } else {
+        d.one.cos_exchanges.push(CosExchange { id: id.clone(), question: question.clone(), answer: body.clone(), thinking: thinking.clone(), done })
+    }
+}
+
+/// Follows an inline Chief of Staff link (`ticket:`, `comment:`, `chat:`, `pr:`, `file:line`, `http(s)://`).
+fn Desk.follow_one_link(mut d: Desk, raw: str, mut fx: tca.Effect<Action, Request, Slot>) {
+    let target = text.trim(raw).to_owned()
+    if target.is_empty() { return }
+    if target.starts_with("https://") || target.starts_with("http://") {
+        d.plan.wishes.push(.Page(target))
+        return
+    }
+    if text.strip_prefix(target, "ticket:") is .Some(rest) {
+        d.with_one(.OpenTicket(rest.to_owned()), mut fx)
+        return
+    }
+    if text.strip_prefix(target, "comment:") is .Some(rest) {
+        if text.split_once(rest, ":") is .Some((tid, cid_s)) {
+            let cid = (try std.num.parse_u64(cid_s)).ok() ?? 0
+            d.with_one(.OpenTicketComment { ticket_id: tid.to_owned(), comment_id: cid }, mut fx)
+            return
+        }
+    }
+    if text.strip_prefix(target, "chat:") is .Some(rest) {
+        d.with_one(.OpenChat(rest.to_owned()), mut fx)
+        return
+    }
+    if text.strip_prefix(target, "pr:") is .Some(rest) {
+        d.open_pull(d.host_in_view(), rest.to_owned(), mut fx)
+        return
+    }
+    if text.strip_prefix(target, "file:") is .Some(rest) {
+        let (path, line) = text.path_and_line(rest.to_owned())
+        fx.run(.OpenYcode { talk: d.front, host: d.host_in_view(), root: d.in_view().chat.cwd.clone(), path, line })
+        return
+    }
+    if target.starts_with("BC-") {
+        for i in d.plan.all.intents {
+            if i.ticket_key() == target {
+                d.with_one(.OpenTicket(i.id.clone()), mut fx)
+                return
+            }
+        }
+    }
+}
+
+priv fn ticket_session(d: Desk, ticket_id: str) -> str {
+    if d.plan.all.of(ticket_id) is .Some(i) && !i.id.is_empty() { return i.id.clone() }
+    d.session_in_view()
+}
+
+priv fn send_ticket_change(d: Desk, id: str, change: protocol.IntentChange, mut fx: tca.Effect<Action, Request, Slot>) {
+    let params = serde.obj([("session", serde.string(id)), ("change", serde.to_value(change)), ("by", serde.string("user"))])
+    call(mut fx, "", "intents.change", params, .Tick)
+}
+
+/// Dispatches all `OneAction` variants against real `Desk` state and server RPCs.
+fn Desk.with_one(mut d: Desk, move it: OneAction, mut fx: tca.Effect<Action, Request, Slot>) {
+    match move it {
+        .Go(nav) => {
+            d.one.nav = nav
+            d.one.link_preview = .None
+            d.one.mention_query = ""
+            if nav is .Chief { d.refresh_chief_board(mut fx) }
+        }
+        .OpenTicket(id) => {
+            d.one.open_ticket_id = id.clone()
+            d.one.ticket_subtab = .Spec
+            d.one.lit_comment = .None
+            d.one.nav = .Ticket
+            d.one.status_note = ""
+            if d.plan.all.of(id) is .Some(_) {
+                call(mut fx, "", "notes.list", serde.obj([("session", serde.string(id.clone()))]), .Tick)
+            }
+        }
+        .OpenTicketFiles(id) => {
+            d.one.open_ticket_id = id.clone()
+            d.one.ticket_subtab = .Files
+            d.one.nav = .Ticket
+            if d.plan.all.of(id) is .Some(i) && !i.pulls.is_empty() {
+                d.open_pull(d.host_in_view(), i.pulls[0].name.clone(), mut fx)
+            } else {
+                d.act(.ShowChanges, mut fx)
+            }
+        }
+        .OpenTicketChat(id) => {
+            d.one.open_ticket_id = id.clone()
+            d.one.agent_chat_mode = .Chat
+            d.one.nav = .AgentChat
+            if d.plan.all.of(id) is .Some(i) {
+                let target = if !i.chats.is_empty() { i.chats[0].clone() } else { id.clone() }
+                d.go(target, "", mut fx)
+            }
+        }
+        .OpenTicketComment { ticket_id, comment_id } => {
+            d.one.open_ticket_id = ticket_id.clone()
+            d.one.ticket_subtab = .Spec
+            d.one.activity_tab = .Comments
+            d.one.lit_comment = .Some(comment_id)
+            d.one.nav = .Ticket
+        }
+        .OpenChat(id) => {
+            d.one.open_chat_id = id.clone()
+            d.one.nav = .Chat
+            d.go(id, "", mut fx)
+        }
+        .SetTicketsTab(tab) => {
+            d.one.tickets_tab = tab
+            d.one.nav = .Tickets
+        }
+        .ToggleTicketList => d.one.show_ticket_list = !d.one.show_ticket_list
+        .SetTicketSubTab(tab) => {
+            d.one.ticket_subtab = tab
+            if tab is .AgentChat && d.one.open_ticket_id != "" {
+                d.go(d.one.open_ticket_id.clone(), "", mut fx)
+            }
+        }
+        .SetActivityTab(tab) => d.one.activity_tab = tab
+        .SetAgentChatMode(mode) => {
+            d.one.agent_chat_mode = mode
+            if mode is .Terminal && d.terminal_in_view() is .None {
+                d.act(.NewTerminal, mut fx)
+            }
+        }
+        .ToggleStateFold(st) => {
+            if d.one.collapsed.contains(st) {
+                d.one.collapsed.retain({ x => x != st })
+            } else {
+                d.one.collapsed.push(st)
+            }
+        }
+        .SetFilter(q) => d.one.ticket_filter = q
+        .SelectQueue(id) => d.one.selected_queue_id = id
+        .TogglePauseAll => {
+            let next_hold = !d.plan.all.held
+            call(mut fx, "", "intents.run", serde.obj([("hold", serde.flag(next_hold))]), .Tick)
+            d.plan.all.held = next_hold
+            d.one.status_note = if next_hold { "Pausing all agents after their current step." } else { "Resumed queue." }
+        }
+        .SelectChiefTab(id) => {
+            d.one.active_chief_tab = id.clone()
+            if id != "" && d.one.chief_tabs.find_index({ t => t.id == id }) is .Some(i) {
+                d.one.chief_tabs[i].fresh = false
+            }
+        }
+        .CloseChiefTab(id) => {
+            d.one.close_chief_tab(id)
+            d.sync_pinned_tabs()
+        }
+        .TogglePinChiefTab(id) => {
+            if d.one.chief_tabs.find_index({ t => t.id == id }) is .Some(i) {
+                d.one.chief_tabs[i].pinned = !d.one.chief_tabs[i].pinned
+                d.sync_pinned_tabs()
+            }
+        }
+        .ShowInChiefPane(tab) => {
+            let pinned = tab.pinned
+            d.one.open_chief_tab(move tab, true)
+            if pinned { d.sync_pinned_tabs() }
+        }
+        .ToggleChiefContext { id, label } => {
+            if d.one.chief_context.any({ c => c.id == id }) {
+                d.one.chief_context.retain({ c => c.id != id })
+            } else {
+                d.one.chief_context.push(ChiefContext { id, label })
+            }
+        }
+        .ClearChiefContext => d.one.chief_context.clear()
+        .StartWalkthrough => {
+            let queue: Vec<str> = []
+            for i in d.plan.all.intents {
+                if !i.plain && !i.archived && i.ticket_state() is .Blocked { queue.push(i.id.clone()) }
+            }
+            d.one.walkthrough = Walkthrough { active: !queue.is_empty(), queue, index: 0, done: [] }
+            if d.one.walkthrough.active { d.one.nav = .Chief }
+        }
+        .WalkthroughAnswer { choice, text: reply } => {
+            if !d.one.walkthrough.active || d.one.walkthrough.index >= d.one.walkthrough.queue.len() { return }
+            let tid = d.one.walkthrough.queue[d.one.walkthrough.index].clone()
+            d.one.walkthrough.done.push((tid.clone(), reply.clone(), true))
+            d.one.walkthrough.index += 1
+            if d.one.walkthrough.index >= d.one.walkthrough.queue.len() { d.one.walkthrough.active = false }
+            let payload = serde.obj([("id", serde.string(tid.clone())), ("choice", serde.num(choice)), ("text", serde.string(reply))])
+            call(mut fx, "", "conductor.answer", payload, .ChiefGate)
+            if choice == 1 || choice == 2 {
+                send_ticket_change(d, tid, .State { to: .InProgress, note: "Allowed via Chief walkthrough" }, mut fx)
+            }
+        }
+        .WalkthroughSkip => {
+            if !d.one.walkthrough.active || d.one.walkthrough.index >= d.one.walkthrough.queue.len() { return }
+            let tid = d.one.walkthrough.queue[d.one.walkthrough.index].clone()
+            d.one.walkthrough.done.push((tid, "Skipped", false))
+            d.one.walkthrough.index += 1
+            if d.one.walkthrough.index >= d.one.walkthrough.queue.len() { d.one.walkthrough.active = false }
+        }
+        .StopWalkthrough => {
+            d.one.walkthrough.active = false
+        }
+        .OpenNewTicket => {
+            d.one.new_ticket = NewTicketDraft { open: true }
+        }
+        .CloseNewTicket => {
+            d.one.new_ticket.open = false
+            d.one.new_ticket.picking_harness = false
+        }
+        .SetNewTicketTitle(v) => d.one.new_ticket.title = v
+        .SetNewTicketBody(v) => d.one.new_ticket.body = v
+        .SetNewTicketPriority(pr) => d.one.new_ticket.priority = pr
+        .SetNewTicketDue(v) => d.one.new_ticket.due = v
+        .SetNewTicketAfter(v) => d.one.new_ticket.after = v
+        .SetNewTicketHarness(v) => {
+            d.one.new_ticket.required_harness = v
+            d.one.new_ticket.picking_harness = false
+        }
+        .SetNewTicketModel(v) => d.one.new_ticket.required_model = v
+        .SetNewTicketTimeCap(v) => d.one.new_ticket.time_cap_mins = v
+        .SetNewTicketSpendCap(v) => d.one.new_ticket.spend_cap_millicredits = v
+        .ToggleNewTicketHarnessPicker => d.one.new_ticket.picking_harness = !d.one.new_ticket.picking_harness
+        .SubmitNewTicket => {
+            let nt = d.one.new_ticket.clone()
+            let title = text.trim(nt.title).to_owned()
+            if title == "" { d.one.status_note = "Ticket title is required."; return }
+            let new = protocol.NewIntent {
+                title,
+                text: nt.body.clone(),
+                due: nt.due.clone(),
+                after: nt.after.clone(),
+                priority: nt.priority,
+                required_harness: nt.required_harness.clone(),
+                required_model: nt.required_model.clone(),
+                time_cap_mins: nt.time_cap_mins,
+                spend_cap_millicredits: nt.spend_cap_millicredits,
+            }
+            call(mut fx, "", "intents.add", serde.obj([("intent", serde.to_value(new))]), .Tick)
+            d.one.new_ticket = NewTicketDraft {}
+            d.one.status_note = "Created draft ticket."
+        }
+        .AllowBlocked(id) => {
+            call(mut fx, "", "conductor.answer", serde.obj([("id", serde.string(id.clone())), ("choice", serde.num(1)), ("text", serde.string("Allow once"))]), .ChiefGate)
+            send_ticket_change(d, id, .State { to: .InProgress, note: "Allowed once" }, mut fx)
+        }
+        .StopTicket(id) => {
+            call(mut fx, "", "conductor.stop", serde.obj([("id", serde.string(id.clone()))]), .ChiefGate)
+            call(mut fx, "", "intents.stop", serde.obj([("session", serde.string(id))]), .Tick)
+        }
+        .SendBackTicket(id) => {
+            send_ticket_change(d, id, .State { to: .Reopened, note: "Sent back for changes" }, mut fx)
+        }
+        .MoveTicketState { id, to } => {
+            send_ticket_change(d, id, .State { to, note: "" }, mut fx)
+        }
+        .SetTicketPriority { id, priority } => {
+            send_ticket_change(d, id, .Priority { level: priority }, mut fx)
+        }
+        .ToggleCommentEdit { thread_id, index, text: body } => {
+            d.one.comment_edit = .Some(CommentEdit { thread_id, index, text: body })
+            d.one.comment_edit_ticket = d.one.open_ticket_id.clone()
+        }
+        .CancelCommentEdit => {
+            d.one.comment_edit = .None
+            d.one.comment_edit_ticket = ""
+        }
+        .SetCommentEditText(v) => {
+            if d.one.comment_edit is .Some(ce) {
+                d.one.comment_edit = .Some(CommentEdit { text: v, ..ce })
+            }
+        }
+        .SaveCommentEdit => {
+            let .Some(ce) = d.one.comment_edit.clone() else { return }
+            let session = ticket_session(d, if d.one.comment_edit_ticket != "" { d.one.comment_edit_ticket.clone() } else { d.one.open_ticket_id.clone() })
+            let body = text.trim(ce.text).to_owned()
+            if body == "" { return }
+            let change: protocol.NoteChange = .Edit { id: ce.thread_id, index: ce.index, text: body }
+            call(mut fx, d.host_of(session), "notes.change", serde.obj([("session", serde.string(session.clone())), ("change", serde.to_value(change))]), .Noted { session, ticket: 0, send: .None })
+            d.one.comment_edit = .None
+            d.one.comment_edit_ticket = ""
+        }
+        .DeleteTicketComment { ticket_id, thread_id, index } => {
+            let session = ticket_session(d, ticket_id)
+            let prev = ""
+            if d.in_view().chat.notes.find_index({ t => t.id == thread_id }) is .Some(ti) {
+                let th = d.in_view().chat.notes[ti]
+                if index < th.said.len() { prev = th.said[index].text.clone() }
+            }
+            d.one.deleted_backup = .Some((ticket_id.clone(), thread_id, index, prev))
+            d.one.deleted_comment_note = "Comment deleted."
+            let change: protocol.NoteChange = .DeleteComment { id: thread_id, index }
+            call(mut fx, d.host_of(session), "notes.change", serde.obj([("session", serde.string(session.clone())), ("change", serde.to_value(change))]), .Noted { session, ticket: 0, send: .None })
+        }
+        .UndoDeleteComment => {
+            let .Some((ticket_id, _tid, _idx, prev)) = std.mem.replace(mut d.one.deleted_backup, .None) else {
+                d.one.deleted_comment_note = ""
+                return
+            }
+            d.one.deleted_comment_note = ""
+            if prev != "" {
+                let session = ticket_session(d, ticket_id)
+                let change: protocol.NoteChange = .Add { root: "", at: protocol.Spot { page: true }, code: "", text: prev }
+                call(mut fx, d.host_of(session), "notes.change", serde.obj([("session", serde.string(session.clone())), ("change", serde.to_value(change))]), .Noted { session, ticket: 0, send: .None })
+            }
+        }
+        .SetLinkPreview(p) => d.one.link_preview = p
+        .FollowLink(url) => d.follow_one_link(url, mut fx)
+        .ToggleAgentsDropdown(key) => {
+            d.one.agents_open_key = if d.one.agents_open_key == key { "" } else { key }
+        }
+        .SetTicketCommentDraft(v) => {
+            d.one.ticket_comment_draft = v.clone()
+            let t = text.trim_start(v)
+            d.one.mention_query = if t.starts_with("@") && !t.contains("\n") && !t.ends_with(" ") { t.to_owned() } else { "" }
+        }
+        .SubmitTicketComment => {
+            let raw = text.trim(d.one.ticket_comment_draft).to_owned()
+            if raw == "" { return }
+            let session = ticket_session(d, d.one.open_ticket_id.clone())
+            let is_ask = !(protocol.parse_mention(raw).target is .Plain)
+            let change: protocol.NoteChange = if d.one.ticket_comment_reply_to is .Some(rid) {
+                .Reply { id: rid, text: raw }
+            } else {
+                .Add { root: "", at: protocol.Spot { page: true }, code: "", text: raw }
+            }
+            let send_id: Option<u64> = if is_ask { d.one.ticket_comment_reply_to } else { .None }
+            call(mut fx, d.host_of(session), "notes.change", serde.obj([("session", serde.string(session.clone())), ("change", serde.to_value(change))]), .Noted { session, ticket: 0, send: send_id })
+            d.one.ticket_comment_draft = ""
+            d.one.ticket_comment_reply_to = .None
+            d.one.mention_query = ""
+        }
+        .StopTicketComment { session, id } => {
+            call(mut fx, d.host_of(session), "notes.stop", serde.obj([("session", serde.string(session)), ("id", serde.num(id))]), .Tick)
+        }
+        .SetAgentSetting { key, value } => {
+            d.act(.SetSetting { key, value }, mut fx)
+            d.one.agents_open_key = ""
+        }
+        .ToggleHarness(id) => {
+            let cur = text.lower(d.looks("harnesses_enabled"))
+            let all = ["claude", "codex", "copilot", "agy", "opencode"]
+            let kept: Vec<str> = []
+            for h in all {
+                let on = cur == "" || cur.contains(h)
+                let next_on = if h == id { !on } else { on }
+                if next_on { kept.push(h.clone()) }
+            }
+            d.act(.SetSetting { key: "harnesses_enabled", value: std.text.join(kept, ", ") }, mut fx)
+        }
+        .RefreshBoard => d.refresh_chief_board(mut fx)
+        .BoardLoaded { host, answer } => {
+            d.one.board_loading = false
+            if answer is .Ok(v) {
+                if (try serde.from_value<protocol.BoardSnapshot>(v)).ok() is .Some(snap) {
+                    let tagged = snap.clone()
+                    tagged.host = if host == "" { "local" } else { host }
+                    d.one.board.merge(tagged)
+                }
+            } else if answer is .Err(why) {
+                d.one.status_note = why
+            }
+        }
+        .SendOmni(msg) => {
+            if text.trim(msg) != "" {
+                call(mut fx, "", "router.send", serde.obj([("message", serde.string(msg))]), .ChiefReceipt)
+            }
+        }
+        .RouterReceipt(answer) => {
+            match move answer {
+                .Ok(v) => {
+                    if (try serde.from_value<protocol.RouteReceipt>(v)).ok() is .Some(r) {
+                        d.one.status_note = r.format_line()
+                        d.one.receipts.push(r)
+                        d.refresh_chief_board(mut fx)
+                    }
+                }
+                .Err(why) => d.one.status_note = why
+            }
+        }
+        .UndoRoute => call(mut fx, "", "router.undo", serde.obj([]), .ChiefReceipt)
+        .ChiefShowResult(answer) => {
+            if answer is .Err(why) { d.one.status_note = why }
+        }
+        .ConfigUpdated(answer) => {
+            if answer is .Ok(v) {
+                if (try serde.from_value<protocol.ConductorConfig>(v)).ok() is .Some(cfg) {
+                    d.one.board.manifest.conductor = cfg
+                }
+            } else if answer is .Err(why) {
+                d.one.status_note = why
+            }
+        }
+        .GateUpdated(answer) => {
+            match move answer {
+                .Ok(_) => { d.one.status_note = "Updated."; d.refresh_chief_board(mut fx) }
+                .Err(why) => d.one.status_note = why
+            }
+        }
+        .SyncMemory => {
+            if d.linked == .Up { call(mut fx, "", "memory.list", serde.obj([]), .ChiefMemList) }
+            for m in d.machines {
+                if m.state == .Up { call(mut fx, m.name.clone(), "memory.list", serde.obj([]), .ChiefMemList) }
+            }
+        }
+        .MemListed { host: _, answer } => {
+            if answer is .Ok(v) {
+                if (try serde.from_value<Vec<protocol.MemoryEntry>>(v)).ok() is .Some(entries) && !entries.is_empty() {
+                    let payload = serde.obj([("entries", serde.to_value(entries))])
+                    if d.linked == .Up { call(mut fx, "", "memory.sync", payload.clone(), .ChiefMemSync) }
+                    for m in d.machines {
+                        if m.state == .Up { call(mut fx, m.name.clone(), "memory.sync", payload.clone(), .ChiefMemSync) }
+                    }
+                }
+            }
+        }
+        .MemSynced(answer) => {
+            if answer is .Ok(v) {
+                let added = v.num("added")
+                d.one.status_note = if added > 0 { "Memory synced (+$added new)" } else { "Memory up to date" }
+            }
+        }
+    }
+}

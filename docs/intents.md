@@ -119,6 +119,19 @@ A pointer changes nothing in the tree. An agent gets the pointer alone, and read
 
 **A text is folded away.** Mark it and press **Compact** (Ctrl-Alt-C). One line stays, whose name is made from its first words until you write a better one. A click opens it in its place, and **Put It Back in the Text** undoes it at any time, word for word. Folds can stand in folds. The text itself is kept with the files of the chat, for every version that has the line. Agents get the page with its lines alone, and open one with `read`. An agent can only propose one, which waits like any suggestion.
 
+## Unified tickets (One App)
+
+In the One App desktop shell, an intent **is** a ticket (`BC-n`), with no second list of work:
+
+- **11 states**: `Draft`, `Todo`, `Ready`, `InProgress`, `Blocked`, `InReview`, `Reopened`, `Merged`, `Deployed`, `Done`, and `Canceled`.
+- **Who may move what** (enforced in `protocol` and `server`): only **you**, or the **Chief of Staff acting on your message**, may set `Ready` or `Done`. An agent's attempt to set `Ready` or `Done` is refused by the server. Every agent-proposed sub-ticket arrives as `Draft` and is never auto-started.
+- **Queue order**: agents pick only `Ready` and `Reopened` tickets — highest **priority** (`Urgent`, `High`, `Medium`, `Low`, `None`), then earliest **due date**, then list order. A ticket waiting on an unmerged `after` dependency or requiring a disabled harness is skipped.
+- **Caps & pause**: optional per-ticket time and spend caps stop an agent and move the ticket to `Blocked` with the reason; with no cap set, nothing stops for time or spend. **Pause all** holds new work and stops active agents after their current step while preserving their checkouts; **Resume all** continues in the same checkout.
+- **Migration**: existing `intents.json` files are migrated once into the unified ticket states and `BC-n` numbers, keeping a backup at `intents.json.before-tickets`.
+- **Comments & `@` routing**: a plain ticket comment stores context with zero model requests. Starting a comment with `@main`, `@cos`, `@new <name> @model <model>`, or `@<name>` asks a read-only chat (no edit tools, permission mode `ask`) with live answer and **Stop**. A plain reply in a review is held until **Send feedback** sends all pending replies together. An `@cos` question in an agent chat streams user-only and never reaches the agent.
+- **Multi-line review ranges**: dragging down line numbers selects a range `from..=line` preserved across GitHub, VS Code, and ycode views and passed to the agent in `place_of`.
+- **Chief of Staff pane**: links (`ticket:`, `comment:`, `chat:`, `pr:`, `file:line`, `https://`) navigate directly with hover preview; walkthrough visits each blocked ticket once (`1`/`2`/`3`, `S` skip, `Esc` end); **Updates** appear with zero model requests; Markdown files, diffs, and images open in tabs beside **Now** using the existing chat renderers, pinned tabs survive restart in `drafts`, and unasked tabs show a dot without taking focus.
+
 **Words are spoken about.** Mark them and press **Comment** (Ctrl-Alt-M), and write. The box is that of reviews: **Comment** waits until you press **Send Feedback**, which gives the agent all that you wrote in one message, and **Ask** goes to a chat of its own at once. Answers come into the thread. You resolve a thread or open it again, and the agent resolves it once it has done what you asked for. A thread stays with its words when the text around them changes. If they are gone, it stands under the page and says what they were.
 
 All of it goes where the page goes: into its versions, into a fork of the chat or one that goes on for it, to another machine and into the archive.
