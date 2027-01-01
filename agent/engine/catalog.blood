@@ -1,0 +1,176 @@
+/// Which models the installed native backends have. Each program is asked itself, so that what it
+/// learned to offer since is there without a new version of bloodcode. What they said is kept on
+/// disk, and shown until they have answered again.
+namespace agent.engine.ext
+
+/// How old the list gets before the programs are asked anew, in milliseconds.
+priv const CATALOG_OLD: u64 = 10 * 60 * 1000
+/// How long one program may take to answer.
+priv const CATALOG_WAIT: u64 = 20 * rt.SECOND
+
+/// A model as a backend names it, without the backend in front.
+@derive(serde.Json, Eq, Show)
+pub struct CatalogModel {
+    pub id: str = ""
+    pub name: str = ""
+    /// The most tokens that it holds, or 0 where the program doesn't say.
+    pub context: u64 = 0
+    pub efforts: Vec<str> = []
+    pub effort: str = ""
+}
+
+@derive(serde.Json, Eq, Show)
+pub struct CatalogPart { pub backend: str = "", pub models: Vec<CatalogModel> = [] }
+
+@derive(serde.Json, Eq, Show)
+pub struct Catalog { pub at: u64 = 0, pub parts: Vec<CatalogPart> = [] }
+
+priv const LEVELS: [str; 5] = ["low", "medium", "high", "xhigh", "max"]
+
+/// An id of Antigravity's and the level at its end: `gemini-4-neon-high` is `gemini-4-neon` at `high`.
+pub fn split_level(id: str) -> (str, str) {
+    if text.rsplit_once(id, "-") is .Some((base, last)) {
+        for l in LEVELS { if last == l && base != "" { return (base.to_owned(), l.clone()) } }
+    }
+    (id.clone(), "")
+}
+
+/// What `agy models` writes: an id and a name in each line, one line for each level of a model.
+/// The first level that it names is the one the model has by itself.
+pub fn agy_models(out: str) -> Vec<CatalogModel> {
+    let all: Vec<CatalogModel> = []
+    for l in text.lines(out) {
+        let .Some((id, name)) = text.split_once(l, "\t") else { continue }
+        let (base, level) = split_level(text.trim(id).to_owned())
+        if base == "" { continue }
+        let shown = text.trim(name).to_owned()
+        if level != "" && text.rsplit_once(shown, " (") is .Some((n, _)) { shown = n.to_owned() }
+        if all.find_index({ m => m.id == base }) is .Some(i) {
+            if level != "" && !all[i].efforts.contains(level) { all[i].efforts.push(level) }
+            continue
+        }
+        all.push(CatalogModel { id: base, name: shown, efforts: if level == "" { [] } else { [level.clone()] }, effort: level })
+    }
+    for i in 0..all.len() {
+        let has = all[i].efforts.clone()
+        all[i].efforts = [l.clone() for l in LEVELS if has.contains(l)]
+    }
+    all
+}
+
+/// What `opencode models` writes: `provider/model` in each line.
+pub fn opencode_models(out: str) -> Vec<CatalogModel> {
+    let all: Vec<CatalogModel> = []
+    for l in text.lines(out) {
+        let id = text.trim(l).to_owned()
+        if !id.contains("/") || id.contains(" ") { continue }
+        all.push(CatalogModel { id: id.clone(), name: id })
+    }
+    all
+}
+
+/// Claude's answer to `initialize`, in the line that holds it.
+pub fn claude_models(out: str) -> Vec<CatalogModel> {
+    let all: Vec<CatalogModel> = []
+    for l in text.lines(out) {
+        let .Some(v) = (try serde.decode<std.json.Value>(l.to_owned())).ok() else { continue }
+        if v.text("type") != "control_response" { continue }
+        for m in v.under("response").under("response").list("models") {
+            let id = m.text("value").to_owned()
+            if id == "" { continue }
+            let small = m.text("resolvedModel").contains("haiku-4-5")
+            all.push(CatalogModel { id, name: m.text("displayName").to_owned(), context: if small { 200_000 } else { 1_000_000 }, efforts: m.texts("supportedEffortLevels") })
+        }
+    }
+    all
+}
+
+/// Codex's answer to `model/list`.
+pub fn codex_models(v: std.json.Value) -> Vec<CatalogModel> {
+    let all: Vec<CatalogModel> = []
+    for m in v.under("result").list("data") {
+        let id = m.text("id").to_owned()
+        if id == "" || m.flag("hidden") { continue }
+        let efforts: Vec<str> = []
+        for e in m.list("supportedReasoningEfforts") { efforts.push(e.text("reasoningEffort").to_owned()) }
+        all.push(CatalogModel { id, name: m.text("displayName").to_owned(), efforts, effort: m.text("defaultReasoningEffort").to_owned() })
+    }
+    all
+}
+
+priv fn said_by(args: Vec<str>, input: str, env: Map<str, str>) -> str needs { rt.World } {
+    let p = rt.Program { args: args.clone(), input: input.clone(), env: .Some(env.clone()), limit: CATALOG_WAIT }
+    match try p.run() { .Ok(r) => r.out, .Err(_) => "" }
+}
+
+/// Codex leaves without an answer once nobody can write to it any more, so that stays open.
+priv fn ask_codex(bin: str, env: Map<str, str>) -> Vec<CatalogModel> needs { rt.World } {
+    let cmd = std.sys.argv_command([bin.clone(), "app-server", "--stdio"])
+    let vars: Vec<str> = []
+    for k in env.keys_view() { if env.get_view(k) is .Some(v) { vars.push("$k=$v") } }
+    cmd.env = .Some(vars)
+    let .Ok(child) = try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) else { return [] }
+    let ctrl = ExtCtrl.new()
+    let lines = protocol.Lines.new()
+    let until = std.sys.Clock.now() + CATALOG_WAIT
+    let out: Vec<CatalogModel> = []
+    let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"}}}\n")
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else { break }
+        let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+        if v.num("id") == 1 {
+            let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"model/list\",\"params\":{}}\n")
+        } else if v.num("id") == 2 {
+            out = codex_models(v)
+            break
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    ExtCtrl.release(move ctrl)
+    out
+}
+
+priv fn ask_backend(b: Backend, bin: str, env: Map<str, str>) -> Vec<CatalogModel> needs { rt.World } {
+    match b {
+        .Claude => claude_models(said_by(
+            [bin.clone(), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence"]
+            "{\"type\":\"control_request\",\"request_id\":\"models\",\"request\":{\"subtype\":\"initialize\"}}\n"
+            env
+        ))
+        .Codex => ask_codex(bin, env)
+        .Agy => agy_models(said_by([bin.clone(), "models"], "", env))
+        .OpenCode => opencode_models(said_by([bin.clone(), "models"], "", env))
+    }
+}
+
+priv fn catalog_path(home: str) -> str { std.path.join(home, "external-models.json") }
+
+/// What the programs said last.
+pub fn Catalog.load(home: str) -> Catalog needs { std.sys.Fs } {
+    let .Some(raw) = agent.text_of_file(catalog_path(home)) else { return Catalog {} }
+    (try serde.decode<Catalog>(raw)).ok() ?? Catalog {}
+}
+
+pub fn Catalog.is_old(c: Catalog, now: u64) -> bool { now < c.at || now - c.at > CATALOG_OLD }
+
+pub fn Catalog.of(c: Catalog, b: Backend) -> Vec<CatalogModel> {
+    for p in c.parts { if p.backend == backend_name(b) { return p.models.clone() } }
+    []
+}
+
+/// Asks each program that is installed, and keeps what they say. One that gives no answer, as
+/// without a network, keeps the models it had.
+pub fn refresh_catalog(home: str, env: Map<str, str>) -> Catalog needs { rt.World } {
+    let was = Catalog.load(home)
+    let parts: Vec<CatalogPart> = []
+    for b in BACKENDS {
+        let .Some(bin) = find_bin(backend_name(b), env.lookup("PATH") ?? "") else { continue }
+        let models = ask_backend(b, bin, env)
+        if models.is_empty() { models = was.of(b) }
+        parts.push(CatalogPart { backend: backend_name(b), models })
+    }
+    let now = Catalog { at: agent.now_ms(), parts }
+    let _ = try rt.make_dirs(home, 0o700)
+    let _ = try agent.write_whole(catalog_path(home), serde.encode(now))
+    now
+}

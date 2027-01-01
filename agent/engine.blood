@@ -489,6 +489,8 @@ pub linear enum Said {
     Serves { who: str, call: str }
     /// The models that there are, as text.
     Listed { who: str, what: agent.models.Wanted, list: Result<str, str> }
+    /// The same, once the native backends were asked for theirs too.
+    Gathered { who: str, ask: agent.Ask, list: Result<str, str> }
     /// Streaming event from an external native backend (`claude:*`, `codex:*`, `agy:*`, `opencode:*`).
     ExtEvent(protocol.Event)
     /// Completion of an external native backend turn.
@@ -518,7 +520,7 @@ fn Said.drop(move s: Said) {
         .Server { .. } => {}
         .Served { .. } => {}
         .Serves { .. } => {}
-        .Listed { .. } => {}
+        .Listed { .. } | .Gathered { .. } => {}
         .ExtEvent(_) | .ExtDone { .. } => {}
     }
 }
@@ -754,6 +756,9 @@ linear struct Engine {
     /// Persisted native session IDs & cross-backend handoff history (`external.json`).
     ext_store: agent.engine.ext.ExternalStore = agent.engine.ext.ExternalStore {}
     ext_ctrl: Option<agent.engine.ext.ExtCtrl> = .None
+    /// The `claude` that waits for the next message, and until when.
+    ext_kept: agent.engine.ext.Kept
+    ext_kept_until: Option<u64> = .None
     ext_busy: bool = false
     ext_last_user: str = ""
 }
@@ -763,15 +768,17 @@ fn Engine.new(move b: Begun, move common: agent.Common, move mail: rt.Mail<Said>
     let ext_store = agent.engine.ext.ExternalStore.load(c.home, core.session)
     Engine {
         core, c, on, env, common: move common, rests: Rests.after(rests), provider, mcp: kit.mcp.clone(), own_limit, hook_dirs, kit, origin, created, used, owed, agent: named,
-        from: std.sys.Clock.now(), mail: move mail, out: move out, crew: rt.Crew.new(), helpers: rt.Crew.new(), jobs: Vec.new_linear<Running>(), files, notes, ext_store,
+        from: std.sys.Clock.now(), mail: move mail, out: move out, crew: rt.Crew.new(), helpers: rt.Crew.new(), jobs: Vec.new_linear<Running>(), files, notes, ext_store, ext_kept: agent.engine.ext.Kept.new(),
     }
 }
 
 /// It never began.
-fn Engine.give_up(move e: Engine) {
-    let Engine { common, runtime, mail, out, crew, helpers, jobs, came, ext_ctrl, .. } = move e
+fn Engine.give_up(move e: Engine) needs { std.sys.Process } {
+    let Engine { common, runtime, mail, out, crew, helpers, jobs, came, ext_ctrl, ext_kept, .. } = move e
     if move came is .Some(m) { Said.drop(move m) }
     if move ext_ctrl is .Some(ec) { agent.engine.ext.ExtCtrl.release(move ec) }
+    ext_kept.close()
+    agent.engine.ext.Kept.release(move ext_kept)
     if move runtime is .Some(l) { let _ = agent.Lease.release(move l) }
     agent.Common.release(move common)
     for m in move rt.Mail.close(move mail) { Said.drop(move m) }
@@ -845,9 +852,11 @@ priv fn Engine.close(move e: Engine) needs { rt.World } {
     let (id, begun) = (e.core.session.clone(), e.begun)
     let out = e.out.share()
     // What the helpers still say nobody hears.
-    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, came, ext_ctrl, .. } = move e
+    let Engine { common, runtime, mail, out: own, crew, helpers, jobs, core: _, unheard, came, ext_ctrl, ext_kept, .. } = move e
     if move came is .Some(m) { Said.drop(move m) }
     if move ext_ctrl is .Some(ec) { agent.engine.ext.ExtCtrl.release(move ec) }
+    ext_kept.close()
+    agent.engine.ext.Kept.release(move ext_kept)
     Vec.drain_with(move jobs) { move j => let_go_of_job(move j) }
     let late = unheard
     for m in move rt.Mail.close(move mail) { if m is .Command(c) { late.push(c.clone()) }; Said.drop(move m) }
@@ -917,7 +926,7 @@ priv const STAYS_READY: u64 = rt.SECOND
 priv const LIGHTER: u64 = rt.SECOND
 
 /// Nothing is at work here, not even on a runtime.
-priv fn Engine.is_asleep(e: Engine) -> bool { e.runtime is .None && !e.ext_busy && !e.rests.placing && e.jobs.is_empty() && !e.file_at_work && e.rests.calls.is_empty() }
+priv fn Engine.is_asleep(e: Engine) -> bool { e.runtime is .None && !e.ext_busy && e.ext_kept_until is .None && !e.rests.placing && e.jobs.is_empty() && !e.file_at_work && e.rests.calls.is_empty() }
 
 fn Engine.begin(mut e: Engine) needs { rt.World } {
     for t in e.owed.said.clone() { e.know_images(t) }
@@ -943,7 +952,7 @@ fn Engine.run(mut e: Engine) needs { rt.World } {
         let rests = e.rests_at()
         let checks = e.checks_at()
         let first: Option<u64> = .None
-        for at in [pieces, due, late, over, warms, rests, checks] { first = sooner(first, at) }
+        for at in [pieces, due, late, over, warms, rests, checks, e.ext_kept_until] { first = sooner(first, at) }
         let quiet: Option<u64> = if e.heavy is .Some(_) { e.heavy } else if e.is_asleep() { .Some(std.sys.Clock.now() + STAYS_READY) } else { .None }
         let got = e.mail.next(sooner(first, quiet))
         let rested = false
@@ -967,6 +976,10 @@ fn Engine.run(mut e: Engine) needs { rt.World } {
                     e.rest_if_idle()
                     rested = true
                 }
+                else if passed(e.ext_kept_until, now) {
+                    e.ext_kept_until = .None
+                    e.ext_kept.clear()
+                }
                 else if passed(quiet, now) {
                     e.sleeps = first
                     e.heavy = .None
@@ -988,6 +1001,7 @@ fn Engine.wind_up(mut e: Engine) needs { rt.World } {
         ec.abort()
         agent.engine.ext.ExtCtrl.release(move ec)
     }
+    e.ext_kept.close()
     e.end_turns()
     e.stop_jobs("ended with the chat") { _ => true }
     e.finish_files()
@@ -1066,11 +1080,13 @@ fn Engine.take(mut e: Engine, move m: Said) needs { rt.World } {
         .Served { who, call, given } => e.was_served(who, call, given)
         .Serves { who, call } => e.still_serves(who, call)
         .Listed { who, what, list } => e.listed(who, what, list)
+        .Gathered { who, ask, list } => e.gathered(who, ask, list)
         .ExtEvent(ev) => e.tell(ev)
         .ExtDone { backend, native_id, user_text, answer_text, aborted, error } => {
             if std.mem.replace(mut e.ext_ctrl, .None) is .Some(ec) { agent.engine.ext.ExtCtrl.release(move ec) }
             e.ext_busy = false
             e.in_turn = false
+            if backend == "claude" { e.ext_kept_until = .Some(std.sys.Clock.now() + agent.engine.ext.CLAUDE_STAYS) }
             if native_id != "" && agent.engine.ext.parse_model("$backend:") is .Some((b, _)) {
                 e.ext_store.set_native_id(b, native_id)
             }
@@ -1254,10 +1270,11 @@ priv fn Engine.does(mut e: Engine, move c: protocol.Command) needs { rt.World } 
             }
             e.with_core { mut core, now, mut fx => core.command(c.clone(), now, mut fx) }
         }
-        .Models { .. } if e.runtime is .None => {
+        .Models { listing } if e.runtime is .None => {
             let who = e.core.session.clone()
-            let merged = agent.engine.ext.merge_models_json("{\"models\":[]}", e.env.lookup("PATH") ?? "")
-            e.post(Said.listed(who, .Core(.Models { more: false }), .Ok(merged)))
+            // Copilot's are there to be picked as well, whatever the session is on now.
+            if e.on.program != "" && !e.core.opts.own_provider { e.list_models(who, listing) }
+            else { e.listed(who, .Core(.Models { more: false }), .Ok(r#"{"models":[]}"#)) }
         }
         .Compact { focus, .. } if agent.engine.ext.is_external(e.core.model) => {
             if agent.engine.ext.parse_model(e.core.model) is .Some((b, mname)) {
@@ -1794,6 +1811,7 @@ priv fn Engine.start_again(mut e: Engine, without: Vec<str>) needs { rt.World } 
 
 priv linear struct ExtTurnJob {
     req: agent.engine.ext.TurnRequest
+    kept: agent.engine.ext.Kept
     ctrl: agent.engine.ext.ExtCtrl
     to: std.sync.Sink<Said>
 }
@@ -1814,9 +1832,8 @@ priv fn Engine.start_ext_turn(mut e: Engine, backend: agent.engine.ext.Backend, 
     let bname = agent.engine.ext.backend_name(backend)
     let handoff = e.ext_store.handoff_for(bname)
     let sys_prompt = e.core.system()
-    if e.core.word_of_aim() is .Some(aim) {
-        if sys_prompt != "" { sys_prompt.push("\n\n$aim") } else { sys_prompt = aim }
-    }
+    // It is told once, when it changes, so it goes with the message: the system prompt stays the same.
+    if !compact_only && e.core.word_of_aim() is .Some(aim) { handoff = if handoff == "" { aim } else { "$handoff\n$aim" } }
     let mcp_cfg = if backend is .Claude {
         agent.engine.ext.write_mcp_config(e.c.home, e.core.session, e.mcp, e.core.servers.off, e.env)
     } else { "" }
@@ -1840,15 +1857,15 @@ priv fn Engine.start_ext_turn(mut e: Engine, backend: agent.engine.ext.Backend, 
         permissions: e.core.permissions,
         mode: e.core.mode,
     }
-    let job = ExtTurnJob { req, ctrl: move child_ctrl, to: e.mail.sink() }
+    let job = ExtTurnJob { req, kept: e.ext_kept.share(), ctrl: move child_ctrl, to: e.mail.sink() }
     match std.sys.Thread.spawn(move job, rt.named("ext-turn"), { move j =>
-        let ExtTurnJob { req, ctrl, to } = move j
-        agent.engine.ext.run_turn(req, move ctrl, move to)
+        let ExtTurnJob { req, kept, ctrl, to } = move j
+        agent.engine.ext.run_turn(req, move kept, move ctrl, move to)
     }) {
         .Ok(t) => e.helpers.keep(move t)
         .Err(err) => {
-            let ExtTurnJob { req, ctrl, to } = rt.arg_of(move err)
-            agent.engine.ext.run_turn(req, move ctrl, move to)
+            let ExtTurnJob { req, kept, ctrl, to } = rt.arg_of(move err)
+            agent.engine.ext.run_turn(req, move kept, move ctrl, move to)
         }
     }
 }

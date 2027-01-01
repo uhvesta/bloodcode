@@ -12,7 +12,11 @@
 namespace agent.engine.ext
 
 priv const PROBE_TIMEOUT_NS: u64 = 15 * rt.SECOND
-priv const TURN_TIMEOUT_NS: u64 = 180 * rt.SECOND
+/// How long a backend may say nothing at all in a turn. The turn itself has no end: it may well work
+/// for hours, and what it runs may be quiet for a long time.
+priv const SILENCE_NS: u64 = 30 * 60 * rt.SECOND
+/// How long a `claude` that has answered waits for the next message.
+pub const CLAUDE_STAYS: u64 = 10 * 60 * rt.SECOND
 priv const PERM_TIMEOUT_NS: u64 = 300 * rt.SECOND
 priv const MAX_HISTORY_TURNS: u64 = 12
 
@@ -33,7 +37,7 @@ pub fn backend_name(b: Backend) -> str {
     }
 }
 
-/// Parses a prefixed model ID (`claude:sonnet`, `codex:gpt-5.4`, `agy:gemini-3-pro`,
+/// Parses a prefixed model ID (`claude:sonnet`, `codex:default`, `agy:gemini-4-neon`,
 /// `opencode:default`, or bare `claude`/`codex`/`agy`/`opencode`) into `(Backend, model_name)`.
 /// Plain Copilot model IDs return `.None`.
 pub fn parse_model(model_id: str) -> Option<(Backend, str)> {
@@ -62,14 +66,16 @@ pub fn parse_model(model_id: str) -> Option<(Backend, str)> {
 
 pub fn is_external(model_id: str) -> bool { parse_model(model_id) is .Some(_) }
 
-priv fn has_bin(name: str, path_env: str) -> bool needs { std.sys.Fs } {
-    if (try std.sys.Fs.exists(name)).ok() ?? false { return true }
+const BACKENDS: [Backend; 4] = [.Claude, .Codex, .Agy, .OpenCode]
+
+/// Where such a program is, by the folders of `PATH`.
+fn find_bin(name: str, path_env: str) -> Option<str> needs { std.sys.Fs } {
     for dir in std.text.split_views(path_env, ":") {
         if dir == "" { continue }
         let cand = std.path.join(dir.to_owned(), name)
-        if (try std.sys.Fs.exists(cand)).ok() ?? false { return true }
+        if (try std.sys.Fs.exists(cand)).ok() ?? false { return .Some(cand) }
     }
-    false
+    .None
 }
 
 priv fn model_entry(id: str, name: str, ctx: u64, efforts: Vec<str>, def_eff: str) -> std.json.Value {
@@ -86,32 +92,38 @@ priv fn model_entry(id: str, name: str, ctx: u64, efforts: Vec<str>, def_eff: st
     ])
 }
 
-/// Returns `ModelInfo`-compatible JSON objects for all installed native subscription backends.
-pub fn installed_models_json(path_env: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+/// What a backend is called in the list, and how it is reached.
+priv fn backend_words(b: Backend) -> (str, str) {
+    match b {
+        .Claude => ("Claude", "Plan · SDK")
+        .Codex => ("Codex", "ChatGPT Plan · app-server")
+        .Agy => ("AGY", "Plan · ACP")
+        .OpenCode => ("OpenCode", "ACP")
+    }
+}
+
+/// Returns `ModelInfo`-compatible JSON objects for all installed native subscription backends: for
+/// each first what it takes by itself, and then the models that it said it has.
+pub fn installed_models_json(path_env: str, all: Catalog) -> Vec<std.json.Value> needs { std.sys.Fs } {
     let out: Vec<std.json.Value> = []
-    if has_bin("claude", path_env) {
-        out.push(model_entry("claude:sonnet", "Claude Sonnet (Plan · SDK)", 200_000, ["low", "medium", "high", "max"], "medium"))
-        out.push(model_entry("claude:opus", "Claude Opus (Plan · SDK)", 200_000, ["low", "medium", "high", "max"], "high"))
-        out.push(model_entry("claude:haiku", "Claude Haiku (Plan · SDK)", 200_000, ["low", "medium", "high"], "low"))
-    }
-    if has_bin("codex", path_env) {
-        out.push(model_entry("codex:default", "Codex Default (ChatGPT Plan · app-server)", 400_000, ["low", "medium", "high"], "medium"))
-        out.push(model_entry("codex:gpt-5.4", "Codex GPT-5.4 (Plan · app-server)", 400_000, ["low", "medium", "high"], "medium"))
-        out.push(model_entry("codex:gpt-5.4-mini", "Codex GPT-5.4 Mini (Plan · app-server)", 400_000, ["low", "medium", "high"], "low"))
-    }
-    if has_bin("agy", path_env) {
-        out.push(model_entry("agy:gemini-3-pro", "AGY Gemini 3 Pro (Plan · ACP)", 1_000_000, ["low", "medium", "high"], "medium"))
-        out.push(model_entry("agy:gemini-3-flash", "AGY Gemini 3 Flash (Plan · ACP)", 1_000_000, ["low", "medium", "high"], "low"))
-    }
-    if has_bin("opencode", path_env) {
-        out.push(model_entry("opencode:default", "OpenCode (ACP)", 200_000, [], ""))
+    for b in BACKENDS {
+        let name = backend_name(b)
+        if find_bin(name, path_env) is .None { continue }
+        let (shown, how) = backend_words(b)
+        let models = all.of(b)
+        // Without one of its own, the model that it takes by itself is still there to be picked.
+        if models.find_index({ m => m.id == "default" }) is .None { out.push(model_entry("$name:default", "$shown Default ($how)", 0, [], "")) }
+        for m in models {
+            // Claude's own names don't say whose they are, and Antigravity has some of the same.
+            out.push(model_entry("$name:${m.id}", "$shown ${m.name} ($how)", m.context, m.efforts, m.effort))
+        }
     }
     out
 }
 
 /// Appends installed native subscription backend models into a `models.list` JSON payload.
-pub fn merge_models_json(raw_list: str, path_env: str) -> str needs { std.sys.Fs } {
-    let extra = installed_models_json(path_env)
+pub fn merge_models_json(raw_list: str, path_env: str, all: Catalog) -> str needs { std.sys.Fs } {
+    let extra = installed_models_json(path_env, all)
     if extra.is_empty() { return raw_list.clone() }
     let root = (try serde.decode<std.json.Value>(raw_list)).ok() ?? serde.obj([("models", serde.list([]))])
     let models: Vec<std.json.Value> = []
@@ -395,8 +407,7 @@ priv fn read_line_within(mut child: std.sys.IoChild, mut lines: protocol.Lines, 
     let r#buf = std.bytes.Bytes.new()
     while true {
         if ctrl.is_aborted() { return .None }
-        let ready = lines.take()
-        if !ready.is_empty() { return .Some(ready[0].clone()) }
+        if lines.next() is .Some(line) { return .Some(line) }
         let now = std.sys.Clock.now()
         if now >= until { return .None }
         r#buf.clear()
@@ -419,15 +430,123 @@ priv fn finish(move to: std.sync.Sink<agent.engine.Said>, move ctrl: ExtCtrl, ba
     agent.engine.tell(move to, agent.engine.Said.ext_done(backend, native_id, user_text, answer_text, aborted, error))
 }
 
-pub fn run_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
+/// Lets go of what a turn no longer needs, and whether it was the silence that ended it.
+priv fn why_it_ended(asked: u64, now: u64, who: str) -> str {
+    if now.saturating_sub(asked) >= SILENCE_NS { "$who said nothing for ${SILENCE_NS / (60 * rt.SECOND)} minutes" } else { "$who ended before it answered" }
+}
+
+pub fn run_turn(req: TurnRequest, move kept: Kept, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
     match req.backend {
-        .Claude => run_claude_turn(req, move ctrl, move to)
-        .Codex => run_codex_turn(req, move ctrl, move to)
-        .Agy | .OpenCode => run_acp_turn(req, move ctrl, move to)
+        .Claude => {
+            run_claude_turn(req, kept, move ctrl, move to)
+            Kept.release(move kept)
+        }
+        .Codex => {
+            Kept.release(move kept)
+            run_codex_turn(req, move ctrl, move to)
+        }
+        .Agy | .OpenCode => {
+            Kept.release(move kept)
+            run_acp_turn(req, move ctrl, move to)
+        }
     }
 }
 
 // ── 1. Claude Agent SDK Bidirectional stream-json ──────────────────────────────────────────
+
+/// A `claude` that answered and waits for the next message. Starting one takes longer than a short
+/// answer does, and what it runs in the background goes on.
+pub linear struct LiveClaude {
+    priv child: std.sys.IoChild
+    priv lines: protocol.Lines
+    /// What it was started with, and the conversation it is in.
+    priv key: str
+    priv sid: str
+}
+
+priv linear struct KeptState { live: Option<LiveClaude> = .None, over: bool = false }
+
+/// Where a session keeps it between two turns. Shares are the same place.
+pub linear struct Kept { priv inner: std.sync.Shared<std.sync.Mutex<KeptState>> }
+
+pub fn Kept.new() -> Kept { Kept { inner: std.sync.Shared.new_mutex(KeptState {}) } }
+
+pub fn Kept.share(k: Kept) -> Kept { Kept { inner: k.inner.share() } }
+
+priv fn LiveClaude.end(move c: LiveClaude) needs { std.sys.Process } {
+    let LiveClaude { child, .. } = move c
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn Kept.take(k: Kept) -> Option<LiveClaude> { k.inner.with_mutex { mut st => std.mem.replace(mut st.live, .None) } }
+
+/// Ends the one that waits, if any.
+pub fn Kept.clear(k: Kept) needs { std.sys.Process } { if move k.take() is .Some(c) { LiveClaude.end(move c) } }
+
+/// The session ends: a turn that is still under way keeps none either.
+pub fn Kept.close(k: Kept) needs { std.sys.Process } {
+    k.inner.with_mutex { mut st => st.over = true }
+    k.clear()
+}
+
+pub fn Kept.release(move k: Kept) needs { std.sys.Process } {
+    let Kept { inner } = move k
+    std.sync.Shared.release_mutex_with(move inner) { move st =>
+        let KeptState { live, .. } = move st
+        if move live is .Some(c) { LiveClaude.end(move c) }
+    }
+}
+
+priv fn Kept.keep(k: Kept, move c: LiveClaude) needs { std.sys.Process } {
+    let one: Option<LiveClaude> = .Some(move c)
+    k.inner.with_mutex { mut st => if !st.over { std.mem.swap(mut st.live, mut one) } }
+    if move one is .Some(c) { LiveClaude.end(move c) }
+}
+
+/// What a `claude` has to be started with. One that has the same can go on.
+pub fn claude_key(req: TurnRequest, mcp: str) -> str {
+    let same = TurnRequest { backend: req.backend, model: req.model.clone(), effort: req.effort.clone(), permissions: req.permissions, mode: req.mode, mcp_config_path: req.mcp_config_path.clone() }
+    "${req.cwd}\n${std.text.join(build_claude_args(same), "\n")}\n$mcp"
+}
+
+/// The message as Claude gets it, with what it has to know besides in front.
+pub fn claude_message(req: TurnRequest) -> str {
+    if req.compact_only { return if text.trim(req.compact_focus) != "" { "/compact ${req.compact_focus}" } else { "/compact" } }
+    if req.system_extra == "" { return req.prompt.clone() }
+    "${req.system_extra}\n\n${req.prompt}"
+}
+
+/// A new id for a message. Claude says it again once it takes that message up.
+priv fn message_id(session: str) -> str needs { std.sys.Clock } {
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$session ${std.sys.Clock.wall().ns} ${std.sys.Clock.now()}")))
+    "${h[0..8]}-${h[8..12]}-4${h[13..16]}-8${h[17..20]}-${h[20..32]}"
+}
+
+priv fn start_claude(req: TurnRequest, move key: str, ctrl: ExtCtrl) -> Result<LiveClaude, str> needs { rt.World } {
+    let cmd = std.sys.argv_command(build_claude_args(req))
+    if req.cwd != "" { cmd.cwd = req.cwd.clone() }
+    let start = std.sys.Clock.now()
+    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
+        .Ok(c) => move c
+        .Err(e) => return .Err("claude SDK start failed: ${rt.io_told(e)}")
+    }
+    ctrl.set_pid(child.pid().to_u64())
+    let lines = protocol.Lines.new()
+    let sid = req.native_id.clone()
+    if (try child.write_all("{\"type\":\"control_request\",\"request_id\":\"init-1\",\"request\":{\"subtype\":\"initialize\"}}\n")).is_err() {
+        std.sys.IoChild.abort(move child)
+        return .Err("claude initialize write failed")
+    }
+    while true {
+        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
+        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) {
+            let said = v.text("session_id").to_owned()
+            if said != "" { sid = said }
+            if v.text("type") == "control_response" { break }
+        }
+    }
+    .Ok(LiveClaude { child: move child, lines, key, sid })
+}
 
 /// Builds the `claude` Agent SDK CLI arguments, using `--system-prompt` for full replacement
 /// when `req.system_prompt` is provided.
@@ -437,6 +556,7 @@ pub fn build_claude_args(req: TurnRequest) -> Vec<str> {
         "--input-format", "stream-json",
         "--output-format", "stream-json",
         "--include-partial-messages",
+        "--replay-user-messages",
         "--forward-subagent-text",
         "--permission-prompts", "host",
         "--permission-prompt-tool", "stdio",
@@ -457,77 +577,89 @@ pub fn build_claude_args(req: TurnRequest) -> Vec<str> {
     if req.model != "" { args.push("--model"); args.push(req.model.clone()) }
     if req.effort != "" { args.push("--effort"); args.push(req.effort.clone()) }
     if req.native_id != "" { args.push("--resume"); args.push(req.native_id.clone()) }
+    // What changes from message to message never goes in here: it is what the cache of the whole
+    // conversation begins with, and a conversation that is resumed keeps the one it began with, so
+    // what is new in it would be lost. [[claude_message]] has that.
     if req.system_prompt != "" {
-        let full_sys = if req.system_extra != "" { "${req.system_prompt}\n\n${req.system_extra}" } else { req.system_prompt.clone() }
         args.push("--system-prompt")
-        args.push(full_sys)
-    } else if req.system_extra != "" {
-        args.push("--append-system-prompt")
-        args.push(req.system_extra.clone())
+        args.push(req.system_prompt.clone())
     }
     if req.mcp_config_path != "" { args.push("--mcp-config"); args.push(req.mcp_config_path.clone()) }
     args
 }
 
-priv fn run_claude_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
-    let cmd = std.sys.argv_command(build_claude_args(req))
-    if req.cwd != "" { cmd.cwd = req.cwd.clone() }
-
-    let start = std.sys.Clock.now()
-    let child = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }) {
-        .Ok(c) => move c
-        .Err(e) => return finish(move to, move ctrl, "claude", req.native_id, req.prompt, "", false, "claude SDK start failed: ${rt.io_told(e)}")
+/// How a turn went on a `claude` that waited: it may have ended meanwhile, and then it is asked again
+/// on a new one.
+priv fn run_claude_turn(req: TurnRequest, kept: Kept, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
+    let mcp = if req.mcp_config_path != "" { agent.text_of_file(req.mcp_config_path) ?? "" } else { "" }
+    let key = claude_key(req, mcp)
+    if move kept.take() is .Some(c) {
+        if c.key == key && c.sid == req.native_id && req.native_id != "" {
+            ctrl.set_pid(c.child.pid().to_u64())
+            if ask_claude(req, kept, move c, ctrl, to) is .Some(e) { return finish(move to, move ctrl, "claude", e.sid, req.prompt, e.answer, e.aborted, e.error) }
+        } else { LiveClaude.end(move c) }
     }
-    ctrl.set_pid(child.pid().to_u64())
-    let lines = protocol.Lines.new()
-    let until = start + TURN_TIMEOUT_NS
-    let active_sid = req.native_id.clone()
-
-    let init_req = "{\"type\":\"control_request\",\"request_id\":\"init-1\",\"request\":{\"subtype\":\"initialize\"}}\n"
-    if (try child.write_all(init_req)).is_err() {
-        std.sys.IoChild.abort(move child)
-        return finish(move to, move ctrl, "claude", active_sid, req.prompt, "", false, "claude initialize write failed")
-    }
-    while true {
-        let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
-        if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) {
-            let sid = v.text("session_id").to_owned()
-            if sid != "" { active_sid = sid }
-            if v.text("type") == "control_response" { break }
+    match move start_claude(req, key, ctrl) {
+        .Err(why) => {
+            let aborted = ctrl.is_aborted()
+            finish(move to, move ctrl, "claude", req.native_id, req.prompt, "", aborted, if aborted { "" } else { why })
+        }
+        .Ok(c) => {
+            let e = ask_claude(req, kept, move c, ctrl, to) ?? ClaudeEnd { sid: req.native_id.clone(), aborted: ctrl.is_aborted(), error: "claude ended before it took the message" }
+            if e.aborted { e.error = "" }
+            finish(move to, move ctrl, "claude", e.sid, req.prompt, e.answer, e.aborted, e.error)
         }
     }
+}
 
-    let user_content = if req.compact_only {
-        if text.trim(req.compact_focus) != "" { "/compact ${req.compact_focus}" } else { "/compact" }
-    } else {
-        req.prompt.clone()
-    }
+priv struct ClaudeEnd { sid: str = "", answer: str = "", aborted: bool = false, error: str = "" }
+
+/// Sends the message and tells what comes of it. Nothing if `claude` ended before it took it up.
+priv fn ask_claude(req: TurnRequest, kept: Kept, move c: LiveClaude, ctrl: ExtCtrl, to: std.sync.Sink<agent.engine.Said>) -> Option<ClaudeEnd> needs { rt.World } {
+    let LiveClaude { child, lines, key, sid: active_sid } = move c
+    let id = message_id(req.session_id)
     let user_msg = serde.encode(serde.obj([
         ("type", serde.string("user")),
-        ("message", serde.obj([("role", serde.string("user")), ("content", serde.string(user_content))])),
+        ("uuid", serde.string(id.clone())),
+        ("message", serde.obj([("role", serde.string("user")), ("content", serde.string(claude_message(req)))])),
     ]))
     if (try child.write_all("$user_msg\n")).is_err() {
         std.sys.IoChild.abort(move child)
-        return finish(move to, move ctrl, "claude", active_sid, req.prompt, "", false, "claude user message write failed")
+        return .None
     }
 
     let streamed = ""
     let last_asst = ""
+    // Something that ran in the background may have woken it, so what it says before it took up this
+    // message, and the result of that, belong to no answer.
+    let taken = false
+    let in_use: u64 = 0
     while true {
-        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else {
-            let ab = ctrl.is_aborted()
+        let asked = std.sys.Clock.now()
+        let .Some(line) = read_line_within(mut child, mut lines, asked + SILENCE_NS, ctrl) else {
+            let aborted = ctrl.is_aborted()
             std.sys.IoChild.abort(move child)
-            let err = if ab { "" } else { "claude SDK turn timed out" }
-            return finish(move to, move ctrl, "claude", active_sid, req.prompt, if streamed != "" { streamed } else { last_asst }, ab, err)
+            if !taken && !aborted { return .None }
+            return .Some(ClaudeEnd { sid: active_sid, answer: if streamed != "" { streamed } else { last_asst }, aborted, error: if aborted { "" } else { why_it_ended(asked, std.sys.Clock.now(), "claude") } })
         }
         let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
         let sid = v.text("session_id").to_owned()
         if sid != "" { active_sid = sid }
         let ev_type = v.text("type").to_owned()
+        if !taken {
+            if ev_type == "user" && v.text("uuid") == id { taken = true; continue }
+            if ev_type != "control_request" { continue }
+        }
 
         if ev_type == "stream_event" {
             let ev = v.under("event")
-            if ev.text("type") == "content_block_delta" {
+            // What a helper of Claude's has in use is not what the conversation has.
+            let own = v.text("parent_tool_use_id") == ""
+            if ev.text("type") == "message_start" && own {
+                let n = claude_context(ev.under("message").under("usage"))
+                if n > 0 { in_use = n }
+            }
+            if ev.text("type") == "content_block_delta" && own {
                 let d = ev.under("delta")
                 let dt = d.text("type")
                 if dt == "text_delta" {
@@ -608,22 +740,31 @@ priv fn run_claude_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.
             let res_txt = v.text("result").to_owned()
             let final_txt = if res_txt != "" { res_txt } else if streamed != "" { streamed } else { last_asst }
             let u = v.under("usage")
-            let inp_t = u.num("input_tokens")
+            let inp_t = u.num("input_tokens") + u.num("cache_creation_input_tokens") + u.num("cache_read_input_tokens")
             let out_t = u.num("output_tokens")
-            let cache_t = u.num("cache_read_input_tokens")
             if inp_t > 0 || out_t > 0 {
-                emit(to, .Usage { context: inp_t + cache_t, limit: 200_000, compact_at: 0, input: inp_t, output: out_t, cached: cache_t, millicredits: 0, requests: 1, untold: 1 })
+                emit(to, .Usage { context: if in_use > 0 { in_use } else { inp_t }, limit: claude_window(v), compact_at: 0, input: inp_t, output: out_t, cached: u.num("cache_read_input_tokens"), millicredits: 0, requests: 1, untold: 1 })
             }
             if final_txt != "" && ok {
                 emit(to, .Answer { text: final_txt.clone() })
             }
-            std.sys.IoChild.abort(move child)
-            return finish(move to, move ctrl, "claude", active_sid, req.prompt, final_txt.clone(), false, if ok { "" } else if final_txt != "" { final_txt } else { "claude SDK error" })
+            let error = if ok { "" } else if final_txt != "" { final_txt.clone() } else { "claude SDK error" }
+            if ok { kept.keep(LiveClaude { child: move child, lines, key, sid: active_sid.clone() }) } else { std.sys.IoChild.abort(move child) }
+            return .Some(ClaudeEnd { sid: active_sid, answer: final_txt, error })
         }
     }
-    let ab = ctrl.is_aborted()
     std.sys.IoChild.abort(move child)
-    finish(move to, move ctrl, "claude", active_sid, req.prompt, streamed, ab, "")
+    .None
+}
+
+/// All that a request had in front of the model, whether it came from the cache or not.
+fn claude_context(u: std.json.Value) -> u64 { u.num("input_tokens") + u.num("cache_creation_input_tokens") + u.num("cache_read_input_tokens") }
+
+/// How much the model holds that answered, as the result says it: the largest, since small ones help.
+fn claude_window(result: std.json.Value) -> u64 {
+    let most: u64 = 0
+    for (_, m) in result.members("modelUsage") { most = std.num.max(most, m.num("contextWindow")) }
+    if most > 0 { most } else { 200_000 }
 }
 
 // ── 2. Codex app-server --stdio JSON-RPC 2.0 ───────────────────────────────────────────────
@@ -670,7 +811,6 @@ priv fn run_codex_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.S
     }
     ctrl.set_pid(child.pid().to_u64())
     let lines = protocol.Lines.new()
-    let until = start + TURN_TIMEOUT_NS
 
     let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"bloodcode\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}}\n"
     if (try child.write_all(init_req)).is_err() {
@@ -735,10 +875,11 @@ priv fn run_codex_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.S
 
     let collected = ""
     while true {
-        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else {
+        let asked = std.sys.Clock.now()
+        let .Some(line) = read_line_within(mut child, mut lines, asked + SILENCE_NS, ctrl) else {
             let ab = ctrl.is_aborted()
             std.sys.IoChild.abort(move child)
-            return finish(move to, move ctrl, "codex", active_tid, req.prompt, collected, ab, if ab { "" } else { "codex turn timed out" })
+            return finish(move to, move ctrl, "codex", active_tid, req.prompt, collected, ab, if ab { "" } else { why_it_ended(asked, std.sys.Clock.now(), "codex") })
         }
         let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
         let m = v.text("method").to_owned()
@@ -818,6 +959,14 @@ priv fn run_codex_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.S
                 let _ = try child.write_all("$resp\n")
                 emit(to, .Answered { id: pid, text: reply_s })
             }
+            "thread/tokenUsage/updated" => {
+                let u = p.under("tokenUsage")
+                let (last, all) = (u.under("last"), u.under("total"))
+                let limit = u.num("modelContextWindow")
+                if last.num("totalTokens") > 0 && limit > 0 {
+                    emit(to, .Usage { context: last.num("inputTokens"), limit, compact_at: 0, input: all.num("inputTokens"), output: all.num("outputTokens"), cached: all.num("cachedInputTokens"), millicredits: 0, requests: 1, untold: 1 })
+                }
+            }
             "turn/completed" => {
                 let turn = p.under("turn")
                 let st = text.lower(turn.text("status").to_owned())
@@ -851,6 +1000,59 @@ pub fn build_acp_args(req: TurnRequest) -> Vec<str> {
     }
 }
 
+/// What an ACP backend tells while it works.
+@derive(Eq, Show)
+pub enum AcpUpdate {
+    Said(str)
+    Thought(str)
+    Begins { id: str, tool: str, args: str }
+    Ends { id: str, ok: bool, output: str }
+    /// How much of the context is in use, and how much there is.
+    InUse { used: u64, size: u64 }
+    Other
+}
+
+pub fn acp_update(upd: std.json.Value) -> AcpUpdate {
+    match upd.text("sessionUpdate") {
+        "agent_message_chunk" => .Said(upd.under("content").text("text").to_owned())
+        // What it thinks is no part of what it answers.
+        "agent_thought_chunk" => .Thought(upd.under("content").text("text").to_owned())
+        "tool_call" => {
+            let input = upd.under("rawInput")
+            let args = input.text("command").to_owned()
+            if args == "" && !(input is .Null) { args = text.cut(serde.encode(input), 240) }
+            .Begins { id: upd.text("toolCallId").to_owned(), tool: upd.text("title").to_owned(), args }
+        }
+        "tool_call_update" => {
+            let how = upd.text("status")
+            if how != "completed" && how != "failed" { return .Other }
+            let output = ""
+            for c in upd.list("content") { output.push(c.under("content").text("text")) }
+            .Ends { id: upd.text("toolCallId").to_owned(), ok: how == "completed", output: text.cut(output, 400) }
+        }
+        "usage_update" => .InUse { used: upd.num("used"), size: upd.num("size") }
+        _ => .Other
+    }
+}
+
+/// The model and the level to ask an ACP backend for. Antigravity's ids may have the level in them.
+pub fn acp_choice(req: TurnRequest) -> (str, str) {
+    if !(req.backend is .Agy) { return (req.model.clone(), req.effort.clone()) }
+    let (base, level) = split_level(req.model)
+    (base, if req.effort != "" { req.effort.clone() } else { level })
+}
+
+/// What an ACP backend calls its option of this kind, what that is now, and whether it can be `value`.
+pub fn acp_option(options: std.json.Value, kind: str, value: str) -> (str, str, bool) {
+    for o in serde.items_of(options) {
+        if o.text("category") != kind && o.text("id") != kind { continue }
+        let has = false
+        for one in o.list("options") { if one.text("value") == value { has = true } }
+        return (o.text("id").to_owned(), o.text("currentValue").to_owned(), has)
+    }
+    (kind.clone(), "", false)
+}
+
 priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sink<agent.engine.Said>) needs { rt.World } {
     let bname = backend_name(req.backend)
     let cmd = std.sys.argv_command(build_acp_args(req))
@@ -862,7 +1064,6 @@ priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sin
     }
     ctrl.set_pid(child.pid().to_u64())
     let lines = protocol.Lines.new()
-    let until = start + TURN_TIMEOUT_NS
 
     let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{}}}\n"
     if (try child.write_all(init_req)).is_err() {
@@ -884,18 +1085,49 @@ priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sin
         ]))
     }
     let _ = try child.write_all("$sess_req\n")
+    let options: std.json.Value = .Null
     let active_sid = req.native_id.clone()
     while true {
         let .Some(line) = read_line_within(mut child, mut lines, start + PROBE_TIMEOUT_NS, ctrl) else { break }
         if (try serde.decode<std.json.Value>(line)).ok() is .Some(v) && v.num("id") == 2 {
             let sid = v.under("result").text("sessionId").to_owned()
             if sid != "" { active_sid = sid }
+            options = v.under("result").under("configOptions").clone()
             break
         }
     }
     if active_sid == "" {
         std.sys.IoChild.abort(move child)
         return finish(move to, move ctrl, bname, active_sid, req.prompt, "", false, "$bname acp returned no sessionId")
+    }
+    // The model and its level, one after the other, as the levels there are go by the model.
+    let (model, effort) = acp_choice(req)
+    for (kind, value, id) in [("model", model, 10u64), ("thought_level", effort, 11u64)] {
+        if value == "" { continue }
+        let (option, now, has) = acp_option(options, kind, value)
+        if now == value { continue }
+        if !has && kind == "thought_level" { continue }
+        let creq = serde.encode(serde.obj([
+            ("jsonrpc", serde.string("2.0")), ("id", serde.num(id)), ("method", serde.string("session/set_config_option")),
+            ("params", serde.obj([("sessionId", serde.string(active_sid.clone())), ("configId", serde.string(option)), ("value", serde.string(value.clone()))])),
+        ]))
+        let _ = try child.write_all("$creq\n")
+        let refused = "it gave no answer"
+        while true {
+            let .Some(line) = read_line_within(mut child, mut lines, std.sys.Clock.now() + PROBE_TIMEOUT_NS, ctrl) else { break }
+            let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
+            if v.num("id") != id || v.text("method") != "" { continue }
+            refused = v.under("error").text("message").to_owned()
+            if refused == "" && !(v.under("error") is .Null) { refused = "it was refused" }
+            if v.under("result").under("configOptions").is_array() { options = v.under("result").under("configOptions").clone() }
+            break
+        }
+        // Another model than the one that was picked must not answer in its place.
+        if refused != "" {
+            let ab = ctrl.is_aborted()
+            std.sys.IoChild.abort(move child)
+            return finish(move to, move ctrl, bname, active_sid, req.prompt, "", ab, if ab { "" } else { "$bname can't use $value: $refused. /model has those that it offers." })
+        }
     }
 
     let full = req.prompt.clone()
@@ -914,22 +1146,29 @@ priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sin
     ]))
     let _ = try child.write_all("$preq\n")
 
+    let in_use: (u64, u64) = (0, 0)
     let collected = ""
     while true {
-        let .Some(line) = read_line_within(mut child, mut lines, until, ctrl) else {
+        let asked = std.sys.Clock.now()
+        let .Some(line) = read_line_within(mut child, mut lines, asked + SILENCE_NS, ctrl) else {
             let ab = ctrl.is_aborted()
             std.sys.IoChild.abort(move child)
-            return finish(move to, move ctrl, bname, active_sid, req.prompt, collected, ab, if ab { "" } else { "$bname acp turn timed out" })
+            return finish(move to, move ctrl, bname, active_sid, req.prompt, collected, ab, if ab { "" } else { why_it_ended(asked, std.sys.Clock.now(), "$bname") })
         }
         let .Some(v) = (try serde.decode<std.json.Value>(line)).ok() else { continue }
         let m = v.text("method").to_owned()
         if m == "session/update" {
             let upd = v.under("params").under("update")
-            let chunk = upd.under("content").text("text").to_owned()
-            if chunk == "" { chunk = upd.text("delta").to_owned() }
-            if chunk != "" {
-                collected.push(chunk.clone())
-                emit(to, .Delta { text: chunk })
+            match acp_update(upd) {
+                .Said(chunk) => {
+                    collected.push(chunk.clone())
+                    emit(to, .Delta { text: chunk })
+                }
+                .Thought(chunk) => emit(to, .Thinking { text: chunk })
+                .Begins { id, tool, args } => emit(to, .ToolStart { id, tool, args })
+                .Ends { id, ok, output } => emit(to, .ToolEnd { id, ok, output, ms: 0 })
+                .InUse { used, size } => in_use = (used, size)
+                .Other => {}
             }
         } else if m == "session/request_permission" {
             let req_id = v.under("id")
@@ -982,6 +1221,9 @@ priv fn run_acp_turn(req: TurnRequest, move ctrl: ExtCtrl, move to: std.sync.Sin
             emit(to, .Settled { id: pid, allowed })
         } else if v.num("id") == 3 {
             let err = v.under("error").text("message").to_owned()
+            let u = v.under("result").under("usage")
+            let cached = u.num("cachedReadTokens")
+            if in_use.0 > 0 { emit(to, .Usage { context: in_use.0, limit: in_use.1, compact_at: 0, input: u.num("inputTokens") + cached, output: u.num("outputTokens"), cached, millicredits: 0, requests: 1, untold: 1 }) }
             if err == "" && collected != "" { emit(to, .Answer { text: collected.clone() }) }
             std.sys.IoChild.abort(move child)
             return finish(move to, move ctrl, bname, active_sid, req.prompt, collected, false, err)
