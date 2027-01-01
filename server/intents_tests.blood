@@ -5,3 +5,168 @@ test "only what all would meet stops all" {
     assert !server.stops_all(.Retry, false) && server.stops_all(.Retry, true)
     assert !server.stops_all(.None, true) && !server.stops_all(.Compact, true)
 }
+
+test "queue order respects priority, due date, after, and never takes Todo" {
+    let t = protocol.Intents {}
+    t.add("todo_urgent", protocol.NewIntent { title: "Todo urgent", text: "Do it" }, 1)?
+    t.change("todo_urgent", .State { to: .Todo, note: "" }, 2)?
+    t.change("todo_urgent", .Priority { level: .Urgent }, 3)?
+
+    t.add("low_soon", protocol.NewIntent { title: "Low soon", text: "Do it", due: "2027-01-02" }, 1)?
+    t.change("low_soon", .Ready { under: false }, 2)?
+    t.change("low_soon", .Priority { level: .Low }, 3)?
+
+    t.add("high_later", protocol.NewIntent { title: "High later", text: "Do it", due: "2027-02-01" }, 1)?
+    t.change("high_later", .Ready { under: false }, 2)?
+    t.change("high_later", .Priority { level: .High }, 3)?
+
+    t.add("high_sooner", protocol.NewIntent { title: "High sooner", text: "Do it", due: "2027-01-10" }, 1)?
+    t.change("high_sooner", .Ready { under: false }, 2)?
+    t.change("high_sooner", .Priority { level: .High }, 3)?
+
+    t.add("blocked_by_dep", protocol.NewIntent { title: "After high", text: "Do it" }, 1)?
+    t.change("blocked_by_dep", .Ready { under: false }, 2)?
+    t.change("blocked_by_dep", .Priority { level: .Urgent }, 3)?
+    t.change("blocked_by_dep", .After { of: "high_sooner" }, 4)?
+
+    t.add("reopened_high", protocol.NewIntent { title: "Reopened", text: "Do it", due: "2027-01-05" }, 1)?
+    t.change("reopened_high", .Ready { under: false }, 2)?
+    t.change("reopened_high", .Agree, 3)?
+    t.change("reopened_high", .Reopen, 4)?
+    t.change("reopened_high", .Priority { level: .High }, 5)?
+
+    assert t.queue_order() == ["reopened_high", "high_sooner", "high_later", "low_soon"]
+}
+
+test "harness filtering and session model mapping" {
+    let t = protocol.Intents {}
+    t.add("needs_opencode", protocol.NewIntent { title: "OC task", text: "Do it" }, 1)?
+    t.change("needs_opencode", .Ready { under: false }, 2)?
+    t.change("needs_opencode", .Priority { level: .Urgent }, 3)?
+    t.change("needs_opencode", .Harness { harness: "opencode", model: "" }, 4)?
+
+    t.add("needs_codex", protocol.NewIntent { title: "Codex task", text: "Do it" }, 1)?
+    t.change("needs_codex", .Ready { under: false }, 2)?
+    t.change("needs_codex", .Priority { level: .High }, 3)?
+    t.change("needs_codex", .Harness { harness: "codex", model: "gpt-5.4" }, 4)?
+
+    let enabled: Vec<str> = ["claude", "codex", "copilot", "agy"]
+    assert t.next_for(enabled) is .Some(i) && i.id == "needs_codex"
+    let with_oc: Vec<str> = ["claude", "codex", "opencode"]
+    assert t.next_for(with_oc) is .Some(i) && i.id == "needs_opencode"
+
+    let d = server.AgentDefaults {}
+    assert server.resolve_session_model("", "", d) == ("claude", "claude:sonnet")
+    assert server.resolve_session_model("codex", "", d) == ("codex", "codex:default")
+    assert server.resolve_session_model("codex", "gpt-5.4", d) == ("codex", "codex:gpt-5.4")
+    assert server.resolve_session_model("agy", "gemini-3-pro", d) == ("agy", "agy:gemini-3-pro")
+    assert server.resolve_session_model("opencode", "", d) == ("opencode", "opencode:default")
+    assert server.resolve_session_model("copilot", "gpt-5.4", d) == ("copilot", "gpt-5.4")
+    d.harness_models.insert("codex", "gpt-5.4-mini")
+    assert server.resolve_session_model("codex", "", d) == ("codex", "codex:gpt-5.4-mini")
+}
+
+test "agent cannot request Ready or Done and requested_state matches IntentChange" {
+    assert server.parse_ticket_state("Ready") == .Some(.Ready)
+    assert server.parse_ticket_state("done") == .Some(.Done)
+    assert server.parse_ticket_state("In review") == .Some(.InReview)
+    assert server.parse_ticket_state("in_progress") == .Some(.InProgress)
+    assert server.requested_state(.Ready { under: false }) == .Some(.Ready)
+    assert server.requested_state(.Agree) == .Some(.Done)
+    assert server.requested_state(.Draft) == .Some(.Draft)
+    assert server.requested_state(.Reopen) == .Some(.Reopened)
+    assert server.requested_state(.Cancel) == .Some(.Canceled)
+    assert server.requested_state(.Merge { commit: "abc" }) == .Some(.Merged)
+    assert server.requested_state(.Deploy { release: "v1.0" }) == .Some(.Deployed)
+    assert !protocol.can_transition(.Todo, .Ready, .Agent)
+    assert !protocol.can_transition(.InReview, .Done, .Agent)
+    assert !protocol.can_transition(.Deployed, .Done, .Agent)
+    assert !protocol.can_transition(.InProgress, .Done, .Agent)
+    assert protocol.can_transition(.InProgress, .InReview, .Agent)
+    assert protocol.can_transition(.InProgress, .Blocked, .Agent)
+    assert protocol.can_transition(.InProgress, .Ready, .System)
+}
+
+test "time and spend caps default to none and block with explicit reasons" {
+    let d = server.AgentDefaults {}
+    let i = protocol.Intent { id: "t1", started_run_at: 1000, spent_millicredits: 500_000 }
+    assert server.cap_reason(i, d, 1000 + 3_600_000) is .None
+
+    // Ticket-level time cap (5 min)
+    i.time_cap_mins = 5
+    assert server.cap_reason(i, d, 1000 + 4 * 60_000) is .None
+    assert server.cap_reason(i, d, 1000 + 5 * 60_000) == .Some("Time cap reached (5 min)")
+
+    // Global default time cap when ticket has 0
+    i.time_cap_mins = 0
+    d.time_cap_mins = 10
+    assert server.cap_reason(i, d, 1000 + 10 * 60_000) == .Some("Time cap reached (10 min)")
+
+    // Accumulated ran_ms across pause/resume counts toward cap
+    i.ran_ms = 6 * 60_000
+    assert server.cap_reason(i, d, 1000 + 4 * 60_000) == .Some("Time cap reached (10 min)")
+
+    // Spend cap: ticket override and global default
+    d.time_cap_mins = 0
+    i.ran_ms = 0
+    i.spend_cap_millicredits = 500_000
+    assert server.cap_reason(i, d, 2000) == .Some("Spend cap reached")
+    i.spend_cap_millicredits = 0
+    d.spend_cap_millicredits = 600_000
+    assert server.cap_reason(i, d, 2000) is .None
+    d.spend_cap_millicredits = 500_000
+    assert server.cap_reason(i, d, 2000) == .Some("Spend cap reached")
+}
+
+test "pause all moves working ticket to Ready while keeping checkout and resume picks it up" {
+    let t = protocol.Intents {}
+    t.add("w1", protocol.NewIntent { title: "Work item", text: "Do it" }, 1)?
+    t.change("w1", .Ready { under: false }, 2)?
+    t.transition("w1", .InProgress, .System, "started", 3)?
+    if t.find("w1") is .Some(at) {
+        t.intents[at].checkout = "/tmp/bc-worktree-w1"
+        t.intents[at].started_run_at = 1000
+    }
+    // Pause all via System transition InProgress -> Ready
+    t.transition("w1", .Ready, .System, server.PAUSED_BY_USER, 4000)?
+    t.run = false
+    t.held = true
+    t.paused = server.PAUSED_BY_USER
+    assert t.next_for(["claude"]) is .None
+    let w = t.of("w1") ?? protocol.Intent {}
+    assert w.ticket_state() == .Ready && w.checkout == "/tmp/bc-worktree-w1"
+
+    // Resume all re-enables queue pick for the exact same ticket & checkout
+    t.run = true
+    t.held = false
+    t.paused = ""
+    let next = t.next_for(["claude"]) ?? protocol.Intent {}
+    assert next.id == "w1" && next.checkout == "/tmp/bc-worktree-w1"
+}
+
+@timeout(ms: 180000)
+test "server refuses agent Ready/Done and keeps proposed sub-tickets as Draft" {
+    provide { rt.Real } {
+        let s = script([])
+            .when("Title: Parent", [
+                progress(r#"{"part": {"title": "Sub", "intent": "Done when: Sub works"}}"#),
+                says("Done proposing."),
+            ])
+        let .Some(r) = rig(s) else { return }
+        let f = r.front()
+        let id = f.is_set("Parent", "")
+        assert f.tree().of(id) is .Some(i) && i.number > 0
+        // Client claiming by=agent cannot move ticket to Ready or Done.
+        let bad_ready = serde.obj([("session", serde.string(id)), ("by", serde.string("agent")), ("change", serde.to_value(protocol.IntentChange.Ready { under: false }))])
+        assert f.no("intents.change", bad_ready).contains("Only the user")
+        let bad_done = serde.obj([("session", serde.string(id)), ("by", serde.string("agent")), ("change", serde.to_value(protocol.IntentChange.Agree))])
+        assert f.no("intents.change", bad_done).contains("Only the user")
+        // Proposed sub-ticket via part: stays Draft and is never auto-started.
+        let _ = f.ok("intents.start", of_session(id))
+        let t = f.until_tree("sub-ticket proposed") { t => t.intents.any({ i => i.title == "Sub" }) }
+        let sub = titled(t, "Sub")
+        assert sub.draft && sub.part && !sub.signed && sub.ticket_state() == .Draft && sub.number > 0
+        assert t.updates.any({ u => u.ticket_id == sub.id && u.text.contains("Draft") })
+        r.end(f)
+    }
+}

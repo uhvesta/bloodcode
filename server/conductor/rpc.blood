@@ -4,6 +4,7 @@
 ///   - `router.send`, `router.undo`
 ///   - `inbox.list`, `inbox.next`, `inbox.merge`
 ///   - `memory.append`, `memory.list`, `memory.recall`, `memory.sync`
+///   - `chief.show` (read-only right-pane tab payload with URL & traversal validation)
 namespace server.conductor
 
 /// Handles synchronous/fast Conductor RPC methods and returns JSON result.
@@ -551,6 +552,7 @@ priv fn handle_rpc_inner(
                 ("injection", serde.string(memory.format_injection(goal, top))),
             ])
         }
+        "chief.show" => chief_show(shelf, home, env, live_sessions, p)?
         "memory.sync" => {
             let incoming = serde.from_value<Vec<protocol.MemoryEntry>>(p.under("entries")) catch { e => fail protocol.RpcError.bad("memory.sync: ${serde.text(e)}") }
             let added = shelf.held(|| memory.merge_remote(home, incoming))
@@ -990,6 +992,127 @@ pub fn build_board(
         outcomes,
         pulls,
     }
+}
+
+priv fn has_path_traversal(target: str) -> bool {
+    if target.contains("\0") { return true }
+    let normalized = target.replace("\\", "/")
+    for seg in normalized.split("/") {
+        if seg == ".." { return true }
+    }
+    false
+}
+
+priv fn is_under_root(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let r = if root.len() > 1 && root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }
+    if path == r { return true }
+    let prefix = if r == "/" { "/" } else { "$r/" }
+    path.starts_with(prefix)
+}
+
+priv fn add_root(mut roots: Vec<str>, raw: str) needs { rt.World } {
+    let r = text.trim(raw).to_owned()
+    if r == "" { return }
+    let canon = (try rt.canonical(r.clone())).ok() ?? r
+    if !roots.contains(canon) { roots.push(canon) }
+}
+
+priv fn chief_show(
+    shelf: server.Shelf,
+    home: str,
+    env: Map<str, str>,
+    live_sessions: Vec<str>,
+    p: std.json.Value,
+) -> std.json.Value needs { rt.World } fails { protocol.RpcError } {
+    let kind = text.lower(text.trim(p.text("kind").to_owned()).to_owned())
+    match kind {
+        "markdown" | "diff" | "image" | "file" => {}
+        _ => fail protocol.RpcError.bad("chief.show kind must be markdown, diff, image, or file")
+    }
+    let target = text.trim(p.text("target").to_owned()).to_owned()
+    if target == "" {
+        fail protocol.RpcError.bad("chief.show requires a non-empty \"target\"")
+    }
+    let raw_title = text.trim(p.text("title").to_owned()).to_owned()
+    let title = if raw_title != "" { raw_title } else { std.path.file_name(target) ?? target.clone() }
+    let ticket_id = text.trim(p.text("ticket_id").to_owned()).to_owned()
+    let pin = p.flag("pin")
+    let asked = p.flag("asked")
+
+    let low = text.lower(target.clone())
+    if low.starts_with("javascript:") || low.starts_with("data:") {
+        fail protocol.RpcError.bad("Unsupported URL scheme in chief.show target.")
+    }
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("ftp://") {
+        return serde.obj([
+            ("ok", serde.flag(false)),
+            ("is_link", serde.flag(true)),
+            ("url", serde.string(target.clone())),
+            ("target", serde.string(target)),
+            ("title", serde.string(title)),
+            ("ticket_id", serde.string(ticket_id)),
+            ("kind", serde.string(kind)),
+            ("pin", serde.flag(false)),
+            ("asked", serde.flag(false)),
+            ("note", serde.string("Web addresses open as links, not inside the Chief of Staff pane.")),
+        ])
+    }
+
+    let path_target = if low.starts_with("file://") { target[7..target.len()].clone() } else { target.clone() }
+    if has_path_traversal(path_target) {
+        fail protocol.RpcError.bad("Refused path traversal in chief.show target \"$target\".")
+    }
+
+    // For non-path PR identifiers on diffs (e.g. "owner/repo#42", "local#3"), accept directly.
+    let is_pr_ref = kind == "diff" && path_target.contains("#") && !path_target.starts_with("/")
+    let resolved = path_target.clone()
+    if !is_pr_ref {
+        let roots: Vec<str> = []
+        add_root(mut roots, home)
+        if env.lookup("HOME") is .Some(hdir) { add_root(mut roots, hdir) }
+        if env.lookup("PWD") is .Some(pwd) { add_root(mut roots, pwd) }
+        let ws_cwds = shelf.held(|| {
+            let st = Store.load(home, live_sessions)
+            let out: Vec<str> = []
+            for w in st.state.workstreams { if w.cwd != "" { out.push(w.cwd.clone()) } }
+            out
+        })
+        for wc in ws_cwds { add_root(mut roots, wc) }
+
+        let req_cwd = text.trim(p.text("cwd").to_owned()).to_owned()
+        let base = if req_cwd != "" { req_cwd }
+            else if env.lookup("PWD") is .Some(pwd) && pwd != "" { pwd }
+            else { home.clone() }
+        let candidate = if path_target.starts_with("/") { path_target.clone() } else { std.path.join(base, path_target) }
+        let canonical = (try rt.canonical(candidate.clone())).ok() ?? candidate
+        let allowed = roots.any({ r => is_under_root(canonical, r) })
+        if !allowed {
+            fail protocol.RpcError.bad("Refused target outside readable workspace or home: \"$target\".")
+        }
+        resolved = canonical
+    }
+
+    let ev = protocol.Event.PaneShow {
+        kind: kind.clone(),
+        target: resolved.clone(),
+        title: title.clone(),
+        ticket_id: ticket_id.clone(),
+        pin,
+        asked,
+    }
+    serde.obj([
+        ("ok", serde.flag(true)),
+        ("is_link", serde.flag(false)),
+        ("read_only", serde.flag(true)),
+        ("kind", serde.string(kind)),
+        ("target", serde.string(resolved)),
+        ("title", serde.string(title)),
+        ("ticket_id", serde.string(ticket_id)),
+        ("pin", serde.flag(pin)),
+        ("asked", serde.flag(asked)),
+        ("event", serde.to_value(ev)),
+    ])
 }
 
 /// Converts a workstream title into a safe git worktree / branch slug.

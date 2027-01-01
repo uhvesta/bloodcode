@@ -29,6 +29,141 @@ const INTENTS_OFF: str = "Intents are switched off in the settings."
 priv const TAKES: str = "It takes steps: a list of {text, state: open, doing or done}, page: a text, link: a text, part: {title, intent}, later: {title, and intent or open}, before, now and use: texts, show: a list of {name, and file, link or text}, look: a list of texts, and done: a text."
 /// Why one stands still that its user stopped. They know that, so it isn't in the inbox.
 const BY_HAND: str = "You stopped it."
+/// Why a ticket is paused when the user hits Pause all.
+const PAUSED_BY_USER: str = "Paused — resume to continue."
+
+/// Ticket agent defaults read from Settings > Agents (`config.json`).
+struct AgentDefaults {
+    harness: str = "claude"
+    model: str = "claude:sonnet"
+    time_cap_mins: u64 = 0
+    spend_cap_millicredits: u64 = 0
+    enabled: Vec<str> = ["claude", "codex", "copilot", "agy"]
+    harness_models: Map<str, str> = Map.new()
+    explicit: bool = false
+    explicit_enabled: bool = false
+}
+
+priv fn norm_harness(raw: str) -> str {
+    let h = text.lower(text.trim(raw).to_owned())
+    match h {
+        "cc" => "claude"
+        "antigravity" => "agy"
+        "oc" => "opencode"
+        "bloodcode" | "bc" => "copilot"
+        _ => h
+    }
+}
+
+priv fn agent_defaults(env: Map<str, str>) -> AgentDefaults needs { std.sys.Fs } {
+    let d = AgentDefaults {}
+    let .Ok(c) = try agent.Config.load(env) else { return d }
+    let raw = c.raw
+    if raw.get_view("agent_harness") is .Some(v) && !v.is_null() {
+        let h = norm_harness(v.as_str() ?? "")
+        if h != "" { d.harness = h; d.explicit = true }
+    }
+    if raw.get_view("agent_model") is .Some(v) && !v.is_null() {
+        let m = text.trim(v.as_str() ?? "").to_owned()
+        if m != "" { d.model = m; d.explicit = true }
+    }
+    if raw.get_view("agent_time_cap") is .Some(v) && !v.is_null() {
+        d.time_cap_mins = v.as_u64() ?? 0
+    }
+    if raw.get_view("agent_spend_cap") is .Some(v) && !v.is_null() {
+        d.spend_cap_millicredits = (v.as_u64() ?? 0).saturating_mul(1000)
+    }
+    if raw.get_view("harnesses_enabled") is .Some(v) && v.is_array() {
+        d.explicit_enabled = true
+        d.enabled = [norm_harness(x) for x in serde.texts_of(v) if !text.is_blank(x)]
+    }
+    if raw.get_view("harness_models") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let k = norm_harness(keys.get(i))
+            let val = text.trim(values.get(i).as_str() ?? "").to_owned()
+            if k != "" && val != "" { d.harness_models.insert(k, val); d.explicit = true }
+        }
+    }
+    d
+}
+
+/// Maps a ticket's required harness/model (or Settings > Agents defaults) to a Bloodcode session model ID.
+fn resolve_session_model(required_harness: str, required_model: str, d: AgentDefaults) -> (str, str) {
+    let h = norm_harness(required_harness)
+    if h == "" {
+        h = if d.enabled.contains(d.harness) || d.enabled.is_empty() { d.harness.clone() } else { d.enabled[0].clone() }
+    }
+    let m = text.trim(required_model).to_owned()
+    if m == "" { m = d.harness_models.lookup(h) ?? "" }
+    if m == "" && h == d.harness { m = d.model.clone() }
+    if m == "" {
+        let id: str = match h {
+            "claude" => "claude:sonnet"
+            "codex" => "codex:default"
+            "agy" => "agy:gemini-3-pro"
+            "opencode" => "opencode:default"
+            _ => ""
+        }
+        return (h, id)
+    }
+    if m.contains(":") { return (h, m) }
+    let id: str = match h {
+        "claude" => "claude:$m"
+        "codex" => "codex:$m"
+        "agy" => "agy:$m"
+        "opencode" => "opencode:$m"
+        _ => m
+    }
+    (h, id)
+}
+
+/// Checks whether a running ticket exceeded its time or spend cap, returning the explicit block reason.
+fn cap_reason(i: protocol.Intent, d: AgentDefaults, now: u64) -> Option<str> {
+    let time_cap = if i.time_cap_mins > 0 { i.time_cap_mins } else { d.time_cap_mins }
+    if time_cap > 0 {
+        let cur = if i.started_run_at > 0 && now > i.started_run_at { now - i.started_run_at } else { 0 }
+        let elapsed_ms = i.ran_ms.saturating_add(cur)
+        if elapsed_ms >= time_cap.saturating_mul(60_000) {
+            return .Some("Time cap reached ($time_cap min)")
+        }
+    }
+    let spend_cap = if i.spend_cap_millicredits > 0 { i.spend_cap_millicredits } else { d.spend_cap_millicredits }
+    if spend_cap > 0 && i.spent_millicredits >= spend_cap {
+        return .Some("Spend cap reached")
+    }
+    .None
+}
+
+fn requested_state(c: protocol.IntentChange) -> Option<protocol.TicketState> {
+    match c {
+        .Ready { .. } | .SignOff { .. } => .Some(.Ready)
+        .Draft => .Some(.Draft)
+        .Agree => .Some(.Done)
+        .Reopen => .Some(.Reopened)
+        .Cancel => .Some(.Canceled)
+        .Merge { .. } => .Some(.Merged)
+        .Deploy { .. } => .Some(.Deployed)
+        .State { to, .. } => .Some(to)
+        _ => .None
+    }
+}
+
+fn parse_ticket_state(raw: str) -> Option<protocol.TicketState> {
+    match text.lower(text.trim(raw).to_owned()) {
+        "draft" => .Some(.Draft)
+        "todo" => .Some(.Todo)
+        "ready" => .Some(.Ready)
+        "in_progress" | "inprogress" | "in progress" => .Some(.InProgress)
+        "blocked" => .Some(.Blocked)
+        "in_review" | "inreview" | "in review" => .Some(.InReview)
+        "merged" => .Some(.Merged)
+        "deployed" => .Some(.Deployed)
+        "done" => .Some(.Done)
+        "reopened" => .Some(.Reopened)
+        "canceled" | "cancelled" => .Some(.Canceled)
+        _ => .None
+    }
+}
 
 /// A question that waits, of any session.
 struct Wait { session: str, why: protocol.Why }
@@ -163,7 +298,7 @@ fn whole_intents(shelf: Shelf, home: str, move t: protocol.Intents, move inbox: 
     for i in t.intents {
         if i.stage != .NeedsYou || i.archived || server.keeper.asks(i.why) { continue }
         let .Some(w) = i.why else { continue }
-        if w.text == BY_HAND || w.kind is .SaysDone && inbox.any({ o => o.session == i.id && o.review is .Some(_) }) { continue }
+        if w.text == BY_HAND || w.text == PAUSED_BY_USER || w.kind is .SaysDone && inbox.any({ o => o.session == i.id && o.review is .Some(_) }) { continue }
         inbox.push(protocol.Waiting { title: i.title.clone(), why: w.clone(), session: i.id.clone() })
     }
     inbox.sort_by { (a: protocol.Waiting, b: protocol.Waiting) -> std.Ordering => b.why.at.cmp(a.why.at) }
@@ -188,6 +323,8 @@ fn Hub.in_intents(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.j
         "make" => {
             let n = serde.from_value<protocol.NewIntent>(p) catch { e => fail protocol.RpcError.bad("intents.make: ${serde.text(e)}.") }
             h.make_intent(session, n)?
+            h.number_intent(session)
+            for pid in h.intents.pieces(session) { h.number_intent(pid) }
         }
         "look" => {
             h.look_at_chains(true)
@@ -215,7 +352,12 @@ fn Hub.in_intents(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.j
         }
         "change" => {
             let c = serde.from_value<protocol.IntentChange>(p.under("change")) catch { e => fail protocol.RpcError.bad("intents.change: \"change\": ${serde.text(e)}.") }
-            h.change_intent(session, c)?
+            let by: protocol.Hand = match text.lower(text.trim(p.text("by")).to_owned()) {
+                "agent" => .Agent
+                "system" | "bloodcode" => .Bloodcode
+                _ => .You
+            }
+            h.change_by(by, session, c)?
             done = serde.obj([("version", serde.to_value(if h.intents.all().of(session) is .Some(i) { i.version } else { 0u64 }))])
         }
         "history" => {
@@ -259,6 +401,14 @@ fn Hub.known_intent(h: Hub, id: str) fails { protocol.RpcError } {
     if h.intents.all().of(id) is .None { fail protocol.RpcError.failed("That chat has no intent here.") }
 }
 
+/// Assigns a sequential `BC-n` ticket number and persists it if the ticket has none yet.
+fn Hub.number_intent(mut h: Hub, id: str) needs { rt.World } {
+    if h.intents.all().get(id) is .Some(i) && !i.plain && i.number == 0 {
+        h.intents.ensure_number(id)
+        let _ = try h.intents.change<()>({ mut _ => .Ok(()) })
+    }
+}
+
 /// Makes a session with an intent, which is a draft, and gives its id.
 priv fn Hub.add_intent(mut h: Hub, given: protocol.NewIntent) -> str needs { rt.World } fails { protocol.No } {
     if given.parent != "" && agent.load_session(h.s.home, given.parent) is .None { fail protocol.No { why: "The chat it is to stand under is gone, or nothing was said in it yet." } }
@@ -269,6 +419,7 @@ priv fn Hub.add_intent(mut h: Hub, given: protocol.NewIntent) -> str needs { rt.
     let id = write_new(h.s.home, n.title, n.parent)?
     let done = try h.intents.change<()>({ mut t => try t.add(id, n.clone(), agent.now_ms()) })
     h.or_drop([id.clone()], done)?
+    h.number_intent(id)
     h.notes_version(id, .You, .Written, 0)
     h.announce()
     id
@@ -289,24 +440,52 @@ priv fn Hub.run_intents(mut h: Hub, on: Option<bool>, at_once: Option<u64>) need
         h.look_at_servers()
         h.intents.count_anew()
     }
+    let to_pause: Vec<str> = if on == .Some(false) { at_work(h.intents.all()) } else { [] }
+    let now = agent.now_ms()
     h.intents.change<()>({ mut t =>
         t.at_once = std.num.max(at_once ?? t.at_once, 1)
         if on == .Some(true) {
             // What stood still for a reason that is gone by now is tried again.
+            // Only Ready and Reopened tickets are picked by the queue (never Todo).
             for i in mut t.intents {
-                if i.stage is .NeedsYou && i.why is .Some(w) && (w.kind is .Failed || w.text == BY_HAND || w.text == SPENT) {
-                    i.stage = .Open
+                if i.stage is .Open && i.why is .Some(w) && w.text == PAUSED_BY_USER {
                     i.why = .None
                 }
+                if i.stage is .NeedsYou && i.why is .Some(w) && (w.kind is .Failed || w.text == BY_HAND || w.text == SPENT || w.text == PAUSED_BY_USER) {
+                    i.stage = .Open
+                    i.why = .None
+                    if i.state_set && i.state is .Blocked { i.state = .Ready }
+                }
+            }
+        }
+        if on == .Some(false) {
+            // Pause all: stop starting new work and halt working tickets gracefully at their current
+            // step while keeping their checkout intact so Resume all picks them back up.
+            for id in to_pause {
+                let .Some(at) = t.find(id) else { continue }
+                if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
+                    t.intents[at].ran_ms = t.intents[at].ran_ms.saturating_add(now - t.intents[at].started_run_at)
+                }
+                t.intents[at].started_run_at = 0
+                let from = t.intents[at].ticket_state()
+                if t.intents[at].state_set && protocol.can_transition(from, .Ready, .System) {
+                    if (try t.transition(id, .Ready, .System, PAUSED_BY_USER, now)) is .Err(e) { return .Err(e) }
+                } else {
+                    t.intents[at].stage = .Open
+                    t.intents[at].log_event(now, "Bloodcode", "paused", PAUSED_BY_USER)
+                }
+                t.intents[at].why = .Some(protocol.Why { kind: .Stopped, text: PAUSED_BY_USER.clone(), at: now })
             }
         }
         if on is .Some(on) {
             t.run = on
-            t.paused = ""
+            t.paused = if on { "" } else { PAUSED_BY_USER.clone() }
             t.held = !on
         }
         .Ok(())
     }) catch { e => fail failed(e) }
+    for id in to_pause { h.halt(id) }
+    if on == .Some(false) { h.announce() }
 }
 
 /// Has an agent begin one, or go on with one that stood still, whether the others run or not.
@@ -347,6 +526,13 @@ fn Hub.talk_in(mut h: Hub, id: str, says: str) needs { rt.World } fails { protoc
 
 /// Gives an intent to the agent of its session, which is told `says`.
 fn Hub.take_up(mut h: Hub, id: str, says: str) needs { rt.World } fails { protocol.RpcError } {
+    let d = agent_defaults(h.env)
+    let (req_h, req_m) = match h.intents.all().of(id) {
+        .Some(i) => (i.required_harness.clone(), i.required_model.clone())
+        .None => ("", "")
+    }
+    let (chosen_harness, chosen_model) = resolve_session_model(req_h, req_m, d)
+    let pass_model = req_h != "" || req_m != "" || d.explicit
     if h.at(id) is .Some(i) {
         if !h.live[i].open() {
             // It still writes its files.
@@ -355,7 +541,9 @@ fn Hub.take_up(mut h: Hub, id: str, says: str) needs { rt.World } fails { protoc
             return
         }
     } else {
-        let s = h.start(h.again(id))?
+        let o = h.again(id)
+        if pass_model && chosen_model != "" { o.model = chosen_model.clone() }
+        let s = h.start(o)?
         s.allow.append_move(h.lets_land(id))
         let _ = h.launch(s)?
     }
@@ -365,7 +553,26 @@ fn Hub.take_up(mut h: Hub, id: str, says: str) needs { rt.World } fails { protoc
     let _ = h.intents.only_asked.remove(id)
     let _ = h.intents.spent.remove(id)
     if !h.intents.counted.contains(id) { let _ = h.intents.count(id, agent.millicredits_of(h.s.home, id)) }
-    h.intents.set(id, .Working, .None)
+    let now = agent.now_ms()
+    let info = agent.load_session(h.s.home, id)
+    let session_cwd = if info is .Some(s) { s.cwd.clone() } else { "" }
+    let saved_model = if pass_model && chosen_model != "" { chosen_model.clone() } else if info is .Some(s) && s.model != "" { s.model.clone() } else { chosen_model.clone() }
+    let _ = try h.intents.change<()>({ mut t =>
+        let .Some(at) = t.find(id) else { return .Ok(()) }
+        let from = t.intents[at].ticket_state()
+        if t.intents[at].state_set && from is .Ready | .Reopened && protocol.can_transition(from, .InProgress, .System) {
+            if (try t.transition(id, .InProgress, .System, "started with $chosen_harness", now)) is .Err(e) { return .Err(e) }
+        } else {
+            t.intents[at].stage = .Working
+            t.intents[at].why = .None
+        }
+        t.intents[at].harness = chosen_harness.clone()
+        t.intents[at].model = saved_model.clone()
+        t.intents[at].machine = "local"
+        t.intents[at].started_run_at = now
+        if t.intents[at].checkout == "" && session_cwd != "" { t.intents[at].checkout = session_cwd.clone() }
+        .Ok(())
+    })
     h.write_intent(id)
     h.say_in(id, says)
     h.announce()
@@ -440,6 +647,21 @@ fn Hub.change_intent(mut h: Hub, id: str, c: protocol.IntentChange) needs { rt.W
 fn Hub.change_by(mut h: Hub, by: protocol.Hand, id: str, asked: protocol.IntentChange) needs { rt.World } fails { protocol.RpcError } {
     h.known_intent(id)?
     let c = h.text_of_change(id, asked)?
+    let actor: protocol.TicketActor = match by {
+        .You => .User
+        .Agent => .Agent
+        .Bloodcode => .System
+    }
+    if !(by is .You) {
+        if c is .Ready { .. } | .SignOff { .. } | .Agree {
+            fail protocol.RpcError.failed("Only the user (or the Chief of Staff on their word) may move a ticket to Ready or Done.")
+        }
+        if requested_state(c) is .Some(to) && h.intents.all().of(id) is .Some(cur) {
+            if !protocol.can_transition(cur.ticket_state(), to, actor) {
+                fail protocol.RpcError.failed("${actor.label()} cannot move a ticket from ${cur.ticket_state().label()} to ${to.label()}.")
+            }
+        }
+    }
     let waited = [i.id.clone() for i in h.intents.all().intents if i.draft || !i.signed]
     if c is .Out { undo: true } { h.may_unmake(id, c)? }
     let before = at_work(h.intents.all())
@@ -460,6 +682,19 @@ fn Hub.change_by(mut h: Hub, by: protocol.Hand, id: str, asked: protocol.IntentC
     if c is .Move { parent, .. } { h.move_session(id, parent)? }
     if c is .Title { text } { h.rename(id, text) }
     h.intents.change<()>({ mut t => try t.change(id, c.clone(), agent.now_ms()) }) catch { e => fail failed(e) }
+    if c is .NotYet { text: words } {
+        let now = agent.now_ms()
+        let detail = if text.is_blank(words) { "sent back to In progress" } else { "sent back to In progress: ${text.trim(words)}" }
+        let _ = try h.intents.change<()>({ mut t =>
+            if t.find(id) is .Some(at) {
+                t.intents[at].log_event(now, actor.label(), "state", detail.clone())
+                let num = t.intents[at].number
+                let title = t.intents[at].title.clone()
+                t.push_update(now, id.clone(), num, title, .InProgress, detail)
+            }
+            .Ok(())
+        })
+    }
     h.notes_change(by, id, asked, waited)
     let after = at_work(h.intents.all())
     for session in before { if !after.contains(session) { h.halt(session) } }
@@ -612,6 +847,7 @@ priv fn Hub.lay(mut h: Hub, by: str, list: Vec<protocol.Laid>) -> str needs { rt
     }
     let done = try h.intents.change<()>({ mut all => all = t.clone(); .Ok(()) })
     h.or_drop(lot.added, done)?
+    for id in lot.added { h.number_intent(id) }
     for id in lot.added { h.notes_version(id, .Agent, .Written, 0) }
     for c in lot.changed { if c.0.text != c.1.text { h.notes_version(c.1.id, .Agent, .Written, 0) } }
     // The rest is there by now, so what can't be written is only told.
@@ -709,14 +945,83 @@ fn Hub.stop_away(mut h: Hub, ids: Vec<str>) needs { rt.World } {
 
 /// It goes no further without its user.
 fn Hub.stand_still(mut h: Hub, id: str, kind: protocol.WhyKind, words: str) needs { rt.World } {
-    h.intents.set(id, .NeedsYou, .Some(protocol.Why { kind, text: words.clone(), at: agent.now_ms() }))
+    let now = agent.now_ms()
+    let target: Option<protocol.TicketState> = match kind {
+        .SaysDone | .AllDone | .Review => .Some(.InReview)
+        .Question | .Permission | .Stopped | .Failed => .Some(.Blocked)
+        .SignOff => .None
+    }
+    let _ = try h.intents.change<()>({ mut t =>
+        let .Some(at) = t.find(id) else { return .Ok(()) }
+        if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
+            t.intents[at].ran_ms = t.intents[at].ran_ms.saturating_add(now - t.intents[at].started_run_at)
+        }
+        t.intents[at].started_run_at = 0
+        let from = t.intents[at].ticket_state()
+        if target is .Some(to) && t.intents[at].state_set && from != to && protocol.can_transition(from, to, .System) {
+            if (try t.transition(id, to, .System, words, now)) is .Err(e) { return .Err(e) }
+            t.intents[at].why = .Some(protocol.Why { kind, text: words.clone(), at: now })
+        } else {
+            t.intents[at].stage = .NeedsYou
+            t.intents[at].why = .Some(protocol.Why { kind, text: words.clone(), at: now })
+            if target is .Some(to) && t.intents[at].state_set {
+                t.intents[at].state = to
+                t.intents[at].log_event(now, "Bloodcode", "state", "moved it to ${to.label()}: $words")
+                let num = t.intents[at].number
+                let title = t.intents[at].title.clone()
+                t.push_update(now, id.clone(), num, title, to, words)
+            }
+        }
+        .Ok(())
+    })
+}
+
+/// Checks whether a running ticket exceeded its time or spend cap, blocking it if so.
+priv fn Hub.check_caps(mut h: Hub, id: str) -> bool needs { rt.World } {
+    let .Some(found) = h.intents.all().of(id) else { return false }
+    let i = found.to_owned()
+    if !i.at_work() { return false }
+    let d = agent_defaults(h.env)
+    let now = agent.now_ms()
+    let .Some(why) = cap_reason(i, d, now) else { return false }
+    h.halt(id)
+    h.stand_still(id, .Stopped, why)
+    true
+}
+
+/// Checks whether a merged ticket's merge commit is included in a git release tag.
+/// Moves `.Merged` -> `.Deployed` when a tag contains it; skips if the repo has no tags/releases.
+fn Hub.check_ticket_release(mut h: Hub, id: str, cwd: str) -> bool needs { rt.World } {
+    let .Some(found) = h.intents.all().of(id) else { return false }
+    let i = found.to_owned()
+    if !(i.ticket_state() is .Merged) || text.is_blank(i.merge_commit) || text.is_blank(cwd) { return false }
+    let commit = text.trim(i.merge_commit).to_owned()
+    if commit.starts_with("-") { return false }
+    let all_tags = text.trim(agent.spaces.git(cwd, ["tag", "--list"]) ?? "").to_owned()
+    if all_tags == "" { return false }
+    let containing = text.trim(agent.spaces.git(cwd, ["tag", "--contains", commit]) ?? "").to_owned()
+    if containing == "" { return false }
+    let release = text.first_line(containing, 120)
+    let now = agent.now_ms()
+    let changed = h.intents.change<bool>({ mut t =>
+        let .Some(at) = t.find(id) else { return .Ok(false) }
+        if !(t.intents[at].ticket_state() is .Merged) { return .Ok(false) }
+        t.intents[at].deployed_release = release.clone()
+        if (try t.transition(id, .Deployed, .System, "deployed in $release", now)) is .Err(e) { return .Err(e) }
+        .Ok(true)
+    }) catch { _ => false }
+    if changed { h.announce() }
+    changed
 }
 
 /// Has agents take what is next, as many as may be at work at once.
 fn Hub.drive_intents(mut h: Hub) needs { rt.World } {
+    for id in at_work(h.intents.all()) { let _ = h.check_caps(id) }
     while true {
         if h.intents.at_rest || h.intents.all().working() >= h.intents.all().at_once { return }
-        let id: Option<str> = if h.intents.all().next_to_go() is .Some(i) { .Some(i.id.clone()) } else { .None }
+        let d = agent_defaults(h.env)
+        if d.explicit_enabled && d.enabled.is_empty() { h.intents.at_rest = true; return }
+        let id: Option<str> = if h.intents.all().next_for(d.enabled) is .Some(i) { .Some(i.id.clone()) } else { .None }
         let .Some(id) = id else { h.intents.at_rest = true; return }
         h.take_up(id, if h.intents.all().holds_others(id) { ABOVE } else { BEGIN }) catch { e => {
             h.stand_still(id, .Failed, e.message)
@@ -751,13 +1056,43 @@ fn Hub.take_up_later(mut h: Hub) needs { rt.World } {
 
 /// Takes in how far an agent says that it is. Gives what it is told.
 fn Hub.progress(mut h: Hub, session: str, said: std.json.Value) -> str needs { rt.World } fails { protocol.RpcError } {
-    let s = Says.read(said) catch { _ => fail protocol.RpcError.bad(TAKES.clone()) }
     let .Some(found) = h.intents.all().of(session) else { fail protocol.RpcError.failed("This session has no intent any more.") }
     let i = found.to_owned()
+    // Server-side enforcement: agents can never move a ticket to Ready or Done.
+    let req_state = text.trim(said.text("state")).to_owned()
+    if req_state != "" {
+        let target = parse_ticket_state(req_state)
+        if target is .Some(.Ready | .Done) {
+            fail protocol.RpcError.failed("Agents cannot move a ticket to ${if target == .Some(.Ready) { "Ready" } else { "Done" }}. Only the user (or the Chief of Staff on their word) may do that.")
+        }
+        if target is .Some(to) && !protocol.can_transition(i.ticket_state(), to, .Agent) {
+            fail protocol.RpcError.failed("Agent cannot move a ticket from ${i.ticket_state().label()} to ${to.label()}.")
+        }
+    }
+    let s = Says.read(said) catch { _ => fail protocol.RpcError.bad(TAKES.clone()) }
     if i.draft { fail protocol.RpcError.failed("The intent of this session is a draft, so there is nothing to do for it yet.") }
     let out: Vec<str> = []
     if s.steps is .Some(steps) {
-        h.kept_intent(session, { mut i => i.steps = steps.clone() }) catch { e => fail failed(e) }
+        let prev_done = i.steps.count({ st => st.state is .Done })
+        let now_done = steps.count({ st => st.state is .Done })
+        let latest_done = ""
+        if now_done > prev_done {
+            for st in steps { if st.state is .Done { latest_done = st.text.clone() } }
+        }
+        let now = agent.now_ms()
+        h.intents.change<()>({ mut t =>
+            if t.find(session) is .Some(at) {
+                t.intents[at].steps = steps.clone()
+                if now_done > prev_done {
+                    let title = t.intents[at].title.clone()
+                    let num = t.intents[at].number
+                    let detail = if latest_done != "" { "completed step: $latest_done" } else { "completed a step" }
+                    t.intents[at].log_event(now, "Agent", "step", detail.clone())
+                    t.push_update(now, session.clone(), num, title, t.intents[at].ticket_state(), detail)
+                }
+            }
+            .Ok(())
+        }) catch { e => fail failed(e) }
         out.push("The steps are kept.")
     }
     if !text.is_blank(s.page) { out.push(h.agent_writes(session, s.page) catch { e => fail failed(e) }) }
@@ -773,14 +1108,14 @@ fn Hub.progress(mut h: Hub, session: str, said: std.json.Value) -> str needs { r
         out.push("It is noted for the user. Leave it to them.")
     }
     if s.part is .Some(p) {
-        // Where nobody signed anything off, it is the user who says what begins.
+        // Spec section 5: remove "By agent" auto-start; every proposed sub-ticket stays a Draft.
         let asks = if s.asks != "" { s.asks.clone() } else if !i.signed { "Nothing above it is signed off." } else { "" }
         if asks == "" {
             h.begin_part(session, p) catch { e => fail failed(e) }
-            out.push("Another agent begins it under this intent once your turn is over. Leave it to that one. You hear when it is done.")
+            out.push("Proposed sub-ticket saved as Draft for the user to review.")
         } else {
             h.note_later(session, p, asks) catch { e => fail failed(e) }
-            out.push("This is more than a part of what the user signed off ($asks), so they are asked. Leave it, and go on with the rest.")
+            out.push("Proposed sub-ticket saved as Draft for the user to review ($asks).")
         }
     }
     if !s.show.is_empty() || s.before != "" || s.now != "" || !s.look.is_empty() || s.how != "" {
@@ -797,7 +1132,19 @@ fn Hub.progress(mut h: Hub, session: str, said: std.json.Value) -> str needs { r
         if done is .Err(e) { fail failed(e) }
         out.push("The user sees that.")
     }
-    if !text.is_blank(s.link) && protocol.pull_of(s.link) is .Some(_) { h.look_at_chains(true) }
+    if !text.is_blank(s.link) && protocol.pull_of(s.link) is .Some(_) {
+        h.look_at_chains(true)
+        let now = agent.now_ms()
+        let _ = try h.intents.change<()>({ mut t =>
+            if t.find(session) is .Some(at) {
+                let title = t.intents[at].title.clone()
+                let num = t.intents[at].number
+                t.intents[at].log_event(now, "Agent", "pr", "attached ${s.link}")
+                t.push_update(now, session.clone(), num, title, t.intents[at].ticket_state(), "attached pull request ${s.link}")
+            }
+            .Ok(())
+        })
+    }
     if !text.is_blank(s.done) {
         if i.signed && h.intents.all().holds_open(session) { fail protocol.RpcError.failed("What stands under it isn't done yet. End your turn: you hear when it is.") }
         let how = text.is_blank(if s.how != "" { s.how.clone() } else { i.how.clone() })
@@ -817,22 +1164,39 @@ priv fn Hub.note_later(mut h: Hub, by: str, l: Later, why: str) needs { rt.World
     if n.title == "" { fail protocol.No { why: "It has no title." } }
     let parent = if h.intents.all().get(by) is .Some(i) { i.parent.clone() } else { "" }
     let id = write_new(h.s.home, n.title, parent)?
-    let done = try h.intents.change<()>({ mut t => try t.propose(by, id, n.clone(), false, agent.now_ms()) })
+    let now = agent.now_ms()
+    let done = try h.intents.change<()>({ mut t => try t.propose(by, id, n.clone(), false, now) })
     h.or_drop([id.clone()], done)?
+    h.number_intent(id)
     h.notes_version(id, .Agent, .Written, 0)
-    if why != "" { h.edit_intent(id) { mut i => if i.why is .Some(w) { i.why = .Some(protocol.Why { text: why.clone(), ..w.clone() }) } } }
+    let _ = try h.intents.change<()>({ mut t =>
+        if t.find(id) is .Some(at) {
+            if why != "" && t.intents[at].why is .Some(w) { t.intents[at].why = .Some(protocol.Why { text: why.clone(), ..w.clone() }) }
+            let num = t.intents[at].number
+            t.push_update(now, id.clone(), num, n.title.clone(), .Draft, "proposed ticket as Draft")
+        }
+        .Ok(())
+    })
     h.announce()
 }
 
-/// Has an agent begin a part of what is signed off already, without a word of its user's.
+/// Saves a sub-ticket proposed by an agent as a Draft under `by` (never auto-started).
 priv fn Hub.begin_part(mut h: Hub, by: str, p: Later) needs { rt.World } fails { protocol.No } {
     let n = protocol.NewIntent.trimmed(protocol.NewIntent { title: p.title.clone(), text: protocol.as_page(p.intent) })?
     if n.title == "" || n.text == "" { fail protocol.No { why: "A part needs a title, and an intent that says what somebody will notice." } }
     let id = write_new(h.s.home, n.title, by)?
-    let done = try h.intents.change<()>({ mut t => try t.propose(by, id, n.clone(), true, agent.now_ms()) })
+    let now = agent.now_ms()
+    let done = try h.intents.change<()>({ mut t => try t.propose(by, id, n.clone(), true, now) })
     h.or_drop([id.clone()], done)?
-    // What a second model agreed to is what this one goes by.
-    h.notes_version(id, .Agent, .Started, 0)
+    h.number_intent(id)
+    h.notes_version(id, .Agent, .Written, 0)
+    let _ = try h.intents.change<()>({ mut t =>
+        if t.find(id) is .Some(at) {
+            let num = t.intents[at].number
+            t.push_update(now, id.clone(), num, n.title.clone(), .Draft, "proposed sub-ticket as Draft")
+        }
+        .Ok(())
+    })
     h.announce()
 }
 
@@ -931,14 +1295,24 @@ priv fn Hub.mind_intent(mut h: Hub, id: str, it: protocol.Happened) needs { rt.W
             if was_at_work && !(h.at(id) is .Some(l) && h.live[l].working()) { h.went_wrong(id, text, way) } else { h.intents.wrong.insert(id.clone(), (text.clone(), way)) }
         }
         .Usage { millicredits, .. } if main => {
+            let prev = h.intents.counted.lookup(id) ?? millicredits
+            let delta = millicredits.saturating_sub(prev)
             let used = h.intents.count(id, millicredits)
+            if delta > 0 { h.edit_intent(id) { mut i => i.spent_millicredits = i.spent_millicredits.saturating_add(delta) } }
+            if was_at_work && h.check_caps(id) { return }
             let most = h.most_credits.saturating_mul(1000)
             if most > 0 && used >= most && was_at_work && !h.intents.all().held { h.out_of_credits() }
+        }
+        .ToolEnd if main && was_at_work => {
+            if h.check_caps(id) { return }
         }
         .Landed { how, .. } if main && how == "credits" => { let _ = h.intents.spent.insert(id.clone()) }
         // Another agent is at it now.
         .Idle { .. } | .Stopped if main && i.check != "" => {}
-        .Idle { aborted } if main && was_at_work => h.turn_over(id, aborted)
+        .Idle { aborted } if main && was_at_work => {
+            if !aborted && h.check_caps(id) { return }
+            h.turn_over(id, aborted)
+        }
         .Stopped if main && was_at_work && !h.stopping => {
             let later = h.intents.later.any { l => l.0 == id }
             let wrong = h.intents.wrong.remove(id)
