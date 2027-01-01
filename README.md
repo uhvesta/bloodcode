@@ -377,6 +377,20 @@ The window is here, and the chat is on `box`: the files, the commands (`!` too),
 
 `/machine me@box` adds a machine to the list, in the terminal and in the desktop window, where Ctrl-K and "Add a machine" do the same. It offers the names in your `~/.ssh/config`, and writes nothing there. From then on its chats stand among those of this computer, with its name beside them: in the desktop's tree, and in `/resume` in the terminal, where the window goes over to the machine of the chat you pick. `/machine` alone shows them all, and what can be done with each. The list is the setting `machines` of this computer.
 
+Where your machines come from somewhere else, such as a cloud of your company, three settings name commands of your own for the desktop app. They are only read from your own settings, never from those of a project.
+
+| Setting | Runs | Is told | Writes |
+|---|---|---|---|
+| `machines_list_command` | as you look for a machine to add | `BLOODCODE_QUERY`, what you typed | one machine a line: its name as `ssh` knows it, then what it is. Or JSON, with `name`, `status` and `description` |
+| `machines_add_command` | for "Make a new machine" | `BLOODCODE_MACHINE`, its name | nothing, or `{"name": "me@10.0.0.7"}` where `ssh` knows it by another one |
+| `machines_remove_command` | for "Delete machine…", once you typed its name | `BLOODCODE_MACHINE` | nothing |
+
+```sh
+bloodcode config machines_list_command 'mycloud list --search "$BLOODCODE_QUERY"'
+```
+
+Without them it goes by `ssh` alone. Taking a machine off the list never deletes it, with or without them.
+
 - **Everything of a chat is on its machine**: its files, commands, terminals and changes, and those nested under it. A question for you says which machine it is about. It can move to another one [if you turn that on](#moving-a-chat).
 - **`ssh` asks you, and nobody else.** Whether a new machine is the right one, a passphrase or a password: the window shows the question in the words of `ssh` and passes on what you answer. It is kept nowhere. This only happens after you add a machine or ask to sign in; on its own, bloodcode only uses what works without a question.
 - **One that is away** keeps its chats in the list, as they were last seen, and is tried again with longer and longer pauses. What you say in an open chat goes there once it is back. Where bloodcode or the runtime is missing there, or is too old, the window says so and offers to put it there.

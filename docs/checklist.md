@@ -116,6 +116,7 @@ Each line has three marks:
 | `BLOODCODE_CONTEXT` · in the commands of a model that may ask to edit its context (`context: edited`): the file with it | x | x | x |
 | `BLOODCODE_TOOLS` · in a tool of one's own: the folder of its file | x | x | x |
 | `BLOODCODE_HOOK`, `BLOODCODE_HOOKS_ALL` · between a chat and the hooks of another program that it runs; ours, from the `use-config` branch of the Rust app, which was never released, so there is nothing to compare | x | x |  |
+| `BLOODCODE_QUERY`, `BLOODCODE_MACHINE` · ours alone: for `machines_list_command`, `machines_add_command` and `machines_remove_command` |  | x |  |
 | `BLOODCODE_EVENT`, `BLOODCODE_TITLE`, `BLOODCODE_BODY`, `BLOODCODE_CWD`, `BLOODCODE_HOST` · for `notify_command` | x | x | x |
 | `BLOODCODE_ASKS`, `BLOODCODE_SENDS` · between ssh and the window that asks for it, and between a chat and its commands | x | x | x |
 | `BLOODCODE_NEW_PRS` · ours alone: where the user wants new pull requests, for the commands of an agent | x | x |  |
@@ -232,6 +233,9 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `intents` · ours alone: flag, by itself `true`. Off leaves only the chats | x | x |  |
 | `check_intents` · ours alone: flag, by itself `true`. Another agent tries what was made before it comes to its user | x | x |  |
 | `machines` · list. Other machines whose chats show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
+| `machines_list_command` · ours alone: text. A shell command that lists machines to add, beside those of `~/.ssh/config`; it gets `BLOODCODE_QUERY` |  | x |  |
+| `machines_add_command` · ours alone: text. A shell command that makes a new machine; it gets `BLOODCODE_MACHINE` |  | x |  |
+| `machines_remove_command` · ours alone: text. A shell command that deletes a machine for good, once its name was typed; it gets `BLOODCODE_MACHINE` |  | x |  |
 | `move_sessions` · flag, by itself `false`. Let chats move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
 | `start_elsewhere` · ours alone: flag, by itself `false`. Let a chat start another one on another machine when its user asks for it. The window asks before each start. | x | x |  |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |

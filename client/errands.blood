@@ -1,0 +1,140 @@
+/// The commands of the user's own that list, make and delete machines: the settings
+/// `machines_list_command`, `machines_add_command` and `machines_remove_command`. Each is run by bash
+/// on this computer, on a thread of its own.
+namespace client
+
+/// What one of them is run for.
+@derive(Eq, Show)
+pub enum MachineErrand {
+    /// Which machines there are, for what was typed so far.
+    List(str)
+    /// Makes one that is to be called so.
+    Make(str)
+    /// Deletes this one. It isn't only taken off a list.
+    Delete(str)
+}
+
+/// A machine that the command for the list told of.
+@derive(Eq, Show)
+pub struct FoundMachine {
+    /// As `ssh` takes it.
+    pub name: str
+    /// What it is and how it stands, in the words of the command.
+    pub about: str = ""
+}
+
+/// The longest that a list may take, and the making or deleting of a machine.
+const LIST_LIMIT: u64 = 30 * rt.SECOND
+const MAKE_LIMIT: u64 = 900 * rt.SECOND
+
+/// More than that nobody looks through.
+const MOST_FOUND: u64 = 500
+
+fn MachineErrand.limit(e: MachineErrand) -> u64 { if e is .List(_) { LIST_LIMIT } else { MAKE_LIMIT } }
+
+/// What the command is told, as variables: nothing that was typed becomes part of the command itself.
+fn MachineErrand.vars(e: MachineErrand) -> [(str, str); 2] {
+    match e {
+        .List(query) => [("BLOODCODE_QUERY", query.clone()), ("BLOODCODE_MACHINE", "")]
+        .Make(name) | .Delete(name) => [("BLOODCODE_QUERY", ""), ("BLOODCODE_MACHINE", name.clone())]
+    }
+}
+
+/// Whether `ssh` can be given this name as it is: a host, maybe with a user and a port, and no folder.
+pub fn client.is_machine(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for c in name.chars() {
+        let plain = c >= 128 || std.text.is_alphanumeric(std.text.Char(c)) || c == '-' || c == '_' || c == '.' || c == '@' || c == ':' || c == '/' || c == '[' || c == ']' || c == '%'
+        if !plain { return false }
+    }
+    if (try Host.parse(name)).ok() is .Some(h) { h.folder.is_empty() && !h.to.starts_with("-") } else { false }
+}
+
+/// The machines in what the command wrote: a list in JSON, an object of it on each line, or lines with
+/// a name and what there is to say of it. What names none is left out.
+pub fn client.read_found(out: str) -> Vec<FoundMachine> {
+    let all: Vec<FoundMachine> = []
+    if (try serde.parse(out)) is .Ok(v) && v.is_array() {
+        for i in 0..v.len() { add_found(mut all, of_json(v.at(i) ?? continue)) }
+        return all
+    }
+    for line in text.lines(out) {
+        let l = text.trim(line).to_owned()
+        if l.is_empty() || l.starts_with("#") { continue }
+        if l.starts_with("{") {
+            if (try serde.parse(l)) is .Ok(v) { add_found(mut all, of_json(v)) }
+            continue
+        }
+        let end = l.len()
+        for i in 0..l.len() { if l.byte(i) == ' ' || l.byte(i) == '\t' { end = i; break } }
+        add_found(mut all, FoundMachine { name: l[0..end].clone(), about: text.trim(l[end..].clone().replace("\t", " ")).to_owned() })
+    }
+    all
+}
+
+priv fn add_found(mut all: Vec<FoundMachine>, move m: FoundMachine) {
+    if all.len() < MOST_FOUND && client.is_machine(m.name) && !all.any({ x => x.name == m.name }) { all.push(m) }
+}
+
+/// One of a list: its name alone, or an object.
+priv fn of_json(v: std.json.Value) -> FoundMachine {
+    if v.as_str() is .Some(name) { return FoundMachine { name } }
+    let says: Vec<str> = []
+    for key in ["status", "description"] { let s = text.one_line(v.text(key)); if !s.is_empty() { says.push(s) } }
+    FoundMachine { name: v.text("name").to_owned(), about: std.text.join(says, ", ") }
+}
+
+/// What the machine is called that a command has made: it may say so with an object that has a `name`,
+/// where that is another one than it was asked for.
+pub fn client.made_name(out: str, asked: str) -> str {
+    let name = asked[0..].clone()
+    for line in text.lines(out) {
+        let l = text.trim(line).to_owned()
+        if l.starts_with("{") && (try serde.parse(l)) is .Ok(v) && client.is_machine(v.text("name")) { name = v.text("name").to_owned() }
+    }
+    name
+}
+
+/// Runs the command in this environment, and gives what it wrote, or why that came to nothing.
+fn MachineErrand.run(e: MachineErrand, command: str, env: Map<str, str>) -> Result<str, str> needs { rt.Programs, rt.Own, rt.Errnos } {
+    let p = rt.Program { args: ["bash", "-c", command.clone()], dir: "/", env: .Some(env.clone()), limit: e.limit() }
+    for (key, value) in e.vars() { p.set(key, value) }
+    match try p.run() {
+        .Ok(r) => if r.ok { .Ok(r.out) } else { .Err(why_not(r)) }
+        .Err(x) => .Err(if x.kind is .TimedOut { "It took longer than ${e.limit() / rt.SECOND} seconds." } else { "${rt.io_told(x)}." })
+    }
+}
+
+/// The last thing that it said, which mostly is the reason.
+fn why_not(r: rt.Ran) -> str {
+    for from in [r.err.clone(), r.out.clone()] {
+        let last = ""
+        for l in text.lines(from) { if !text.is_blank(l) { last = text.trim(l).to_owned() } }
+        if !last.is_empty() { return text.cut(last, 300) }
+    }
+    "It failed without a word."
+}
+
+priv linear struct Runner<M> { fleet: Fleet<M>, id: u64, what: MachineErrand, command: str, env: Map<str, str> }
+
+/// Runs such a command beside everything else, in the environment of the user's shell: an app that the
+/// desktop started has none of that itself. What comes of it is [[Heard.Ran]] with the number that
+/// this gives.
+pub fn Fleet.errand<M: ?Discard + std.Portable + std.Storable + Hears>(f: Fleet<M>, what: MachineErrand, command: str, env: Map<str, str>) -> u64 needs { rt.World } {
+    let id = f.fresh()
+    match std.sys.Thread.spawn(Runner<M> { fleet: f.share(), id, what: what.clone(), command: command.clone(), env: env.clone() }, rt.named("errand"), { move r => Runner.go(move r) }) {
+        .Ok(t) => f.keep_thread(move t)
+        .Err(e) => {
+            let Runner { fleet, id: _, what: _, command: _, env: _ } = rt.arg_of(move e)
+            fleet.hear(.Ran { id, result: .Err("A thread can't be started.") })
+            Fleet.release(move fleet)
+        }
+    }
+    id
+}
+
+priv fn Runner.go<M: ?Discard + std.Portable + std.Storable + Hears>(move r: Runner<M>) needs { rt.World } {
+    let Runner { fleet, id, what, command, env } = move r
+    fleet.hear(.Ran { id, result: what.run(command, env) })
+    Fleet.release(move fleet)
+}

@@ -4,6 +4,10 @@ namespace desktop
 
 /// The setting that names them.
 priv const MACHINES: str = "machines"
+/// Those with the user's own commands.
+priv const LISTS: str = "machines_list_command"
+priv const MAKES: str = "machines_add_command"
+const DELETES: str = "machines_remove_command"
 
 /// What the person wants done with one.
 @derive(Eq, Show)
@@ -20,8 +24,25 @@ pub enum Fleet {
     Mend(str)
     /// What can be done with it.
     Menu(str)
+    /// Makes a new one with the user's own command, and adds it then.
+    Make(str)
+    /// Asks for its name first, and deletes it with the user's own command.
+    AskDelete(str)
+    Delete(str)
+    /// What came of such a command.
+    Ran(client.MachineErrand, Result<str, str>)
     /// What `ssh` is told, or nothing to give up.
     Answer(u64, Option<client.Hush>)
+}
+
+/// What the user's own command for the list said last.
+@derive(Eq, Show)
+pub struct FoundMachines {
+    pub all: Vec<client.FoundMachine> = []
+    /// What had been typed when it was asked.
+    pub query: Option<str> = .None
+    /// Why it found nothing.
+    pub why: str = ""
 }
 
 /// The names in the setting.
@@ -58,6 +79,7 @@ pub fn Desk.not_reached(d: Desk) -> Vec<str> { [short(m.name) for m in d.machine
 
 /// Why the machine that the box is about isn't there.
 pub fn Desk.why_of_palette(d: Desk) -> str {
+    if d.palette is .Some(p) && p.purpose == .Machine { return if d.found.why.is_empty() { "" } else { "Your command for the list failed: ${d.found.why}" } }
     if d.palette is .Some(p) && p.purpose == .OfMachine && d.machine_of(p.of) is .Some(m) && m.state != .Up { m.why.clone() } else { "" }
 }
 
@@ -155,9 +177,18 @@ fn Desk.machine_offers(d: Desk, p: Purpose, typed: str) -> Vec<Offer> {
             out.push(machine_offer("Add a machine", "over ssh", .Palette(.Some(.Machine))))
         }
         .Machine => {
-            for n in d.ssh_names { if d.machine_of(n) is .None && text.lower(n).contains(want) { out.push(machine_offer(n, "from ~/.ssh/config", .Fleet(.Add(n.clone())))) } }
+            for m in d.to_add() {
+                if text.lower("${m.name} ${m.about}").contains(want) { out.push(machine_offer(m.name, if m.about.is_empty() { "from your command" } else { m.about.clone() }, .Fleet(.Add(m.name.clone())))) }
+            }
             let there = out.find_index({ o => o.label == typed_ }) is .Some(_) || d.machine_of(typed_) is .Some(_)
             if !there && !typed_.contains(",") && (try client.Host.parse(typed_)).ok() is .Some(h) && h.folder.is_empty() { out.push(machine_offer(typed_, "as ssh takes it", .Fleet(.Add(typed_.clone())))) }
+            if !there && client.is_machine(typed_) && !d.looks(MAKES).is_empty() { out.push(machine_offer("Make a new machine \"$typed_\"", "with your own command", .Fleet(.Make(typed_.clone())))) }
+            return out
+        }
+        .Unmake => {
+            let of = if d.palette is .Some(p) { p.of.clone() } else { "" }
+            // Nothing is there to pick before the whole name stands there.
+            if !of.is_empty() && (typed_ == of || typed_ == short(of)) { out.push(machine_offer("Delete $of for good", "this can't be undone", .Fleet(.Delete(of.clone())))) }
             return out
         }
         .OfMachine => out = d.offers_of_machine(if d.palette is .Some(p) { p.of.clone() } else { "" })
@@ -189,6 +220,7 @@ fn Desk.offers_of_machine(d: Desk, name: str) -> Vec<Offer> {
     }
     out.push(machine_offer(if d.machine == .Some(m.name.clone()) { "Show all chats" } else { "Show only its chats" }, "", .OnlyOn(m.name.clone())))
     out.push(machine_offer("Take it off the list", "nothing on it changes", .Fleet(.Remove(m.name.clone()))))
+    if !d.looks(DELETES).is_empty() && !d.is_deleted(m.name) { out.push(machine_offer("Delete machine…", "for good, with your own command", .Fleet(.AskDelete(m.name.clone())))) }
     out
 }
 
@@ -228,9 +260,66 @@ fn Desk.with_fleet(mut d: Desk, move it: Fleet, mut fx: tca.Effect<Action, Reque
             fx.run(.Reach { machine: name, mend: true })
         }
         .Menu(name) => d.palette = .Some(Palette { purpose: .OfMachine, of: name })
+        .Make(name) => if client.is_machine(name) && d.machine_of(name) is .None && d.runs(.Make(name.clone()), MAKES, mut fx) { d.note("Making $name. It is added once your command is done.") }
+        .AskDelete(name) => d.palette = .Some(Palette { purpose: .Unmake, of: name })
+        .Delete(name) => if d.machine_of(name) is .Some(_) && d.runs(.Delete(name.clone()), DELETES, mut fx) { d.note("Deleting $name.") }
+        .Ran(what, result) => d.has_run(what, result, mut fx)
         .Answer(id, says) => {
             d.questions.retain({ q => q.1.id != id })
             fx.run(.Answer { id, says })
+        }
+    }
+}
+
+/// Those that could be added: what the user's own command found, and what `ssh` knows by a name.
+pub fn Desk.to_add(d: Desk) -> Vec<client.FoundMachine> {
+    let out: Vec<client.FoundMachine> = []
+    for m in d.found.all { if d.machine_of(m.name) is .None { out.push(m.clone()) } }
+    for n in d.ssh_names { if d.machine_of(n) is .None && !out.any({ m => m.name == n }) { out.push(client.FoundMachine { name: n.clone(), about: "from ~/.ssh/config" }) } }
+    out
+}
+
+/// Whether one is being deleted now.
+pub fn Desk.is_deleted(d: Desk, name: str) -> bool { d.errands.contains(.Delete(name.clone())) }
+
+/// Runs one of the user's own commands about machines, if there is one and it doesn't do the same already.
+priv fn Desk.runs(mut d: Desk, move what: client.MachineErrand, by: str, mut fx: tca.Effect<Action, Request, Slot>) -> bool {
+    let command = text.trim(d.looks(by)).to_owned()
+    if command.is_empty() || d.errands.contains(what) { return false }
+    d.errands.push(what.clone())
+    fx.run(.Errand { what, command })
+    true
+}
+
+/// Has the user's own command look for what is typed, where machines to add show. One at a time: what
+/// was typed meanwhile is looked for after it.
+fn Desk.seeks_machines(mut d: Desk, mut fx: tca.Effect<Action, Request, Slot>) {
+    let query = ""
+    if d.palette is .Some(p) { if p.purpose != .Machine { return }; query = text.trim(p.text).to_owned() } else if !d.fleet_view { return }
+    if d.errands.any({ e => e is .List(_) }) { return }
+    let _ = d.runs(.List(query), LISTS, mut fx)
+}
+
+priv fn Desk.has_run(mut d: Desk, what: client.MachineErrand, result: Result<str, str>, mut fx: tca.Effect<Action, Request, Slot>) {
+    d.errands.retain({ e => e != what })
+    match what {
+        .List(query) => {
+            // What is picked stays picked, wherever it stands then.
+            let was: Option<str> = if d.palette is .Some(p) && p.purpose == .Machine { let all = d.offers(); if p.at < all.len() { .Some(all[p.at].label.clone()) } else { .None } } else { .None }
+            match result {
+                .Ok(out) => d.found = FoundMachines { all: client.read_found(out), query: .Some(query.clone()) }
+                .Err(why) => d.found = FoundMachines { query: .Some(query.clone()), why: why.clone() }
+            }
+            if was is .Some(label) && d.offers().find_index({ o => o.label == label }) is .Some(at) { if d.palette is .Some(p) { d.palette = .Some(Palette { at, ..p.clone() }) } }
+            if d.palette is .Some(p) && p.purpose == .Machine && text.trim(p.text) != query { d.seeks_machines(mut fx) }
+        }
+        .Make(name) => match result {
+            .Ok(out) => d.with_fleet(.Add(client.made_name(out, name)), mut fx)
+            .Err(why) => d.note("$name wasn't made: $why")
+        }
+        .Delete(name) => match result {
+            .Ok(_) => { d.with_fleet(.Remove(name.clone()), mut fx); d.note("$name is deleted.") }
+            .Err(why) => d.note("$name wasn't deleted: $why")
         }
     }
 }
