@@ -1,6 +1,20 @@
 # The desktop window
 
-The Blood version of `crates/desktop`. It is drawn by our own `boxes` and Blood's `ui` instead of gpui, and is otherwise the same: every text, key, file and picture.
+It is drawn by our own `boxes` and Blood's `ui`. It began as the Blood version of `crates/desktop`, whose reviews, message box, terminal and keys it still has. The frame around them is its own: one sidebar, one bar at the top, and one page at a time.
+
+## The window
+
+`Sight.one_frame` in `shell/one_frame.blood` draws all of it, and there is no other. `d.one.nav` says which page shows:
+
+| | |
+|---|---|
+| `shell/one_side.blood` | The sidebar: the pages, the tickets that agents work on, and the chats. Its lines are `Desk.chat_rows` in `listed.blood`, a flat list that the keys go through as well |
+| `shell/one_top.blood` | The bar at the top: the title, the folder, what can be done, and how many agents work |
+| `shell/one_needs.blood` | All that needs its user |
+| `shell/one_tickets.blood`, `shell/one_ticket.blood`, `shell/one_talk.blood` | The tickets, the page of one, and the chat of its agent |
+| `shell/side.blood` | What the sidebar and the list of reviews share |
+
+Chats don't nest and can't be dragged: they stand by when they were used. What the server keeps of their order (`session.place`) is for the terminal.
 
 ## Its packages
 
@@ -36,7 +50,7 @@ A click on a box gives an `Act`, a value that was put there when the box was dra
 
 ### Where the keys are
 
-gpui has a focus handle for each thing. Here `v.at` is a `Seat`: one of the fields, a list, the tree, the terminal, a box that Tab stops at, by its name, or nothing. A box that Tab stops at says so by `v.reach(mut p, name)` right after it is begun, which draws the ring too; their order in the page is the order for Tab.
+gpui has a focus handle for each thing. Here `v.at` is a `Seat`: one of the fields, a list, the terminal, a box that Tab stops at, by its name, or nothing. A box that Tab stops at says so by `v.reach(mut p, name)` right after it is begun, which draws the ring too; their order in the page is the order for Tab.
 
 What can be done in the window stands in one table, `Desk.says` in `deeds.blood`: what a `Command` is called, the words that people look for it with, whether it can be done now, and the `Action` that does it. The menu bar, the small menu of the right button (`shell/menu.blood`) and the box that Ctrl-K opens all take it from there. A test finds everything of it in the menu bar.
 
@@ -69,7 +83,6 @@ gpui puts every box on a whole dot of the screen, and `boxes` does the same, by 
 - A field is a `boxes.Field`, kept in `Sight`. When the state wants another text in it, a number changes (`refill`, `puts`), and `Shell.keep_step` puts it there.
 - Whatever can be marked is a text with `p.reads()`, in the order in which it is written down. Marking and copying in `shell/copying.blood` go by that: `Sight.texts_at` says which text is whose, `Page.before` what goes before a line when it is copied.
 - A long text or a file that was pasted is a `boxes.Token` of the field, a pill of one piece.
-- What is dragged lands where `view.land` says, for any list that can say its lines as `view.land.Line`: between two at a depth, into one, on a machine, or not and why. The pointer (`shell/drag.blood`), the keys, the menu and the terminal ask the same part. The tree shows the move at once by `view.land.stand`, and the answer of the server puts it right.
 - What lies under a box with `blocks` and a colour that is seen through is drawn anew in the mixed colours: `ui` can't lay a colour over text.
 - Markdown is laid out by `prose.blood`, as gpui-base's `TextView` does it with our style.
 - A conversation is a `Scroller` of rows in `shell/rows.blood`: it measures only those that show, keeps their heights until they change, and stays at the end while it is there.
@@ -140,7 +153,7 @@ A file of `src/` has the same name here, and so has one of `src/shell/`. Tests a
 | `tests/speed.rs` | `scene/speed.blood` | run by `scenes --speed`; the one that needs no clock is a test |
 | | `scene/rest.blood` | keys and boxes that the Rust app has no tests for |
 | | `pulls.blood`, `shell/pulls.blood`, `shell/pullbar.blood`, `shell/sheet.blood`, `scene/prs.blood` | pull requests without a chat, which is ours alone: those that each machine knows, the page of one and what is done with it; its line in every list; the bar over a page of changes; what is asked before one lands or is published. The words come from `view/pulls.blood` |
-| | `pages.blood`, `shell/leaf.blood`, `shell/card.blood`, `scene/page.blood` | the page of an intent, which is ours alone: what is done to it, how it stands beside the chat and the tree, the card that offers one, and the days with them. What a passage is and what the card says comes from `view/pages.blood` and `view/passages.blood`, which the terminal goes by too |
+| | `pages.blood`, `shell/leaf.blood`, `shell/card.blood`, `scene/page.blood` | the page of an intent, which is ours alone: what is done to it, how it stands beside the chat, the card that offers one, and the days with them. What a passage is and what the card says comes from `view/pages.blood` and `view/passages.blood`, which the terminal goes by too |
 
 ## What is left
 

@@ -608,10 +608,10 @@ The third mark has `~` where a scene of the Rust app's tests presses the key, an
 | `Ctrl-Alt-Down`, `Ctrl-Alt-Up` · the next line at the left and the one before: chats, and the reviews, sub-agents and chats under them | x | x | ~ |
 | `Ctrl-Alt-Left` · back to where you were, and there again | x | x | ~ |
 | `Tab` · goes to what can be opened or pressed, Up and Down from block to block, Enter opens, Esc goes back | x | x | ~ |
-| `Ctrl-0` · to the list: arrows move and fold, Enter opens, + makes one under it, F2 renames, Delete archives, Space shows all that can be done, and the other keys are those of the list in the terminal | x | x | ~ |
+| `Ctrl-0` · to the list: arrows go through it, Enter opens, + makes one in the same folder, F2 renames, Delete archives, Space shows all that can be done, and the other keys are those of the list in the terminal | x | x | ~ |
 | `Ctrl-J` · ours alone: the next that needs you | x | x |  |
-| `Ctrl-1`, `Ctrl-2`, `Ctrl-3`, `Ctrl-4` · ours alone: the places over the list |  | x | x |
-| `Alt-R` · ours alone: the reviews that wait, and back; Ctrl-N there adds one | x | x |  |
+| `Ctrl-1`, `Ctrl-2`, `Ctrl-3`, `Ctrl-4` · ours alone: Chief of Staff, tickets, what needs you, reviews |  | x | x |
+| `Alt-R` · ours alone: the reviews that wait; Ctrl-N there adds one | x | x |  |
 | `Ctrl-B`, `Ctrl-Shift-I` · show or hide the chats, and the panel of this one | x | x | ~ |
 | `Ctrl-I` · ours alone: makes an intent of this chat, and `Ctrl-Enter` in the empty message box starts it | x | x |  |
 | `Ctrl-E`, `Ctrl-Shift-H` · ours alone: writes in the whole page of an intent, and shows its versions | x | x |  |
@@ -1079,12 +1079,10 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | Part | P | T | C |
 |---|---|---|---|
 | The window · its size and place kept, the title, close and leave, one window for a second start | x | ~ |  |
-| Chats at the left · the tree with intents, sub-agents, side chats and reviews under each, folding, the filter, dots for new and at work, the ages | x | x | ~ |
-| A machine in the tree · its chats, away, waiting, a question of ssh | x | x | ~ |
-| Dragging chats and intents · between two others at any depth, under another, several at once, onto a machine, why not, back with Esc | x | x | ~ |
-| Undo of a move and of a step with an intent · in the menu Edit with its name, `Ctrl-Z` where the message box has nothing to take back, and a button over that box for a few seconds | x | x |  |
-| `Sort by Last Used` · in the menu of the list and in View | x | x |  |
-| The menu of a session · open, rename, under it, move to the top, the last few, a machine or any other, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
+| Chats at the left · the pages over them, the tickets that agents work on, the chats by last use, all of them with the agents' own, signs for new, at work and waiting | x | x | ~ |
+| A machine · its chats in the list, away, waiting, a question of ssh | x | x | ~ |
+| Undo of a step with an intent · in the menu Edit with its name, `Ctrl-Z` where the message box has nothing to take back, and a button over that box for a few seconds | x | x |  |
+| The menu of a session · open, rename, tag, link, pin, unread, status, archive, delete, move to another machine, open in the GitHub Copilot app | x | x | ~ |
 | The head of the conversation · the title, the folder with its menu, the intent's line, the pull request's line, what is new, the machine | x | x | ~ |
 | The conversation · messages, answers in Markdown, code in colors, tables, tool calls folded and open, diffs, thoughts, notes, errors with what helps, pills, summaries, asides, what a turn took | x | x | ~ |
 | Marking and copying · across blocks, two and three clicks, a diff as it stands, past the edge | x | x | ~ |
@@ -1123,7 +1121,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | What an agent suggests · ours alone: in its place on the page, take or leave, the line in the chat | x | x |  |
 | The history of a page · ours alone: the list, what changed, as it was, bring back | x | x |  |
 | An intent that is being worked out · split beside its chat, by hand, pin, unpin, clear | x | x | ~ |
-| The tree of intents and Run · how many at once, paused and why | x | x | ~ |
+| The tickets and Run · how many at once, paused and why | x | x | ~ |
 | What needs you, on top of the list and on a card over the message box, in the Rust app an inbox · questions, permissions, reviews, done, stopped, failed; an answer there, the next one | x | x | ~ |
 | What a turn changed · one or two columns, files, folding | x | x | ~ |
 | All that a chat changed | x | x | ~ |
@@ -1131,7 +1129,7 @@ Those that the golden files of the Rust app keep (`screens.txt`). A line is port
 | A review · title, description, commits, files changed, comments in threads, `@ask`, Done with it, the editor of the whole file with its tree | x | x | ~ |
 | A pull request · the same, with what is new, update, posting comments | x | x | ~ |
 | The page of a pull request · ours alone: one that no chat has and that isn't checked out, on this machine or on GitHub; one bar with the way back, the switch between GitHub, VS Code and ycode, Ask, Send Feedback, Publish, Merge and a menu with the rest | x | x |  |
-| A pull request in a line · ours alone, the same under its chat, in the tree of intents and in the details, with what it stands on and what stands on it; dragged onto a chat or an intent it goes to that | x | x |  |
+| A pull request in a line · ours alone, the same on the page of its intent, among the reviews and in the details, with what it stands on and what stands on it | x | x |  |
 | What is asked before one is merged, published or closed · ours alone: all that goes, word for word, the files that conflict, and what becomes of those above it | x | x |  |
 | Those that stand on one · ours alone, the card at its chat: Tell Them Now or Leave Them; archiving and deleting a chat ask about its open ones | x | x |  |
 | Comments · write, answer, resolve, take away, unsent, send all, kept as drafts | x | x | ~ |

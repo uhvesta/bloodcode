@@ -39,7 +39,7 @@ In the window all of it stands on one card over the message box, also when one o
 - **`@`** asks about it, in [the chat that goes along with you](commands.md#ask).
 - **Pull requests** stand under their intent or chat, the first to land furthest in. One that two others need stands once, and the other chain points to it. Those that are merged fold away, and the menu of the list shows all.
 - The line over the list has what goes for all of it: how many work, `p` to pause agents or go on, how many work at once, and in its menu only this machine, all pull requests and the order by last use.
-- Dragged wide, the list has a column for the day and one for how it stands, with the lines that join them. An amber line leads to what waits for your answer, and that says what it waits for.
+- In the terminal a wide list has a column for the day and one for how it stands, with the lines that join them. An amber line leads to what waits for your answer, and that says what it waits for.
 
 **Due dates** are optional, and only you set them. The day shows amber from two days before, and red once it has passed. If the intent waits for you the day before, you get one notice.
 
