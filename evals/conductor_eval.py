@@ -151,7 +151,7 @@ def run_agy(model, effort, prompt, timeout=60):
     cmd = ["agy", "--model", model]
     if effort:
         cmd += ["--effort", effort]
-    cmd += ["--output-format", "text", "-p", prompt]
+    cmd += ["--output-format", "json", "-p", prompt]
     t0 = time.monotonic()
     try:
         p = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, cwd=EVAL_CWD)
@@ -160,7 +160,15 @@ def run_agy(model, effort, prompt, timeout=60):
     ms = (time.monotonic() - t0) * 1000.0
     if p.returncode != 0:
         return None, ms, (p.stderr or p.stdout).strip()[:200]
-    return extract_json(p.stdout), ms, ""
+    try:
+        told = json.loads(p.stdout)
+    except ValueError:
+        return None, ms, "agy gave no JSON: " + p.stdout.strip()[:160]
+    # agy keeps every prompt as a conversation, and its list isn't the place for hundreds of these.
+    made = told.get("conversation_id") or told.get("conversationId")
+    if made:
+        subprocess.run(["agy", "conversations", "clean", "--yes", made], stdin=subprocess.DEVNULL, capture_output=True)
+    return extract_json(told.get("response", "")), ms, ""
 
 def case_depth(case):
     tgt = str(case.get("expected", {}).get("target_id", "")).strip().lstrip("#@")
