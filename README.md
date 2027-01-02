@@ -225,7 +225,7 @@ One thing at a time stands at the right of the chat: its details, its changes, t
 | Ctrl-E, Ctrl-Shift-H | Writes in the whole page of the intent, and shows its versions |
 | Ctrl-B, Ctrl-Shift-I | Show or hide the chats, and the panel of this one |
 | Ctrl-Shift-X, Ctrl-, | The archive, and the settings |
-| Ctrl-1, Ctrl-2, Ctrl-3 | Your chats, your intents, and the [reviews](#reviews) that wait for you: the places over the list, each as you left it |
+| Ctrl-1, Ctrl-2, Ctrl-3, Ctrl-4 | The Chief of Staff, your tickets, what needs you, and the [reviews](#reviews) that wait for you |
 | Alt-I | Your intents, and back to your chats |
 | Alt-R | The reviews, and back to the chats. Ctrl-0 goes to their list, where Enter opens one, O shows it on GitHub and Delete puts it aside. Ctrl-N adds another |
 | Ctrl +, Ctrl - | Everything larger, or smaller, the changes too |
