@@ -338,8 +338,11 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/review [WHAT]` · look for bugs in the changes here | x | x | x |
 | `/reviews` · the pull requests of this chat, to review them; /send-review asks the agent for one | x | x | x |
 | `/init` · write an AGENTS.md for this project | x | x | x |
-| `/side [new] [QUESTION]` · a chat beside this one, which reads it and which it doesn't see | x | x | x |
-| `/btw QUESTION` · ask something there right away | x | x | x |
+| `/side [QUESTION]` · a new chat beside this one, which can read it and which it doesn't see; alone it shows those there are | x | x | x |
+| `/side-fork [QUESTION]` · the same, and it begins with a copy of all that was said here | x | x | x |
+| `/btw QUESTION` · ask something in the side chat that is open | x | x | x |
+| `/promote` · make a side chat a full chat, with a folder of its own | x | x | x |
+| `/demote` · put it back beside the chat it came from, while nothing was done in it since | x | x | x |
 | `/compact [WHAT TO KEEP\|with TEXT\|show\|part]` · put the conversation aside, with a summary or your own words in its place | x | x | x |
 | `/session checkpoints [NUMBER]` · the checkpoints of this chat: read what an earlier /compact made of it | x | x | x |
 | `/uncompact` · put back what the last /compact put aside | x | x | x |
@@ -712,6 +715,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.answer` · Answers a `permission` event. `feedback` goes to the model with a refusal. With `always`, `rule` is what runs without … | x | x | x |
 | `session.ask` · ours alone: a question in the chat that goes along, with what its user looks at | x | x |  |
 | `session.archive` · `sessions`: all that were put away with it, or came back. Nothing is done, and `busy` has their titles, if some are at … | x | x | x |
+| `session.promote` · makes a full chat of a side chat, in a worktree or an empty folder of its own | x | x | x |
+| `session.demote` · puts it back beside the chat that it came from, while nothing was done since | x | x | x |
 | `session.place` · ours alone: puts sessions under another or beside one, in the order they are given in, and gives `undo` | x | x |  |
 | `session.unplace` · ours alone: takes back that move | x | x |  |
 | `session.unsort` · ours alone: forgets every order by hand | x | x |  |
@@ -733,6 +738,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.force` · The messages that wait go to the model at its next step, before any command that waits, and nothing is stopped for them: the commands … | x | x | x |
 | `session.force_stop` · The same, and the model's step is given up for them: only that step, and only while a message still waits | x | x | x |
 | `session.fork` · Copies the conversation, all of it or up to before the message `at`. A `moved` event names the copy | x | x | x |
+| `session.side_fork` · copies the conversation for a chat beside this one; the `moved` event has `how` `side` | x | x | x |
 | `session.goal` · Works toward it until a check finds it met. Without `text`, gives the goal up | x | x | x |
 | `session.gone` · The front end `to` is gone, and does nothing any more. Only the server says so. | x | x | x |
 | `session.halt` · Stops a sub-agent, and those under it. | x | x | x |
@@ -886,7 +892,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `points` · The user's messages, oldest first. `back` says what of the last rewind can be taken back: `talk`, `files`, `both` or … | x | x | x |
 | `places` · The conversations that were left with a rewind, or for another one of them, the last one at the end. Only here | x | x | |
 | `plan` · What a rewind would do to the files. `left` can't be put back; `why` says why there is nothing. | x | x | x |
-| `moved` · The conversation goes on in the session `to`. `how` is `fork`, `rewind` or `back`, and `text` the message a rewind went … | x | x | x |
+| `moved` · The conversation goes on in the session `to`. `how` is `fork`, `rewind`, `back` or `side`, and `text` the message a rewind went … | x | x | x |
 | `device` · Sign in by entering `code` at `url`. Without a code, opening `url` is enough. | x | x | x |
 | `signed_in` · `login` | x | x | x |
 | `note` · For the user to read | x | x | x |
