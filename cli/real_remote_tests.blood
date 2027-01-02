@@ -23,7 +23,7 @@ if [ -e "$m/asks" ]; then
   [ "$said" = "open sesame" ] || { echo "$2: Permission denied (publickey)." >&2; exit 255; }
 fi
 # As signing in does, it starts with variables of its own.
-cd "$m" && exec env -i HOME="$m" BLOODCODE_HOME="$m/home" SHELL=/bin/sh PATH=/usr/bin:/bin sh -c "$3"
+cd "$m" && exec env -i HOME="$m" BLOODCODE_HOME="$m/home" SHELL=/bin/sh PATH="$m/bin:/usr/bin:/bin" sh -c "$3"
 "#
 
 /// The user's own machine, and the others beside it.
@@ -438,5 +438,100 @@ test "a chat is started on another machine and told something" {
         std.sys.Fs.remove("$at/box/asks")?
         write("$at/box/down", "")?
         check(why(n.tell(s.session, "x", "c6")).contains("can't be reached"), "one that is away")
+    } }
+}
+
+/// An agent that is only on the other machine. It asks before it works, writes a file into its folder,
+/// and says that it is done. What it is told is in `told` beside it. With `slow` there it never ends.
+priv const AGENT: str = r#"#!/bin/sh
+here=${0%/*}
+say() { printf '%s\n' "$1"; }
+while read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) say '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;;
+    *'"method":"session/new"'*|*'"method":"session/load"'*) say '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"native-1"}}' ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' "$line" >> "$here/told"
+      [ -e "$here/slow" ] && exec sleep 600
+      say '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"toolCall":{"title":"Write shipped.txt"},"options":[{"optionId":"yes","kind":"allow_once"}]}}'
+      read -r answer
+      case "$answer" in *'"yes"'*) echo shipped > shipped.txt ;; esac
+      say '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"It is shipped.\n\nhttps://github.com/o/r/pull/7"}}}}'
+      say '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;;
+  esac
+done
+"#
+
+/// The ticket of `session` once it is as `so` wants it.
+priv fn ticket(c: client.Client, session: str, what: str, so: view protocol.Intent -> bool) -> protocol.Intent needs { rt.World } {
+    let until = std.sys.Clock.now() + 60 * rt.SECOND
+    let last = ""
+    while std.sys.Clock.now() < until {
+        let v = c.call("intents.get", serde.none()) catch { e => testkit.stop<std.json.Value>(e.message) }
+        let all = serde.from_value<protocol.Intents>(v) catch { e => testkit.stop<protocol.Intents>(serde.text(e)) }
+        if all.of(session) is .Some(i) {
+            if so(i) { return i.to_owned() }
+            last = serde.encode(serde.to_value(i.to_owned()))
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    testkit.stop<protocol.Intent>("$what: $last")
+}
+
+priv fn asks(c: client.Client, method: str, params: std.json.Value) -> std.json.Value needs { rt.World } { c.call(method, params) catch { e => testkit.stop<std.json.Value>("$method: ${e.message}") } }
+
+priv fn of_ticket(session: str) -> std.json.Value { serde.obj([("session", serde.string(session))]) }
+
+@timeout(ms: 300000)
+test "a ticket's agent works on another machine as it would here" {
+    provide { rt.Real } { provide { Own.Near } {
+        std.sys.Fs.create_dir(own_place())?
+        defer { let _ = try std.sys.Fs.remove_tree(own_place()) }
+        let n = Near.new(own_place())?
+        defer Near.end(n)
+        let at = n.at.clone()
+        n.installs("box")?
+        n.sets_up("box")?
+        rt.make_dirs("$at/box/bin", 0o755)?
+        write("$at/box/bin/opencode", AGENT)?
+        rt.set_mode("$at/box/bin/opencode", 0o755)?
+        testkit.write_account("$at/runtime")
+        write("$at/signed-in", "")?
+        write("$at/home/config.json", "{\"runtime\": \"$at/runtime\", \"snapshots\": false, \"machines\": [\"box\"]}")?
+        let c = client.reach("$at/home", cli.kit.whole(), "$at/log") catch { e => testkit.stop<client.Client>(e.text()) }
+        defer client.Client.end(move c)
+        let new = protocol.NewIntent { title: "Ship it", text: "All of it is shipped.", required_harness: "opencode", required_machine: "box" }
+        let id = asks(c, "intents.add", serde.to_value(new)).text("session").to_owned()
+        let _ = asks(c, "intents.change", serde.obj([("session", serde.string(id)), ("change", serde.to_value(protocol.IntentChange.Ready { under: false }))]))
+        let _ = asks(c, "intents.start", of_ticket(id))
+        // Its question waits here.
+        let i = ticket(c, id, "it asks", { i => i.why is .Some(w) && w.kind is .Permission })
+        check(i.machine == "box" && i.checkout.contains("$at/box/"), "${i.machine} ${i.checkout}")
+        check(!rt.exists("${i.checkout}/shipped.txt"), "it waits for the answer")
+        let ask = if i.why is .Some(w) { w.id.clone() } else { "" }
+        c.command(id, .Answer { id: ask, decision: .Once, feedback: "", rule: "", keep: .Session }) catch { e => testkit.stop<()>(e.message) }
+        let i = ticket(c, id, "it is done", { i => i.ticket_state() is .InReview })
+        check(rt.exists("${i.checkout}/shipped.txt"), "it worked there")
+        let told = std.sys.Fs.read_text("$at/box/bin/told")?
+        check(told.contains("All of it is shipped.") && told.contains("Work on the intent"), told)
+        let about = agent.load_about("$at/home", id)
+        check(about.attachments.any({ a => a.target == "https://github.com/o/r/pull/7" }), "its pull request is on the ticket")
+        // Stop and go on, in the same chat there.
+        write("$at/box/bin/slow", "")?
+        let _ = asks(c, "intents.change", serde.obj([("session", serde.string(id)), ("change", serde.to_value(protocol.IntentChange.NotYet { text: "Once more." }))]))
+        let _ = ticket(c, id, "it is at it again", { i => i.at_work() })
+        let there = agent.load_session("$at/home", id)
+        testkit.eventually("it was told") { (try std.sys.Fs.read_text("$at/box/bin/told")).ok() is .Some(t) && t.contains("Once more.") }
+        let _ = asks(c, "intents.stop", of_ticket(id))
+        let i = ticket(c, id, "it stopped", { i => !i.at_work() })
+        check(i.machine == "box" && agent.load_session("$at/home", id) is .Some(s) && there is .Some(t) && s.there == t.there && s.there.session != "", "it stays where its work is")
+        let _ = asks(c, "intents.start", of_ticket(id))
+        let _ = ticket(c, id, "it goes on", { i => i.at_work() })
+        // One that may run anywhere goes where the fewest are at work, which is here now.
+        let two = asks(c, "intents.add", serde.to_value(protocol.NewIntent { title: "Anywhere", text: "It runs.", required_harness: "opencode" })).text("session").to_owned()
+        let _ = asks(c, "intents.change", serde.obj([("session", serde.string(two)), ("change", serde.to_value(protocol.IntentChange.Ready { under: false }))]))
+        let _ = asks(c, "intents.start", of_ticket(two))
+        let i = ticket(c, two, "it has a machine", { i => i.machine != "" })
+        check(i.machine == protocol.HERE, i.machine)
     } }
 }

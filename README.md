@@ -414,6 +414,17 @@ A chat that is working moves once its turn is over, or you stop the turn. One th
 
 `BLOODCODE_SSH` names another `ssh`, or gives it options, as in `BLOODCODE_SSH="ssh -i ~/.ssh/work"`. On a machine that ends all you started when you sign out, `loginctl enable-linger` lets a turn go on without you.
 
+### Tickets on other machines
+
+The agent of a ticket runs on any of your machines, and the ticket is the same wherever it is: its questions, its chat, **Stop**, **Resume** and the review are all where they always are. Only the machine's name on it differs.
+
+- **You choose the machine, or leave it at any.** Then it goes to the one with the fewest agents at work, and machines with as few take turns. This computer is one of them, and one that can't be reached is passed over.
+- **The agent, its commands and its files are there.** It begins in an empty folder and fetches the code that it needs, so the machine has to be signed in to where your code is. Work that you haven't pushed isn't there.
+- **It goes on without you.** When the connection is cut the agent works on, and the ticket catches up once it is back. Ending the server here stops the agent, as it does with one here.
+- **Once an agent began, its ticket stays on that machine**, because its work is there.
+
+The machines are those of the setting `machines`. This computer has to get in by a key that asks for nothing, such as one in `ssh-agent`, and both need this version of bloodcode. With `start_elsewhere` off, tickets leave this computer only where you name a machine.
+
 ### Chats on other machines
 
 An agent reaches the chats on your other machines as it does those here. "Start a session on `box` that runs the Linux tests" starts one there, and "tell the chat about the docs on `box` that the names changed" tells it so. The machine has to be on your list, which is the setting `machines`.

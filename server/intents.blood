@@ -490,6 +490,48 @@ fn Hub.talk_in(mut h: Hub, id: str, says: str) needs { Starts, Served } fails { 
 
 /// Gives an intent to the agent of its session, which is told `says`.
 fn Hub.take_up(mut h: Hub, id: str, says: str) needs { Starts, Served } fails { protocol.RpcError } {
+    match h.machine_for(id) {
+        .Some(on) => h.take_up_on(id, says, on)?
+        .None => {
+            // It counts as begun while the machines are asked.
+            h.intents.set(id, .Working, .None)
+            let machines = h.machines()
+            h.help(.Place { id: id.clone(), says: says.clone(), machines })
+        }
+    }
+}
+
+/// The user's other machines, as far as chats here may reach them.
+priv fn Hub.machines(h: Hub) -> Vec<str> needs { std.sys.Fs } {
+    if (try agent.Config.load(h.env)) is .Ok(c) && c.reaches_out() { c.machines.clone() } else { [] }
+}
+
+/// Where the agent of a ticket runs, or nothing where the machines have to be asked first. One that
+/// began stays where its work is.
+priv fn Hub.machine_for(h: Hub, id: str) -> Option<str> needs { std.sys.Fs } {
+    if agent.load_session(h.s.home, id) is .Some(s) && s.there.machine != "" { return .Some(s.there.machine.clone()) }
+    let .Some(i) = h.intents.all().of(id) else { return .Some(protocol.HERE) }
+    if i.machine != "" || h.at(id) is .Some(_) { return .Some(protocol.HERE) }
+    if i.required_machine != "" { return .Some(i.required_machine.clone()) }
+    if h.machines().is_empty() { .Some(protocol.HERE) } else { .None }
+}
+
+/// The machines said how much they have to do.
+fn Hub.placed(mut h: Hub, id: str, says: str, loads: Vec<placing.Load>) needs { Starts, Served } {
+    // Its user may have taken it back meanwhile.
+    let .Some(i) = h.intents.all().of(id) else { return }
+    // Or it was stopped and started again, and has its place by what was said first.
+    if !i.at_work() || i.machine != "" { return }
+    let here: u64 = 0
+    for l in h.live { if l.story.working() && !l.story.far { here += 1 } }
+    let ours = [o.machine.clone() for o in h.intents.all().intents if o.id != id && o.at_work() && o.machine != ""]
+    let on = placing.fewest(here, loads, ours, h.intents.turns)
+    placing.had_turn(mut h.intents.turns, on)
+    h.take_up_on(id, says, on) catch { e => h.stand_still(id, .Failed, e.message) }
+}
+
+/// Gives it to an agent on this machine.
+priv fn Hub.take_up_on(mut h: Hub, id: str, says: str, on: str) needs { Starts, Served } fails { protocol.RpcError } {
     let d = agent_defaults(h.env)
     let (req_h, req_m) = match h.intents.all().of(id) {
         .Some(i) => (i.required_harness.clone(), i.required_model.clone())
@@ -504,6 +546,11 @@ fn Hub.take_up(mut h: Hub, id: str, says: str) needs { Starts, Served } fails { 
             return
         }
     } else {
+        if on != protocol.HERE {
+            let c = agent.Config.load(h.env) catch { e => fail protocol.RpcError.failed("${e.text()}.") }
+            let on = elsewhere.machine_of(on, c.machines) catch { why => fail protocol.RpcError.failed(why.text) }
+            agent.edit_session(h.s.home, id, { mut s => s.there.machine = on.clone() }) catch { e => fail protocol.RpcError.failed("Its machine can't be written down: ${rt.io_told(e)}.") }
+        }
         let o = h.again(id)
         if pass_model && chosen_model != "" { o.model = chosen_model.clone() }
         let s = h.start(o)?
@@ -513,9 +560,9 @@ fn Hub.take_up(mut h: Hub, id: str, says: str) needs { Starts, Served } fails { 
     if !h.intents.counted.contains(id) { let _ = h.intents.count(id, agent.millicredits_of(h.s.home, id)) }
     let now = agent.now_ms()
     let info = agent.load_session(h.s.home, id)
-    let session_cwd = if info is .Some(s) { s.cwd.clone() } else { "" }
+    let session_cwd = if info is .Some(s) { if on == protocol.HERE { s.cwd.clone() } else { s.there.cwd.clone() } } else { "" }
     let saved_model = if pass_model && chosen_model != "" { chosen_model.clone() } else if info is .Some(s) && s.model != "" { s.model.clone() } else { chosen_model.clone() }
-    h.intents.begins(id, chosen_harness, saved_model, session_cwd, now)
+    h.intents.begins(id, chosen_harness, saved_model, on, session_cwd, now)
     h.write_intent(id)
     h.say_in(id, says)
     h.announce()
@@ -1032,6 +1079,7 @@ priv fn Hub.mind_landing(mut h: Hub, session: str, e: protocol.Event) needs { Se
 
 priv fn Hub.mind_intent(mut h: Hub, id: str, it: protocol.Happened) needs { Starts, Served } {
     if h.intents.all().of(id) is .None { return }
+    if it.agent is .None && h.at(id) is .Some(l) && h.live[l].story.far { h.mind_far(id, it.event) }
     let around = Around { stopping: h.stopping, most_credits: h.most_credits, now: agent.now_ms() }
     if h.at(id) is .Some(l) { around.at = .Some(Seat { working: h.live[l].story.working(), has_tasks: h.live[l].story.has_tasks(), reports: h.live[l].story.reports && !h.live[l].story.works_outside() }) }
     for w in h.waits { if h.has_under(id, [w.session.clone()]) { around.asked = .Some(w.why.clone()); break } }
@@ -1043,6 +1091,23 @@ priv fn Hub.mind_intent(mut h: Hub, id: str, it: protocol.Happened) needs { Star
             .WrapUp { id } => if h.at(id) is .Some(i) { h.give_at(i, 0, .WrapUp) }
             .Done { id, words } => h.says_done(id, words)
         }
+    }
+}
+
+/// Notes of one on another machine what its agent can't say here: its folder, and its pull requests.
+priv fn Hub.mind_far(mut h: Hub, id: str, e: protocol.Event) needs { Served } {
+    match e {
+        .Ready { .. } => {
+            let .Some(s) = agent.load_session(h.s.home, id) else { return }
+            h.intents.edit(id) { mut i => i.checkout = s.there.cwd.clone() }
+        }
+        .Answer { text } => {
+            for link in relay.pulls_in(text) {
+                if h.shelf.about(h.s.home, id).attachments.any({ a => a.target == link }) { continue }
+                let _ = try h.progress(id, serde.obj([("link", serde.string(link))]))
+            }
+        }
+        _ => {}
     }
 }
 

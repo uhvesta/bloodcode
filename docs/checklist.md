@@ -943,6 +943,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.change: out` · ours alone: an ordinary session again | x | x |  |
 | `intents.change: priority` · ours alone: sets ticket priority (`urgent`, `high`, `medium`, `low`, `none`) | x | x |  |
 | `intents.change: harness` · ours alone: sets required harness and model for a ticket | x | x |  |
+| `intents.change: machine` · ours alone: sets the machine that a ticket's agent runs on, or any | x | x |  |
 | `intents.change: caps` · ours alone: sets per-ticket time and spend caps | x | x |  |
 | `intents.change: labels` · ours alone: sets ticket labels | x | x |  |
 | `intents.change: cancel` · ours alone: moves a ticket to `Canceled` | x | x |  |

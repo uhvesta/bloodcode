@@ -103,6 +103,7 @@ Replace this with one state type that stored data migrates into, keeping what `s
 - Harnesses: Bloodcode (Copilot), Claude Code, Codex, Antigravity, OpenCode.
 - The number that work at once is limited (`at_once`, exists).
 - Each agent works in its own checkout.
+- A ticket may **require** a machine. Otherwise it goes to the one with the fewest agents at work, in turns where several have as few. The agent and its files are there, and nothing else about the ticket differs.
 - **No time or spend cap by default.** Each is optional, per ticket or as a default in Settings. A run that hits its cap leaves the ticket Blocked. The user sees how long each has run and can **Stop** it.
 - **Pause all** starts nothing new; each agent finishes its current step, keeps its checkout and waits. **Resume all** goes on. Today's pause lets working agents finish their whole work, so stopping at a step is new. (P) for "at a step".
 - Agents write on tickets: comments, attachments, and proposed sub-tickets, which arrive as Draft.

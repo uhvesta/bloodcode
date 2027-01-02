@@ -1,0 +1,403 @@
+/// A chat whose turns run on another machine. Here it has its place, its title and its intent, and its
+/// user sees and answers it here. The agent, its commands and its files are there, in a chat of the
+/// server there. What is said here goes there, and what happens there is told here as if it happened here.
+///
+/// The way there is a connection of its own, which is taken up again by itself when it is cut. The agent
+/// goes on meanwhile, and nothing that it says is lost.
+namespace server.relay
+
+/// What reaches a relay: from the hub, and from the connection.
+enum Talk {
+    Command(protocol.Command)
+    Word(agent.Word)
+    /// Nobody has anything to say to it any more.
+    Leave
+    Heard(client.Heard)
+}
+
+impl client.Hears for Talk {
+    fn hears(move h: client.Heard) -> Self { .Heard(h) }
+    fn unheard(move _x: Self) {}
+}
+
+/// What the hub has of it: the same as of an engine.
+linear struct Relay { id: str, to: std.sync.Sink<Talk>, thread: std.sys.Thread<()> }
+
+fn Relay.command(r: Relay, c: protocol.Command) -> bool { r.to.send(Talk.Command(c.clone())).is_ok() }
+
+fn Relay.word(r: Relay, w: agent.Word) -> bool { r.to.send(Talk.Word(w.clone())).is_ok() }
+
+fn Relay.leave(r: Relay) { let _ = r.to.send(Talk.Leave) }
+
+fn Relay.close(move r: Relay) {
+    r.leave()
+    let Relay { to, thread, id: _ } = move r
+    std.sync.Sink.release(move to)
+    std.sys.Thread.join(move thread)
+}
+
+/// Begins one for a session that is written down already.
+fn start(how: agent.Start, move out: std.sync.Sink<agent.Report>) -> Relay needs { rt.World } fails { agent.CantStart } {
+    let (home, host) = place_of(how) catch { e => { std.sync.Sink.release(move out); fail e } }
+    let id = how.resume.clone()
+    let mail: rt.Mail<Talk> = rt.Mail.new()
+    let to = mail.sink()
+    // What a window remembers of its machines is none of this connection's business.
+    let fleet = client.Fleet.new<Talk>(std.path.join(agent.session_dir(home, id), "there"), "", .None, "", mail.sink())
+    let run = Run { mail: move mail, out: move out, fleet: move fleet, home, place: .Host(host), t: Told { how: how.clone(), there: how.there.clone() } }
+    match std.sys.Thread.spawn(move run, rt.named("relay"), { move r => Run.goes(move r) }) {
+        .Ok(t) => Relay { id, to: move to, thread: move t }
+        .Err(e) => {
+            std.sync.Sink.release(move to)
+            Run.end(rt.arg_of(move e))
+            fail agent.CantStart { why: "There is no room for one more thread." }
+        }
+    }
+}
+
+priv fn place_of(how: agent.Start) -> (str, client.Host) needs { rt.World } fails { agent.CantStart } {
+    let c = agent.Config.load(how.env) catch { e => fail agent.CantStart { why: "${e.text()}." } }
+    let host = client.Host.parse(how.there.machine) catch { e => fail agent.CantStart { why: "${e.text()}." } }
+    (c.home.clone(), host)
+}
+
+// ── What it makes of what it hears ─────────────────────────────────────────────────────────
+
+/// One thing that it does.
+@derive(Eq, Show)
+enum Doing {
+    /// Asks the server there for it.
+    Ask { method: str, params: std.json.Value }
+    Tell(protocol.Happened)
+    Past(Vec<protocol.Event>)
+    /// Writes down where its work is.
+    Keep
+    /// It was used just now.
+    Used
+    /// It is over.
+    End
+}
+
+/// How far one is, as plain values.
+struct Told {
+    how: agent.Start
+    there: agent.There
+    /// The chat there is open, and was told what it is called.
+    open: bool = false
+    /// Its agent is ready, and what was said before was told.
+    ready: bool = false
+    /// The chat there was open before, so that what it does now may be among what comes first.
+    joined: bool = false
+    /// How much of what happened before still comes.
+    gather: u64 = 0
+    began: Option<protocol.Event> = .None
+    past: Vec<protocol.Happened> = []
+    /// What was said here before it could go there.
+    waits: Vec<protocol.Command> = []
+    /// What its agent hears with the next message.
+    notes: Vec<str> = []
+    /// How its intent stood when its agent heard of it last.
+    aim: str = ""
+    busy: bool = false
+    /// Why the wire is cut, if it is.
+    cut: bool = false
+    /// Who asked last for something that only they get.
+    asker: u64 = 0
+    /// The user's words for it, so its agent's title is none.
+    title: str = ""
+    over: bool = false
+}
+
+/// What goes ahead of a message, which the user didn't write and doesn't see.
+priv const FROM: str = "<from-bloodcode>\n"
+priv const TO: str = "\n</from-bloodcode>\n\n"
+
+/// What holds for one that can't say how far it is.
+const BY_WORDS: str = "There is no tool progress in this chat. Fetch the code that you need into your folder yourself. Your last message says what you did, or ends with your question if you need something from the user. If you made pull requests, put the address of each on a line of its own there."
+
+fn with_notes(said: str, notes: Vec<str>) -> str { if notes.is_empty() { said.clone() } else { "$FROM${std.text.join(notes, "\n\n")}$TO$said" } }
+
+/// A message as its user wrote it.
+fn bare(said: str) -> str {
+    if !said.starts_with(FROM) { return said.clone() }
+    if text.split_once(said, TO) is .Some((_, own)) { own.to_owned() } else { said.clone() }
+}
+
+/// The pull requests whose addresses stand on lines of their own.
+fn pulls_in(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines(said) {
+        let one = text.trim(l).to_owned()
+        if one.starts_with("https://") && !one.contains(" ") && protocol.pull_of(one) is .Some(_) && !out.contains(one) { out.push(one) }
+    }
+    out
+}
+
+fn Told.machine(t: Told) -> str { t.there.machine.clone() }
+
+priv fn note(words: str) -> Doing { .Tell(protocol.Happened.of(.Note { text: words.clone() })) }
+
+/// It goes no further, and says why.
+fn Told.fails(mut t: Told, why: str) -> Vec<Doing> {
+    if t.over { return [] }
+    t.over = true
+    [.Tell(protocol.Happened.of(.Error { text: why.clone(), way: .None })), .End]
+}
+
+/// The machine is there.
+fn Told.is_up(mut t: Told) -> Vec<Doing> {
+    if t.open || t.over { return [] }
+    let h = t.how
+    let o = protocol.OpenSession {
+        resume: t.there.session.clone(), model: h.model.clone(), effort: h.effort.clone(), mode: h.mode, permissions: h.permissions,
+        allow: h.allow.clone(), ask: h.ask.clone(), deny: h.deny.clone(), unattended: h.unattended,
+    }
+    [.Ask { method: "session.open", params: serde.to_value(o) }]
+}
+
+/// The chat there is open.
+fn Told.is_open(mut t: Told, o: protocol.Opened) -> Vec<Doing> {
+    let new = t.there.session == ""
+    t.open = true
+    t.there.session = o.session.clone()
+    t.joined = o.joined
+    t.gather = o.past
+    let out: Vec<Doing> = [.Keep]
+    if new && t.title != "" { out.push(t.ask(.Rename { title: t.title.clone() })) }
+    out
+}
+
+fn Told.ask(t: Told, c: protocol.Command) -> Doing {
+    let (name, params) = c.to_params()
+    serde.put_key(mut params, "session", serde.string(t.there.session))
+    .Ask { method: "session.$name", params }
+}
+
+/// Something happened in the chat there.
+fn Told.happened(mut t: Told, it: protocol.Happened) -> Vec<Doing> {
+    if t.over { return [] }
+    let main = it.agent is .None
+    if main {
+        match it.event {
+            .Ready { cwd, .. } => {
+                t.began = .Some(it.event.clone())
+                t.there.cwd = cwd.clone()
+                if t.gather > 0 { t.gather -= 1 }
+                return if t.ready { [.Keep] } else { t.begins() }
+            }
+            .Stopped => {
+                t.over = true
+                let out: Vec<Doing> = [.Tell(p.clone()) for p in t.past if p.event is .Error]
+                out.push(.End)
+                return out
+            }
+            _ => {}
+        }
+    }
+    if !t.ready {
+        if t.gather > 0 { t.gather -= 1 }
+        if it.event is .Past { events } { for e in events { t.past.push(protocol.Happened.of(e.clone())) } } else { t.past.push(it.clone()) }
+        return t.begins()
+    }
+    t.tells(it)
+}
+
+/// Tells what was said before, once all of it is here.
+priv fn Told.begins(mut t: Told) -> Vec<Doing> {
+    if t.gather > 0 { return [] }
+    let .Some(began) = t.began.clone() else { return [] }
+    t.ready = true
+    let all = std.mem.replace(mut t.past, [])
+    // What one is at that was open before is going on now.
+    let now = all.len()
+    if t.joined {
+        now = 0
+        for i in 0..all.len() { if all[i].agent is .None && all[i].event is .Idle { now = i + 1 } }
+    }
+    let past: Vec<protocol.Event> = []
+    let late: Vec<protocol.Happened> = []
+    for i in 0..all.len() {
+        if i >= now || all[i].event is .Error && !t.joined { late.push(all[i].clone()) }
+        else if all[i].agent is .None && is_told(all[i].event) { past.push(as_here(all[i].event)) }
+    }
+    let out: Vec<Doing> = [.Keep]
+    if !past.is_empty() { out.push(.Past(past)) }
+    if began is .Ready { model, effort, resumed, mode, permissions, lent, .. } {
+        // Its folder here is where what belongs to it is looked for here.
+        out.push(.Tell(protocol.Happened.of(.Ready { model: model.clone(), effort: effort.clone(), cwd: t.how.cwd.clone(), resumed, mode, permissions, lent: lent.clone() })))
+    }
+    for it in late { out.append_move(t.tells(it)) }
+    for c in std.mem.replace(mut t.waits, []) { out.append_move(t.goes(c)) }
+    out
+}
+
+/// What is no business of anybody here: what was changed of the other machine, and how a chat is read.
+priv fn is_told(e: protocol.Event) -> bool { !(e is .Settings | .Past | .Earlier | .Moved | .Ready | .Storage) }
+
+priv fn as_here(e: protocol.Event) -> protocol.Event { if e is .User { text } { .User { text: bare(text) } } else { e.clone() } }
+
+priv fn Told.tells(mut t: Told, it: protocol.Happened) -> Vec<Doing> {
+    if !is_told(it.event) { return [] }
+    let out: Vec<Doing> = []
+    let e = as_here(it.event)
+    if it.agent is .None {
+        match it.event {
+            .Busy => t.busy = true
+            .Idle { .. } => { t.busy = false; out.push(.Used) }
+            .Title { text } => {
+                if t.title != "" { return [] }
+                t.title = text.clone()
+                out.push(.Keep)
+            }
+            // They go to whoever asked for them, whose number here is another.
+            .TakenBack { id, text, .. } => e = .TakenBack { to: t.asker, id, text: text.clone() }
+            .Due { id, line, .. } => e = .Due { to: t.asker, id, line: line.clone() }
+            _ => {}
+        }
+    }
+    out.push(.Tell(protocol.Happened { agent: it.agent.clone(), event: e }))
+    out
+}
+
+/// Somebody here says something. `aim` is how its intent stands.
+fn Told.says(mut t: Told, c: protocol.Command, aim: Option<str>) -> Vec<Doing> {
+    if t.over { return [] }
+    // The server there knows by itself who is there.
+    if c is .Gone { return [] }
+    if c is .Prompt && aim is .Some(now) {
+        if agent.aim_told(t.aim, now) is .Some(words) {
+            if t.aim == "" { t.notes.push("$words\n\n$BY_WORDS") } else { t.notes.push(words) }
+        }
+        t.aim = now.clone()
+    }
+    let own = match c {
+        .Prompt { text, queue, selection } => protocol.Command.Prompt { text: with_notes(text, std.mem.replace(mut t.notes, [])), queue, selection: selection.clone() }
+        _ => c.clone()
+    }
+    if t.ready { return t.goes(own) }
+    // Nothing of it was begun, so nothing has to be.
+    if c is .Abort { t.waits = []; return [.Tell(protocol.Happened.of(.Idle { aborted: true }))] }
+    t.waits.push(own)
+    []
+}
+
+priv fn Told.goes(mut t: Told, c: protocol.Command) -> Vec<Doing> {
+    if c is .TakeBack { to, .. } | .Later { to, .. } { t.asker = to }
+    let out: Vec<Doing> = [t.ask(c)]
+    // It hears that once the machine can be reached again. Its user isn't held up by that.
+    if c is .Abort && t.cut && t.busy {
+        t.busy = false
+        out.push(note("${t.machine()} can't be reached now, so its agent may go on there until it hears this."))
+        out.push(.Tell(protocol.Happened.of(.Idle { aborted: true })))
+    }
+    out
+}
+
+/// It hears something of other sessions.
+fn Told.hears(mut t: Told, w: agent.Word, aim: Option<str>) -> Vec<Doing> {
+    match w {
+        .Heard { text } | .Came { text } => { t.notes.push(text.clone()); [] }
+        .Says { text } | .Told { text, .. } => t.says(.Prompt { text: text.clone(), queue: false }, aim)
+        _ => []
+    }
+}
+
+/// News of the connection.
+fn Told.news(mut t: Told, n: client.News) -> Vec<Doing> {
+    match n {
+        .Up(_) => t.is_up()
+        .Happened(session, it) if session == t.there.session && t.open => t.happened(it)
+        .Cut(.Some(why), door) => {
+            if door { return t.fails("${t.machine()} wants its user to sign in: $why Nobody can answer ssh here, so it has to let this computer in by a key that asks for nothing.") }
+            let first = !std.mem.replace(mut t.cut, true)
+            if first { [note("The connection to ${t.machine()} is cut. The agent goes on there, and this chat catches up once it is back.")] } else { [] }
+        }
+        .Cut(.None, _) => if std.mem.replace(mut t.cut, false) { [note("${t.machine()} is connected again.")] } else { [] }
+        .Lost => t.fails("bloodcode on ${t.machine()} ended, and the agent with it. What it did is still there.")
+        .Away(why) | .Stuck(_, why) => t.fails("${t.machine()} can't be reached: $why")
+        _ => []
+    }
+}
+
+// ── The thread ─────────────────────────────────────────────────────────────────────────────
+
+priv linear struct Run {
+    mail: rt.Mail<Talk>
+    out: std.sync.Sink<agent.Report>
+    fleet: client.Fleet<Talk>
+    home: str
+    place: client.Place
+    t: Told
+    /// The number of the request that opens the chat there.
+    opens: u64 = 0
+}
+
+priv fn Run.end(move r: Run) needs { rt.World } {
+    let Run { mail, out, fleet, home: _, place: _, t: _, opens: _ } = move r
+    client.Fleet.end(move fleet)
+    for _ in rt.Mail.close(move mail) {}
+    std.sync.Sink.release(move out)
+}
+
+priv fn Run.goes(move r: Run) needs { rt.World } {
+    let id = r.t.how.resume.clone()
+    r.t.title = if agent.load_session(r.home, id) is .Some(s) { s.title.clone() } else { "" }
+    r.fleet.join(r.t.machine(), r.place, .None, false)
+    while true {
+        let .Some(m) = r.mail.next(.None) else { break }
+        let todo = match m {
+            .Command(c) => r.t.says(c, agent.aim_now(r.home, id))
+            .Word(w) => r.t.hears(w, agent.aim_now(r.home, id))
+            .Leave => break
+            .Heard(h) => r.hears(h)
+        }
+        if r.carries_out(id, todo) { break }
+    }
+    if r.t.busy && !r.t.over {
+        let stop = r.t.ask(.Abort)
+        let _ = r.carries_out(id, [stop])
+    }
+    let out = r.out.share()
+    Run.end(move r)
+    let _ = out.send(.Happened { session: id.clone(), h: protocol.Happened.of(.Stopped) })
+    let _ = out.send(.Ended { session: id })
+    std.sync.Sink.release(move out)
+}
+
+priv fn Run.hears(mut r: Run, h: client.Heard) -> Vec<Doing> {
+    match h {
+        .Told { news, .. } => r.t.news(news)
+        .Answer { id, result, .. } => {
+            if id != r.opens { return if result is .Err(e) { [note("${r.t.machine()}: ${e.message}")] } else { [] } }
+            match result {
+                .Ok(v) => match try serde.from_value<protocol.Opened>(v) {
+                    .Ok(o) => r.t.is_open(o)
+                    .Err(e) => r.t.fails("${r.t.machine()} gave an answer that can't be read: ${serde.text(e)}.")
+                }
+                .Err(e) => r.t.fails("No chat can be opened on ${r.t.machine()}: ${e.message}")
+            }
+        }
+        _ => []
+    }
+}
+
+/// Whether it is over with that.
+priv fn Run.carries_out(mut r: Run, id: str, todo: Vec<Doing>) -> bool needs { rt.World } {
+    for one in todo {
+        match one {
+            .Ask { method, params } => {
+                let nr = r.fleet.ask(r.t.machine(), method, params.clone())
+                if method == "session.open" { r.opens = nr }
+            }
+            .Tell(h) => { let _ = r.out.send(.Happened { session: id.clone(), h: h.clone() }) }
+            .Past(all) => { let _ = r.out.send(.Past { session: id.clone(), all: all.clone() }) }
+            .Keep => {
+                let (there, title) = (r.t.there.clone(), r.t.title.clone())
+                let _ = try agent.edit_session(r.home, id, { mut s => s.there = there.clone(); if s.title == "" { s.title = title.clone() } })
+            }
+            .Used => { let _ = try agent.edit_session(r.home, id, { mut s => s.used = agent.now_ms() }) }
+            .End => return true
+        }
+    }
+    false
+}
