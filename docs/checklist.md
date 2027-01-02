@@ -306,7 +306,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/plan [TASK]` · look around and write a plan first | x | x | x |
 | `/autopilot [TASK]` · go on until the task is done | x | x | x |
 | `/intent [WORDS\|start\|draft\|due DAY\|history\|undo\|add\|out\|pin [TEXT]\|unpin\|clear]` · makes the chat an intent, or a draft of one, sets its day, shows its versions, takes the last step back, has it belong to one, or makes it an ordinary chat again; `pin` and what follows it are as in the Rust app | x | x | ~ |
-| `/intents [TITLE\|run\|pause\|N\|history\|undo]` · the list with the intents alone, which agents work through; with a title, a new one | x | x | ~ |
+| `/intents [TITLE\|run\|pause\|stop all\|N\|history\|undo]` · the list with the intents alone, which agents work through; with a title, a new one | x | x | ~ |
 | `/tree` · the tree of all chats, which `/intents` opens in the Rust app | x | x | ~ |
 | `/inbox` · what waits for you, from every chat; in ours it goes to the next of those, which stand on top of the list | x | x | ~ |
 | `/goal [GOAL\|intent\|resume\|off]` · work until a check finds this met | x | x | x |
@@ -687,6 +687,8 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `intents.laid` · Lays out what the command `bloodcode intents lay` of its agent left for it by this name, and gives `told`, which says … | x | x | x |
 | `intents.run` · Has agents take what is next, or no more of it. Those at work finish, also when `at_once` is less than there are. … | x | x | x |
 | `intents.start` · Has an agent begin this one, or go on with it, whether the others run or not | x | x | x |
+| `intents.stop_all` · ours alone: every agent stops at once, in tickets and in other chats, and none begins | x | x |  |
+| `intents.editing` · ours alone: the page that a window writes in, which no agent takes meanwhile | x |  |  |
 | `intents.stop` · Stops its agent, and what that has in the background unless somebody watches the session. What was said and done stays | x | x | x |
 | `intents.undo` · Takes back what the agent of this session laid out last, and gives `said`, which says what that came to | x | x | x |
 | `link.begin` · The connection's name, the same on each wire, how many lines came so far, and the token if this is the port | x | x | x |

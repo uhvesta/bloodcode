@@ -87,15 +87,29 @@ priv fn agent_defaults(env: Map<str, str>) -> AgentDefaults needs { std.sys.Fs }
     d
 }
 
+/// The program that a model is of by its name, or empty where that doesn't say it.
+priv fn program_of(model: str) -> str {
+    for h in ["claude", "codex", "agy", "opencode"] { if model.starts_with("$h:") { return h.clone() } }
+    ""
+}
+
+/// The model where this harness can start with it, and else none: one that was chosen for another
+/// program would have that one run.
+priv fn fitting(model: str, harness: str) -> str {
+    let m = text.trim(model).to_owned()
+    let of = program_of(m)
+    if of == "" || of == harness { m } else { "" }
+}
+
 /// Maps a ticket's required harness/model (or Settings > Agents defaults) to a Bloodcode session model ID.
 fn resolve_session_model(required_harness: str, required_model: str, d: AgentDefaults) -> (str, str) {
     let h = norm_harness(required_harness)
     if h == "" {
         h = if d.enabled.contains(d.harness) || d.enabled.is_empty() { d.harness.clone() } else { d.enabled[0].clone() }
     }
-    let m = text.trim(required_model).to_owned()
-    if m == "" { m = d.harness_models.lookup(h) ?? "" }
-    if m == "" && h == d.harness { m = d.model.clone() }
+    let m = fitting(required_model, h)
+    if m == "" { m = fitting(d.harness_models.lookup(h) ?? "", h) }
+    if m == "" && h == d.harness { m = fitting(d.model, h) }
     if m == "" {
         let id: str = match h {
             "claude" => "claude:sonnet"
@@ -382,6 +396,11 @@ fn Hub.in_intents(mut h: Hub, peer: u64, id: std.json.Value, name: str, p: std.j
             let at_once: Option<u64> = if p.get_view("at_once") is .Some(n) { n.as_u64() } else { .None }
             h.run_intents(on, at_once)?
         }
+        "stop_all" => done = serde.obj([("stopped", serde.num(h.stop_all()))])
+        "editing" => {
+            if h.peers.at(peer) is .Some(i) { h.peers.all[i].writes = session.clone() }
+            h.mind_writing()
+        }
         "start" => h.start_intent(session)?
         "stop" => {
             h.known_intent(session)?
@@ -448,8 +467,36 @@ fn Hub.or_drop(mut h: Hub, new: Vec<str>, done: Result<(), protocol.No>) needs {
 priv fn Hub.run_intents(mut h: Hub, on: Option<bool>, at_once: Option<u64>) needs { rt.World } fails { protocol.RpcError } {
     if on == .Some(true) { h.look_at_servers() }
     let to_pause = h.intents.runs(on, at_once, agent.now_ms()) catch { e => fail failed(e) }
-    for id in to_pause { h.halt(id) }
+    for id in to_pause {
+        // Where nothing goes on there is no end of a step to wait for.
+        if h.at(id) is .Some(i) && h.live[i].story.working() { continue }
+        // What it asks its user stays there to be answered.
+        if h.intents.all().of(id) is .Some(i) && i.stage is .NeedsYou { continue }
+        h.intents.parks(id, agent.now_ms())
+        h.halt(id)
+    }
     if on == .Some(false) { h.announce() }
+}
+
+/// Stops every agent here at once, whatever it is in the middle of, and has none begin: those of
+/// tickets, which only their user has go on, and those of all other chats. Says how many.
+priv fn Hub.stop_all(mut h: Hub) -> u64 needs { Starts, Served } {
+    let now = agent.now_ms()
+    let _ = try h.intents.runs(.Some(false), .None, now)
+    let all: Vec<str> = at_work(h.intents.all())
+    let busy = [h.live[i].story.id.clone() for i in 0..h.live.len() if h.live[i].story.working()]
+    for id in all {
+        h.notes_version(id, .You, .Stopped, 0)
+        h.intents.stops(id, now)
+        if !busy.contains(id) { h.halt(id) }
+    }
+    if !all.is_empty() { h.drop_checks() }
+    for id in busy {
+        if h.at(id) is .Some(i) && h.live[i].story.handed is .Some(_) { let _ = try h.give(0, id, .Abort) } else { h.halt(id) }
+        if !all.contains(id) { all.push(id.clone()) }
+    }
+    h.announce()
+    all.len()
 }
 
 /// Has an agent begin one, or go on with one that stood still, whether the others run or not.
@@ -545,12 +592,15 @@ priv fn Hub.take_up_on(mut h: Hub, id: str, says: str, on: str) needs { Starts, 
             h.intents.set(id, .Working, .None)
             return
         }
+        // It may have been given to another program since.
+        if pass_model { h.turns_to(id, chosen_model) }
     } else {
         if on != protocol.HERE {
             let c = agent.Config.load(h.env) catch { e => fail protocol.RpcError.failed("${e.text()}.") }
             let on = elsewhere.machine_of(on, c.machines) catch { why => fail protocol.RpcError.failed(why.text) }
             agent.edit_session(h.s.home, id, { mut s => s.there.machine = on.clone() }) catch { e => fail protocol.RpcError.failed("Its machine can't be written down: ${rt.io_told(e)}.") }
         }
+        if pass_model { h.turns_to(id, chosen_model) }
         let o = h.again(id)
         if pass_model && chosen_model != "" { o.model = chosen_model.clone() }
         let s = h.start(o)?
@@ -566,6 +616,15 @@ priv fn Hub.take_up_on(mut h: Hub, id: str, says: str, on: str) needs { Starts, 
     h.write_intent(id)
     h.say_in(id, says)
     h.announce()
+}
+
+/// The session goes on with this model, or with what Copilot takes by itself where that is empty and it
+/// had one of another program.
+priv fn Hub.turns_to(mut h: Hub, id: str, model: str) needs { Served } {
+    let .Some(s) = agent.load_session(h.s.home, id) else { return }
+    if model == s.model || model == "" && program_of(s.model) == "" { return }
+    if h.at(id) is .Some(i) && h.live[i].story.open() { h.give_at(i, 0, .Model { id: model.clone(), effort: "" }); return }
+    let _ = try agent.edit_session(h.s.home, id, { mut s => s.model = model.clone(); s.effort = "" })
 }
 
 /// Says something in a session in the name of its user, who asked for that.
@@ -697,6 +756,11 @@ fn Hub.change_by(mut h: Hub, by: protocol.Hand, id: str, asked: protocol.IntentC
             }
             .TakeUp { says } => h.take_up(id, says)?
         }
+    }
+    // Its chat is with the other program from the next message on, whoever says that.
+    if c is .Harness { harness, model } {
+        let (_, chosen, asked) = how_to_start(harness, model, agent_defaults(h.env))
+        if asked { h.turns_to(id, chosen) }
     }
     h.announce()
 }
@@ -1081,7 +1145,7 @@ priv fn Hub.mind_intent(mut h: Hub, id: str, it: protocol.Happened) needs { Star
     if h.intents.all().of(id) is .None { return }
     if it.agent is .None && h.at(id) is .Some(l) && h.live[l].story.far { h.mind_far(id, it.event) }
     let around = Around { stopping: h.stopping, most_credits: h.most_credits, now: agent.now_ms() }
-    if h.at(id) is .Some(l) { around.at = .Some(Seat { working: h.live[l].story.working(), has_tasks: h.live[l].story.has_tasks(), reports: h.live[l].story.reports && !h.live[l].story.works_outside() }) }
+    if h.at(id) is .Some(l) { around.at = .Some(Seat { working: h.live[l].story.working(), has_tasks: h.live[l].story.has_tasks(), in_step: h.live[l].story.in_step(), reports: h.live[l].story.reports && !h.live[l].story.works_outside() }) }
     for w in h.waits { if h.has_under(id, [w.session.clone()]) { around.asked = .Some(w.why.clone()); break } }
     let env = h.env.clone()
     for act in h.intents.minds(id, it, around, { => agent_defaults(env) }) {

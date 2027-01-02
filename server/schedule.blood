@@ -20,6 +20,8 @@ enum Act {
 struct Seat {
     working: bool = false
     has_tasks: bool = false
+    /// One of its tools is at work, which is a step that isn't over.
+    in_step: bool = false
     /// Its agent can say how far it is with an intent.
     reports: bool = true
 }
@@ -145,7 +147,7 @@ fn server.Keeper.next_up(mut k: server.Keeper, defaults: || -> AgentDefaults) ->
     if k.at_rest || k.all().working() >= k.all().at_once { return .None }
     let d = defaults()
     let id: Option<str> = if d.explicit_enabled && d.enabled.is_empty() { .None }
-        else if k.all().next_for(d.enabled) is .Some(i) { .Some(i.id.clone()) }
+        else if k.all().next_but(d.enabled, k.written) is .Some(i) { .Some(i.id.clone()) }
         else { .None }
     let .Some(id) = id else { k.at_rest = true; return .None }
     let says: str = if k.all().holds_others(id) { ABOVE } else { BEGIN }
@@ -159,6 +161,7 @@ fn server.Keeper.begins(mut k: server.Keeper, id: str, harness: str, model: str,
     let _ = k.wrong.remove(id)
     let _ = k.only_asked.remove(id)
     let _ = k.spent.remove(id)
+    let _ = k.pausing.remove(id)
     let _ = try k.change<()>({ mut t =>
         let .Some(at) = t.find(id) else { return .Ok(()) }
         let from = t.intents[at].ticket_state()
@@ -185,6 +188,7 @@ fn server.Keeper.stands_still(mut k: server.Keeper, id: str, kind: protocol.WhyK
         .Stopped | .Failed => .Some(.AgentStopped)
         .SignOff => .None
     }
+    let _ = k.pausing.remove(id)
     let _ = try k.change<()>({ mut t =>
         let .Some(at) = t.find(id) else { return .Ok(()) }
         if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
@@ -246,9 +250,31 @@ fn server.Keeper.stops(mut k: server.Keeper, id: str, now: u64) needs { rt.World
     k.later.retain { l => l.0 != id }
 }
 
-/// Has the agents take what is next, or pauses them all. Gives those that are to be halted.
+/// Its agent comes to rest until all go on, and has its folder and its chat then.
+fn server.Keeper.parks(mut k: server.Keeper, id: str, now: u64) needs { rt.World } {
+    let _ = k.pausing.remove(id)
+    let _ = try k.change<()>({ mut t =>
+        let .Some(at) = t.find(id) else { return .Ok(()) }
+        if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
+            t.intents[at].ran_ms = t.intents[at].ran_ms.saturating_add(now - t.intents[at].started_run_at)
+        }
+        t.intents[at].started_run_at = 0
+        let from = t.intents[at].ticket_state()
+        if t.intents[at].state_set && protocol.can_transition(from, .Ready, .System) {
+            if (try t.transition(id, .Ready, .System, PAUSED_BY_USER, now)) is .Err(e) { return .Err(e) }
+        } else {
+            t.intents[at].stage = .Open
+            t.intents[at].log_event(now, "Bloodcode", "paused", PAUSED_BY_USER)
+        }
+        t.intents[at].why = .Some(protocol.Why { kind: .Stopped, text: PAUSED_BY_USER.clone(), at: now })
+        .Ok(())
+    })
+}
+
+/// Has the agents take what is next, or pauses them all. Gives those that are at work and come to rest
+/// once their step is over, which [[server.Keeper.minds]] sees.
 fn server.Keeper.runs(mut k: server.Keeper, on: Option<bool>, at_once: Option<u64>, now: u64) -> Vec<str> needs { rt.World } fails { protocol.No } {
-    if on == .Some(true) { k.count_anew() }
+    if on == .Some(true) { k.count_anew(); k.pausing = Set.new() }
     let to_pause: Vec<str> = if on == .Some(false) { at_work(k.all()) } else { [] }
     k.change<()>({ mut t =>
         t.at_once = std.num.max(at_once ?? t.at_once, 1)
@@ -267,25 +293,6 @@ fn server.Keeper.runs(mut k: server.Keeper, on: Option<bool>, at_once: Option<u6
                 }
             }
         }
-        if on == .Some(false) {
-            // Pause all: stop starting new work and halt working tickets gracefully at their current
-            // step while keeping their checkout intact so Resume all picks them back up.
-            for id in to_pause {
-                let .Some(at) = t.find(id) else { continue }
-                if t.intents[at].started_run_at > 0 && now > t.intents[at].started_run_at {
-                    t.intents[at].ran_ms = t.intents[at].ran_ms.saturating_add(now - t.intents[at].started_run_at)
-                }
-                t.intents[at].started_run_at = 0
-                let from = t.intents[at].ticket_state()
-                if t.intents[at].state_set && protocol.can_transition(from, .Ready, .System) {
-                    if (try t.transition(id, .Ready, .System, PAUSED_BY_USER, now)) is .Err(e) { return .Err(e) }
-                } else {
-                    t.intents[at].stage = .Open
-                    t.intents[at].log_event(now, "Bloodcode", "paused", PAUSED_BY_USER)
-                }
-                t.intents[at].why = .Some(protocol.Why { kind: .Stopped, text: PAUSED_BY_USER.clone(), at: now })
-            }
-        }
         if on is .Some(on) {
             t.run = on
             t.paused = if on { "" } else { PAUSED_BY_USER.clone() }
@@ -293,6 +300,7 @@ fn server.Keeper.runs(mut k: server.Keeper, on: Option<bool>, at_once: Option<u6
         }
         .Ok(())
     })?
+    for id in to_pause { let _ = k.pausing.insert(id.clone()) }
     to_pause
 }
 
@@ -355,6 +363,10 @@ fn server.Keeper.minds(mut k: server.Keeper, id: str, it: protocol.Happened, aro
         }
         .ToolEnd if main && was_at_work => {
             if k.over_caps(id, defaults, now) { return [.Halt { id: id.clone() }] }
+            if k.pausing.contains(id) && !(around.at is .Some(s) && s.in_step) {
+                k.parks(id, now)
+                return [.Halt { id: id.clone() }]
+            }
         }
         .Landed { how, .. } if main && how == "credits" => { let _ = k.spent.insert(id.clone()) }
         // Another agent is at it now.
@@ -388,6 +400,11 @@ priv fn server.Keeper.turn_over(mut k: server.Keeper, id: str, aborted: bool, ar
     if k.wrong.remove(id) is .Some((words, way)) { k.went_wrong(id, words, way, now); return [] }
     if k.spent.remove(id) { k.stands_still(id, .Stopped, SPENT, now); return [] }
     if aborted { k.stands_still(id, .Stopped, BY_HAND, now); return [] }
+    if k.pausing.contains(id) {
+        k.parks(id, now)
+        // Else what ends in the background would have it go on.
+        return if around.at is .Some(s) && s.has_tasks { [.Halt { id: id.clone() }] } else { [] }
+    }
     // It hears when a command in the background ends, and goes on.
     if around.at is .Some(s) && s.has_tasks { k.set(id, .Working, .None); return [] }
     let waits_child = k.all().family(id).any({ f => f != id && (if k.all().of(f) is .Some(c) { !c.draft && !c.is_over() } else { false }) })
