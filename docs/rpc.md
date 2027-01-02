@@ -407,7 +407,9 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 - `session.start` with `{key, start}` for a new one, or
 - `session.tell` with `{key, session, start}` for the one with this id or title, which gets the `task` of `start` as a message.
 
-Both answer with `session`, `title` and `cwd`. The same `key` does it only once, however often it is sent. Where `start_elsewhere` is off there the error is `3`. What `start` says of permissions can only make less happen than the settings there.
+`session.past` with `text` looks for that in the chats there, or with `session` too in that one (`all` for the whole of it, and `most` as `-n` of the command), and answers with `text`, as `bloodcode sessions find` and `read` say it.
+
+The first two answer with `session`, `title` and `cwd`. The same `key` does it only once, however often it is sent. Where `start_elsewhere` is off there the error is `3`. What `start` says of permissions can only make less happen than the settings there.
 
 Where the user is to be asked about a start, a client that is connected to both does it:
 

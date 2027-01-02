@@ -73,7 +73,7 @@ Each line has three marks:
 | `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | x |
 | `sessions` · this folder's | x | x | x |
 | `sessions --all` · every folder's | x | x | x |
-| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:bloodcode`, `-n COUNT` | x | x | x |
+| `sessions find WORDS` · `"a phrase"`, `in:`, `title:`, `after:`, `before:`, `from:copilot`, `from:bloodcode`, `-n COUNT`; ours alone: `--on MACHINE`, which `read` takes too | x | x | x |
 | `sessions read SESSION [WORDS]` · `ID#N`, `--all`, `-n COUNT` | x | x | x |
 | `sessions remove ID` · with `--older DAYS` those not used for so long | x | x | x |
 | `sessions archive SESSION` · for an agent: what it handed off and no longer needs | x | x | x |
@@ -778,6 +778,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.usage` · Asks for a `spending` event: what this session used, part by part | x | x | x |
 | `session.within` · What waits for a sub-agent that works is taken back, taken away or sent now: `command` is `Command.TakeBack` … | x | x | x |
 | `session.start` · ours alone: starts a session that a chat on another machine wants here: `session`, `title` and `cwd` | x | x |  |
+| `session.past` · ours alone: `text`, what was found or said in the chats here, for somebody on another machine | x | x |  |
 | `session.tell` · ours alone: tells a session here what a chat on another machine wants of it: `session`, `title` and `cwd` | x | x |  |
 | `session.started` · ours alone: what came of a start on another machine, which the client saw to | x | x |  |
 | `session.wrap_up` · Has the agent say where things stand and stop, as when its credits are used up | x | x | x |

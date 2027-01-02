@@ -419,6 +419,7 @@ A chat that is working moves once its turn is over, or you stop the turn. One th
 An agent reaches the chats on your other machines as it does those here. "Start a session on `box` that runs the Linux tests" starts one there, and "tell the chat about the docs on `box` that the names changed" tells it so. The machine has to be on your list, which is the setting `machines`.
 
 - **The same rules hold as for a chat here.** Where your permissions or a rule on `session` let an agent start chats and tell them things, they do so there too, and where you would be asked, you are.
+- **It can look into them too**: "what did the chat on `box` find out?" The commands for that take `--on box`, for you as well: `bloodcode sessions find --on box tap`.
 - **No window has to be open.** The server on this machine connects by `ssh` itself, so the machine has to let you in by a key that asks for nothing, such as one in `ssh-agent`. Only where you are asked about a start does your window do it, and there `ssh` can ask for a password too.
 - **A new chat works in a folder that is there already**, by itself at the same place in your home directory as here. Nothing is copied, so it doesn't see work that you haven't pushed. To take code along, [move a chat](#moving-a-chat) instead.
 - **It may do no more than the chat that started it**, nor more than the settings of its own machine say, and it keeps what that chat forbids or asks about.
