@@ -366,7 +366,7 @@ bloodcode --host me@box:work/shop  # a folder there, or --host me@box work/shop
 bloodcode --host me@box -c         # go on with the last session there; -r ID takes any
 ```
 
-The window is here, and the chat is on `box`: the files, the commands (`!` too), the model's sign-in, the skills, plugins, MCP servers and all settings but those of the window are the ones there. `ssh` makes the connection, so names, keys and jumps from your `~/.ssh/config` work, and nothing has to listen on the network. bloodcode starts its server on `box` when none runs. If the program or the Copilot runtime isn't there yet, it offers to put it there.
+The window is here, and the chat is on `box`: the files, the commands (`!` too), the model's sign-in, the skills, plugins, MCP servers and all settings but those of the window are the ones there. `ssh` makes the connection, so names, keys and jumps from your `~/.ssh/config` work, and nothing has to listen on the network. bloodcode starts its server on `box` when none runs. If the program or the Copilot runtime isn't there yet, or the program is too old, it offers to put it there.
 
 - **A cut wire loses nothing.** When the network changes or your laptop sleeps, the turn on `box` goes on. The window says that it is connecting again, tries until it is, and then shows what it missed. What you send meanwhile waits. With `--host`, `ssh` can't ask you anything at that point, so use a key and not a password. A chat whose window doesn't come back within 30 minutes is closed once its turn is over, and `-c` takes it up again.
 - **What stays on this machine:** the theme and the other settings of the window, notifications, your status line, copying, your editor for Ctrl-G, and the file that `/export` writes. A picture of this machine that you drop on the terminal or paste is sent along.
@@ -393,7 +393,9 @@ Without them it goes by `ssh` alone. Taking a machine off the list never deletes
 
 - **Everything of a chat is on its machine**: its files, commands, terminals and changes, and those nested under it. A question for you says which machine it is about. It can move to another one [if you turn that on](#moving-a-chat).
 - **`ssh` asks you, and nobody else.** Whether a new machine is the right one, a passphrase or a password: the window shows the question in the words of `ssh` and passes on what you answer. It is kept nowhere. This only happens after you add a machine or ask to sign in; on its own, bloodcode only uses what works without a question.
-- **One that is away** keeps its chats in the list, as they were last seen, and is tried again with longer and longer pauses. What you say in an open chat goes there once it is back. Where bloodcode or the runtime is missing there, or is too old, the window says so and offers to put it there.
+- **One that is away** keeps its chats in the list, as they were last seen, and is tried again with longer and longer pauses. What you say in an open chat goes there once it is back. Where the runtime is missing there, the window says so and offers to install it.
+
+- **bloodcode gets there by itself.** A machine on your list that has none, or one too old for yours, gets the version you have here, in `~/.local/bin`. It can be another kind of machine: from a Mac, a Linux machine gets the Linux program of the same release, for x86-64 or ARM. It is fetched from GitHub once, checked against the release's checksum, and kept in `~/.bloodcode/programs`, so that machine needs no internet for it. What was there stays until the new one has run there once, and a newer one is never replaced. If another `bloodcode` comes first on the PATH there, such as one from Homebrew, nothing is put there and the window says which one to update. A bloodcode that you built yourself has no release: it goes to machines of the same kind, and for others the window says where to put one that you built for them.
 
 Servers don't know of each other: only your window connects them.
 
