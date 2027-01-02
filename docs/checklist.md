@@ -67,7 +67,8 @@ Each line has three marks:
 | `serve --port N` · listens there too, with the token | x | x | x |
 | `bridge` · hidden: joins input and output to the server, for another machine | x | x | x |
 | `names` · hidden: where names in code are defined, for the server | x | x | x |
-| `stop` · ends the server and every chat | x | x | x |
+| `stop` · ends the server, every chat and every terminal | x | x | x |
+| `hold` · ours alone, and not for a person: keeps one terminal, so that it goes on without the server | x | x |  |
 | `login` · signs in to Copilot by a code; both with a script in place of the runtime, as there is no account to test with | x | x | x |
 | `setup` · installs the runtime from npm, or with curl; both with scripts in place of `npm`, `curl` and the runtime | x | x | x |
 | `doctor` · what is missing, every copy of the program with its version, what a bug report needs | x | x | x |
@@ -234,8 +235,8 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `check_intents` · ours alone: flag, by itself `true`. Another agent tries what was made before it comes to its user | x | x |  |
 | `machines` · list. Other machines whose chats show beside those here, as ssh knows them: a name of ~/.ssh/config or user@box. | x | x | x |
 | `machines_list_command` · ours alone: text. A shell command that lists machines to add, beside those of `~/.ssh/config`; it gets `BLOODCODE_QUERY` |  | x |  |
-| `machines_add_command` · ours alone: text. A shell command that makes a new machine; it gets `BLOODCODE_MACHINE` |  | x |  |
-| `machines_remove_command` · ours alone: text. A shell command that deletes a machine for good, once its name was typed; it gets `BLOODCODE_MACHINE` |  | x |  |
+| `machines_add_command` · ours alone: text. A shell command that makes a new machine or starts one that is off, in a terminal of the window; it gets `BLOODCODE_MACHINE` |  | x |  |
+| `machines_remove_command` · ours alone: text. A shell command that deletes a machine for good, once its name was typed, in a terminal of the window; it gets `BLOODCODE_MACHINE` |  | x |  |
 | `move_sessions` · flag, by itself `false`. Let chats move between this machine and others over ssh, with their code: /move. It has to be on on both … | x | x | x |
 | `start_elsewhere` · ours alone: flag, by itself `true`. Let chats here start others on other machines and tell them things, by the rules for chats here, and those there do so here. | x | x |  |
 | `trusted` · list. Folders whose instructions, skills, plugins and servers may be loaded. | x | x | x |
@@ -815,10 +816,10 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `notes.list` · `threads`: the comments on lines of the changes, each where its line is now. A thread has `id`, `root` (its checkout … | x | x | x |
 | `notes.send` · The same. The agent gets one message with all that wasn't sent yet, at its next step if it works. What it answers comes … | x | x | x |
 | `notes.stop` · ours alone: stops a live read-only answer on a comment thread | x | x |  |
-| `shell.close` · Ends it with all that runs in it. The same happens once no client has it open | x | x | x |
+| `shell.close` · Ends it with all that runs in it. Without that it goes on, with no client and through a new server; in the Rust app it ends once no client has it open | x | x | x |
 | `shell.got` · Says how much of it was taken in. A program that writes faster waits for it, for two seconds at most | x | x | x |
-| `shell.list` · `shells`: `id`, `session`, `cwd`, and `runs`, the program in front if it isn't the shell | x | x | x |
-| `shell.open` · `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it | x | x | x |
+| `shell.list` · `shells`: `id`, `session`, `cwd`, `runs`, the program in front if it isn't the shell, and, ours alone, `what` | x | x | x |
+| `shell.open` · `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it. Ours alone: `run`, `what` and `vars`, for a command in place of a shell | x | x | x |
 | `shell.size` · `shell`, `cols`, `rows` | x | x | x |
 | `shell.watch` · Gets what it wrote so far (1 MB at most) and what it writes | x | x | x |
 | `shell.write` · `shell`, `data` in Base64 | x | x | x |

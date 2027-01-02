@@ -398,8 +398,10 @@ Where your machines come from somewhere else, such as a cloud of your company, t
 | Setting | Runs | Is told | Writes |
 |---|---|---|---|
 | `machines_list_command` | as you look for a machine to add | `BLOODCODE_QUERY`, what you typed | one machine a line: its name as `ssh` knows it, then what it is. Or JSON, with `name`, `status` and `description` |
-| `machines_add_command` | for "Make a new machine" | `BLOODCODE_MACHINE`, its name | nothing, or `{"name": "me@10.0.0.7"}` where `ssh` knows it by another one |
+| `machines_add_command` | for "Make a new machine", and for Start at one that is off | `BLOODCODE_MACHINE`, its name | nothing, or `{"name": "me@10.0.0.7"}` where `ssh` knows it by another one |
 | `machines_remove_command` | for "Delete machine…", once you typed its name | `BLOODCODE_MACHINE` | nothing |
+
+The last two run in a terminal of the window, where they can ask you something: a link to sign in opens with a click, and what you type goes to them. The terminal closes once the command went well, and stays with its words if it didn't. The list runs by itself as you type; if it needs a login, "Run your list command in a terminal" has it ask you there, and "Connect in a terminal" does the same for `ssh` itself.
 
 ```sh
 bloodcode config machines_list_command 'mycloud list --search "$BLOODCODE_QUERY"'

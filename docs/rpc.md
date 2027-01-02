@@ -121,13 +121,13 @@ for line in s.makefile(encoding="utf-8"):
 | `file.read` | `cwd`, `path` | `path`, `text`, `stamp` (what it held, in short) and `gone` for one that isn't there. Only text, of 8 MB at most |
 | `file.end` | `cwd`, `path`, `size` in bytes, 256 KB at most | `text`: its last whole lines, `more` if there is more before them, and `gone` for one that isn't there. For a file that is still written to, such as the `log` of a command in the background |
 | `file.write` | `cwd`, `path`, `text`, `stamp` as it was read, or empty for a new file | the same after writing. If the file holds something else than `stamp` stands for, it stays as it is: `changed` is `true`, with what it holds now |
-| `shell.open` | `cwd` or `session`, `cols`, `rows` | `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it |
-| `shell.list` | `session` (optional) | `shells`: `id`, `session`, `cwd`, and `runs`, the program in front if it isn't the shell |
+| `shell.open` | `cwd` or `session`, `cols`, `rows`, and optionally `run` (a command line that runs there in place of a shell), `what` (a word of the client's own for it, which `shell.list` gives back) and `vars` (more environment variables) | `id`: a shell of the user's own on a terminal of its own. No session and no model hears of it. A process of its own keeps it, so it goes on without any client and without the server, also while that is replaced by a new one, which has it again |
+| `shell.list` | `session` (optional) | `shells`: `id`, `session`, `cwd`, `runs`, the program in front if it isn't the shell, and `what` it was opened with |
 | `shell.watch` | `shell` | Gets what it wrote so far (1 MB at most) and what it writes |
 | `shell.write` | `shell`, `data` in Base64 | |
 | `shell.size` | `shell`, `cols`, `rows` | |
 | `shell.got` | `shell`, `at` | Says how much of it was taken in. A program that writes faster waits for it, for two seconds at most |
-| `shell.close` | `shell` | Ends it with all that runs in it. The same happens once no client has it open |
+| `shell.close` | `shell` | Ends it with all that runs in it. Only this, `server.stop` with `shells`, or deleting its session does |
 
 The events, which come like those of a session:
 

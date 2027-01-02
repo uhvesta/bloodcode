@@ -1,0 +1,274 @@
+/// What keeps a terminal while servers come and go. Each terminal has a process of its own,
+/// `bloodcode hold ID`, which has the shell, what it wrote last, and a socket in the folder `shells`.
+/// A server connects to that. When the server ends, as it does once nobody needs it or a newer one
+/// takes its place, the shell goes on, and the next server finds it there.
+///
+/// What a server gets by the socket is the number of the shell in four bytes, then all that the
+/// shell wrote, as it is. What it sends are frames: a letter, a length in four bytes, and so much.
+namespace server
+
+/// What is known of a terminal in the file beside its socket.
+@derive(serde.Json, Eq, Show)
+struct Held {
+    id: str = ""
+    session: str = ""
+    cwd: str = ""
+    /// A command that runs there in place of the user's shell. What it writes to its output is kept too.
+    run: str = ""
+    /// What the client that opened it has it for, which only that reads.
+    what: str = ""
+    cols: u64 = 80
+    rows: u64 = 24
+}
+
+/// The frames.
+const TYPED: u8 = 'T'
+const SIZED: u8 = 'S'
+const ENDS: u8 = 'E'
+
+/// How long a server has to come for a shell that is over at once.
+priv const COMES: u64 = 10 * rt.SECOND
+/// How often one that no server is connected to looks whether its folder is still there.
+priv const UNSERVED: u64 = 30 * rt.SECOND
+
+/// Runs the command on the terminal and keeps a copy of its output, and with what it ended.
+priv const RUNS: str = r#"{ bash -c "$1"; echo $? > "$3"; } | tee "$2""#
+
+fn shells_dir(home: str) -> str { std.path.join(home, "shells") }
+fn door_of(home: str, id: str) -> str { std.path.join(shells_dir(home), id) }
+fn held_file(home: str, id: str) -> str { "${door_of(home, id)}.json" }
+fn out_file(home: str, id: str) -> str { "${door_of(home, id)}.out" }
+fn code_file(home: str, id: str) -> str { "${door_of(home, id)}.code" }
+
+fn four(n: u64) -> Vec<u8> { [(n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 24) & 255).to_u8()] }
+fn of_four(b: [u8]) -> u64 { b[0].to_u64() + (b[1].to_u64() << 8) + (b[2].to_u64() << 16) + (b[3].to_u64() << 24) }
+
+fn frame_of(kind: u8, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [kind]
+    for b in four(body.len()) { out.push(b) }
+    for b in body { out.push(b) }
+    out
+}
+
+/// The size of a terminal in a frame.
+fn size_frame(cols: u16, rows: u16) -> Vec<u8> {
+    let (c, r) = (cols.to_u64(), rows.to_u64())
+    frame_of(SIZED, [(c & 255).to_u8(), (c >> 8).to_u8(), (r & 255).to_u8(), (r >> 8).to_u8()])
+}
+
+/// What a server wants of a terminal.
+@derive(Eq, Show)
+enum HoldWish { Type(Vec<u8>), Size { cols: u16, rows: u16 }, End }
+
+/// Takes the whole frames out of what came. What isn't whole yet stays.
+fn wishes_in(mut came: Vec<u8>) -> Vec<HoldWish> {
+    let out: Vec<HoldWish> = []
+    let at: u64 = 0
+    while came.len() - at >= 5 {
+        let n = of_four(came[at + 1..at + 5])
+        if came.len() - at - 5 < n { break }
+        let body = came.slice(at + 5, at + 5 + n)
+        let kind = came[at]
+        at += 5 + n
+        if kind == TYPED { out.push(.Type(body)) }
+        else if kind == SIZED && n == 4 { out.push(.Size { cols: body[0].to_u16() + (body[1].to_u16() << 8), rows: body[2].to_u16() + (body[3].to_u16() << 8) }) }
+        else if kind == ENDS { out.push(.End) }
+    }
+    if at > 0 { came = came[at..].to_vec() }
+    out
+}
+
+/// The program of a terminal and its arguments: the command that it is for, or the user's shell.
+fn shell_line(h: Held, home: str, env: Map<str, str>, linux: bool) -> (str, Vec<str>) {
+    if !h.run.is_empty() { return ("bash", ["bash", "-c", RUNS.clone(), "bash", h.run.clone(), out_file(home, h.id), code_file(home, h.id)]) }
+    let shell = env.lookup("SHELL") ?? ""
+    if shell == "" { shell = "/bin/sh" }
+    // Terminals of a Mac begin with a shell that signs in, and people's settings count on it.
+    let name = if linux { shell.clone() } else { "-${text.leaf(shell)}" }
+    (shell, [name])
+}
+
+/// What a program on a terminal finds in its environment.
+fn shell_env(env: Map<str, str>, cwd: str, linux: bool) -> Map<str, str> {
+    let own = env.clone()
+    let _ = own.remove("NO_COLOR")
+    own.insert("TERM", "xterm-256color")
+    own.insert("COLORTERM", "truecolor")
+    own.insert("TERM_PROGRAM", "bloodcode")
+    own.insert("PWD", cwd.clone())
+    // A terminal says that it takes more than ASCII, which nobody else may have.
+    let said = false
+    for k in ["LC_ALL", "LC_CTYPE", "LANG"] { if (env.lookup(k) ?? "") != "" { said = true } }
+    if !said { own.insert("LANG", if linux { "C.UTF-8" } else { "en_US.UTF-8" }) }
+    own
+}
+
+/// The server that a terminal is connected to.
+priv linear struct Near { fd: std.os.Fd, again: std.os.Fd, reads: std.sync.WaitSource, writes: std.sync.WaitSource }
+
+priv fn Near.new(move fd: std.os.Fd, mut slot: std.sync.IoSlot) -> Option<Near> needs { rt.World } {
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    // A source waits for one thing alone.
+    let again = rt.Wires.second(fd) catch { _ => { std.sys.Net.close_quiet(move fd); return .None } }
+    let reads = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { _ => { std.sys.Net.close_quiet(move fd); std.sys.Net.close_quiet(move again); return .None } }
+    let writes = slot.io(again.borrow(), std.sys.Interest.of(.Writable)) catch { _ => { let _ = try slot.remove(reads); std.sys.Net.close_quiet(move fd); std.sys.Net.close_quiet(move again); return .None } }
+    .Some(Near { fd: move fd, again: move again, reads, writes })
+}
+
+priv fn Near.end(move n: Near, mut slot: std.sync.IoSlot) needs { rt.World } {
+    let Near { fd, again, reads, writes } = move n
+    let _ = try slot.remove(reads)
+    let _ = try slot.remove(writes)
+    std.sys.Net.close_quiet(move again)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn leave(mut near: Option<Near>, mut slot: std.sync.IoSlot) needs { rt.World } { if move std.mem.replace(mut near, .None) is .Some(n) { Near.end(move n, mut slot) } }
+
+/// `bloodcode hold ID`: has this terminal until it is over or a server ends it.
+pub fn hold(home: str, id: str, env: Map<str, str>) needs { rt.World } {
+    // Nothing that ends the server or the terminal that it was started in ends this.
+    rt.Wires.leave_terminal()
+    std.sys.Process.ignore_sigpipe()
+    hold_here(home, id, env)
+}
+
+/// The same on a thread of a server that has no program to start for it.
+fn hold_here(home: str, id: str, env: Map<str, str>) needs { rt.World } {
+    let h = serde.decode<Held>(agent.text_of_file(held_file(home, id)) ?? "") catch { _ => return }
+    let door = door_of(home, id)
+    let _ = try std.sys.Fs.remove(door)
+    let listener = rt.Sockets.listen(door, 0o600) catch { _ => return }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let slot = std.sync.IoSlot.new()
+    keeps(home, h, env, listener, mut slot)
+    let _ = try std.sync.IoSlot.close(move slot)
+    std.sys.Net.close_quiet(move listener)
+    for f in [door, held_file(home, id)] { let _ = try std.sys.Fs.remove(f) }
+}
+
+priv fn keeps(home: str, h: Held, env: Map<str, str>, listener: std.os.Fd, mut slot: std.sync.IoSlot) needs { rt.World } {
+    let linux = std.os.linux()
+    let own = shell_env(env, h.cwd, linux)
+    let (program, args) = shell_line(h, home, env, linux)
+    let written = Written {}
+    let end: Option<std.os.Fd> = .None
+    let pid = 0i32
+    match try { rt.Terminals.open(rt.on_path(program, own.lookup("PATH") ?? "/bin:/usr/bin")?, args, h.cwd, rt.env_list(own), h.cols.to_u16(), h.rows.to_u16())? } {
+        .Ok((fd, p)) => { if move std.mem.replace(mut end, .Some(move fd)) is .Some(x) { std.sys.Fs.close_quiet(move x) }; pid = p }
+        .Err(e) => written.add(std.bytes.of_str("No terminal: ${rt.io_told(e)}.\r\n").view_of())
+    }
+    let near: Option<Near> = .None
+    // A source waits for one thing alone.
+    let typed: Option<std.os.Fd> = if end is .Some(fd) { (try rt.Wires.second(fd)).ok() } else { .None }
+    holds(held_file(home, h.id), end, typed, pid, listener, mut written, mut near, mut slot)
+    if move typed is .Some(two) { std.sys.Fs.close_quiet(move two) }
+    if move near is .Some(n) { Near.end(move n, mut slot) }
+    if move end is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if pid == 0 { return }
+    // Who doesn't hear that the terminal is gone is ended.
+    for i in 0..420 {
+        if rt.Groups.ended(pid) is .Some(_) { return }
+        if i == 200 { rt.Groups.kill(pid) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Reads what the shell writes and gives it to the server that is there, and the other way, until the
+/// shell is over and a server has all of it, or a server ends it. While no server is there, the shell
+/// goes on as if somebody read.
+priv fn holds(file: str, end: Option<std.os.Fd>, typed: Option<std.os.Fd>, pid: i32, listener: std.os.Fd, mut written: Written, mut near: Option<Near>, mut slot: std.sync.IoSlot) needs { rt.World } {
+    let knocks = slot.io(listener.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }
+    let reads: Option<std.sync.WaitSource> = .None
+    let writes: Option<std.sync.WaitSource> = .None
+    if end is .Some(fd) { reads = .Some(slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { _ => return }) }
+    if typed is .Some(fd) { writes = (try slot.io(fd.borrow(), std.sys.Interest.of(.Writable))).ok() }
+    let over = end is .None
+    let met = false
+    let begun = std.sys.Clock.now()
+    let came: Vec<u8> = []
+    let input: Vec<u8> = []
+    // What is on its way to the server, and how much of it is there.
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while true {
+        if (try rt.Sockets.accept(listener)) is .Ok(fd) {
+            leave(mut near, mut slot)
+            if move Near.new(move fd, mut slot) is .Some(n) { if move std.mem.replace(mut near, .Some(move n)) is .Some(was) { Near.end(move was, mut slot) } }
+            met = true
+            came = []
+            out = std.bytes.Bytes.new()
+            sent = 0
+            out.push_bytes(four(std.num.max(pid, 0).to_u64()))
+            out.push_bytes(written.bytes[written.from..])
+        }
+        let lost = false
+        if near is .Some(n) {
+            let got = std.bytes.Bytes.new()
+            while true {
+                match try std.sys.Net.recv_upto(n.fd, mut got, 65_536) {
+                    .Ok(0) => { lost = true; break }
+                    .Ok(_) => {}
+                    .Err(e) => { if !(e.kind is .WouldBlock) { lost = true }; break }
+                }
+            }
+            for b in got.view_of() { came.push(b) }
+        }
+        for w in wishes_in(mut came) {
+            match w {
+                .Type(b) => input.append_copy(b)
+                .Size { cols, rows } => if end is .Some(fd) { rt.Terminals.resize(fd, cols, rows) }
+                .End => {
+                    if end is .Some(fd) {
+                        let front = rt.Terminals.front(fd)
+                        if front != 0 { rt.Terminals.hang_up(front) }
+                    }
+                    rt.Terminals.hang_up(pid)
+                    return
+                }
+            }
+        }
+        if lost { leave(mut near, mut slot); continue }
+        if end is .Some(fd) {
+            // A program that doesn't read what is typed holds up nobody but itself.
+            while !input.is_empty() && !over {
+                let n = rt.Terminals.write(fd, input) catch { e => { if !(e.kind is .WouldBlock) { input = [] }; break } }
+                input = input[n..].to_vec()
+            }
+            // No more at once than what lets others in between.
+            for _ in 0..32 {
+                if over || near is .Some(_) && out.len() - sent >= AHEAD { break }
+                let got = std.bytes.Bytes.new()
+                match try std.sys.Fs.read_some(fd, mut got) {
+                    .Ok(n) if n > 0 => {
+                        written.add(got.view_of())
+                        if near is .Some(_) { out.push_bytes(got.view_of()) }
+                    }
+                    .Err(e) if e.kind is .WouldBlock => break
+                    // Linux says that it is over with an error.
+                    _ => over = true
+                }
+            }
+        }
+        if near is .Some(n) {
+            while sent < out.len() {
+                let more = std.sys.Net.send_from(n.fd, out, sent) catch { e => { if !(e.kind is .WouldBlock) { lost = true }; break } }
+                if more == 0 { break }
+                sent += more
+            }
+            if sent == out.len() && sent > 0 { out = std.bytes.Bytes.new(); sent = 0 }
+        }
+        if lost { leave(mut near, mut slot); continue }
+        let now = std.sys.Clock.now()
+        let there = near is .Some(_)
+        if over && (if there { out.len() == sent } else { met || now >= begun + COMES }) { break }
+        // Whose folder is gone is found by no server.
+        if !there && !rt.exists(file) { rt.Terminals.hang_up(pid); break }
+        let sources: Vec<std.sync.WaitSource> = [knocks]
+        if near is .Some(n) { sources.push(n.reads); if sent < out.len() { sources.push(n.writes) } }
+        if !over && !(there && out.len() - sent >= AHEAD) { if reads is .Some(s) { sources.push(s) } }
+        if !over && !input.is_empty() { if writes is .Some(s) { sources.push(s) } }
+        let until: Option<u64> = if there { .None } else { .Some(std.sync.wait_clock_ns() + if over { rt.SECOND } else { UNSERVED }) }
+        let _ = rt.wait_any(mut slot, sources, until) catch { _ => break }
+    }
+}
