@@ -121,7 +121,7 @@ fn answered_at_once(
             if method == "conductor.sub" && text.trim(req.parent_id) == "" {
                 fail protocol.RpcError.bad("conductor.sub requires \"parent_id\"")
             }
-            shelf.held(|| try may_run(Store.load(home, live_sessions), req.driver))?
+            shelf.held(|| try may_run_here(Store.load(home, live_sessions), home, req.driver))?
             let spawn_req = req.clone()
             if spawn_req.worktree && text.trim(spawn_req.cwd) != "" {
                 let slug = slug_of(spawn_req.title)
@@ -180,7 +180,7 @@ fn answered_at_once(
         }
         "conductor.drivers" => {
             let cfg = shelf.held(|| Store.load(home, live_sessions).state.config.clone())
-            drivers_listed(cfg, env.lookup("PATH") ?? "")
+            drivers_listed(cfg, env.lookup("PATH") ?? "", agent.harnesses_at(home))
         }
         "conductor.link" => {
             let id = p.text("id").to_owned()
@@ -407,7 +407,7 @@ priv fn handle_rpc_inner(
             let w = shelf.held(|| {
                 let store = Store.load(home, live_sessions)
                 let .Some(w) = store.get(id) else { fail protocol.RpcError.bad("workstream #$id not found") }
-                may_run(store, w.driver)?
+                may_run_here(store, home, w.driver)?
                 if w.is_remote() { fail is_there(w) }
                 w
             })?
@@ -585,6 +585,7 @@ pub fn route_message(
             return res?
         }
         .Config { driver, model, effort } => {
+            is_on(home, driver)?
             let res: Result<protocol.RouteReceipt, protocol.RpcError> = shelf.held(|| {
                 try {
                     let store = Store.load(home, live_sessions)
@@ -693,6 +694,8 @@ pub fn route_message(
     if dry_run {
         return protocol.RouteReceipt { action: .Answered, reply: prompt, at: now }
     }
+    let on = agent.harnesses_at(home)
+    let cfg = driven(cfg, on)
     let res = drivers.send_once(cfg.driver, cfg.model, cfg.effort, "", prompt, "")
     let ms = std.sys.Clock.now().saturating_sub(start) / rt.MILLI
     if !res.ok {
@@ -718,7 +721,7 @@ pub fn route_message(
                     }
                 }
                 "spawn_lead" => {
-                    let drv = protocol.DriverKind.parse(dec.driver) ?? cfg.driver
+                    let drv = if protocol.DriverKind.parse(dec.driver) is .Some(x) && on.contains(x.name()) { x } else { cfg.driver }
                     let title = if dec.title != "" { dec.title.clone() } else { text.cut(msg, 60) }
                     let w = store.spawn(protocol.SpawnRequest { title, goal: msg.clone(), host: dec.host.clone(), driver: drv }, now)?
                     store.record_receipt(protocol.RouteReceipt {
@@ -728,7 +731,7 @@ pub fn route_message(
                     })?
                 }
                 "spawn_sub" => {
-                    let drv = protocol.DriverKind.parse(dec.driver) ?? cfg.driver
+                    let drv = if protocol.DriverKind.parse(dec.driver) is .Some(x) && on.contains(x.name()) { x } else { cfg.driver }
                     let title = if dec.title != "" { dec.title.clone() } else { text.cut(msg, 60) }
                     let w = store.spawn(protocol.SpawnRequest { parent_id: dec.target_id.clone(), title, goal: msg.clone(), host: dec.host.clone(), driver: drv }, now)?
                     store.record_receipt(protocol.RouteReceipt {
@@ -1045,6 +1048,26 @@ fn configured(mut store: Store, ask: ConfigAsk, now: u64) -> (Option<u8>, Option
     (updated_depth, updated_drivers)
 }
 
+/// The same, where the program has to be on here as well.
+fn may_run_here(store: Store, home: str, driver: protocol.DriverKind) needs { std.sys.Fs } fails { protocol.RpcError } {
+    is_on(home, driver)?
+    may_run(store, driver)?
+}
+
+priv fn is_on(home: str, driver: protocol.DriverKind) needs { std.sys.Fs } fails { protocol.RpcError } {
+    if !agent.harnesses_at(home).contains(driver.name()) { fail protocol.RpcError.bad("${agent.harness_is_off(driver.name())}.") }
+}
+
+/// The Conductor itself goes on with one that is on, where its own was turned off.
+priv fn driven(cfg: protocol.ConductorConfig, on: Vec<str>) -> protocol.ConductorConfig {
+    if on.contains(cfg.driver.name()) { return cfg.clone() }
+    let now = cfg.clone()
+    now.driver = protocol.DriverKind.parse(on[0]) ?? .Copilot
+    now.model = if now.driver is .Copilot { protocol.ConductorConfig {}.model } else { (text.strip_prefix(agent.harness_model(on[0]), "${on[0]}:") ?? "").to_owned() }
+    if now.model == "default" { now.model = "" }
+    now
+}
+
 fn may_run(store: Store, driver: protocol.DriverKind) fails { protocol.RpcError } {
     if !store.state.config.allows(driver) {
         fail protocol.RpcError.bad("driver \"${driver.name()}\" is blocked by conductor_drivers setting")
@@ -1071,7 +1094,7 @@ fn open_cmd_of(store: Store, id: str) -> std.json.Value fails { protocol.RpcErro
 }
 
 /// Every driver, how it is spoken to, and whether it is there and allowed.
-fn drivers_listed(cfg: protocol.ConductorConfig, path_env: str) -> std.json.Value needs { std.sys.Fs } {
+fn drivers_listed(cfg: protocol.ConductorConfig, path_env: str, on: Vec<str>) -> std.json.Value needs { std.sys.Fs } {
     let all: Vec<protocol.DriverKind> = [.Copilot, .OpenCode, .Claude, .Agy, .Codex]
     let items: Vec<std.json.Value> = []
     for d in all {
@@ -1081,7 +1104,7 @@ fn drivers_listed(cfg: protocol.ConductorConfig, path_env: str) -> std.json.Valu
             ("tier", serde.num(d.tier().to_u64())),
             ("acp_subscription", serde.flag(acp.uses_subscription_acp(d))),
             ("available", serde.flag(drivers.is_available_in(d, path_env))),
-            ("allowed", serde.flag(cfg.allows(d))),
+            ("allowed", serde.flag(cfg.allows(d) && on.contains(d.name()))),
         ]))
     }
     serde.obj([("drivers", serde.list(items))])
@@ -1332,6 +1355,7 @@ priv fn dispatch_worker_inner(
         (w, c, mb)
     })
     let .Some(w) = ws_opt else { fail protocol.RpcError.bad("workstream #$ws_id not found") }
+    is_on(home, w.driver)?
     if !cfg.allows(w.driver) {
         fail protocol.RpcError.bad("driver \"${w.driver.name()}\" is blocked by conductor_drivers setting")
     }

@@ -260,7 +260,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `agent_model` · ours alone: default model for the ticket harness | x | x |  |
 | `agent_time_cap` · ours alone: default time cap (minutes) per ticket run (0 means none) | x | x |  |
 | `agent_spend_cap` · ours alone: default spend cap (credits) per ticket run (0 means none) | x | x |  |
-| `harnesses_enabled` · ours alone: harnesses agents may use for tickets | x | x |  |
+| `harnesses_enabled` · ours alone: harnesses that chats, tickets and the Chief of Staff may use; only Copilot is on by itself | x | x |  |
 | `harness_models` · ours alone: per-harness default model overrides | x | x |  |
 | `context` · no setting by itself: long or normal, a part of `model` on the page; only models of an account have a long one, so the page is compared and no chat | x | x | ~ |
 | Notes on the file · a setting that isn't one, a value of the wrong kind, a file that isn't JSON | x | x | x |
