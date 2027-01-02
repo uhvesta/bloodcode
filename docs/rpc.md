@@ -402,11 +402,18 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 
 **What was used.** A tally has `requests`, `untold` (how many of them had no cost told), the tokens `input`, `output` and `cached` (of the input), and `nano`, billionths of an AI credit. What isn't there is 0. Where all requests are untold there is no cost to show, and it isn't 0. In a list its fields stand beside the others.
 
-<a id="on-another-machine"></a>**A session on another machine.** With the setting `start_elsewhere` an agent can ask for one. Servers don't know of each other, so a client that is connected to both does it:
+<a id="on-another-machine"></a>**A session on another machine.** An agent reaches those of the machines in the setting `machines`, unless `start_elsewhere` is off. What its rules let run its server does by itself: it connects to the one there by `ssh` and calls
+
+- `session.start` with `{key, start}` for a new one, or
+- `session.tell` with `{key, session, start}` for the one with this id or title, which gets the `task` of `start` as a message.
+
+Both answer with `session`, `title` and `cwd`. The same `key` does it only once, however often it is sent. Where `start_elsewhere` is off there the error is `3`. What `start` says of permissions can only make less happen than the settings there.
+
+Where the user is to be asked about a start, a client that is connected to both does it:
 
 1. The first server sends a `permission` event with the tool `another machine` and with `start`: the `machine` as the user named it, the `folder` there, the `task`, the session it comes `from` and its `title`, `permissions`, `plan`, the rules `ask` and `deny`, and the `model`, `effort` and `agent` to go by.
 2. The client puts it to a person each time, in words of its own from `start`. A refusal is `session.answer` with `deny`. A yes in `session.answer` starts nothing, and the event comes again.
-3. After a yes it calls `session.start` on the other server with `{key, start}`. That answers with `session`, `title` and `cwd`. The same `key` starts only one, however often it is sent. Where `start_elsewhere` is off there the error is `3`. What `start` says of permissions can only make less happen than the settings there.
+3. After a yes it calls `session.start` on the other server.
 4. `session.started` tells the first server what came of it, and the turn goes on. A `child` event with `on`, the machine, names the new session.
 
 **Sub-agents.** An event with a field `agent` is a sub-agent's: `tool_start`, `permission` and the rest mean the same, one level down. `agent` is the `id` of the `tool_start` with the tool `agent` that began it, so a front end can show its work there. That `tool_start` may itself have an `agent`: a sub-agent that `agent_depth` lets start others, to any level, and each ends before the one that began it. It is also a session of its own ([below](#sub-agents-and-other-chats)). Its questions are answered with `session.answer` like any other. The output of its commands isn't replayed to a client that joins later.

@@ -414,14 +414,17 @@ A chat that is working moves once its turn is over, or you stop the turn. One th
 
 `BLOODCODE_SSH` names another `ssh`, or gives it options, as in `BLOODCODE_SSH="ssh -i ~/.ssh/work"`. On a machine that ends all you started when you sign out, `loginctl enable-linger` lets a turn go on without you.
 
-### Starting a chat on another machine
+### Chats on other machines
 
-"Start a session on `box` that runs the Linux tests" has the agent start one there. This is off until you want it: `/settings start_elsewhere on` in a chat of each of the two machines, or `bloodcode config start_elsewhere on` in a shell there, turns it on for chats that begin after that. It has to be on on both.
+An agent reaches the chats on your other machines as it does those here. "Start a session on `box` that runs the Linux tests" starts one there, and "tell the chat about the docs on `box` that the names changed" tells it so. The machine has to be on your list, which is the setting `machines`.
 
-- **Your window does it.** It asks you before each start, with the machine, the folder and the whole task, also in a chat that otherwise runs everything without asking, and no rule answers for you. It has to be connected to both machines, and only for the start: from then on the chat works there by itself. It stands in the list under its machine.
-- **It works in a folder that is there already**, by itself at the same place in your home directory as here. Nothing is copied, so it doesn't see work that you haven't pushed. To take code along, [move a chat](#moving-a-chat) instead.
+- **The same rules hold as for a chat here.** Where your permissions or a rule on `session` let an agent start chats and tell them things, they do so there too, and where you would be asked, you are.
+- **No window has to be open.** The server on this machine connects by `ssh` itself, so the machine has to let you in by a key that asks for nothing, such as one in `ssh-agent`. Only where you are asked about a start does your window do it, and there `ssh` can ask for a password too.
+- **A new chat works in a folder that is there already**, by itself at the same place in your home directory as here. Nothing is copied, so it doesn't see work that you haven't pushed. To take code along, [move a chat](#moving-a-chat) instead.
 - **It may do no more than the chat that started it**, nor more than the settings of its own machine say, and it keeps what that chat forbids or asks about.
 - **Nothing comes back by itself.** You read the result in that chat, as with any other that an agent starts here.
+
+`bloodcode config start_elsewhere off` ends that for a machine, both ways: chats on it reach no others, and others don't reach those on it.
 
 Sub-agents always stay on the machine of their chat.
 
