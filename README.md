@@ -33,10 +33,11 @@ Each push to `main` that passes the checks and changes the program becomes [a re
 
 It runs on GitHub's Copilot runtime, with your GitHub Copilot account or a model provider of your own, and follows [FreeHand](https://github.com/microsoft/freehand) in telling the model little and leaving it to work:
 
-- **Three tools.** `bash`, `agent` to hand a task to a sub-agent, and `ask` to put a question to you, plus one for all the MCP servers you add.
+- **Few tools.** `bash`, `read`, `edit` and `write`, `agent` to hand a task to a sub-agent, and `ask` to put a question to you, plus one for all the MCP servers you add.
 - **A short prompt.** About 150 words, and nothing in it of what bloodcode could do besides. A first request takes about 800 tokens.
 - **Nobody touches the context but you.** A long conversation is summed up by itself, and `/compact` and `/clear` are yours. No model changes what it sees of a conversation without your yes, each time.
-- **Smaller models get more help.** A chat that starts with a small or cheap model gets tools to read, edit and write files and a few plain rules.
+- **Smaller models get more help.** A chat that starts with a small or cheap model gets a few plain rules.
+- **Or as Copilot CLI.** `bloodcode config profile copilot` gives the model [the prompt and the tools of Copilot CLI](docs/profiles.md#as-copilot-cli) instead.
 - **Yours to change.** The prompt, the tools and the models they are for are a [profile](docs/profiles.md), which you change in the settings or in a file. A tool of your own is a file with a command in it.
 - **The rest is there.** Goals, autopilot, plan mode, permission modes and rules, chats you can resume, rewind and fork, sub-agents, skills, plugins, hooks, MCP, pictures, multi-machine Fleet management (`/fleet`), `ycode` IDE & remote file viewing (`/ycode`, `/files`), and a limit of your own for when a conversation is summed up.
 

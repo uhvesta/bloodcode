@@ -4,7 +4,7 @@ This is under the MIT License (see [LICENSE](LICENSE)). It also holds the work o
 
 ## FreeHand
 
-In the system prompt in `agent/profiles/full.md`, what to do when the task is done is adapted from [FreeHand](https://github.com/microsoft/freehand)'s, and so is the idea of a context file that the model edits.
+In the system prompt in `agent/profiles/full.md`, that how to work is left to the model and what to do when the task is done are adapted from [FreeHand](https://github.com/microsoft/freehand)'s, and so is the idea of a context file that the model edits.
 
     MIT License
 
