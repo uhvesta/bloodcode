@@ -334,6 +334,7 @@ The pages are the desktop app's; the terminal has the same settings in one list,
 | `/pr N`, `/pr list` · ours alone: one by its number here, and those on this computer with those on GitHub | x | x |  |
 | `/pair` · see what the agent writes beside the conversation, as it writes it | x | x | x |
 | `/app [copilot] [MESSAGE]` · open this chat in the desktop app, or with a message a new one; `/app copilot` is the GitHub Copilot app | x | x | ~ |
+| `/remote-control` · go on with this chat from your phone or browser, by Claude Code, Codex or Antigravity | x | x |  |
 | `/review [WHAT]` · look for bugs in the changes here | x | x | x |
 | `/reviews` · the pull requests of this chat, to review them; /send-review asks the agent for one | x | x | x |
 | `/init` · write an AGENTS.md for this project | x | x | x |
@@ -394,6 +395,7 @@ Each does what the one behind it does, and is offered once it is typed.
 | `/models` · for `/model` | x | x | x |
 | `/allow-all` · for `/yolo` | x | x | x |
 | `/cost`, `/stats`, `/credits`, `/tokens` · for `/usage` | x | x | x |
+| `/rc` · ours alone, for `/remote-control` | x | x |  |
 | `/loop` · for `/every` | x | x | x |
 | `/search` · for `/find` | x | x | x |
 | `/bashes`, `/jobs` · for `/tasks` | x | x | x |
@@ -757,6 +759,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `session.places` · Asks for a `places` event: the conversations that were left with a rewind. Only here | x | x | |
 | `session.prompt` · Sends a message. While the model works, it reaches the model at its next step, or with `queue` once the turn is over. … | x | x | x |
 | `session.quota` · Asks for a `quota` event: what the account has used | x | x | x |
+| `session.remote_control` · ours alone: asks for a `remote_control` event, how the harness goes on with this session from a phone or a browser | x | x |  |
 | `session.read_pill` · What a pill holds, answered by `pill_read` | x | x | x |
 | `session.rename` · `title` | x | x | x |
 | `session.reply` · Answers a `question` event | x | x | x |
@@ -839,6 +842,7 @@ The third mark has `~` where the types that go over the wire are read and writte
 | `spent` · What was used since the message `turn` of the user's, until the next one. It may come again, since work in the … | x | x | x |
 | `spending` · An answer to `Command.Usage`. | x | x | x |
 | `quota` · An answer to `Command.Quota`. | x | x | x |
+| `remote_control` · ours alone: an answer to `Command.RemoteControl`. | x | x |  |
 | `busy` · The model's turn begins and ends | x | x | x |
 | `idle` · The turn is over. | x | x | x |
 | `queue` · All that waits, in the order in which it is done. `held`: after a stop or a failure it stays until the user says … | x | x | x |

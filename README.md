@@ -282,6 +282,19 @@ Your own changes are safe in a rewind: a file that changed outside the model's t
 
 A rewind doesn't cover files Git ignores, repositories inside the project, files over 10 MB, other folders, or what a command did elsewhere, such as a push or a database. The copies are in a Git repository of Bloodcode's own under `~/.bloodcode/snapshots`, so yours isn't touched. They last one to two months, or two to four weeks with `"rewind_points": "weeks"`. `"snapshots": false` turns them off. A project with more than 100,000 files or 2 GB that Git doesn't ignore has none: Bloodcode says so once, and tries again after a day.
 
+### From your phone
+
+`/remote-control` (or `/rc`) goes on with the chat from your phone or browser. Claude Code, Codex and Antigravity each have that themselves, so it is theirs that is used, by your own account with them, and nothing of bloodcode's is in between. In the desktop app it opens a terminal beside the chat and starts it there, on the chat's own machine; in the terminal it copies the command.
+
+| Model of | What happens |
+| --- | --- |
+| Claude Code | `claude` goes on with this chat and shows a link. It needs a claude.ai account |
+| Antigravity | `agy` goes on with this chat, which then shows in its remote control |
+| Codex | It is turned on for all Codex chats of the machine, and shows a code to pair your phone with. `codex remote-control stop` turns it off |
+| GitHub Copilot, OpenCode | There is nothing that bloodcode could turn on, and it says so |
+
+What is said from the phone doesn't show in bloodcode, though the model knows it once you go on there. Use one of the two at a time, as both write to the same conversation.
+
 ## What it used
 
 `/usage` shows the AI credits and tokens of your last message, of the whole chat, and of each model. Sub-agents stand under the one that started them, and what went into summaries, into checks of commands and goals, into keeping the cache, and into the side and intent chats has lines of its own. The chats under this one in the tree count for themselves, so they stand below as one sum that isn't in the total. After that comes what your account has used, where Copilot says so.

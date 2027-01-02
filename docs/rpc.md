@@ -306,6 +306,7 @@ Commands all take `session`:
 | `session.schedule` | `text`, `seconds`, `once` | Sends `text` every so many seconds, or once after them |
 | `session.unschedule` | `id` | |
 | `session.models` | | Asks for a `models` event |
+| `session.remote_control` | | Asks for a `remote_control` event: how the harness of this session goes on with it from a phone or a browser. Its program lets go of the conversation here first. An `error` says why there is no such way, or that the agent is still working |
 | `session.quota` | | Asks for a `quota` event: what the account has used |
 | `session.usage` | | Asks for a `spending` event: what this session used, part by part |
 | `session.model` | `id`, `effort` (optional) | Changes the model. `:long` behind the `id` means its long context |
@@ -353,6 +354,7 @@ Each is a notification `event`, whose `params` have `session` and `event`, the n
 | `usage` | `context`, `limit`, `compact_at`, `input`, `output`, `cached`, `millicredits`, `requests`, `untold` | Tokens in the context now, the most it can hold, where it is summarized, and this session's totals. `millicredits` are thousandths of an AI credit, as far as Copilot told them: of so many `requests`, `untold` had no cost told |
 | `spent` | `turn`, `used` (a tally) | What was used since the message `turn` of the user's, without what summaries took. It comes again when more is used, by work in the background too |
 | `spending` | `spending`: `turn` and `session` (each with `talk`, `agents`, `compacting`, `checks` and `warming`, a tally each), `beside` (`session`, `title`, `how`: the kind of chat), `models` (`model`), `agents` (`call`, `above`: the call of the sub-agent that started it, `task`, `model`), `under` and `below` (how many sessions are under this one in the tree, and the tally of them all), `own_provider`, `partly` | The answer to `session.usage`. `session` is without `beside`, and `partly` says that the session is older than this count |
+| `remote_control` | `command`, `about` | The answer to `session.remote_control`: the command that turns it on, for a shell in the session's folder, and what the user should know of it |
 | `quota` | `list` of `name`, `used`, `limit` (0 for none), `left` (percent), `resets` (a date) | |
 | `queue` | `list` of `id`, `text`, `what` (`is`: `step`, a message for the next step, `message`, one for when the turn is over, `command`, or `model` with `model` and `effort`), `comes` (it came by itself, as from a schedule); `held` | All that waits, in its order, whenever that changes. `held` says that it stays after a stop or a failure until the user says something. `user` comes once the model has a message, not before |
 | `taken_back` | `to`, `id`, `text` | What that client took back. Without `text` it was too late, and the model has it. Only the client that asked gets it |
