@@ -269,10 +269,12 @@ Going to another chat stops nothing, whichever way you go there: the one you lea
 A conversation is also summed up by itself before it gets too long. When, is up to you:
 
 ```sh
-bloodcode config compact_at 60%                         # or a number of tokens, such as 400k
+bloodcode config compact_at 500k                        # tokens, or a share such as 60%
 bloodcode config compact_rules '>800k: 500k, small-*: 60%'   # by what the model holds, or by its name; the first that fits wins
 bloodcode config compact_keep 'the open points and every file path'
 ```
+
+With a number of tokens, a model that holds less goes on until it is almost full, at 95%. So `500k` stops a large model at 500k and leaves a small one alone. `/autocompact 500k` sets it from a chat. Claude Code and Codex are told the same number and summarize by themselves, also in the middle of a turn. Claude Code does so a little before it, and takes nothing under 100k. A share reaches those two from the second message on, once they said how much the model holds. Antigravity and OpenCode go by their own limits.
 
 Without these the Copilot runtime decides, as it does in Copilot CLI.
 

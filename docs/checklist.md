@@ -173,7 +173,7 @@ Each can be read and changed by `bloodcode config`, `/settings`, the page of the
 | `ask` · list. Rules for what is always asked about. | x | x | x |
 | `deny` · list. Rules for what never runs, in every mode. | x | x | x |
 | `compact` · flag, by itself `true`. Summarize a conversation that gets long, so that it can go on. | x | x | x |
-| `compact_at` · text. How full the context may get before that: a share such as 60%, or tokens such as 400k. Empty keeps the … | x | x | x |
+| `compact_at` · text. How much context before that: tokens such as 500k, or a share such as 60%. A model that holds less than … | x | x | x |
 | `compact_rules` · list. Limits by model, the first that fits wins: '>800k: 500k' for a model that holds over 800k tokens, or 'MODEL* … | x | x | x |
 | `compact_keep` · text. What every summary has to keep, in your words. | x | x | x |
 | `autopilot_turns` · number, by itself `5`. How often autopilot goes on by itself before it stops for you. 0 is no limit. | x | x | x |
