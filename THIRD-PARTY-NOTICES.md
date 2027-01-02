@@ -34,7 +34,7 @@ The whole is [CheapHand](https://github.com/uhvesta/CheapHand), written again in
 
 ## opencode
 
-The system prompt in `agent/profiles/full.md` is adapted from the base prompt of [opencode](https://github.com/anomalyco/opencode) at commit dc44f92d4ff646f13571b94385d4c7955c296205, Copyright (c) 2025 opencode, under the MIT License:
+The system prompt in `agent/profiles/guided.md` is [opencode](https://github.com/anomalyco/opencode)'s for GPT-6.2 (`packages/core/src/plugin/system-prompt/gpt-6.2.txt` at commit e4fab5ab) with few changes, and parts of `agent/profiles/full.md` go back to its base prompt at commit dc44f92d4ff646f13571b94385d4c7955c296205, Copyright (c) 2025 opencode, under the MIT License:
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal

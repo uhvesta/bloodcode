@@ -2,17 +2,18 @@
 
 Bloodcode is a harness around the Copilot runtime, and how it treats a model is a file you can replace. That file is a **profile**: the system prompt, the tools, who looks after the context, and the models it is for. A **tool** is a file too: a description, what it takes, and the command it runs.
 
-You need neither to start. Three profiles are built in for chats, and a model brings one of the first two:
+You need neither to start. Four profiles are built in for chats, and a model brings one of the first three:
 
 | Profile | For | Tools | Context |
 |---|---|---|---|
-| `full` | every other model | `bash`, `read`, `edit`, `write`, `agent`, `ask` | Kept for it, with few words |
-| `lean` | small models | `read`, `bash`, `edit`, `write`, `agent` | Kept for it, with a few plain rules, in the manner of [Pi](https://github.com/badlogic/pi-mono) |
+| `guided` | every model but Claude | `bash`, `read`, `edit`, `write`, `agent`, `ask` | Kept for it, with much said about finishing the work and good code, as [opencode](https://github.com/anomalyco/opencode) tells GPT-6.2 |
+| `full` | Claude, and `auto` | `bash`, `read`, `edit`, `write`, `agent`, `ask` | Kept for it, with few words |
+| `lean` | small models of Claude | `read`, `bash`, `edit`, `write`, `agent` | Kept for it, with a few plain rules, in the manner of [Pi](https://github.com/badlogic/pi-mono) |
 | `copilot` | no model by itself: you pick it | Those of [Copilot CLI](#as-copilot-cli), with its prompt | Kept for it, as Copilot CLI does |
 
 A long conversation is summed up, and `/compact` and `/clear` do that when you say so. No model changes its own context without your yes.
 
-All three also get your own tools and those of your MCP servers: `full` and `lean` use the latter by way of `mcp`, and `copilot` has each of them whole. What a first request takes is in [performance.md](performance.md).
+All of them also get your own tools and those of your MCP servers: the first three use the latter by way of `mcp`, and `copilot` has each of them whole. What a first request takes is in [performance.md](performance.md).
 
 ## Which one a chat gets
 
@@ -47,7 +48,7 @@ It is not the same to the letter:
 - It has no tools for Copilot CLI's own help, schedules and pictures, nor for searching its other sessions. Of GitHub's MCP server it has what you set up in Bloodcode.
 - Sub-agents are the runtime's. What they do is asked about and counted here, but they have no chats of their own, and named agents of yours aren't offered to them.
 - Commands run in the runtime's own shell, which Bloodcode's sandbox doesn't reach. With `sandbox` on, such a chat doesn't start and says so.
-- A first request takes about 17,000 tokens, where `full` takes under 1,000.
+- A first request takes about 17,000 tokens, where `full` takes under 1,000 and `guided` about 2,300.
 
 A profile of your own adds to it with `base: copilot`; its text comes after Copilot's:
 
@@ -137,7 +138,7 @@ Tools:
 | `of` | The profile that this one only changes: what it leaves out, be it a key or the text, is as it is there. A file that leaves out its tools or its text changes the one with its own name. `main` stands for `full`. |
 | `tools` | `bash`, `read`, `edit`, `write`, `agent` and `ask` are Bloodcode's. `custom` stands for all tools of your own and `mcp` for all of your MCP servers; to pick from them, name a tool, `SERVER/*` or `SERVER/TOOL`. Any other name is a tool of the Copilot runtime, such as `grep` or `web_fetch`. |
 | `base` | `copilot` has the runtime's own prompt and tools [as in Copilot CLI](#as-copilot-cli), to which the text and the tools here are added. Such a profile may have no text. `bloodcode` is the default. |
-| `models` | The models it is picked for by itself: names, patterns with `*`, or `small`. Your own profiles come before a project's, and those before the built-in ones; the first that fits wins. With `of`, it is one for that kind of chat, and otherwise for chats. Without it, a profile is a kind of its own, used where you name it. |
+| `models` | The models it is picked for by itself: names, patterns with `*`, or `small`. With a `!` before it, a name or pattern is left out: `["*", "!claude*"]` is for all models but Claude, and comes before `small`. Your own profiles come before a project's, and those before the built-in ones; the first that fits wins. With `of`, it is one for that kind of chat, and otherwise for chats. Without it, a profile is a kind of its own, used where you name it. |
 | `model`, `effort` | What a new chat of this kind begins with. |
 | `subagents` | The profiles that its agent may pick for a sub-agent, such as `[full, scout]`. The first is what one goes by when none is picked. Without this key a sub-agent goes by the profile that you named for the chat, or else by the one for its model, and the agent may pick from the profiles that you added. |
 | `offered` | Where a kind of your own is there to be picked: `chat`, `review` or `both` (the default). |
