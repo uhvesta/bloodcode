@@ -11,8 +11,11 @@ It needs the Copilot runtime, which $BLOODCODE_TEST_RUNTIME names. Two folders s
 machines, and a script for ssh, as in `cli/real_remote_tests.blood`: what is to run there runs in a
 home of its own. The model is scripted. ycode is a script that writes down what it was asked for.
 
-With `--real MACHINE` it goes to that machine with your own ssh in place of those. Then it only uses
-terminals, files and code there, in a new folder, and asks no model anything.
+    python3 scripts/film.py OUT_DIR --real MACHINE [--program BLOODCODE]
+
+goes to that machine with your own ssh in place of those. It has to have bloodcode already, of the same
+version as the program here. Only terminals, files and code are used there, in a new folder that is gone
+afterwards, and no model is asked anything.
 """
 import json
 import os
@@ -230,9 +233,9 @@ def until(so, why, long=20):
 # ------------------------------------------------------------ what is played
 
 
-def on_pod(v, folder="~/code/shop"):
-    """A new chat on pod1, in its project."""
-    v.do("click one-new-chat", "sees pod1", "type pod1", "key enter", "sees on pod1", "wait 300")
+def on_pod(v, folder="~/code/shop", name="pod1"):
+    """A new chat on another machine, in its project."""
+    v.do("click one-new-chat", f"sees {name}", f"type {name}", "key enter", f"sees on {name}", "wait 300")
     v.do(f"type /cd {folder}", "key enter", f"sees {folder}", "wait 300")
 
 
@@ -368,14 +371,66 @@ def code(w):
     holds(w.asked_ycode()[2].endswith("/work/src/cart.rs:3:1"), f"ycode was asked for {w.asked_ycode()}")
 
 
+def real(w, name):
+    """A machine of one's own, over the real ssh."""
+    def there(line):
+        return subprocess.run(["ssh", "-o", "BatchMode=yes", name, line], capture_output=True, text=True, timeout=30)
+
+    w.env.pop("BLOODCODE_SSH")
+    # Its server is ended on the way, so nobody else's may run there.
+    holds(not there("pgrep -u $(id -u) -f '[b]loodcode (serve|hold)'").stdout.strip(), f"bloodcode is at work on {name}")
+    folder = f"bloodcode-film-{os.getpid()}"
+    made = there(f"""mkdir -p ~/{folder} && cd ~/{folder} && git init -qb main && cat > prices.py <<'EOF'
+{PRICES}EOF
+cat > cart.py <<'EOF'
+{CART.replace("total_of(items, coupon)", "total_of(items, 0)")}EOF
+git add . && git -c user.name=demo -c user.email=demo@localhost commit -qm begin && sed -i 's/items, 0/items, coupon/' cart.py && pwd""")
+    holds(made.returncode == 0, made.stderr)
+    shop = made.stdout.strip()
+    try:
+        v = Window(w, name=f"real-{name}")
+        v.do("sees Chief of Staff", "click fleet-screen", "click fleet-add", "wait 1500", f"type {name}", "wait 200", "key enter", "sees Connected")
+        v.shot("connected")
+        on_pod(v, f"~/{folder}", name)
+        v.do("key ctrl-`", "wait 1500")
+        types(v, "kept=there; hostname; uname -s; echo $kept-$((40+2))", "there-42")
+        v.shot("terminal")
+        types(v, "(sleep 4; echo went-on-$((1+1))) &", "[1]")
+        v.close()
+        # Without a window, and with a new server there.
+        holds(there("pkill -u $(id -u) -f '[b]loodcode serve'; sleep 1; pgrep -u $(id -u) -f '[b]loodcode hold'").stdout.strip(), "the terminal ended with its server")
+        time.sleep(3)
+        v = Window(w, name=f"real-{name}-again")
+        v.do("sees Chief of Staff", "click fleet-screen", "sees Connected", f"key {FIND}", f"type {folder}", f"sees on {name}", "wait 300", f"press Terminal: {folder}", "sees went-on-2")
+        types(v, "echo still-$kept", "still-there")
+        v.shot("terminal-still-there")
+        types(v, "exit", "exit")
+        on_pod(v, f"~/{folder}", name)
+        v.do("type /diff", "key enter", "sees cart.py", "wait 800")
+        v.shot("changes")
+        v.do("name total_of(items, c", "sees A coupon comes off once.", "wait 500")
+        v.shot("definition")
+        v.do("key ctrl--", "sees What the customer reads", "wait 300", "type y")
+        until(lambda: len(w.asked_ycode()) == 2, "ycode isn't started")
+        holds(w.asked_ycode()[0] == f"{name}:{shop}", f"ycode was asked for {w.asked_ycode()}")
+        v.close()
+    finally:
+        there(f"rm -rf ~/{folder}")
+
+
 PLAYED = [machines, terminals, chats, code]
 
 
-def play(out, name):
+def play(out, name, machine="", program=""):
     """One of them in a world of its own. Says why it went wrong."""
     w = World(out)
     try:
-        next(p for p in PLAYED if p.__name__ == name)(w)
+        if program:
+            shutil.copy(program, f"{w.at}/bin/bloodcode")
+        if machine:
+            real(w, machine)
+        else:
+            next(p for p in PLAYED if p.__name__ == name)(w)
         return ""
     except (Wrong, OSError) as e:
         return str(e)
@@ -401,6 +456,10 @@ if __name__ == "__main__":
                 print(f"> {line.strip()}  ({time.time() - began:.1f} s)\n{said}", flush=True)
         finally:
             w.end()
+    elif args[1:2] == ["--real"]:
+        why = play(out, "", args[2], args[4] if args[3:4] == ["--program"] else "")
+        print(f"{args[2]}: {why or 'ok'}")
+        sys.exit(1 if why else 0)
     elif len(args) == 2:
         why = play(out, args[1])
         print(f"{args[1]}: {why or 'ok'}")
